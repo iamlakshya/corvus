@@ -232,7 +232,7 @@ pub(crate) async fn list_templates(
     pool: &PgPool,
     account_id: Option<AccountId>,
 ) -> StorageResult<Vec<EmailTemplate>> {
-    let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(
+    let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
         "SELECT id, account_id, name, subject_template, body_markdown, \
          body_html, placeholders, created_at, updated_at FROM email_templates",
     );

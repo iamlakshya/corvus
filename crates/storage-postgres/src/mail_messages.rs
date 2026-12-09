@@ -205,7 +205,7 @@ pub(crate) async fn list_messages(
     let decoded_cursor = filter.cursor.as_ref().map(decode_time_cursor).transpose()?;
     let fetch_limit = i64::from(filter.limit) + 1;
 
-    let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(
+    let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
         "SELECT m.id, m.account_id, m.thread_id, m.version, m.container_ids, m.keywords, \
          m.rfc_message_id, m.in_reply_to, m.message_references, m.subject, \
          m.normalized_subject, m.from_json, m.sender_json, m.to_json, m.cc_json, \

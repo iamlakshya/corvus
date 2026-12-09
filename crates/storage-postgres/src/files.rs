@@ -254,7 +254,7 @@ impl FilesStore for PostgresStorage {
         let decoded = cursor.map(decode_name_cursor).transpose()?;
         let fetch_limit = i64::from(limit) + 1;
 
-        let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(
+        let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
             "SELECT id, space_id, account_id, parent_id, name, full_path, kind, mime_type, \
              size_bytes, blob_sha256, etag, locked_by, lock_expires_at, modified_at, created_at \
              FROM file_nodes WHERE space_id = ",
@@ -294,7 +294,7 @@ impl FilesStore for PostgresStorage {
             return Ok(Vec::new());
         }
         let like_pat = escape_like_pattern(query.trim());
-        let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(
+        let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
             "SELECT id, space_id, account_id, parent_id, name, full_path, kind, mime_type, \
              size_bytes, blob_sha256, etag, locked_by, lock_expires_at, modified_at, created_at \
              FROM file_nodes WHERE (name ILIKE ",

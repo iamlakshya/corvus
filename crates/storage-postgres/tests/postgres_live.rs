@@ -606,3 +606,24 @@ async fn postgres_end_to_end_all_ten_ports_skip_locked_and_listen_notify() {
         .expect("sweep_unreferenced");
     assert!(swept >= 1);
 }
+
+#[tokio::test]
+#[ignore = "requires live PostgreSQL 17 / Neon database via TEST_POSTGRES_URL"]
+async fn postgres_passes_shared_storage_conformance_suite() {
+    let Some(database_url) = test_database_url() else {
+        return;
+    };
+
+    let vault = Arc::new(
+        KeyringVault::from_raw_keys("k1", [0x55u8; 32], HashMap::new())
+            .expect("vault construction"),
+    );
+    let cas = Arc::new(ObjectStoreCas::in_memory());
+
+    let storage =
+        PostgresStorage::connect_with_config(&database_url, vault, cas, PostgresConfig::default())
+            .await
+            .expect("connect and migrate postgres");
+    let bundle = storage.into_storage_bundle();
+    storage_conformance::run_full_conformance_suite(&bundle).await;
+}

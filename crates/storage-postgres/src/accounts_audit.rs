@@ -316,7 +316,7 @@ pub(crate) async fn list_audit(
     let decoded_cursor = cursor.map(decode_time_cursor).transpose()?;
     let fetch_limit = i64::from(limit) + 1;
 
-    let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(
+    let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
         "SELECT id, principal_id, actor_kind, account_id, operation, resource_kind, \
          resource_id, allowed, violated_layer, required_capability, undoable, undone_at, \
          occurred_at FROM principal_audit_log WHERE TRUE",
@@ -429,7 +429,7 @@ pub(crate) async fn list_approvals(
     let decoded_cursor = cursor.map(decode_time_cursor).transpose()?;
     let fetch_limit = i64::from(limit) + 1;
 
-    let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(
+    let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
         "SELECT id, account_id, requested_by, draft_id, recipients, subject, payload_sha256, \
          status, reviewed_by, review_note, created_at, expires_at, reviewed_at \
          FROM send_approvals WHERE TRUE",

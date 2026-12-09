@@ -375,7 +375,7 @@ impl MailStore for PostgresStorage {
         let decoded_cursor = filter.cursor.as_ref().map(decode_time_cursor).transpose()?;
         let fetch_limit = i64::from(filter.limit) + 1;
 
-        let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(
+        let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
             "SELECT id, account_id, subject, normalized_subject, message_ids, draft_ids, \
              participants_json, container_ids, keywords, snippet, message_count, unread_count, \
              has_attachments, first_message_at, last_message_at FROM threads WHERE TRUE",

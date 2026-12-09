@@ -266,7 +266,7 @@ impl ContactsStore for PostgresStorage {
         let decoded = cursor.map(decode_name_cursor).transpose()?;
         let fetch_limit = i64::from(limit) + 1;
 
-        let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(
+        let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
             "SELECT id, address_book_id, account_id, uid, full_name, given_name, family_name, \
              nickname, organization, title, notes, values_json, groups, photo_blob_sha256, \
              etag, has_conflict, created_at, updated_at FROM saved_contacts WHERE address_book_id = ",
@@ -304,7 +304,7 @@ impl ContactsStore for PostgresStorage {
             return Ok(Vec::new());
         }
         let like_pat = escape_like_pattern(query.trim());
-        let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(
+        let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
             "SELECT id, address_book_id, account_id, uid, full_name, given_name, family_name, \
              nickname, organization, title, notes, values_json, groups, photo_blob_sha256, \
              etag, has_conflict, created_at, updated_at FROM saved_contacts WHERE search_blob ILIKE ",
@@ -515,7 +515,7 @@ impl ContactsStore for PostgresStorage {
             return Ok(Vec::new());
         }
         let like_pat = escape_like_pattern(query.trim());
-        let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(
+        let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
             "SELECT id, account_id, email, display_name, send_count, recv_count, last_seen_at \
              FROM learned_contacts WHERE (email ILIKE ",
         );

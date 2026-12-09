@@ -273,7 +273,7 @@ impl AccountAndPrincipalStore for PostgresStorage {
         &self,
         profile_id: Option<ProfileId>,
     ) -> StorageResult<Vec<ConnectedAccount>> {
-        let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(
+        let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
             "SELECT id, display_name, primary_email, provider_hint, status, \
              policy_json, grant_ceiling_bits, profile_ids, created_at, updated_at \
              FROM connected_accounts",

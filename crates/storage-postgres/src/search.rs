@@ -52,16 +52,16 @@ fn halfvec_index_dim(dims: i32) -> Option<&'static str> {
     }
 }
 
-fn push_vector_scope_filters<'a>(
-    qb: &mut QueryBuilder<'a, Postgres>,
+fn push_vector_scope_filters(
+    qb: &mut QueryBuilder<Postgres>,
     account_ids: &[AccountId],
     profile_id: Option<ProfileId>,
     include_spam_trash: bool,
-    model_id: &'a str,
+    model_id: &str,
     dims: i32,
 ) {
     qb.push(" WHERE me.model_id = ")
-        .push_bind(model_id)
+        .push_bind(model_id.to_owned())
         .push(" AND me.dimensions = ")
         .push_bind(dims);
 
@@ -158,7 +158,7 @@ impl PostgresStorage {
         let dims = embedding_dims(embedding.vector)?;
 
         if self.extensions.has_pgvector {
-            let mut qb: QueryBuilder<'_, Postgres> =
+            let mut qb: QueryBuilder<Postgres> =
                 QueryBuilder::new("SELECT me.message_id, me.account_id, (1.0 - (me.embedding <=> ");
             qb.push_bind(&literal)
                 .push("::vector))::real AS cosine_sim FROM message_embeddings me");
@@ -213,7 +213,7 @@ impl PostgresStorage {
                 .collect();
         }
 
-        let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(
+        let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
             "SELECT me.message_id, me.account_id, me.embedding FROM message_embeddings me",
         );
         push_vector_scope_filters(
@@ -382,7 +382,7 @@ impl SearchAndVectorStore for PostgresStorage {
             return Ok(Vec::new());
         }
         let plan = build_lexical_search_plan(query, limit)?;
-        let mut q = sqlx::query(&plan.sql);
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(plan.sql.as_str()));
         for param in &plan.params {
             q = match param {
                 SearchParam::Text(v) => q.bind(v),
@@ -519,7 +519,7 @@ impl SearchAndVectorStore for PostgresStorage {
         &self,
         profile_id: Option<ProfileId>,
     ) -> StorageResult<Vec<SavedSearch>> {
-        let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(
+        let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
             "SELECT id, name, profile_id, account_ids, query, \
              unread_badge_enabled, created_at, updated_at FROM saved_searches",
         );
