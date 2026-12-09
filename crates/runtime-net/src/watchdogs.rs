@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -139,7 +139,7 @@ impl SyncPermitGuard {
 pub struct SyncConcurrencyLimiter {
     global: GlobalSyncSemaphore,
     default_per_account: usize,
-    accounts: Mutex<HashMap<String, Arc<AccountSyncSemaphore>>>,
+    accounts: RwLock<HashMap<String, Arc<AccountSyncSemaphore>>>,
 }
 
 impl SyncConcurrencyLimiter {
@@ -149,7 +149,7 @@ impl SyncConcurrencyLimiter {
         Self {
             global: GlobalSyncSemaphore::new(global_limit),
             default_per_account: default_per_account.max(1),
-            accounts: Mutex::new(HashMap::new()),
+            accounts: RwLock::new(HashMap::new()),
         }
     }
 
@@ -162,10 +162,18 @@ impl SyncConcurrencyLimiter {
     /// Get or create the per-account tier semaphore for `account_id`.
     #[must_use]
     pub fn account_semaphore(&self, account_id: &str) -> Arc<AccountSyncSemaphore> {
-        let mut guard = match self.accounts.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        if let Some(sem) = self
+            .accounts
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(account_id)
+        {
+            return Arc::clone(sem);
+        }
+        let mut guard = self
+            .accounts
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         Arc::clone(guard.entry(account_id.to_string()).or_insert_with(|| {
             Arc::new(AccountSyncSemaphore::new(
                 account_id,
@@ -240,10 +248,7 @@ impl SyncStalenessTracker {
 
     /// Record sync progress for `account_id` at an explicit `Instant`.
     pub fn record_progress_at(&self, account_id: &str, now: Instant) {
-        let mut guard = match self.entries.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut guard = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         guard
             .entry(account_id.to_string())
             .and_modify(|p| {
@@ -258,10 +263,7 @@ impl SyncStalenessTracker {
 
     /// Remove an account (e.g., on disconnect/purge).
     pub fn remove_account(&self, account_id: &str) {
-        let mut guard = match self.entries.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut guard = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         guard.remove(account_id);
     }
 
@@ -274,10 +276,7 @@ impl SyncStalenessTracker {
     /// Deterministic clock variant of [`Self::is_stale`].
     #[must_use]
     pub fn is_stale_at(&self, account_id: &str, threshold: Duration, now: Instant) -> bool {
-        let guard = match self.entries.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let guard = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         guard
             .get(account_id)
             .is_some_and(|p| now.saturating_duration_since(p.last_progress) >= threshold)
@@ -292,10 +291,7 @@ impl SyncStalenessTracker {
     /// Deterministic clock variant of [`Self::stale_accounts`].
     #[must_use]
     pub fn stale_accounts_at(&self, threshold: Duration, now: Instant) -> Vec<StaleAccountReport> {
-        let guard = match self.entries.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let guard = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         let mut reports: Vec<StaleAccountReport> = guard
             .iter()
             .filter_map(|(id, progress)| {
@@ -369,12 +365,23 @@ impl HeartbeatMetrics {
     }
 }
 
+#[derive(Debug, Default)]
+struct WatchdogState {
+    stopped: bool,
+    probe_seq: u64,
+    acked_seq: u64,
+}
+
 /// Dedicated OS-thread monitor that probes a Tokio runtime handle outside the async
 /// executor to detect blocked worker threads or event-loop starvation.
 #[derive(Debug)]
 pub struct HeartbeatWatchdog {
     metrics: Arc<HeartbeatMetrics>,
-    stop_signal: Arc<(Mutex<bool>, Condvar)>,
+    /// Unified state + condvar shared by stop signaling and probe acknowledgements so
+    /// `Drop` / `stop()` wakes the OS thread immediately even mid-probe (preventing
+    /// `stall_threshold` shutdown hangs, spurious stall callbacks, and current-thread
+    /// runtime `Drop` deadlocks).
+    shared: Arc<(Mutex<WatchdogState>, Condvar)>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -391,15 +398,15 @@ impl HeartbeatWatchdog {
             last_lag_us: AtomicU64::new(0),
             healthy: AtomicBool::new(true),
         });
-        let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
+        let shared = Arc::new((Mutex::new(WatchdogState::default()), Condvar::new()));
 
         let thread_metrics = Arc::clone(&metrics);
-        let thread_stop = Arc::clone(&stop_signal);
+        let thread_shared = Arc::clone(&shared);
 
         let join_handle = thread::Builder::new()
             .name("tokio-heartbeat-watchdog".to_string())
             .spawn(move || {
-                run_watchdog_loop(handle, config, thread_metrics, thread_stop, on_stall);
+                run_watchdog_loop(handle, config, thread_metrics, thread_shared, on_stall);
             })
             .map_err(|e| {
                 NetError::ConnectionFailed(format!(
@@ -409,7 +416,7 @@ impl HeartbeatWatchdog {
 
         Ok(Self {
             metrics,
-            stop_signal,
+            shared,
             thread: Some(join_handle),
         })
     }
@@ -426,16 +433,15 @@ impl HeartbeatWatchdog {
     }
 
     fn stop_inner(&mut self) {
-        let (lock, cvar) = &*self.stop_signal;
+        let (lock, cvar) = &*self.shared;
         {
-            let mut stopped = match lock.lock() {
-                Ok(g) => g,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            *stopped = true;
+            let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            state.stopped = true;
             cvar.notify_all();
         }
-        if let Some(handle) = self.thread.take() {
+        if let Some(handle) = self.thread.take()
+            && handle.thread().id() != thread::current().id()
+        {
             let _ = handle.join();
         }
     }
@@ -451,50 +457,45 @@ fn run_watchdog_loop(
     handle: Handle,
     config: HeartbeatConfig,
     metrics: Arc<HeartbeatMetrics>,
-    stop_signal: Arc<(Mutex<bool>, Condvar)>,
+    shared: Arc<(Mutex<WatchdogState>, Condvar)>,
     on_stall: Option<Arc<dyn Fn(Duration) + Send + Sync>>,
 ) {
-    let (stop_lock, stop_cvar) = &*stop_signal;
+    let (lock, cvar) = &*shared;
 
     loop {
-        // Check stop flag before probing.
-        {
-            let stopped = match stop_lock.lock() {
-                Ok(g) => g,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            if *stopped {
+        // Check stop flag and allocate the next probe sequence number.
+        let seq = {
+            let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.stopped {
                 return;
             }
-        }
+            state.probe_seq = state.probe_seq.saturating_add(1);
+            state.probe_seq
+        };
 
         // Probe the Tokio runtime from outside the executor.
         let started = Instant::now();
-        let ping_pair = Arc::new((Mutex::new(false), Condvar::new()));
-        let ping_tx = Arc::clone(&ping_pair);
-
+        let ack_shared = Arc::clone(&shared);
         handle.spawn(async move {
-            let (m, cv) = &*ping_tx;
-            let mut done = match m.lock() {
-                Ok(g) => g,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            *done = true;
-            cv.notify_one();
+            let (m, cv) = &*ack_shared;
+            let mut state = m.lock().unwrap_or_else(PoisonError::into_inner);
+            if seq > state.acked_seq {
+                state.acked_seq = seq;
+                cv.notify_all();
+            }
         });
 
-        let (ping_lock, ping_cvar) = &*ping_pair;
         let responded = {
-            let guard = match ping_lock.lock() {
-                Ok(g) => g,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            let (guard, _) =
-                match ping_cvar.wait_timeout_while(guard, config.stall_threshold, |done| !*done) {
-                    Ok(pair) => pair,
-                    Err(poisoned) => poisoned.into_inner(),
-                };
-            *guard
+            let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let (guard, _) = cvar
+                .wait_timeout_while(guard, config.stall_threshold, |st| {
+                    !st.stopped && st.acked_seq < seq
+                })
+                .unwrap_or_else(PoisonError::into_inner);
+            if guard.stopped {
+                return;
+            }
+            guard.acked_seq >= seq
         };
 
         let lag = started.elapsed();
@@ -519,17 +520,12 @@ fn run_watchdog_loop(
             }
         }
 
-        // Sleep until next probe or stop signal.
-        let stopped = match stop_lock.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        let (guard, _) = match stop_cvar.wait_timeout_while(stopped, config.probe_interval, |s| !*s)
-        {
-            Ok(pair) => pair,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        if *guard {
+        // Sleep until next probe or immediate stop signal.
+        let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let (guard, _) = cvar
+            .wait_timeout_while(guard, config.probe_interval, |st| !st.stopped)
+            .unwrap_or_else(PoisonError::into_inner);
+        if guard.stopped {
             return;
         }
     }

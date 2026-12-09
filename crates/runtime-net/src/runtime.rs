@@ -3,7 +3,7 @@
 //! autoconfig discovery, and runtime watchdogs.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use tokio::net::TcpStream;
@@ -18,9 +18,7 @@ use crate::error::NetError;
 use crate::pacing::{
     CircuitBreaker, CircuitBreakerConfig, CircuitBreakerRegistry, QuotaBucket, QuotaBucketConfig,
 };
-use crate::proxy_tunnel::{
-    ProxyConfig, happy_eyeballs_connect, http_connect_tunnel, socks5h_tunnel, upgrade_starttls,
-};
+use crate::proxy_tunnel::{ProxyConfig, happy_eyeballs_connect, upgrade_starttls};
 use crate::ssrf::{IpPolicy, SsrfSafeHttpClient, SsrfSafeResolver};
 use crate::tls::{TlsOptions, build_tls_connector, server_name_from_str};
 use crate::watchdogs::{
@@ -73,7 +71,7 @@ pub struct EndpointRuntime {
     proxy: Option<ProxyConfig>,
     connect_timeout: Duration,
     circuit_breakers: Arc<CircuitBreakerRegistry>,
-    quota_buckets: Mutex<HashMap<String, Arc<QuotaBucket>>>,
+    quota_buckets: RwLock<HashMap<String, Arc<QuotaBucket>>>,
     concurrency: Arc<SyncConcurrencyLimiter>,
     staleness: Arc<SyncStalenessTracker>,
 }
@@ -108,7 +106,7 @@ impl EndpointRuntime {
             proxy: config.proxy,
             connect_timeout: config.connect_timeout,
             circuit_breakers: Arc::new(CircuitBreakerRegistry::new(config.circuit_breaker)),
-            quota_buckets: Mutex::new(HashMap::new()),
+            quota_buckets: RwLock::new(HashMap::new()),
             concurrency: Arc::new(SyncConcurrencyLimiter::new(
                 config.global_sync_limit,
                 config.per_account_sync_limit,
@@ -160,10 +158,10 @@ impl EndpointRuntime {
         config: QuotaBucketConfig,
     ) -> Result<Arc<QuotaBucket>, NetError> {
         let bucket = Arc::new(QuotaBucket::new(config)?);
-        let mut guard = match self.quota_buckets.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut guard = self
+            .quota_buckets
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         guard.insert(endpoint.to_string(), Arc::clone(&bucket));
         Ok(bucket)
     }
@@ -171,11 +169,11 @@ impl EndpointRuntime {
     /// Lookup a previously registered [`QuotaBucket`] for `endpoint`.
     #[must_use]
     pub fn quota_bucket(&self, endpoint: &str) -> Option<Arc<QuotaBucket>> {
-        let guard = match self.quota_buckets.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        guard.get(endpoint).cloned()
+        self.quota_buckets
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(endpoint)
+            .cloned()
     }
 
     /// Borrow the two-tier sync concurrency limiter.
@@ -203,44 +201,16 @@ impl EndpointRuntime {
                 let addrs = self.resolver.resolve_and_verify(host, port).await?;
                 happy_eyeballs_connect(&addrs, self.connect_timeout).await
             }
-            Some(ProxyConfig::HttpConnect {
-                host: proxy_host,
-                port: proxy_port,
-                credentials,
-            }) => {
+            Some(proxy) => {
+                let (proxy_host, proxy_port) = proxy.endpoint();
                 let proxy_addrs = self
                     .resolver
-                    .resolve_and_verify(proxy_host, *proxy_port)
+                    .resolve_and_verify(proxy_host, proxy_port)
                     .await?;
                 let mut stream = happy_eyeballs_connect(&proxy_addrs, self.connect_timeout).await?;
-                http_connect_tunnel(
-                    &mut stream,
-                    host,
-                    port,
-                    credentials.as_ref(),
-                    self.connect_timeout,
-                )
-                .await?;
-                Ok(stream)
-            }
-            Some(ProxyConfig::Socks5h {
-                host: proxy_host,
-                port: proxy_port,
-                credentials,
-            }) => {
-                let proxy_addrs = self
-                    .resolver
-                    .resolve_and_verify(proxy_host, *proxy_port)
+                proxy
+                    .establish_tunnel(&mut stream, host, port, self.connect_timeout)
                     .await?;
-                let mut stream = happy_eyeballs_connect(&proxy_addrs, self.connect_timeout).await?;
-                socks5h_tunnel(
-                    &mut stream,
-                    host,
-                    port,
-                    credentials.as_ref(),
-                    self.connect_timeout,
-                )
-                .await?;
                 Ok(stream)
             }
         }

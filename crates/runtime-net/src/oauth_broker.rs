@@ -3,7 +3,7 @@
 //! single-flight [`TokenBroker`].
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, PoisonError, RwLock};
 
 use async_trait::async_trait;
 use base64::Engine;
@@ -19,6 +19,9 @@ use crate::error::NetError;
 
 /// Default proactive token refresh lead time before expiration (120 seconds).
 pub const DEFAULT_REFRESH_SKEW_SECS: i64 = 120;
+
+/// Maximum accepted OAuth `expires_in` lifetime (10 years) to prevent `chrono` overflow.
+const MAX_TOKEN_TTL_SECS: i64 = 10 * 365 * 24 * 60 * 60;
 
 /// Supported homelab OAuth completion paths.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -166,6 +169,12 @@ pub fn parse_callback_url(
     raw_input: &str,
     expected_state: &str,
 ) -> Result<OAuthCallbackResult, NetError> {
+    if expected_state.is_empty() {
+        return Err(NetError::OAuthError(
+            "expected OAuth 'state' must not be empty".to_string(),
+        ));
+    }
+
     let cleaned = raw_input.trim().trim_matches('"').trim_matches('\'').trim();
 
     let url = Url::parse(cleaned)
@@ -344,7 +353,10 @@ impl OAuthTokenGrant {
                 "OAuth token response contained empty access_token".to_string(),
             ));
         }
-        let ttl = payload.expires_in.unwrap_or(3600).max(0);
+        let ttl = payload
+            .expires_in
+            .unwrap_or(3600)
+            .clamp(0, MAX_TOKEN_TTL_SECS);
         let expires_at = now + ChronoDuration::seconds(ttl);
         Ok(Self::from_raw(
             payload.access_token,
@@ -400,12 +412,36 @@ pub trait TokenRefreshBackend: Send + Sync {
     ) -> Result<OAuthTokenGrant, NetError>;
 }
 
-type TokenSlot = Arc<AsyncMutex<Option<OAuthTokenGrant>>>;
+#[derive(Debug, Default)]
+struct TokenSlot {
+    /// Non-blocking read-heavy cache so concurrent readers of a fresh token never
+    /// serialize behind the async refresh mutex.
+    cached: RwLock<Option<OAuthTokenGrant>>,
+    /// Single-flight gate serializing refreshes and conditional invalidations per key.
+    refresh_lock: AsyncMutex<()>,
+}
+
+impl TokenSlot {
+    fn read_fresh(&self, now: DateTime<Utc>, skew: ChronoDuration) -> Option<OAuthTokenGrant> {
+        let guard = self.cached.read().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .as_ref()
+            .filter(|grant| grant.is_fresh_at(now, skew))
+            .cloned()
+    }
+
+    fn store(&self, grant: Option<OAuthTokenGrant>) {
+        let mut guard = self.cached.write().unwrap_or_else(PoisonError::into_inner);
+        *guard = grant;
+    }
+}
 
 /// Multi-audience, single-flight in-memory OAuth token broker.
 ///
 /// - Caches tokens keyed by `(account_key, audience_key)` so separate Microsoft Entra
 ///   resource audiences (`outlook.office.com` vs `graph.microsoft.com`) never collide.
+/// - Serves fresh cached tokens concurrently via a per-key `RwLock` (zero async lock
+///   contention on the hot path).
 /// - Serializes refreshes per `(account_key, audience_key)` using a per-key
 ///   `tokio::sync::Mutex`: concurrent callers hitting expiry (`expires_at - 120s`) or
 ///   post-401 invalidation trigger **exactly one** upstream refresh RPC.
@@ -415,7 +451,7 @@ type TokenSlot = Arc<AsyncMutex<Option<OAuthTokenGrant>>>;
 pub struct TokenBroker<B: TokenRefreshBackend> {
     backend: Arc<B>,
     refresh_skew: ChronoDuration,
-    slots: RwLock<HashMap<TokenCacheKey, TokenSlot>>,
+    slots: RwLock<HashMap<TokenCacheKey, Arc<TokenSlot>>>,
 }
 
 impl<B: TokenRefreshBackend> TokenBroker<B> {
@@ -438,8 +474,8 @@ impl<B: TokenRefreshBackend> TokenBroker<B> {
     /// Pre-populate (seed) the cache for `(account_key, audience_key)`.
     pub async fn seed_token(&self, account_key: &str, audience_key: &str, grant: OAuthTokenGrant) {
         let slot = self.get_or_create_slot(TokenCacheKey::new(account_key, audience_key));
-        let mut guard = slot.lock().await;
-        *guard = Some(grant);
+        let _guard = slot.refresh_lock.lock().await;
+        slot.store(Some(grant));
     }
 
     /// Obtain a fresh [`OAuthTokenGrant`] for `(account_key, audience_key)` at `Utc::now()`,
@@ -460,21 +496,24 @@ impl<B: TokenRefreshBackend> TokenBroker<B> {
         audience_key: &str,
         now: DateTime<Utc>,
     ) -> Result<OAuthTokenGrant, NetError> {
-        let key = TokenCacheKey::new(account_key, audience_key);
-        let slot = self.get_or_create_slot(key);
-        let mut guard = slot.lock().await;
+        let slot = self.get_or_create_slot(TokenCacheKey::new(account_key, audience_key));
 
-        if let Some(existing) = guard.as_ref()
-            && existing.is_fresh_at(now, self.refresh_skew)
-        {
-            return Ok(existing.clone());
+        // Lock-free async fast path: concurrent readers of a fresh token never contend.
+        if let Some(fresh) = slot.read_fresh(now, self.refresh_skew) {
+            return Ok(fresh);
+        }
+
+        // Single-flight slow path: serialize refresh per (account_key, audience_key).
+        let _refresh_guard = slot.refresh_lock.lock().await;
+        if let Some(fresh) = slot.read_fresh(now, self.refresh_skew) {
+            return Ok(fresh);
         }
 
         let refreshed = self
             .backend
             .refresh_token(account_key, audience_key)
             .await?;
-        *guard = Some(refreshed.clone());
+        slot.store(Some(refreshed.clone()));
         Ok(refreshed)
     }
 
@@ -489,23 +528,23 @@ impl<B: TokenRefreshBackend> TokenBroker<B> {
         rejected_token: &str,
     ) -> bool {
         let key = TokenCacheKey::new(account_key, audience_key);
-        let slot = {
-            let read_guard = match self.slots.read() {
-                Ok(g) => g,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            read_guard.get(&key).cloned()
-        };
+        let slot = self
+            .slots
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+            .cloned();
 
         let Some(slot) = slot else {
             return false;
         };
 
-        let mut guard = slot.lock().await;
-        if let Some(existing) = guard.as_ref()
+        let _refresh_guard = slot.refresh_lock.lock().await;
+        let mut cached = slot.cached.write().unwrap_or_else(PoisonError::into_inner);
+        if let Some(existing) = cached.as_ref()
             && constant_time_eq_str(&existing.access_token, rejected_token)
         {
-            *guard = None;
+            *cached = None;
             return true;
         }
         false
@@ -532,16 +571,18 @@ impl<B: TokenRefreshBackend> TokenBroker<B> {
         rejected_token: &str,
         now: DateTime<Utc>,
     ) -> Result<OAuthTokenGrant, NetError> {
-        let key = TokenCacheKey::new(account_key, audience_key);
-        let slot = self.get_or_create_slot(key);
-        let mut guard = slot.lock().await;
+        let slot = self.get_or_create_slot(TokenCacheKey::new(account_key, audience_key));
+        let _refresh_guard = slot.refresh_lock.lock().await;
 
-        if let Some(existing) = guard.as_ref() {
-            if constant_time_eq_str(&existing.access_token, rejected_token) {
-                *guard = None;
-            } else if existing.is_fresh_at(now, self.refresh_skew) {
-                // Another task already rotated past `rejected_token`.
-                return Ok(existing.clone());
+        {
+            let mut cached = slot.cached.write().unwrap_or_else(PoisonError::into_inner);
+            if let Some(existing) = cached.as_ref() {
+                if constant_time_eq_str(&existing.access_token, rejected_token) {
+                    *cached = None;
+                } else if existing.is_fresh_at(now, self.refresh_skew) {
+                    // Another task already rotated past `rejected_token`.
+                    return Ok(existing.clone());
+                }
             }
         }
 
@@ -549,37 +590,30 @@ impl<B: TokenRefreshBackend> TokenBroker<B> {
             .backend
             .refresh_token(account_key, audience_key)
             .await?;
-        *guard = Some(refreshed.clone());
+        slot.store(Some(refreshed.clone()));
         Ok(refreshed)
     }
 
     /// Evict all cached audiences for a disconnected/purged account.
     pub fn evict_account(&self, account_key: &str) {
-        let mut guard = match self.slots.write() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut guard = self.slots.write().unwrap_or_else(PoisonError::into_inner);
         guard.retain(|k, _| k.account_key != account_key);
     }
 
-    fn get_or_create_slot(&self, key: TokenCacheKey) -> TokenSlot {
+    fn get_or_create_slot(&self, key: TokenCacheKey) -> Arc<TokenSlot> {
+        if let Some(slot) = self
+            .slots
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
         {
-            let read_guard = match self.slots.read() {
-                Ok(g) => g,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            if let Some(slot) = read_guard.get(&key) {
-                return Arc::clone(slot);
-            }
+            return Arc::clone(slot);
         }
-        let mut write_guard = match self.slots.write() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut write_guard = self.slots.write().unwrap_or_else(PoisonError::into_inner);
         Arc::clone(
             write_guard
                 .entry(key)
-                .or_insert_with(|| Arc::new(AsyncMutex::new(None))),
+                .or_insert_with(|| Arc::new(TokenSlot::default())),
         )
     }
 }

@@ -1,7 +1,7 @@
 //! Happy Eyeballs v2 dual-stack TCP connector, greeting-safe HTTP CONNECT and
 //! SOCKS5h proxy tunnels, and the CVE-2021-3618 pre-STARTTLS command injection guard.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 use base64::Engine;
@@ -54,6 +54,53 @@ pub enum ProxyConfig {
         /// Optional RFC 1929 username/password credentials.
         credentials: Option<ProxyCredentials>,
     },
+}
+
+impl ProxyConfig {
+    /// Return the proxy server's `(host, port)`.
+    #[must_use]
+    pub fn endpoint(&self) -> (&str, u16) {
+        match self {
+            Self::HttpConnect { host, port, .. } | Self::Socks5h { host, port, .. } => {
+                (host.as_str(), *port)
+            }
+        }
+    }
+
+    /// Negotiate a greeting-safe tunnel over an already-connected proxy stream.
+    pub async fn establish_tunnel<S>(
+        &self,
+        stream: &mut S,
+        target_host: &str,
+        target_port: u16,
+        io_timeout: Duration,
+    ) -> Result<(), NetError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        match self {
+            Self::HttpConnect { credentials, .. } => {
+                http_connect_tunnel(
+                    stream,
+                    target_host,
+                    target_port,
+                    credentials.as_ref(),
+                    io_timeout,
+                )
+                .await
+            }
+            Self::Socks5h { credentials, .. } => {
+                socks5h_tunnel(
+                    stream,
+                    target_host,
+                    target_port,
+                    credentials.as_ref(),
+                    io_timeout,
+                )
+                .await
+            }
+        }
+    }
 }
 
 /// Interleave IPv6 and IPv4 socket addresses per RFC 8305 (Happy Eyeballs v2),
@@ -112,73 +159,60 @@ pub async fn happy_eyeballs_connect_with_stagger(
         let mut next_idx = 0usize;
         let mut last_err: Option<String> = None;
 
-        // Launch the first address immediately.
-        let first = ordered[next_idx];
-        next_idx += 1;
-        join_set.spawn(async move { TcpStream::connect(first).await.map_err(|e| (first, e)) });
+        let spawn_next = |join_set: &mut JoinSet<
+            Result<TcpStream, (SocketAddr, std::io::Error)>,
+        >,
+                          idx: &mut usize| {
+            let addr = ordered[*idx];
+            *idx += 1;
+            join_set.spawn(async move { TcpStream::connect(addr).await.map_err(|e| (addr, e)) });
+        };
 
+        // Launch the first address immediately.
+        spawn_next(&mut join_set, &mut next_idx);
         let mut next_launch = Instant::now() + stagger;
 
         loop {
             if join_set.is_empty() && next_idx >= ordered.len() {
-                return Err(NetError::ConnectionFailed(last_err.unwrap_or_else(|| {
-                    "all connection attempts failed".to_string()
-                })));
+                return Err(NetError::ConnectionFailed(
+                    last_err.unwrap_or_else(|| "all connection attempts failed".to_string()),
+                ));
             }
 
-            if next_idx < ordered.len() {
+            let next_event = if next_idx < ordered.len() {
                 tokio::select! {
                     biased;
-                    Some(res) = join_set.join_next() => {
-                        match res {
-                            Ok(Ok(stream)) => {
-                                stream.set_nodelay(true).map_err(|e| {
-                                    NetError::ConnectionFailed(format!("failed to set TCP_NODELAY: {e}"))
-                                })?;
-                                join_set.abort_all();
-                                return Ok(stream);
-                            }
-                            Ok(Err((addr, err))) => {
-                                last_err = Some(format!("{addr}: {err}"));
-                                // Fast-failover: immediately launch next candidate if queue isn't exhausted.
-                                if next_idx < ordered.len() {
-                                    let addr = ordered[next_idx];
-                                    next_idx += 1;
-                                    join_set.spawn(async move {
-                                        TcpStream::connect(addr).await.map_err(|e| (addr, e))
-                                    });
-                                    next_launch = Instant::now() + stagger;
-                                }
-                            }
-                            Err(join_err) => {
-                                last_err = Some(format!("connect task aborted: {join_err}"));
-                            }
-                        }
-                    }
-                    () = sleep_until(next_launch.min(deadline)) => {
-                        let addr = ordered[next_idx];
-                        next_idx += 1;
-                        join_set.spawn(async move {
-                            TcpStream::connect(addr).await.map_err(|e| (addr, e))
-                        });
+                    Some(res) = join_set.join_next() => Some(res),
+                    () = sleep_until(next_launch.min(deadline)) => None,
+                }
+            } else {
+                join_set.join_next().await
+            };
+
+            match next_event {
+                None => {
+                    if next_idx < ordered.len() {
+                        spawn_next(&mut join_set, &mut next_idx);
                         next_launch = Instant::now() + stagger;
                     }
                 }
-            } else if let Some(res) = join_set.join_next().await {
-                match res {
-                    Ok(Ok(stream)) => {
-                        stream.set_nodelay(true).map_err(|e| {
-                            NetError::ConnectionFailed(format!("failed to set TCP_NODELAY: {e}"))
-                        })?;
-                        join_set.abort_all();
-                        return Ok(stream);
+                Some(Ok(Ok(stream))) => {
+                    stream.set_nodelay(true).map_err(|e| {
+                        NetError::ConnectionFailed(format!("failed to set TCP_NODELAY: {e}"))
+                    })?;
+                    join_set.abort_all();
+                    return Ok(stream);
+                }
+                Some(Ok(Err((addr, err)))) => {
+                    last_err = Some(format!("{addr}: {err}"));
+                    // Fast-failover: immediately launch next candidate if queue isn't exhausted.
+                    if next_idx < ordered.len() {
+                        spawn_next(&mut join_set, &mut next_idx);
+                        next_launch = Instant::now() + stagger;
                     }
-                    Ok(Err((addr, err))) => {
-                        last_err = Some(format!("{addr}: {err}"));
-                    }
-                    Err(join_err) => {
-                        last_err = Some(format!("connect task aborted: {join_err}"));
-                    }
+                }
+                Some(Err(join_err)) => {
+                    last_err = Some(format!("connect task aborted: {join_err}"));
                 }
             }
         }
@@ -209,7 +243,7 @@ pub async fn http_connect_tunnel<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    validate_tunnel_host(target_host)?;
+    validate_tunnel_target(target_host, target_port)?;
     let authority = format_authority(target_host, target_port);
 
     let mut request = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
@@ -308,7 +342,7 @@ pub async fn socks5h_tunnel<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    validate_tunnel_host(target_host)?;
+    validate_tunnel_target(target_host, target_port)?;
 
     timeout(io_timeout, async {
         // 1. Greeting / auth method negotiation.
@@ -492,15 +526,34 @@ where
         .map_err(|e| NetError::ConnectionFailed(format!("STARTTLS handshake failed: {e}")))
 }
 
-fn validate_tunnel_host(host: &str) -> Result<(), NetError> {
+fn validate_tunnel_target(host: &str, port: u16) -> Result<(), NetError> {
+    if port == 0 {
+        return Err(NetError::ProxyTunnelFailed(
+            "proxy tunnel target port must be non-zero".to_string(),
+        ));
+    }
     if host.is_empty()
-        || host
-            .bytes()
-            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        || host.bytes().any(|b| {
+            b.is_ascii_control()
+                || b.is_ascii_whitespace()
+                || matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#')
+        })
     {
         return Err(NetError::ProxyTunnelFailed(format!(
             "invalid proxy tunnel target host '{host}'"
         )));
+    }
+    // Only valid IPv6 literals (optionally bracketed) may contain ':'.
+    if host.contains(':') {
+        let stripped = host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host);
+        if stripped.parse::<Ipv6Addr>().is_err() {
+            return Err(NetError::ProxyTunnelFailed(format!(
+                "invalid proxy tunnel target host '{host}'"
+            )));
+        }
     }
     Ok(())
 }
@@ -515,7 +568,7 @@ fn validate_header_token(value: &str, label: &str) -> Result<(), NetError> {
 }
 
 fn format_authority(host: &str, port: u16) -> String {
-    if host.contains(':') && !host.starts_with('[') {
+    if host.parse::<Ipv6Addr>().is_ok() {
         format!("[{host}]:{port}")
     } else {
         format!("{host}:{port}")

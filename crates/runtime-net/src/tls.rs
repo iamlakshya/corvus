@@ -169,10 +169,16 @@ pub fn build_tls_connector(options: &TlsOptions) -> Result<TlsConnector, NetErro
     Ok(TlsConnector::from(Arc::new(config)))
 }
 
-/// Parse a host or IP string into an owned `rustls_pki_types::ServerName<'static>`.
+/// Parse a host or IP string (including bracketed IPv6 like `[::1]`) into an owned
+/// `rustls_pki_types::ServerName<'static>`.
 pub fn server_name_from_str(host: &str) -> Result<ServerName<'static>, NetError> {
-    let trimmed = host.trim().trim_end_matches('.');
-    ServerName::try_from(trimmed.to_string())
+    let trimmed = host.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed)
+        .trim_end_matches('.');
+    ServerName::try_from(unbracketed.to_string())
         .map_err(|e| NetError::TlsConfigError(format!("invalid TLS server name '{host}': {e}")))
 }
 

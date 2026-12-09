@@ -130,6 +130,6 @@ sequenceDiagram
 - `crates/runtime-net/src/proxy_tunnel.rs` — `interleave_v6_v4`, `happy_eyeballs_connect`, greeting-safe `http_connect_tunnel`, `socks5h_tunnel`, `ensure_pre_tls_buffer_empty` (CVE-2021-3618), `upgrade_starttls`.
 - `crates/runtime-net/src/pacing.rs` — `QuotaBucket`, `parse_retry_after`, `compute_rate_limit_backoff`, `CircuitBreaker`, `CircuitBreakerRegistry`.
 - `crates/runtime-net/src/oauth_broker.rs` — PKCE `S256`, `build_authorization_url`, `parse_callback_url`, `build_xoauth2_initial_response`, `TokenBroker<B>`, `OAuthTokenGrant`.
-- `crates/runtime-net/src/autoconfig.rs` — `parse_autoconfig_xml`, `extract_registrable_domain`, `AutoconfigDiscoverer`.
+- `crates/runtime-net/src/autoconfig/` (`mod.rs`, `xml.rs`, `discovery.rs`) — `parse_autoconfig_xml`, `extract_registrable_domain`, `AutoconfigDiscoverer`.
 - `crates/runtime-net/src/watchdogs.rs` — `GlobalSyncSemaphore`, `AccountSyncSemaphore`, `SyncConcurrencyLimiter`, `SyncStalenessTracker`, `HeartbeatWatchdog`.
 - `crates/runtime-net/src/runtime.rs` — Unified `EndpointRuntime` facade.

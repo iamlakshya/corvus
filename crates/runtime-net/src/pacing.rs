@@ -3,13 +3,12 @@
 //! with exponential auth-refusal lockout.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::{Instant, sleep};
 
 use crate::error::NetError;
@@ -63,7 +62,8 @@ struct BucketState {
 #[derive(Debug)]
 pub struct QuotaBucket {
     config: QuotaBucketConfig,
-    state: AsyncMutex<BucketState>,
+    /// Synchronous mutex: never held across `.await`, avoiding async mutex overhead.
+    state: Mutex<BucketState>,
 }
 
 impl QuotaBucket {
@@ -90,7 +90,7 @@ impl QuotaBucket {
 
         Ok(Self {
             config,
-            state: AsyncMutex::new(BucketState {
+            state: Mutex::new(BucketState {
                 tokens: config.capacity,
                 last_refill: Instant::now(),
             }),
@@ -105,7 +105,7 @@ impl QuotaBucket {
 
     /// Return current available tokens after refilling up to `Instant::now()`.
     pub async fn available_tokens(&self) -> f64 {
-        let mut guard = self.state.lock().await;
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         self.refill_locked(&mut guard, Instant::now());
         guard.tokens
     }
@@ -113,43 +113,54 @@ impl QuotaBucket {
     /// Attempt to acquire `units` immediately without sleeping.
     pub async fn try_acquire(&self, units: f64, is_background: bool) -> Result<bool, NetError> {
         self.validate_request(units, is_background)?;
-        let mut guard = self.state.lock().await;
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         self.refill_locked(&mut guard, Instant::now());
-        let min_remaining = if is_background {
-            self.config.background_reserve
-        } else {
-            0.0
-        };
-        if guard.tokens - units >= min_remaining {
-            guard.tokens -= units;
-            Ok(true)
-        } else {
-            Ok(false)
-        }
+        Ok(self
+            .try_take_locked(&mut guard, units, is_background)
+            .is_ok())
     }
 
     /// Asynchronously wait until `units` can be acquired while respecting `background_reserve`.
     pub async fn acquire(&self, units: f64, is_background: bool) -> Result<(), NetError> {
         self.validate_request(units, is_background)?;
+
+        loop {
+            let wait_duration = {
+                let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                self.refill_locked(&mut guard, Instant::now());
+                match self.try_take_locked(&mut guard, units, is_background) {
+                    Ok(()) => return Ok(()),
+                    Err(wait) => wait,
+                }
+            };
+            sleep(wait_duration).await;
+        }
+    }
+
+    fn try_take_locked(
+        &self,
+        state: &mut BucketState,
+        units: f64,
+        is_background: bool,
+    ) -> Result<(), Duration> {
         let min_remaining = if is_background {
             self.config.background_reserve
         } else {
             0.0
         };
-
-        loop {
-            let wait_duration = {
-                let mut guard = self.state.lock().await;
-                self.refill_locked(&mut guard, Instant::now());
-                let needed = units + min_remaining;
-                if guard.tokens >= needed {
-                    guard.tokens -= units;
-                    return Ok(());
-                }
-                let deficit = needed - guard.tokens;
-                Duration::from_secs_f64((deficit / self.config.refill_per_sec).max(0.001))
+        let needed = units + min_remaining;
+        if state.tokens >= needed {
+            state.tokens -= units;
+            Ok(())
+        } else {
+            let deficit = (needed - state.tokens).max(0.0);
+            let secs = deficit / self.config.refill_per_sec;
+            let clamped = if secs.is_finite() {
+                secs.clamp(0.001, 3600.0)
+            } else {
+                3600.0
             };
-            sleep(wait_duration).await;
+            Err(Duration::from_secs_f64(clamped))
         }
     }
 
@@ -371,10 +382,7 @@ impl CircuitBreaker {
     /// Return the logical state evaluated at an explicit `Instant`.
     #[must_use]
     pub fn state_at(&self, now: Instant) -> CircuitState {
-        let guard = match self.inner.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         match guard.state {
             CircuitState::Open => {
                 if guard.open_until.is_some_and(|until| now >= until) {
@@ -394,10 +402,7 @@ impl CircuitBreaker {
 
     /// Check whether an outbound call is allowed at a given `Instant`.
     pub fn check_allowed_at(&self, now: Instant) -> Result<(), NetError> {
-        let mut guard = match self.inner.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
 
         if let Some(locked_until) = guard.auth_locked_until {
             if now < locked_until {
@@ -443,10 +448,7 @@ impl CircuitBreaker {
 
     /// Record a successful call, closing the circuit and clearing any auth-refusal streak.
     pub fn record_success(&self) {
-        let mut guard = match self.inner.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         guard.state = CircuitState::Closed;
         guard.consecutive_failures = 0;
         guard.open_until = None;
@@ -462,10 +464,7 @@ impl CircuitBreaker {
 
     /// Record a transient failure at a specific `Instant`.
     pub fn record_failure_at(&self, now: Instant) {
-        let mut guard = match self.inner.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         guard.consecutive_failures = guard.consecutive_failures.saturating_add(1);
         match guard.state {
             CircuitState::HalfOpen => {
@@ -493,10 +492,7 @@ impl CircuitBreaker {
 
     /// Record an authentication refusal at a specific `Instant`, returning the lockout duration.
     pub fn record_auth_refusal_at(&self, now: Instant) -> Duration {
-        let mut guard = match self.inner.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let shift = guard.auth_refusal_count.min(10);
         guard.auth_refusal_count = guard.auth_refusal_count.saturating_add(1);
         let lockout_secs = AUTH_LOCKOUT_BASE_SECS
@@ -512,7 +508,7 @@ impl CircuitBreaker {
 #[derive(Debug)]
 pub struct CircuitBreakerRegistry {
     default_config: CircuitBreakerConfig,
-    breakers: Mutex<HashMap<String, Arc<CircuitBreaker>>>,
+    breakers: RwLock<HashMap<String, Arc<CircuitBreaker>>>,
 }
 
 impl CircuitBreakerRegistry {
@@ -521,17 +517,25 @@ impl CircuitBreakerRegistry {
     pub fn new(default_config: CircuitBreakerConfig) -> Self {
         Self {
             default_config,
-            breakers: Mutex::new(HashMap::new()),
+            breakers: RwLock::new(HashMap::new()),
         }
     }
 
     /// Get or create the [`CircuitBreaker`] for `endpoint`.
     #[must_use]
     pub fn get_or_create(&self, endpoint: &str) -> Arc<CircuitBreaker> {
-        let mut guard = match self.breakers.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        if let Some(breaker) = self
+            .breakers
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(endpoint)
+        {
+            return Arc::clone(breaker);
+        }
+        let mut guard = self
+            .breakers
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         Arc::clone(
             guard
                 .entry(endpoint.to_string())

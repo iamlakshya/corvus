@@ -13,7 +13,7 @@ use tokio_rustls::TlsAcceptor;
 use url::Url;
 
 use runtime_net::{
-    IpPolicy, NetError, ProxyCredentials, SsrfSafeHttpClient, TlsOptions,
+    IpPolicy, NetError, ProxyCredentials, SsrfSafeHttpClient, SsrfSafeResolver, TlsOptions,
     build_rustls_client_config, build_tls_connector, ensure_pre_tls_buffer_empty,
     happy_eyeballs_connect_with_stagger, http_connect_tunnel, interleave_v6_v4,
     sha256_fingerprint_hex, socks5h_tunnel,
@@ -527,4 +527,119 @@ async fn tls_custom_ca_pem_and_pinned_sha256_handshake_verification() {
     let custom_ca_opts = TlsOptions::new().with_custom_ca_pem(cert_pem);
     assert!(build_rustls_client_config(&custom_ca_opts).is_ok());
     assert!(try_handshake(acceptor, &custom_ca_opts).await.is_ok());
+}
+
+#[tokio::test]
+async fn ssrf_blocks_ipv4_compatible_siit_site_local_obfuscated_resolver_and_normalizes_hosts() {
+    let strict = IpPolicy::strict();
+
+    // Deprecated IPv4-compatible IPv6, SIIT ::ffff:0:0:0/96, and deprecated site-local fec0::/10
+    for addr_str in [
+        "::169.254.169.254",
+        "::127.0.0.1",
+        "::ffff:0:169.254.169.254",
+        "fec0::1",
+    ] {
+        let ip: IpAddr = addr_str.parse().expect("valid IPv6");
+        assert!(
+            matches!(strict.verify_ip(ip), Err(NetError::SsrfBlocked { .. })),
+            "expected SsrfBlocked for {addr_str}"
+        );
+    }
+
+    for raw_url in [
+        "http://[::169.254.169.254]/latest/meta-data/",
+        "http://[::ffff:0:169.254.169.254]/latest/meta-data/",
+        "http://[fec0::1]/",
+        "http://LOCALHOST./secret",
+    ] {
+        let url = Url::parse(raw_url).expect("valid URL");
+        assert!(
+            matches!(strict.verify_url(&url), Err(NetError::SsrfBlocked { .. })),
+            "expected SsrfBlocked for {raw_url}"
+        );
+    }
+
+    // Host normalization handles uppercase, trailing dots, and :port suffixes,
+    // while unconditionally blocked hostnames remain blocked even if allowlisted.
+    let policy = IpPolicy::strict()
+        .with_allowed_host("MAIL-AGENT.INTERNAL.LAN.:8443")
+        .with_allowed_host("localhost");
+    assert!(
+        policy
+            .verify_ip_for_host(
+                IpAddr::V4(Ipv4Addr::new(10, 0, 1, 2)),
+                Some("mail-agent.internal.lan")
+            )
+            .is_ok()
+    );
+    assert!(
+        policy
+            .verify_ip_for_host(
+                IpAddr::V4(Ipv4Addr::new(10, 0, 1, 2)),
+                Some("MAIL-AGENT.INTERNAL.LAN.:443")
+            )
+            .is_ok()
+    );
+    assert!(matches!(
+        policy.verify_ip_for_host(IpAddr::V4(Ipv4Addr::new(10, 0, 1, 2)), Some("LOCALHOST.")),
+        Err(NetError::SsrfBlocked { .. })
+    ));
+
+    // SsrfSafeResolver::resolve_and_verify catches obfuscated IPv4, zone IDs, and padded literals
+    let resolver = SsrfSafeResolver::from_system_conf(Arc::new(strict)).expect("resolver");
+    for bad_host in [
+        "2130706433",
+        "0x7f000001",
+        " 127.0.0.1 ",
+        "fe80::1%en0",
+        "::169.254.169.254",
+    ] {
+        let err = resolver
+            .resolve_and_verify(bad_host, 443)
+            .await
+            .expect_err(bad_host);
+        assert!(
+            matches!(err, NetError::SsrfBlocked { .. }),
+            "expected SsrfBlocked for {bad_host}, got {err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn http_connect_tunnel_enforces_header_size_cap_and_rejects_authority_smuggling() {
+    // Oversized proxy response (> 16 KiB without \r\n\r\n) must be terminated immediately (DoS guard).
+    let (mut client, mut proxy) = tokio::io::duplex(32 * 1024);
+    let server = tokio::spawn(async move {
+        let mut req = [0u8; 256];
+        let _ = proxy.read(&mut req).await;
+        let junk = vec![b'A'; 20 * 1024];
+        let _ = proxy.write_all(&junk).await;
+    });
+
+    let err = http_connect_tunnel(
+        &mut client,
+        "imap.example.com",
+        993,
+        None,
+        Duration::from_secs(2),
+    )
+    .await
+    .expect_err("oversized CONNECT headers must fail");
+    assert!(matches!(err, NetError::ProxyTunnelFailed(_)));
+    let _ = server.await;
+
+    // Port smuggling, path smuggling, and zero port rejected before touching the stream.
+    let (mut a, _b) = tokio::io::duplex(64);
+    for (host, port) in [
+        ("imap.example.com:993", 443),
+        ("imap.example.com/evil", 993),
+        ("user@imap.example.com", 993),
+        ("imap.example.com", 0),
+    ] {
+        let err = http_connect_tunnel(&mut a, host, port, None, Duration::from_secs(1))
+            .await
+            .expect_err(host);
+        assert!(matches!(err, NetError::ProxyTunnelFailed(_)));
+    }
 }

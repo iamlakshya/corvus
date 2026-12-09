@@ -388,3 +388,48 @@ async fn endpoint_runtime_facade_wires_all_subsystems() {
             .is_stale("acc_01", Duration::from_secs(60))
     );
 }
+
+#[test]
+fn autoconfig_rejects_url_injectable_email_domains() {
+    for bad_email in [
+        "alice@evil.com/../../admin",
+        "alice@evil.com?x=.example.org",
+        "alice@evil.com:443",
+        "alice@-bad.example.com",
+        "alice@bad..example.com",
+    ] {
+        let err = parse_autoconfig_xml(SAMPLE_XML, bad_email).expect_err(bad_email);
+        assert!(matches!(err, NetError::AutoconfigError(_)));
+    }
+}
+
+#[tokio::test]
+async fn heartbeat_watchdog_drop_exits_os_thread_immediately_without_spurious_stall() {
+    let stall_callbacks = Arc::new(AtomicUsize::new(0));
+    let cb_count = Arc::clone(&stall_callbacks);
+
+    let watchdog = HeartbeatWatchdog::start(
+        tokio::runtime::Handle::current(),
+        HeartbeatConfig {
+            probe_interval: Duration::from_secs(5),
+            stall_threshold: Duration::from_secs(5),
+        },
+        Some(Arc::new(move |_| {
+            cb_count.fetch_add(1, Ordering::SeqCst);
+        })),
+    )
+    .expect("start watchdog");
+
+    let metrics = watchdog.metrics();
+    let drop_started = StdInstant::now();
+    // Drop directly (without `.stop()`) on a current-thread Tokio test runtime:
+    // must wake the OS thread immediately and join without hanging for stall_threshold.
+    drop(watchdog);
+    assert!(
+        drop_started.elapsed() < Duration::from_millis(250),
+        "HeartbeatWatchdog::drop took too long: {:?}",
+        drop_started.elapsed()
+    );
+    assert_eq!(metrics.stalls_detected(), 0);
+    assert_eq!(stall_callbacks.load(Ordering::SeqCst), 0);
+}
