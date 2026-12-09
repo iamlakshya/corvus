@@ -2,8 +2,6 @@
 
 Every pull request (`PR-01` through `PR-18` and all subsequent changes) MUST pass the following six gates before review or merge.
 
----
-
 ## 1. Domain Modeling (`GLOSSARY.md` & `docs/adr/`)
 - Keep [GLOSSARY.md](../../GLOSSARY.md) strictly implementation-free (1–2 sentences per term, bold cross-references, `_Avoid_:` lists). Add or update terms whenever a PR introduces a new domain concept.
 - Add an ADR in `docs/adr/` **only** when all three criteria hold: (1) hard to reverse, (2) surprising without context, and (3) the result of a genuine trade-off. Keep ADRs concise.

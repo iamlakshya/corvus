@@ -6,7 +6,7 @@
 
 ---
 
-## 1. Domain Glossary (`domain-modeling` Standard)
+## 1. Domain Glossary
 
 > This section mirrors the canonical ubiquitous vocabulary maintained at [GLOSSARY.md](GLOSSARY.md) along with wire-level entity ID prefixes.
 
@@ -82,7 +82,7 @@ _Avoid_: Read-only lock, GUI send prompt
 
 ```text
 corvus/
-├── GLOSSARY.md                       # Canonical ubiquitous language (domain-modeling skill)
+├── GLOSSARY.md                       # Canonical ubiquitous language
 ├── Cargo.toml                        # Rust 2024 edition, workspace lints, pinned deps
 ├── openapi/openapi.v1.json           # Committed OpenAPI 3.1.0 + webhooks spec (CI zero-drift checked)
 ├── docs/

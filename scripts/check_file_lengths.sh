@@ -25,10 +25,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --)
       shift
-      while [[ $# -gt 0 ]]; do
-        EXPLICIT_DIRS+=("$1")
-        shift
-      done
+      if [[ $# -gt 0 ]]; then
+        EXPLICIT_DIRS+=("$@")
+      fi
+      break
       ;;
     -*)
       echo "Error: unknown argument '$1'" >&2
