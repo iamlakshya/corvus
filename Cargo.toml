@@ -4,6 +4,7 @@ members = [
     "crates/core-model",
     "crates/storage-core",
     "crates/blob-cas",
+    "crates/runtime-net",
 ]
 
 [workspace.package]
