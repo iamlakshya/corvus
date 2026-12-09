@@ -30,6 +30,7 @@ Establish the zero-I/O domain foundation and database-agnostic persistence seam 
 ```mermaid
 classDiagram
     class StorageBundle {
+        +BackendCapabilities capabilities
         +Arc~AccountAndPrincipalStore~ accounts
         +Arc~MailStore~ mail
         +Arc~SearchAndVectorStore~ search
@@ -52,7 +53,8 @@ classDiagram
     class EffectivePermissions {
         +intersect(L1, L2, L3, L4) EffectivePermissions
         +allows(PermissionSet) bool
-        +first_blocking_layer(...) Option~PolicyLayerKind~
+        +blocking_layer(PermissionSet) Option~PolicyLayerKind~
+        +require(PermissionSet) Result
     }
 
     class ResourceScope {
@@ -61,6 +63,7 @@ classDiagram
         +Option~BTreeSet~ContainerId~~ allowed_containers
         +BTreeSet~ContainerId~ denied_containers
         +is_account_visible(AccountId) bool
+        +is_container_visible(ContainerId) bool
         +is_message_visible(msg_containers, virtual_containers) bool
     }
 

@@ -19,6 +19,24 @@ pub struct NewOutboxEvent {
     pub occurred_at: DateTime<Utc>,
 }
 
+impl NewOutboxEvent {
+    /// Materializes this envelope into a persisted [`OutboxEvent`] once assigned `seq`.
+    #[must_use]
+    pub fn into_event(self, seq: u64) -> OutboxEvent {
+        OutboxEvent {
+            seq,
+            id: self.id,
+            event_type: self.event_type,
+            schema_version: self.schema_version,
+            account_id: self.account_id,
+            resource_kind: self.resource_kind,
+            resource_id: self.resource_id,
+            payload_json: self.payload_json,
+            occurred_at: self.occurred_at,
+        }
+    }
+}
+
 /// Persisted monotonic outbox event consumed by pull polling, SSE, WebSocket, and webhooks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutboxEvent {
@@ -67,6 +85,7 @@ pub struct WebhookSubscription {
 #[serde(rename_all = "snake_case")]
 pub enum WebhookDeliveryState {
     Pending,
+    InFlight,
     Succeeded,
     Failed,
     DeadLetter,
@@ -81,12 +100,26 @@ pub struct WebhookDelivery {
     pub attempt: u32,
     pub state: WebhookDeliveryState,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub claim_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claim_expires_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub http_status: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_message: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_attempt_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Outcome recorded by a worker after executing a claimed [`WebhookDelivery`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WebhookDeliveryOutcome<'a> {
+    pub state: WebhookDeliveryState,
+    pub http_status: Option<u16>,
+    pub error_message: Option<&'a str>,
+    pub next_attempt_at: Option<DateTime<Utc>>,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -108,19 +141,22 @@ pub trait EventOutboxStore: Send + Sync {
     async fn delete_webhook(&self, id: WebhookId) -> StorageResult<bool>;
 
     async fn enqueue_webhook_delivery(&self, delivery: &WebhookDelivery) -> StorageResult<()>;
+    /// Atomically claims up to `limit` due `Pending` deliveries (or expired `InFlight` leases
+    /// as of `now`), transitioning them to [`WebhookDeliveryState::InFlight`] with a fenced
+    /// `claim_token` and `claim_expires_at = now + lease_ttl_secs`.
     async fn claim_due_webhook_deliveries(
         &self,
+        worker_id: &str,
         now: DateTime<Utc>,
+        lease_ttl_secs: u64,
         limit: u32,
     ) -> StorageResult<Vec<WebhookDelivery>>;
+    /// Records the delivery outcome iff `claim_token` matches the active in-flight claim.
     async fn record_webhook_delivery_result(
         &self,
         delivery_id: &str,
-        state: WebhookDeliveryState,
-        http_status: Option<u16>,
-        error_message: Option<&str>,
-        next_attempt_at: Option<DateTime<Utc>>,
-        updated_at: DateTime<Utc>,
+        claim_token: &str,
+        outcome: &WebhookDeliveryOutcome<'_>,
     ) -> StorageResult<bool>;
     async fn list_webhook_deliveries(
         &self,

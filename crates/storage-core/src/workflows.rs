@@ -93,6 +93,8 @@ pub struct ScheduledAutomation {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub claim_token: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub claim_expires_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -191,6 +193,11 @@ pub trait WorkflowAndLeaseStore: Send + Sync {
         now: DateTime<Utc>,
         ttl_secs: u64,
     ) -> StorageResult<Option<SyncLease>>;
+    /// Releases an active lease iff `(holder_id, lease_epoch)` matches.
+    ///
+    /// Adapters MUST preserve `pending_wakeup_seq` and `processed_wakeup_seq` across
+    /// lease release (e.g. by expiring the lease rather than deleting the row) so
+    /// concurrent push notifications are never dropped.
     async fn release_sync_lease(
         &self,
         account_id: AccountId,
@@ -213,10 +220,15 @@ pub trait WorkflowAndLeaseStore: Send + Sync {
 
     // Scheduled automations (send-later, undo-send, snooze, reminders)
     async fn enqueue_automation(&self, job: &ScheduledAutomation) -> StorageResult<()>;
+    async fn get_automation(&self, id: &str) -> StorageResult<Option<ScheduledAutomation>>;
+    /// Atomically claims up to `limit` due `Pending` automations (with `claim_expires_at =
+    /// now + lease_ttl_secs`) using backend-native concurrency control (`FOR UPDATE SKIP LOCKED`
+    /// on Postgres, transactional `UPDATE ... RETURNING` on SQLite).
     async fn claim_due_automations(
         &self,
         worker_id: &str,
         now: DateTime<Utc>,
+        lease_ttl_secs: u64,
         limit: u32,
     ) -> StorageResult<Vec<ScheduledAutomation>>;
     async fn complete_automation(&self, id: &str, claim_token: &str) -> StorageResult<bool>;

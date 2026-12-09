@@ -24,6 +24,55 @@ pub enum IdParseError {
     },
 }
 
+fn parse_prefixed_uuid(expected: &'static str, s: &str) -> Result<Uuid, IdParseError> {
+    let (prefix, rest) = s
+        .split_once('_')
+        .ok_or(IdParseError::MissingSeparator { expected })?;
+
+    if prefix != expected {
+        return Err(IdParseError::InvalidPrefix {
+            expected,
+            actual: prefix.to_owned(),
+        });
+    }
+
+    Uuid::parse_str(rest).map_err(|err| IdParseError::InvalidUuid {
+        expected,
+        detail: err.to_string(),
+    })
+}
+
+fn deserialize_prefixed_uuid<'de, D>(
+    expected: &'static str,
+    deserializer: D,
+) -> Result<Uuid, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct PrefixedUuidVisitor(&'static str);
+
+    impl de::Visitor<'_> for PrefixedUuidVisitor {
+        type Value = Uuid;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(
+                formatter,
+                "a prefixed UUID string starting with '{}_'",
+                self.0
+            )
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            parse_prefixed_uuid(self.0, v).map_err(E::custom)
+        }
+    }
+
+    deserializer.deserialize_str(PrefixedUuidVisitor(expected))
+}
+
 macro_rules! define_prefixed_id {
     ($(#[$meta:meta])* $name:ident, $prefix:literal) => {
         $(#[$meta])*
@@ -63,23 +112,7 @@ macro_rules! define_prefixed_id {
             type Err = IdParseError;
 
             fn from_str(s: &str) -> Result<Self, Self::Err> {
-                let (prefix, rest) = s.split_once('_').ok_or(IdParseError::MissingSeparator {
-                    expected: Self::PREFIX,
-                })?;
-
-                if prefix != Self::PREFIX {
-                    return Err(IdParseError::InvalidPrefix {
-                        expected: Self::PREFIX,
-                        actual: prefix.to_owned(),
-                    });
-                }
-
-                let uuid = Uuid::parse_str(rest).map_err(|err| IdParseError::InvalidUuid {
-                    expected: Self::PREFIX,
-                    detail: err.to_string(),
-                })?;
-
-                Ok(Self(uuid))
+                parse_prefixed_uuid(Self::PREFIX, s).map(Self)
             }
         }
 
@@ -97,8 +130,7 @@ macro_rules! define_prefixed_id {
             where
                 D: Deserializer<'de>,
             {
-                let raw = String::deserialize(deserializer)?;
-                Self::from_str(&raw).map_err(de::Error::custom)
+                deserialize_prefixed_uuid(Self::PREFIX, deserializer).map(Self)
             }
         }
     };

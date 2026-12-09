@@ -68,38 +68,65 @@ impl PermissionSet {
         .union(Self::MAIL_LABEL)
         .union(Self::MAIL_TRASH);
 
+    /// Canonical registry of all 26 capabilities and their scope names.
+    pub const CAPABILITY_NAMES: &[(Self, &'static str)] = &[
+        (Self::MAIL_READ, "mail:read"),
+        (Self::MAIL_MARK, "mail:mark"),
+        (Self::MAIL_MOVE, "mail:move"),
+        (Self::MAIL_LABEL, "mail:label"),
+        (Self::MAIL_TRASH, "mail:trash"),
+        (Self::MAIL_PURGE, "mail:purge"),
+        (Self::MAIL_DRAFT_OWN, "mail:draft:own"),
+        (Self::MAIL_DRAFT_ANY, "mail:draft:any"),
+        (Self::MAIL_SEND, "mail:send"),
+        (Self::MAIL_CONTAINERS_WRITE, "mail:containers:write"),
+        (Self::CALENDAR_READ, "calendar:read"),
+        (Self::CALENDAR_WRITE, "calendar:write"),
+        (Self::CONTACTS_READ, "contacts:read"),
+        (Self::CONTACTS_WRITE, "contacts:write"),
+        (Self::FILES_READ, "files:read"),
+        (Self::FILES_WRITE, "files:write"),
+        (Self::FILES_SHARE, "files:share"),
+        (Self::RULES_READ, "rules:read"),
+        (Self::RULES_WRITE, "rules:write"),
+        (Self::SIEVE_RAW, "sieve:raw"),
+        (Self::WORKFLOWS_WRITE, "workflows:write"),
+        (Self::AI_USE, "ai:use"),
+        (Self::EVENTS_READ, "events:read"),
+        (Self::WEBHOOKS_MANAGE, "webhooks:manage"),
+        (Self::WEBHOOKS_CONTEXT, "webhooks:write:context"),
+        (Self::ADMIN, "admin"),
+    ];
+
     /// Returns the canonical human-readable scope name for a single capability bit.
     #[must_use]
     pub const fn single_capability_name(self) -> Option<&'static str> {
-        match self {
-            Self::MAIL_READ => Some("mail:read"),
-            Self::MAIL_MARK => Some("mail:mark"),
-            Self::MAIL_MOVE => Some("mail:move"),
-            Self::MAIL_LABEL => Some("mail:label"),
-            Self::MAIL_TRASH => Some("mail:trash"),
-            Self::MAIL_PURGE => Some("mail:purge"),
-            Self::MAIL_DRAFT_OWN => Some("mail:draft:own"),
-            Self::MAIL_DRAFT_ANY => Some("mail:draft:any"),
-            Self::MAIL_SEND => Some("mail:send"),
-            Self::MAIL_CONTAINERS_WRITE => Some("mail:containers:write"),
-            Self::CALENDAR_READ => Some("calendar:read"),
-            Self::CALENDAR_WRITE => Some("calendar:write"),
-            Self::CONTACTS_READ => Some("contacts:read"),
-            Self::CONTACTS_WRITE => Some("contacts:write"),
-            Self::FILES_READ => Some("files:read"),
-            Self::FILES_WRITE => Some("files:write"),
-            Self::FILES_SHARE => Some("files:share"),
-            Self::RULES_READ => Some("rules:read"),
-            Self::RULES_WRITE => Some("rules:write"),
-            Self::SIEVE_RAW => Some("sieve:raw"),
-            Self::WORKFLOWS_WRITE => Some("workflows:write"),
-            Self::AI_USE => Some("ai:use"),
-            Self::EVENTS_READ => Some("events:read"),
-            Self::WEBHOOKS_MANAGE => Some("webhooks:manage"),
-            Self::WEBHOOKS_CONTEXT => Some("webhooks:write:context"),
-            Self::ADMIN => Some("admin"),
-            _ => None,
+        let mut idx = 0;
+        while idx < Self::CAPABILITY_NAMES.len() {
+            let (flag, name) = Self::CAPABILITY_NAMES[idx];
+            if flag.bits() == self.bits() {
+                return Some(name);
+            }
+            idx += 1;
         }
+        None
+    }
+
+    /// Parses a canonical scope name (e.g. `"mail:send"`) into its single capability bit.
+    #[must_use]
+    pub fn from_capability_name(name: &str) -> Option<Self> {
+        Self::CAPABILITY_NAMES
+            .iter()
+            .find_map(|&(flag, candidate)| (candidate == name).then_some(flag))
+    }
+
+    /// Returns the canonical names of every capability bit set in `self`.
+    #[must_use]
+    pub fn capability_names(self) -> Vec<&'static str> {
+        Self::CAPABILITY_NAMES
+            .iter()
+            .filter_map(|&(flag, name)| self.contains(flag).then_some(name))
+            .collect()
     }
 }
 
@@ -171,19 +198,29 @@ impl PolicyLayer {
         }
     }
 
-    /// Resolves this layer's allowed capabilities. Explicit `forbid` ALWAYS wins.
+    /// Resolves this layer's allowed capabilities. Explicit `forbid` ALWAYS wins
+    /// and unknown/undefined bits are truncated.
     #[must_use]
     pub const fn resolve(&self) -> PermissionSet {
         self.preset
             .permissions()
             .union(self.allow_extra)
             .difference(self.forbid)
+            .intersection(PermissionSet::all())
     }
 }
 
 /// Result of intersecting L1 (Instance), L2 (Account), L3 (Provider Grant), and L4 (Principal).
+///
+/// Retains each resolved layer mask so callers can both test [`Self::allows`] and
+/// diagnose the outermost [`PolicyLayerKind`] via [`Self::blocking_layer`] or
+/// [`Self::require`] without re-passing or re-resolving the four policy layers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct EffectivePermissions {
+    instance: PermissionSet,
+    account: PermissionSet,
+    provider_grant: PermissionSet,
+    principal: PermissionSet,
     effective: PermissionSet,
 }
 
@@ -196,12 +233,18 @@ impl EffectivePermissions {
         provider_grant_ceiling: PermissionSet,
         principal: &PolicyLayer,
     ) -> Self {
-        let effective = instance
-            .resolve()
-            .intersection(account.resolve())
-            .intersection(provider_grant_ceiling)
-            .intersection(principal.resolve());
-        Self { effective }
+        let l1 = instance.resolve();
+        let l2 = account.resolve();
+        let l3 = provider_grant_ceiling.intersection(PermissionSet::all());
+        let l4 = principal.resolve();
+        let effective = l1.intersection(l2).intersection(l3).intersection(l4);
+        Self {
+            instance: l1,
+            account: l2,
+            provider_grant: l3,
+            principal: l4,
+            effective,
+        }
     }
 
     /// Returns the raw effective [`PermissionSet`].
@@ -218,6 +261,33 @@ impl EffectivePermissions {
 
     /// Identifies the outermost policy layer that blocked `required`, or `None` if permitted.
     #[must_use]
+    pub const fn blocking_layer(&self, required: PermissionSet) -> Option<PolicyLayerKind> {
+        if !self.instance.contains(required) {
+            return Some(PolicyLayerKind::Instance);
+        }
+        if !self.account.contains(required) {
+            return Some(PolicyLayerKind::Account);
+        }
+        if !self.provider_grant.contains(required) {
+            return Some(PolicyLayerKind::ProviderGrant);
+        }
+        if !self.principal.contains(required) {
+            return Some(PolicyLayerKind::Principal);
+        }
+        None
+    }
+
+    /// Checks `required` against all four layers, returning the outermost blocking layer on denial.
+    pub const fn require(&self, required: PermissionSet) -> Result<(), PolicyLayerKind> {
+        match self.blocking_layer(required) {
+            Some(layer) => Err(layer),
+            None => Ok(()),
+        }
+    }
+
+    /// Convenience stateless helper equivalent to
+    /// `EffectivePermissions::intersect(...).blocking_layer(required)`.
+    #[must_use]
     pub const fn first_blocking_layer(
         required: PermissionSet,
         instance: &PolicyLayer,
@@ -225,19 +295,8 @@ impl EffectivePermissions {
         provider_grant_ceiling: PermissionSet,
         principal: &PolicyLayer,
     ) -> Option<PolicyLayerKind> {
-        if !instance.resolve().contains(required) {
-            return Some(PolicyLayerKind::Instance);
-        }
-        if !account.resolve().contains(required) {
-            return Some(PolicyLayerKind::Account);
-        }
-        if !provider_grant_ceiling.contains(required) {
-            return Some(PolicyLayerKind::ProviderGrant);
-        }
-        if !principal.resolve().contains(required) {
-            return Some(PolicyLayerKind::Principal);
-        }
-        None
+        Self::intersect(instance, account, provider_grant_ceiling, principal)
+            .blocking_layer(required)
     }
 }
 
@@ -271,11 +330,25 @@ impl ResourceScope {
         }
     }
 
+    /// Returns `true` if `container_id` is within this principal's container scope.
+    ///
+    /// Explicit `denied_containers` always overrides `allowed_containers`.
+    #[must_use]
+    pub fn is_container_visible(&self, container_id: ContainerId) -> bool {
+        if self.denied_containers.contains(&container_id) {
+            return false;
+        }
+        match &self.allowed_containers {
+            Some(allowed) => allowed.contains(&container_id),
+            None => true,
+        }
+    }
+
     /// Evaluates strict container intersection visibility for a message.
     ///
     /// Virtual containers (such as `[Gmail]/All Mail`) are ignored when computing
     /// membership. Returns `true` iff the message has at least one non-virtual
-    /// container AND every non-virtual container is allowed (and none is denied).
+    /// container AND every non-virtual container is permitted by [`Self::is_container_visible`].
     #[must_use]
     pub fn is_message_visible(
         &self,
@@ -283,17 +356,12 @@ impl ResourceScope {
         virtual_containers: &BTreeSet<ContainerId>,
     ) -> bool {
         let mut saw_non_virtual = false;
-        for cid in msg_containers {
-            if virtual_containers.contains(cid) {
+        for &cid in msg_containers {
+            if virtual_containers.contains(&cid) {
                 continue;
             }
             saw_non_virtual = true;
-            if self.denied_containers.contains(cid) {
-                return false;
-            }
-            if let Some(allowed) = &self.allowed_containers
-                && !allowed.contains(cid)
-            {
+            if !self.is_container_visible(cid) {
                 return false;
             }
         }
@@ -358,6 +426,14 @@ pub struct Principal {
     pub expires_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+impl Principal {
+    /// Returns `true` iff this principal is neither revoked nor expired as of `now`.
+    #[must_use]
+    pub fn is_active(&self, now: DateTime<Utc>) -> bool {
+        !self.revoked && self.expires_at.is_none_or(|exp| exp > now)
+    }
 }
 
 /// Review status of a queued outbound [`ApprovalRequest`].
@@ -431,9 +507,15 @@ mod tests {
         for bit in 0..26u32 {
             let flag = PermissionSet::from_bits(1u128 << bit).unwrap();
             let name = flag.single_capability_name().unwrap();
+            assert_eq!(PermissionSet::from_capability_name(name), Some(flag));
             assert!(names.insert(name), "duplicate capability name {name}");
         }
         assert_eq!(names.len(), 26);
+        assert_eq!(PermissionSet::from_capability_name("unknown:cap"), None);
+        assert_eq!(
+            (PermissionSet::MAIL_READ | PermissionSet::MAIL_SEND).capability_names(),
+            vec!["mail:read", "mail:send"]
+        );
     }
 
     #[test]
@@ -470,6 +552,16 @@ mod tests {
         assert!(!resolved.contains(PermissionSet::MAIL_SEND));
         assert!(!resolved.contains(PermissionSet::MAIL_PURGE));
         assert!(resolved.contains(PermissionSet::MAIL_READ));
+
+        // Unknown high bits deserialized into allow_extra are truncated on resolve.
+        let dirty = PolicyLayer {
+            preset: PermissionPreset::Custom,
+            allow_extra: PermissionSet::from_bits_retain(
+                PermissionSet::MAIL_READ.bits() | (1 << 99),
+            ),
+            forbid: PermissionSet::empty(),
+        };
+        assert_eq!(dirty.resolve(), PermissionSet::MAIL_READ);
     }
 
     #[test]
@@ -485,6 +577,19 @@ mod tests {
         assert!(!eff.allows(PermissionSet::MAIL_SEND));
         assert!(!eff.allows(PermissionSet::MAIL_PURGE));
 
+        assert_eq!(
+            eff.blocking_layer(PermissionSet::MAIL_PURGE),
+            Some(PolicyLayerKind::Instance)
+        );
+        assert_eq!(eff.require(PermissionSet::MAIL_MOVE), Ok(()));
+        assert_eq!(
+            eff.require(PermissionSet::MAIL_SEND),
+            Err(PolicyLayerKind::Account)
+        );
+        assert_eq!(
+            eff.blocking_layer(PermissionSet::MAIL_DRAFT_OWN),
+            Some(PolicyLayerKind::ProviderGrant)
+        );
         assert_eq!(
             EffectivePermissions::first_blocking_layer(
                 PermissionSet::MAIL_PURGE,
@@ -570,5 +675,37 @@ mod tests {
         assert!(scope.is_account_visible(acc1));
         assert!(!scope.is_account_visible(acc2));
         assert!(!scope.is_account_visible(AccountId::new_v7()));
+    }
+
+    #[test]
+    fn principal_is_active_checks_revocation_and_expiry() {
+        let now = Utc::now();
+        let mut principal = Principal {
+            id: PrincipalId::new_v7(),
+            name: "agent".to_owned(),
+            actor_kind: ActorKind::AiAgent,
+            policy: PolicyLayer::default(),
+            scope: ResourceScope::default(),
+            send_mode: SendMode::ApprovalQueue,
+            e2ee_policy: E2eePolicy::default(),
+            content_framing: ContentFraming::default(),
+            guardrails: GuardrailConfig::default(),
+            token_hash: "sha256:abc".to_owned(),
+            revoked: false,
+            expires_at: None,
+            created_at: now,
+            updated_at: now,
+        };
+        assert!(principal.is_active(now));
+
+        principal.expires_at = Some(now + chrono::Duration::seconds(60));
+        assert!(principal.is_active(now));
+
+        principal.expires_at = Some(now);
+        assert!(!principal.is_active(now));
+
+        principal.expires_at = None;
+        principal.revoked = true;
+        assert!(!principal.is_active(now));
     }
 }

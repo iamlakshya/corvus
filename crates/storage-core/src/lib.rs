@@ -9,6 +9,7 @@
 
 use std::sync::Arc;
 
+use core_model::CorvusError;
 use thiserror::Error;
 
 pub mod accounts;
@@ -29,17 +30,20 @@ pub use cas_vault::{
 };
 pub use contacts::ContactsStore;
 pub use files::FilesStore;
-pub use mail::{LocatorKind, LocatorRecord, MailStore, MessageListFilter, ThreadListFilter};
+pub use mail::{
+    DEFAULT_PAGE_LIMIT, LocatorKind, LocatorRecord, MailStore, MessageListFilter, ThreadListFilter,
+};
 pub use outbox::{
-    EventOutboxStore, NewOutboxEvent, OutboxEvent, WebhookDelivery, WebhookDeliveryState,
-    WebhookPayloadMode, WebhookSubscription,
+    EventOutboxStore, NewOutboxEvent, OutboxEvent, WebhookDelivery, WebhookDeliveryOutcome,
+    WebhookDeliveryState, WebhookPayloadMode, WebhookSubscription,
 };
 pub use search::{
-    AffinityBoost, FusedSearchHit, LexicalHit, RrfConfig, SearchAndVectorStore, VectorHit,
-    compute_rrf_fusion,
+    AffinityBoost, FusedSearchHit, LexicalHit, QueryEmbedding, RrfConfig, SearchAndVectorStore,
+    VectorHit, compute_rrf_fusion,
 };
 pub use tx::{
-    AuditUndoOp, BackendCapabilities, IdempotencyRecord, IdempotencyState, StorageHealth,
+    AuditUndoOp, BackendCapabilities, IdempotencyRecord, IdempotencyReservation, IdempotencyState,
+    StorageHealth,
 };
 pub use workflows::{
     AutomationKind, AutomationState, ScheduledAutomation, ServerRuleMirror, SyncCheckpoint,
@@ -74,9 +78,36 @@ pub enum StorageError {
 /// Convenience result alias for all `storage-core` trait methods.
 pub type StorageResult<T> = Result<T, StorageError>;
 
+impl From<StorageError> for CorvusError {
+    fn from(err: StorageError) -> Self {
+        match err {
+            StorageError::NotFound { entity, id } => Self::NotFound {
+                resource: entity,
+                id,
+            },
+            StorageError::Conflict { detail } => Self::Conflict {
+                code: "storage.conflict".to_owned(),
+                detail,
+            },
+            StorageError::PreconditionFailed { detail } => Self::Conflict {
+                code: "storage.precondition_failed".to_owned(),
+                detail,
+            },
+            StorageError::InvalidInput { detail } => Self::Validation {
+                code: "storage.invalid_input".to_owned(),
+                detail,
+            },
+            StorageError::Serialization { detail }
+            | StorageError::Unavailable { detail }
+            | StorageError::Internal { detail } => Self::Internal { detail },
+        }
+    }
+}
+
 /// Composition bundle wiring all 10 segregated storage ports into `crates/engine`.
 #[derive(Clone)]
 pub struct StorageBundle {
+    pub capabilities: BackendCapabilities,
     pub accounts: Arc<dyn AccountAndPrincipalStore>,
     pub mail: Arc<dyn MailStore>,
     pub search: Arc<dyn SearchAndVectorStore>,
@@ -109,5 +140,34 @@ mod tests {
         assert_send_sync::<Arc<dyn EventOutboxStore>>();
         assert_send_sync::<Arc<dyn SecretVaultStore>>();
         assert_send_sync::<Arc<dyn BlobCasStore>>();
+    }
+
+    #[test]
+    fn storage_error_maps_to_canonical_corvus_error_status_codes() {
+        let nf = CorvusError::from(StorageError::NotFound {
+            entity: "draft",
+            id: "dft_123".to_owned(),
+        })
+        .to_problem_detail();
+        assert_eq!(nf.status, 404);
+
+        let conflict = CorvusError::from(StorageError::PreconditionFailed {
+            detail: "cas mismatch".to_owned(),
+        })
+        .to_problem_detail();
+        assert_eq!(conflict.status, 409);
+        assert_eq!(conflict.code, "storage.precondition_failed");
+
+        let bad = CorvusError::from(StorageError::InvalidInput {
+            detail: "bad cursor".to_owned(),
+        })
+        .to_problem_detail();
+        assert_eq!(bad.status, 422);
+
+        let unavail = CorvusError::from(StorageError::Unavailable {
+            detail: "pool exhausted".to_owned(),
+        })
+        .to_problem_detail();
+        assert_eq!(unavail.status, 500);
     }
 }

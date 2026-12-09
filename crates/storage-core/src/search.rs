@@ -64,6 +64,15 @@ impl Default for RrfConfig {
     }
 }
 
+/// Query embedding paired with the embedding model identifier that produced it.
+///
+/// Pairing these prevents half-present `Option` states in [`SearchAndVectorStore::search_hybrid`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct QueryEmbedding<'a> {
+    pub model_id: &'a str,
+    pub vector: &'a [f32],
+}
+
 /// Fused hybrid search hit returned by [`compute_rrf_fusion`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FusedSearchHit {
@@ -76,10 +85,38 @@ pub struct FusedSearchHit {
     pub semantic_rank: Option<usize>,
 }
 
+fn finite_or_zero(value: f32) -> f32 {
+    if value.is_finite() { value } else { 0.0 }
+}
+
+fn upsert_hit(
+    acc: &mut HashMap<MessageId, FusedSearchHit>,
+    message_id: MessageId,
+    account_id: AccountId,
+) -> &mut FusedSearchHit {
+    acc.entry(message_id).or_insert_with(|| FusedSearchHit {
+        message_id,
+        account_id,
+        score: 0.0,
+        lexical_rank: None,
+        semantic_rank: None,
+    })
+}
+
+fn update_best_rank(slot: &mut Option<usize>, candidate: usize) {
+    let normalized = candidate.max(1);
+    *slot = Some(match *slot {
+        Some(prev) => prev.min(normalized),
+        None => normalized,
+    });
+}
+
 /// Pure backend-agnostic Reciprocal Rank Fusion (`K = 60` default) combining
 /// lexical ranks, semantic vector ranks, sender affinity, and recency boosts.
 ///
-/// Guarantees deterministic descending ordering without `NaN` panics.
+/// Deduplicates repeated `message_id`s within each input modality (retaining the
+/// best/lowest 1-indexed rank) and guarantees deterministic descending ordering
+/// without `NaN` panics.
 #[must_use]
 pub fn compute_rrf_fusion(
     lexical: &[LexicalHit],
@@ -92,64 +129,51 @@ pub fn compute_rrf_fusion(
     } else {
         DEFAULT_RRF_K
     };
+    let lexical_weight = finite_or_zero(config.lexical_weight);
+    let semantic_weight = finite_or_zero(config.semantic_weight);
+    let affinity_weight = finite_or_zero(config.affinity_weight);
+    let recency_weight = finite_or_zero(config.recency_weight);
+    let unread_bonus = finite_or_zero(config.unread_bonus);
 
     let mut acc: HashMap<MessageId, FusedSearchHit> =
         HashMap::with_capacity(lexical.len().saturating_add(semantic.len()));
 
     for hit in lexical {
-        let rank = hit.rank.max(1) as f32;
-        let contribution = config.lexical_weight / (k + rank);
-        let entry = acc.entry(hit.message_id).or_insert_with(|| FusedSearchHit {
-            message_id: hit.message_id,
-            account_id: hit.account_id,
-            score: 0.0,
-            lexical_rank: None,
-            semantic_rank: None,
-        });
-        entry.score += contribution;
-        entry.lexical_rank = Some(match entry.lexical_rank {
-            Some(prev) => prev.min(hit.rank.max(1)),
-            None => hit.rank.max(1),
-        });
+        let entry = upsert_hit(&mut acc, hit.message_id, hit.account_id);
+        update_best_rank(&mut entry.lexical_rank, hit.rank);
     }
-
     for hit in semantic {
-        let rank = hit.rank.max(1) as f32;
-        let contribution = config.semantic_weight / (k + rank);
-        let entry = acc.entry(hit.message_id).or_insert_with(|| FusedSearchHit {
-            message_id: hit.message_id,
-            account_id: hit.account_id,
-            score: 0.0,
-            lexical_rank: None,
-            semantic_rank: None,
-        });
-        entry.score += contribution;
-        entry.semantic_rank = Some(match entry.semantic_rank {
-            Some(prev) => prev.min(hit.rank.max(1)),
-            None => hit.rank.max(1),
-        });
+        let entry = upsert_hit(&mut acc, hit.message_id, hit.account_id);
+        update_best_rank(&mut entry.semantic_rank, hit.rank);
     }
 
-    for hit in acc.values_mut() {
-        if let Some(boost) = boosts.get(&hit.message_id) {
-            let affinity_term =
-                config.affinity_weight * (1.0 + boost.sender_affinity_score as f32).ln();
-            let clamped_age = if boost.age_days.is_finite() {
-                boost.age_days.max(0.0)
-            } else {
-                3650.0
-            };
-            let recency_term = config.recency_weight / (1.0 + clamped_age / 30.0);
-            let unread_term = if boost.is_unread {
-                config.unread_bonus
-            } else {
-                0.0
-            };
-            hit.score += affinity_term + recency_term + unread_term;
-        }
-    }
+    let mut results: Vec<FusedSearchHit> = acc
+        .into_values()
+        .map(|mut hit| {
+            let mut score = 0.0_f32;
+            if let Some(rank) = hit.lexical_rank {
+                score += lexical_weight / (k + rank as f32);
+            }
+            if let Some(rank) = hit.semantic_rank {
+                score += semantic_weight / (k + rank as f32);
+            }
+            if let Some(boost) = boosts.get(&hit.message_id) {
+                let affinity_term =
+                    affinity_weight * (1.0 + boost.sender_affinity_score as f32).ln();
+                let clamped_age = if boost.age_days.is_finite() {
+                    boost.age_days.max(0.0)
+                } else {
+                    3650.0
+                };
+                let recency_term = recency_weight / (1.0 + clamped_age / 30.0);
+                let unread_term = if boost.is_unread { unread_bonus } else { 0.0 };
+                score += affinity_term + recency_term + unread_term;
+            }
+            hit.score = score;
+            hit
+        })
+        .collect();
 
-    let mut results: Vec<FusedSearchHit> = acc.into_values().collect();
     results.sort_by(|a, b| {
         b.score
             .total_cmp(&a.score)
@@ -171,6 +195,7 @@ pub trait SearchAndVectorStore: Send + Sync {
         participants_text: &str,
     ) -> StorageResult<()>;
 
+    /// Removes both lexical full-text and vector embedding entries for `message_id`.
     async fn remove_message_index(&self, message_id: MessageId) -> StorageResult<()>;
 
     async fn upsert_message_embedding(
@@ -181,6 +206,7 @@ pub trait SearchAndVectorStore: Send + Sync {
         embedding: &[f32],
     ) -> StorageResult<()>;
 
+    /// Runs lexical search capped at candidate-pool `limit` (independent of `query.limit`).
     async fn search_lexical(
         &self,
         query: &SearchQueryAst,
@@ -190,16 +216,15 @@ pub trait SearchAndVectorStore: Send + Sync {
     async fn search_vector(
         &self,
         account_ids: &[AccountId],
-        model_id: &str,
-        query_embedding: &[f32],
+        embedding: QueryEmbedding<'_>,
         limit: u32,
     ) -> StorageResult<Vec<VectorHit>>;
 
+    /// Runs hybrid lexical + optional vector search fused with [`RrfConfig`], capped at `limit`.
     async fn search_hybrid(
         &self,
         query: &SearchQueryAst,
-        model_id: Option<&str>,
-        query_embedding: Option<&[f32]>,
+        embedding: Option<QueryEmbedding<'_>>,
         rrf_config: &RrfConfig,
         limit: u32,
     ) -> StorageResult<Vec<FusedSearchHit>>;
@@ -373,5 +398,36 @@ mod tests {
         assert_eq!(fused.len(), 1);
         assert!(fused[0].score.is_finite());
         assert_eq!(fused[0].lexical_rank, Some(1));
+    }
+
+    #[test]
+    fn rrf_fusion_deduplicates_repeated_message_ids_using_best_rank() {
+        let acc = AccountId::new_v7();
+        let m = MessageId::new_v7();
+        let lexical = vec![
+            LexicalHit {
+                message_id: m,
+                account_id: acc,
+                rank: 5,
+                bm25_score: 4.0,
+            },
+            LexicalHit {
+                message_id: m,
+                account_id: acc,
+                rank: 2,
+                bm25_score: 9.0,
+            },
+        ];
+        let cfg = RrfConfig {
+            affinity_weight: 0.0,
+            recency_weight: 0.0,
+            unread_bonus: 0.0,
+            ..RrfConfig::default()
+        };
+        let fused = compute_rrf_fusion(&lexical, &[], &HashMap::new(), &cfg);
+        assert_eq!(fused.len(), 1);
+        assert_eq!(fused[0].lexical_rank, Some(2));
+        // Score must reflect best rank 2 once (1/62), NOT 1/65 + 1/62.
+        assert!((fused[0].score - (1.0 / 62.0)).abs() < 1e-6);
     }
 }

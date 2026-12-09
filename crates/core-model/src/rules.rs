@@ -97,10 +97,20 @@ pub enum RuleAction {
     StopProcessing,
 }
 
+/// Canonical execution phase for a [`RuleAction`], ordered from earliest to latest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleActionPhase {
+    Metadata = 0,
+    Copy = 1,
+    TerminalMove = 2,
+    Control = 3,
+}
+
 impl RuleAction {
-    /// Returns the canonical execution phase (`0` metadata, `1` copy, `2` terminal move, `3` stop).
+    /// Returns the canonical execution phase (`Metadata` -> `Copy` -> `TerminalMove` -> `Control`).
     #[must_use]
-    pub const fn phase(&self) -> u8 {
+    pub const fn phase(&self) -> RuleActionPhase {
         match self {
             Self::MarkRead
             | Self::MarkUnread
@@ -109,34 +119,29 @@ impl RuleAction {
             | Self::RemoveKeyword(_)
             | Self::AddLabel(_)
             | Self::RemoveLabel(_)
-            | Self::SetImportance(_) => 0,
-            Self::CopyToContainer(_) => 1,
+            | Self::SetImportance(_) => RuleActionPhase::Metadata,
+            Self::CopyToContainer(_) => RuleActionPhase::Copy,
             Self::MoveToContainer(_)
             | Self::Archive
             | Self::Trash
             | Self::MarkSpam
-            | Self::Discard => 2,
-            Self::StopProcessing => 3,
+            | Self::Discard => RuleActionPhase::TerminalMove,
+            Self::StopProcessing => RuleActionPhase::Control,
         }
     }
 
     /// Returns `true` if this action is a terminal move or disposition (Phase 2).
     #[must_use]
     pub const fn is_terminal_move(&self) -> bool {
-        self.phase() == 2
+        matches!(self.phase(), RuleActionPhase::TerminalMove)
     }
 
     /// Returns `true` if executing this action halts subsequent rule evaluation.
     #[must_use]
     pub const fn stops_processing(&self) -> bool {
         matches!(
-            self,
-            Self::MoveToContainer(_)
-                | Self::Archive
-                | Self::Trash
-                | Self::MarkSpam
-                | Self::Discard
-                | Self::StopProcessing
+            self.phase(),
+            RuleActionPhase::TerminalMove | RuleActionPhase::Control
         )
     }
 }

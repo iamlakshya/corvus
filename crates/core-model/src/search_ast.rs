@@ -137,14 +137,31 @@ pub struct Page<T> {
 }
 
 impl<T> Page<T> {
+    /// Constructs a page while keeping `has_more` synchronized with `next_cursor`.
+    #[must_use]
+    pub fn new(
+        items: Vec<T>,
+        next_cursor: Option<PageCursor>,
+        total_estimate: Option<u64>,
+    ) -> Self {
+        let has_more = next_cursor.is_some();
+        Self {
+            items,
+            next_cursor,
+            has_more,
+            total_estimate,
+        }
+    }
+
     #[must_use]
     pub fn empty() -> Self {
-        Self {
-            items: Vec::new(),
-            next_cursor: None,
-            has_more: false,
-            total_estimate: Some(0),
-        }
+        Self::new(Vec::new(), None, Some(0))
+    }
+}
+
+impl<T> Default for Page<T> {
+    fn default() -> Self {
+        Self::empty()
     }
 }
 

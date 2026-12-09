@@ -129,7 +129,7 @@ impl CorvusError {
                 code: "rate_limit.exceeded".to_owned(),
                 title: "Too Many Requests".to_owned(),
                 detail: detail.clone(),
-                violated_layer: Some(PolicyLayerKind::Guardrail),
+                violated_layer: None,
                 required_capability: None,
                 remediation: retry_after_secs.map(|secs| format!("Retry after {secs} seconds.")),
             },

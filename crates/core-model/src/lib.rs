@@ -29,3 +29,4 @@ pub use mail::*;
 pub use permissions::*;
 pub use rules::*;
 pub use search_ast::*;
+pub use signals::*;

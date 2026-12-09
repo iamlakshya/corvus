@@ -2,22 +2,23 @@ use chrono::{DateTime, Utc};
 use core_model::{AuditId, PrincipalId};
 use serde::{Deserialize, Serialize};
 
+/// Feature flags advertised by a concrete storage backend.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackendCapabilities {
+    pub native_vector_index: bool,
+    pub cross_process_notify: bool,
+    pub multi_writer_leases: bool,
+}
+
 /// Health probe output returned by a storage adapter.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageHealth {
     pub backend_name: String,
     pub healthy: bool,
     pub schema_version: u32,
+    pub capabilities: BackendCapabilities,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
-}
-
-/// Feature flags advertised by a concrete storage backend.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BackendCapabilities {
-    pub native_vector_index: bool,
-    pub cross_process_notify: bool,
-    pub multi_writer_leases: bool,
 }
 
 /// Lifecycle state of a persisted [`IdempotencyRecord`].
@@ -27,6 +28,15 @@ pub enum IdempotencyState {
     InProgress,
     Completed,
     Failed,
+}
+
+/// Outcome of atomically attempting to reserve an idempotency key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IdempotencyReservation {
+    /// Freshly reserved by this caller; proceed with the mutating operation.
+    Acquired,
+    /// An unexpired record already exists for `(principal_id, operation, idempotency_key)`.
+    Existing(IdempotencyRecord),
 }
 
 /// Deduplication record keyed by `(principal_id, operation, idempotency_key)`.

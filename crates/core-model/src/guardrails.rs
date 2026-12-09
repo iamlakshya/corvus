@@ -1,9 +1,11 @@
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::errors::{PolicyLayerKind, ProblemDetailSpec};
-use crate::mail::AutoReplySafety;
 use crate::permissions::{ActorKind, SendMode};
+use crate::signals::AutoReplySafety;
 
 /// Configurable outbound safety guardrails attached to a [`crate::Principal`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,6 +57,38 @@ pub enum GuardrailOutcome {
     RequireApproval { stamp_auto_submitted: bool },
 }
 
+impl GuardrailOutcome {
+    /// Returns whether the outbound message must carry `Auto-Submitted: auto-generated`.
+    #[must_use]
+    pub const fn stamp_auto_submitted(self) -> bool {
+        match self {
+            Self::Allowed {
+                stamp_auto_submitted,
+            }
+            | Self::RequireApproval {
+                stamp_auto_submitted,
+            } => stamp_auto_submitted,
+        }
+    }
+}
+
+/// Sliding rate-limit window evaluated by L5 outbound guardrails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RateLimitWindow {
+    Hourly,
+    Daily,
+}
+
+impl fmt::Display for RateLimitWindow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Hourly => f.write_str("hourly"),
+            Self::Daily => f.write_str("daily"),
+        }
+    }
+}
+
 /// Specific L5 outbound guardrail failure.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum GuardrailViolation {
@@ -81,7 +115,7 @@ pub enum GuardrailViolation {
 
     #[error("outbound send rate exceeded for {window} window ({count}/{limit})")]
     SendRateExceeded {
-        window: &'static str,
+        window: RateLimitWindow,
         count: u32,
         limit: u32,
     },
@@ -163,9 +197,11 @@ pub fn evaluate_outbound_guardrails(
     config: &GuardrailConfig,
     input: &OutboundCheckInput,
 ) -> Result<GuardrailOutcome, GuardrailViolation> {
-    if input.send_mode == SendMode::Disabled {
-        return Err(GuardrailViolation::SendDisabled);
-    }
+    let require_approval = match input.send_mode {
+        SendMode::Disabled => return Err(GuardrailViolation::SendDisabled),
+        SendMode::Autonomous => false,
+        SendMode::ApprovalQueue => true,
+    };
 
     if config.require_idempotency_key && !input.idempotency_key_present {
         return Err(GuardrailViolation::MissingIdempotencyKey);
@@ -215,7 +251,7 @@ pub fn evaluate_outbound_guardrails(
 
     if input.sends_last_hour >= config.max_sends_per_hour {
         return Err(GuardrailViolation::SendRateExceeded {
-            window: "hourly",
+            window: RateLimitWindow::Hourly,
             count: input.sends_last_hour,
             limit: config.max_sends_per_hour,
         });
@@ -223,7 +259,7 @@ pub fn evaluate_outbound_guardrails(
 
     if input.sends_last_day >= config.max_sends_per_day {
         return Err(GuardrailViolation::SendRateExceeded {
-            window: "daily",
+            window: RateLimitWindow::Daily,
             count: input.sends_last_day,
             limit: config.max_sends_per_day,
         });
@@ -239,28 +275,58 @@ pub fn evaluate_outbound_guardrails(
     }
 
     let stamp_auto_submitted = input.actor_kind != ActorKind::Human;
-    match input.send_mode {
-        SendMode::Autonomous => Ok(GuardrailOutcome::Allowed {
+    if require_approval {
+        Ok(GuardrailOutcome::RequireApproval {
             stamp_auto_submitted,
-        }),
-        SendMode::ApprovalQueue => Ok(GuardrailOutcome::RequireApproval {
+        })
+    } else {
+        Ok(GuardrailOutcome::Allowed {
             stamp_auto_submitted,
-        }),
-        SendMode::Disabled => Err(GuardrailViolation::SendDisabled),
+        })
     }
 }
 
 fn extract_normalized_domain(address: &str) -> Option<String> {
-    let trimmed = address.trim().trim_matches(|c| c == '<' || c == '>').trim();
-    let (local, raw_domain) = trimmed.rsplit_once('@')?;
-    if local.is_empty() || local.contains(char::is_whitespace) {
+    let trimmed = address.trim();
+    let addr_spec = match (trimmed.strip_prefix('<'), trimmed.strip_suffix('>')) {
+        (Some(rest), Some(_)) => rest.strip_suffix('>')?.trim(),
+        (None, None) => trimmed,
+        // Reject unbalanced angle brackets.
+        _ => return None,
+    };
+
+    let (local, raw_domain) = addr_spec.split_once('@')?;
+    // Reject missing local part, multiple unquoted '@', whitespace, brackets, or control chars.
+    if local.is_empty()
+        || raw_domain.contains('@')
+        || local.chars().any(is_invalid_addr_char)
+        || raw_domain.chars().any(is_invalid_addr_char)
+    {
         return None;
     }
-    let domain = raw_domain.trim_end_matches('.').to_ascii_lowercase();
-    if domain.is_empty() || domain.contains(char::is_whitespace) || !domain.contains('.') {
+
+    // Permit at most one optional trailing FQDN dot.
+    let domain = raw_domain
+        .strip_suffix('.')
+        .unwrap_or(raw_domain)
+        .to_ascii_lowercase();
+
+    let mut label_count = 0usize;
+    for label in domain.split('.') {
+        if label.is_empty() {
+            return None;
+        }
+        label_count += 1;
+    }
+    if label_count < 2 {
         return None;
     }
+
     Some(domain)
+}
+
+fn is_invalid_addr_char(c: char) -> bool {
+    c.is_whitespace() || c.is_ascii_control() || matches!(c, '<' | '>')
 }
 
 fn domain_matches(domain: &str, pattern: &str) -> bool {
@@ -268,6 +334,7 @@ fn domain_matches(domain: &str, pattern: &str) -> bool {
         .trim()
         .trim_start_matches('@')
         .trim_start_matches("*.")
+        .trim_start_matches('.')
         .trim_end_matches('.')
         .to_ascii_lowercase();
     if normalized.is_empty() {
@@ -395,7 +462,7 @@ mod tests {
         assert_eq!(
             evaluate_outbound_guardrails(&cfg, &hourly),
             Err(GuardrailViolation::SendRateExceeded {
-                window: "hourly",
+                window: RateLimitWindow::Hourly,
                 count: 5,
                 limit: 5,
             })
@@ -406,7 +473,7 @@ mod tests {
         assert_eq!(
             evaluate_outbound_guardrails(&cfg, &daily),
             Err(GuardrailViolation::SendRateExceeded {
-                window: "daily",
+                window: RateLimitWindow::Daily,
                 count: 10,
                 limit: 10,
             })
@@ -448,12 +515,26 @@ mod tests {
             Err(GuardrailViolation::EmptyRecipients)
         );
 
-        let mut bad = base_input();
-        bad.recipients = vec!["not-an-email".to_owned()];
-        assert!(matches!(
-            evaluate_outbound_guardrails(&cfg, &bad),
-            Err(GuardrailViolation::InvalidRecipientAddress { .. })
-        ));
+        for malformed in [
+            "not-an-email",
+            "<alice@example.com",
+            "alice@example.com>",
+            "alice@a@example.com",
+            "alice@.example.com",
+            "alice@example..com",
+            "alice@example.com..",
+            "alice\0@example.com",
+        ] {
+            let mut bad = base_input();
+            bad.recipients = vec![malformed.to_owned()];
+            assert!(
+                matches!(
+                    evaluate_outbound_guardrails(&cfg, &bad),
+                    Err(GuardrailViolation::InvalidRecipientAddress { .. })
+                ),
+                "expected '{malformed}' to be rejected"
+            );
+        }
 
         let mut bracketed = base_input();
         bracketed.recipients = vec!["<Alice@Example.COM.>".to_owned()];

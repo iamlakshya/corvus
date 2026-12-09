@@ -18,11 +18,13 @@ pub trait CalendarStore: Send + Sync {
 
     async fn upsert_event(&self, event: &CalendarEvent) -> StorageResult<()>;
     async fn get_event(&self, id: EventId) -> StorageResult<Option<CalendarEvent>>;
+    /// Returns all events overlapping `[window_start, window_end)`
+    /// (`event.ends_at > window_start && event.starts_at < window_end`).
     async fn list_events_in_range(
         &self,
         calendar_id: CalendarId,
-        starts_after: DateTime<Utc>,
-        ends_before: DateTime<Utc>,
+        window_start: DateTime<Utc>,
+        window_end: DateTime<Utc>,
     ) -> StorageResult<Vec<CalendarEvent>>;
     async fn delete_event(&self, id: EventId) -> StorageResult<bool>;
 

@@ -7,7 +7,7 @@ use core_model::{
 };
 
 use crate::StorageResult;
-use crate::tx::{AuditUndoOp, IdempotencyRecord, StorageHealth};
+use crate::tx::{AuditUndoOp, IdempotencyRecord, IdempotencyReservation, StorageHealth};
 
 /// Segregated persistence port for profiles, connected accounts, endpoint bindings,
 /// MTA relays, principals, idempotency records, audit logs, and send approvals.
@@ -58,10 +58,12 @@ pub trait AccountAndPrincipalStore: Send + Sync {
     ) -> StorageResult<bool>;
 
     // Idempotency deduplication
+    /// Atomically reserves an idempotency key, replacing any entry expired as of `now`.
     async fn reserve_idempotency(
         &self,
         record: &IdempotencyRecord,
-    ) -> StorageResult<Option<IdempotencyRecord>>;
+        now: DateTime<Utc>,
+    ) -> StorageResult<IdempotencyReservation>;
     async fn complete_idempotency(
         &self,
         principal_id: PrincipalId,
@@ -69,6 +71,13 @@ pub trait AccountAndPrincipalStore: Send + Sync {
         idempotency_key: &str,
         response_json: &serde_json::Value,
     ) -> StorageResult<()>;
+    /// Marks an in-progress idempotency reservation as [`crate::IdempotencyState::Failed`].
+    async fn fail_idempotency(
+        &self,
+        principal_id: PrincipalId,
+        operation: &str,
+        idempotency_key: &str,
+    ) -> StorageResult<bool>;
 
     // Append-only audit log & 7-day reversible undo ops
     async fn append_audit(

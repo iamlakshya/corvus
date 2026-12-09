@@ -35,8 +35,11 @@ pub struct LocatorRecord {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Default page size applied by list filter [`Default`] implementations.
+pub const DEFAULT_PAGE_LIMIT: u32 = 50;
+
 /// Filter parameters for listing canonical messages.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MessageListFilter {
     pub account_ids: Vec<AccountId>,
     pub container_id: Option<ContainerId>,
@@ -50,14 +53,43 @@ pub struct MessageListFilter {
     pub cursor: Option<PageCursor>,
 }
 
+impl Default for MessageListFilter {
+    fn default() -> Self {
+        Self {
+            account_ids: Vec::new(),
+            container_id: None,
+            thread_id: None,
+            required_keywords: Vec::new(),
+            excluded_keywords: Vec::new(),
+            include_virtual: false,
+            received_after: None,
+            received_before: None,
+            limit: DEFAULT_PAGE_LIMIT,
+            cursor: None,
+        }
+    }
+}
+
 /// Filter parameters for listing canonical threads.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadListFilter {
     pub account_ids: Vec<AccountId>,
     pub container_id: Option<ContainerId>,
     pub unread_only: bool,
     pub limit: u32,
     pub cursor: Option<PageCursor>,
+}
+
+impl Default for ThreadListFilter {
+    fn default() -> Self {
+        Self {
+            account_ids: Vec::new(),
+            container_id: None,
+            unread_only: false,
+            limit: DEFAULT_PAGE_LIMIT,
+            cursor: None,
+        }
+    }
 }
 
 /// Segregated persistence port for mail containers, labels, identities, threads,
@@ -80,9 +112,11 @@ pub trait MailStore: Send + Sync {
         &self,
         account_id: AccountId,
     ) -> StorageResult<Vec<SenderIdentity>>;
+    async fn delete_sender_identity(&self, id: &str) -> StorageResult<bool>;
 
     async fn upsert_signature(&self, signature: &Signature) -> StorageResult<()>;
     async fn list_signatures(&self, account_id: AccountId) -> StorageResult<Vec<Signature>>;
+    async fn delete_signature(&self, id: &str) -> StorageResult<bool>;
 
     async fn upsert_template(&self, template: &EmailTemplate) -> StorageResult<()>;
     async fn list_templates(
@@ -132,6 +166,10 @@ pub trait MailStore: Send + Sync {
         &self,
         message_id: MessageId,
     ) -> StorageResult<Vec<AttachmentMeta>>;
+    async fn list_attachments_for_draft(
+        &self,
+        draft_id: DraftId,
+    ) -> StorageResult<Vec<AttachmentMeta>>;
 
     async fn upsert_transfer_job(&self, job: &TransferJob) -> StorageResult<()>;
     async fn get_transfer_job(&self, id: TransferId) -> StorageResult<Option<TransferJob>>;
@@ -150,11 +188,16 @@ pub trait MailStore: Send + Sync {
         kind: LocatorKind,
         entity_id: &str,
     ) -> StorageResult<Option<LocatorRecord>>;
+    /// Resolves a canonical entity from its upstream protocol locator.
+    ///
+    /// Protocols whose `remote_id` is scoped to a container (e.g. IMAP `UID` within
+    /// a mailbox/UIDVALIDITY) pass `secondary_key = Some(...)` to disambiguate.
     async fn resolve_entity_by_remote_locator(
         &self,
         account_id: AccountId,
         kind: LocatorKind,
         remote_id: &str,
+        secondary_key: Option<&str>,
     ) -> StorageResult<Option<LocatorRecord>>;
     async fn delete_locator(
         &self,

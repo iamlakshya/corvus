@@ -8,7 +8,7 @@ use crate::ids::{
     PrincipalId, ProfileId, ThreadId, TransferId,
 };
 use crate::permissions::{PermissionSet, PolicyLayer};
-pub use crate::signals::*;
+use crate::signals::MessageSignals;
 
 /// Structured email address with an optional display name.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]

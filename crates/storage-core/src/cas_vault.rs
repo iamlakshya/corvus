@@ -41,7 +41,15 @@ pub trait SecretVaultStore: Send + Sync {
     async fn seal(&self, aad: &SecretAad, plaintext: &[u8]) -> StorageResult<SealedSecret>;
     async fn unseal(&self, aad: &SecretAad, sealed: &SealedSecret) -> StorageResult<Vec<u8>>;
     fn active_key_id(&self) -> &str;
-    async fn rotate(&self, aad: &SecretAad, sealed: &SealedSecret) -> StorageResult<SealedSecret>;
+
+    /// Re-encrypts `sealed` under [`Self::active_key_id`] if its `key_id` is stale.
+    async fn rotate(&self, aad: &SecretAad, sealed: &SealedSecret) -> StorageResult<SealedSecret> {
+        if sealed.key_id == self.active_key_id() {
+            return Ok(sealed.clone());
+        }
+        let plaintext = self.unseal(aad, sealed).await?;
+        self.seal(aad, &plaintext).await
+    }
 }
 
 /// Reference-counted metadata for a SHA-256 content-addressed binary blob.
@@ -62,6 +70,7 @@ pub trait BlobCasStore: Send + Sync {
     async fn get_bytes(&self, sha256: &str) -> StorageResult<Option<Bytes>>;
     async fn stat(&self, sha256: &str) -> StorageResult<Option<BlobMeta>>;
     async fn increment_ref(&self, sha256: &str) -> StorageResult<u64>;
+    /// Decrements the reference count, saturating at `0`.
     async fn decrement_ref(&self, sha256: &str) -> StorageResult<u64>;
     async fn set_pinned(&self, sha256: &str, pinned: bool) -> StorageResult<()>;
     async fn sweep_unreferenced(&self, older_than: DateTime<Utc>, limit: u32)
