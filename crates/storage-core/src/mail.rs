@@ -1,0 +1,165 @@
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use core_model::{
+    AccountId, AttachmentId, AttachmentMeta, Container, ContainerId, Draft, DraftId, EmailTemplate,
+    Keyword, Label, LabelId, Message, MessageBody, MessageId, Page, PageCursor, PrincipalId,
+    ReturnedReceipt, SenderIdentity, Signature, Thread, ThreadId, TransferId, TransferJob,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::StorageResult;
+
+/// Canonical entity class mapped to an upstream protocol locator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocatorKind {
+    Container,
+    Message,
+    Draft,
+    CalendarEvent,
+    Contact,
+    FileNode,
+}
+
+/// Internal-only mapping between a canonical entity ID and its mutable upstream coordinates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocatorRecord {
+    pub account_id: AccountId,
+    pub kind: LocatorKind,
+    pub entity_id: String,
+    pub remote_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secondary_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub etag_or_modseq: Option<String>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Filter parameters for listing canonical messages.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MessageListFilter {
+    pub account_ids: Vec<AccountId>,
+    pub container_id: Option<ContainerId>,
+    pub thread_id: Option<ThreadId>,
+    pub required_keywords: Vec<Keyword>,
+    pub excluded_keywords: Vec<Keyword>,
+    pub include_virtual: bool,
+    pub received_after: Option<DateTime<Utc>>,
+    pub received_before: Option<DateTime<Utc>>,
+    pub limit: u32,
+    pub cursor: Option<PageCursor>,
+}
+
+/// Filter parameters for listing canonical threads.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ThreadListFilter {
+    pub account_ids: Vec<AccountId>,
+    pub container_id: Option<ContainerId>,
+    pub unread_only: bool,
+    pub limit: u32,
+    pub cursor: Option<PageCursor>,
+}
+
+/// Segregated persistence port for mail containers, labels, identities, threads,
+/// messages, bodies, drafts, attachments, transfers, receipts, and upstream locators.
+#[async_trait]
+pub trait MailStore: Send + Sync {
+    // Containers & Labels
+    async fn upsert_container(&self, container: &Container) -> StorageResult<()>;
+    async fn get_container(&self, id: ContainerId) -> StorageResult<Option<Container>>;
+    async fn list_containers(&self, account_id: AccountId) -> StorageResult<Vec<Container>>;
+    async fn delete_container(&self, id: ContainerId) -> StorageResult<bool>;
+
+    async fn upsert_label(&self, label: &Label) -> StorageResult<()>;
+    async fn list_labels(&self, account_id: AccountId) -> StorageResult<Vec<Label>>;
+    async fn delete_label(&self, id: LabelId) -> StorageResult<bool>;
+
+    // Sender identities, signatures, templates, blocked senders
+    async fn upsert_sender_identity(&self, identity: &SenderIdentity) -> StorageResult<()>;
+    async fn list_sender_identities(
+        &self,
+        account_id: AccountId,
+    ) -> StorageResult<Vec<SenderIdentity>>;
+
+    async fn upsert_signature(&self, signature: &Signature) -> StorageResult<()>;
+    async fn list_signatures(&self, account_id: AccountId) -> StorageResult<Vec<Signature>>;
+
+    async fn upsert_template(&self, template: &EmailTemplate) -> StorageResult<()>;
+    async fn list_templates(
+        &self,
+        account_id: Option<AccountId>,
+    ) -> StorageResult<Vec<EmailTemplate>>;
+    async fn delete_template(&self, id: &str) -> StorageResult<bool>;
+
+    async fn add_blocked_sender(&self, account_id: AccountId, address: &str) -> StorageResult<()>;
+    async fn remove_blocked_sender(
+        &self,
+        account_id: AccountId,
+        address: &str,
+    ) -> StorageResult<bool>;
+    async fn list_blocked_senders(&self, account_id: AccountId) -> StorageResult<Vec<String>>;
+
+    // Threads
+    async fn upsert_thread(&self, thread: &Thread) -> StorageResult<()>;
+    async fn get_thread(&self, id: ThreadId) -> StorageResult<Option<Thread>>;
+    async fn list_threads(&self, filter: &ThreadListFilter) -> StorageResult<Page<Thread>>;
+
+    // Messages & Vertically Partitioned Bodies
+    async fn upsert_message(&self, message: &Message) -> StorageResult<()>;
+    async fn get_message(&self, id: MessageId) -> StorageResult<Option<Message>>;
+    async fn list_messages(&self, filter: &MessageListFilter) -> StorageResult<Page<Message>>;
+    async fn delete_message(&self, id: MessageId) -> StorageResult<bool>;
+
+    async fn upsert_message_body(&self, body: &MessageBody) -> StorageResult<()>;
+    async fn get_message_body(&self, message_id: MessageId) -> StorageResult<Option<MessageBody>>;
+
+    // Drafts (with CAS principal ownership handoff)
+    async fn upsert_draft(&self, draft: &Draft) -> StorageResult<()>;
+    async fn get_draft(&self, id: DraftId) -> StorageResult<Option<Draft>>;
+    async fn list_drafts(&self, account_id: AccountId) -> StorageResult<Vec<Draft>>;
+    async fn delete_draft(&self, id: DraftId) -> StorageResult<bool>;
+    async fn compare_and_swap_draft_owner(
+        &self,
+        draft_id: DraftId,
+        expected_owner: Option<PrincipalId>,
+        new_owner: Option<PrincipalId>,
+    ) -> StorageResult<bool>;
+
+    // Attachments, Transfers & Read Receipts
+    async fn upsert_attachment_meta(&self, meta: &AttachmentMeta) -> StorageResult<()>;
+    async fn get_attachment_meta(&self, id: AttachmentId) -> StorageResult<Option<AttachmentMeta>>;
+    async fn list_attachments_for_message(
+        &self,
+        message_id: MessageId,
+    ) -> StorageResult<Vec<AttachmentMeta>>;
+
+    async fn upsert_transfer_job(&self, job: &TransferJob) -> StorageResult<()>;
+    async fn get_transfer_job(&self, id: TransferId) -> StorageResult<Option<TransferJob>>;
+
+    async fn upsert_returned_receipt(&self, receipt: &ReturnedReceipt) -> StorageResult<()>;
+    async fn get_returned_receipt(
+        &self,
+        message_id: MessageId,
+    ) -> StorageResult<Option<ReturnedReceipt>>;
+
+    // Internal-only protocol locator indirection
+    async fn upsert_locator(&self, locator: &LocatorRecord) -> StorageResult<()>;
+    async fn get_locator_by_entity(
+        &self,
+        account_id: AccountId,
+        kind: LocatorKind,
+        entity_id: &str,
+    ) -> StorageResult<Option<LocatorRecord>>;
+    async fn resolve_entity_by_remote_locator(
+        &self,
+        account_id: AccountId,
+        kind: LocatorKind,
+        remote_id: &str,
+    ) -> StorageResult<Option<LocatorRecord>>;
+    async fn delete_locator(
+        &self,
+        account_id: AccountId,
+        kind: LocatorKind,
+        entity_id: &str,
+    ) -> StorageResult<bool>;
+}
