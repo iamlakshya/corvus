@@ -1,0 +1,31 @@
+[package]
+name = "engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "Provider-agnostic, DB-agnostic domain engine: ScopedWorkspace, VerifiedOutbound witness, 5 coarse driver traits, threading, mail operations, workflows, and sync supervisor."
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+core-model.workspace = true
+mime-context = { path = "../mime-context", version = "0.1.0" }
+runtime-net = { path = "../runtime-net", version = "0.1.0" }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+storage-core = { path = "../storage-core", version = "0.1.0" }
+thiserror.workspace = true
+tokio = { version = "1", features = ["io-util", "rt", "sync", "time"] }
+tokio-util = "0.7"
+tracing = "0.1"
+uuid.workspace = true
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
