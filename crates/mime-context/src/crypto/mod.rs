@@ -3,6 +3,8 @@
 //!
 //! Zero LGPL dependencies and zero `gpg` subprocesses.
 
+mod envelope;
+
 use std::io::Cursor;
 
 use mail_parser::MessageParser;
@@ -15,8 +17,13 @@ use pgp::crypto::ecc_curve::ECCCurve;
 use pgp::crypto::hash::HashAlgorithm;
 use pgp::crypto::sym::SymmetricKeyAlgorithm;
 use pgp::types::{KeyDetails as _, Password};
-use rand::RngCore as _;
 use serde::{Deserialize, Serialize};
+
+pub use envelope::{CryptoEnvelopeInfo, CryptoEnvelopeKind, inspect_crypto_envelope};
+use envelope::{
+    extract_multipart_signed_parts, extract_pgp_armor_block, normalize_bytes_to_crlf,
+    normalize_to_crlf, random_boundary,
+};
 
 use crate::MimeContextError;
 
@@ -44,32 +51,6 @@ pub struct PgpVerificationResult {
     pub signer_fingerprint: Option<String>,
     pub micalg: Option<String>,
     pub error: Option<String>,
-}
-
-/// Detected cryptographic MIME envelope type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CryptoEnvelopeKind {
-    None,
-    PgpSigned,
-    PgpEncrypted,
-    PgpInlineEncrypted,
-    SmimeSignedMultipart,
-    SmimePkcs7Signed,
-    SmimePkcs7Encrypted,
-    SmimePkcs7Unknown,
-}
-
-/// Metadata extracted by inspecting a raw MIME message for OpenPGP or S/MIME envelopes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CryptoEnvelopeInfo {
-    pub kind: CryptoEnvelopeKind,
-    pub encrypted: bool,
-    pub signed: bool,
-    pub protocol: Option<String>,
-    pub micalg: Option<String>,
-    pub smime_type: Option<String>,
-    pub content_unavailable_reason: Option<String>,
 }
 
 /// Canonicalize text into MTA-safe 7-bit quoted-printable form prior to OpenPGP/MIME signing.
@@ -216,6 +197,9 @@ pub fn sign_detached_sha256(
 }
 
 /// Verify an ASCII-armored detached OpenPGP signature over `data`.
+///
+/// Rejects weak hash algorithms (MD5, SHA-1, RIPEMD-160, missing/unknown) even if
+/// cryptographically valid against `public_key_armored`.
 pub fn verify_detached_sha256(
     data: &[u8],
     signature_armored: &str,
@@ -226,11 +210,27 @@ pub fn verify_detached_sha256(
         .map_err(|e| MimeContextError::Crypto(format!("invalid armored signature: {e}")))?;
 
     let fp = format!("{:X}", public_key.fingerprint());
+    let micalg = match checked_signature_micalg(&sig) {
+        Ok(alg) => alg.to_string(),
+        Err(reason) => {
+            let reported = sig
+                .signature
+                .hash_alg()
+                .map(|h| format!("pgp-{}", h.to_string().to_ascii_lowercase()));
+            return Ok(PgpVerificationResult {
+                valid: false,
+                signer_fingerprint: Some(fp),
+                micalg: reported,
+                error: Some(reason),
+            });
+        }
+    };
+
     if sig.verify(&public_key.primary_key, data).is_ok() {
         return Ok(PgpVerificationResult {
             valid: true,
             signer_fingerprint: Some(fp),
-            micalg: Some("pgp-sha256".to_string()),
+            micalg: Some(micalg),
             error: None,
         });
     }
@@ -240,7 +240,7 @@ pub fn verify_detached_sha256(
             return Ok(PgpVerificationResult {
                 valid: true,
                 signer_fingerprint: Some(format!("{:X}", sub.key.fingerprint())),
-                micalg: Some("pgp-sha256".to_string()),
+                micalg: Some(micalg),
                 error: None,
             });
         }
@@ -249,9 +249,31 @@ pub fn verify_detached_sha256(
     Ok(PgpVerificationResult {
         valid: false,
         signer_fingerprint: Some(fp),
-        micalg: Some("pgp-sha256".to_string()),
+        micalg: Some(micalg),
         error: Some("signature verification failed".to_string()),
     })
+}
+
+fn checked_signature_micalg(sig: &DetachedSignature) -> Result<&'static str, String> {
+    match sig.signature.hash_alg() {
+        Some(HashAlgorithm::Sha256) => Ok("pgp-sha256"),
+        Some(HashAlgorithm::Sha384) => Ok("pgp-sha384"),
+        Some(HashAlgorithm::Sha512) => Ok("pgp-sha512"),
+        Some(HashAlgorithm::Sha224) => Ok("pgp-sha224"),
+        Some(HashAlgorithm::Sha3_256) => Ok("pgp-sha3-256"),
+        Some(HashAlgorithm::Sha3_512) => Ok("pgp-sha3-512"),
+        Some(weak) => Err(format!(
+            "rejected weak or unsupported OpenPGP hash algorithm: {weak}"
+        )),
+        None => Err("rejected OpenPGP signature with missing hash algorithm".to_string()),
+    }
+}
+
+fn is_weak_declared_micalg(micalg: &str) -> bool {
+    matches!(
+        micalg.trim().to_ascii_lowercase().as_str(),
+        "pgp-md5" | "md5" | "pgp-sha1" | "pgp-sha-1" | "sha1" | "sha-1" | "pgp-ripemd160"
+    )
 }
 
 /// Build an RFC 3156 §5 `multipart/signed` (`pgp-sha256`) MIME entity.
@@ -297,7 +319,10 @@ pub fn sign_multipart_mime(
     })
 }
 
-/// Verify an RFC 3156 §5 `multipart/signed` MIME message byte-for-byte against `public_key_armored`.
+/// Verify an RFC 3156 §5 `multipart/signed` MIME message against `public_key_armored`.
+///
+/// Normalizes signed part line endings to CRLF per RFC 3156 §5 and rejects weak hash
+/// algorithms (MD5, SHA-1, RIPEMD-160) or mismatched `micalg` headers.
 pub fn verify_multipart_signed(
     raw_mime: &[u8],
     public_key_armored: &str,
@@ -323,16 +348,37 @@ pub fn verify_multipart_signed(
     let boundary = ct
         .attribute("boundary")
         .ok_or_else(|| MimeContextError::Crypto("missing multipart/signed boundary".into()))?;
-    let micalg = ct.attribute("micalg").map(ToString::to_string);
+    let declared_micalg = ct
+        .attribute("micalg")
+        .map(|m| m.trim().to_ascii_lowercase());
+
+    if let Some(ref declared) = declared_micalg
+        && is_weak_declared_micalg(declared)
+    {
+        return Ok(PgpVerificationResult {
+            valid: false,
+            signer_fingerprint: None,
+            micalg: Some(declared.clone()),
+            error: Some(format!("rejected weak declared micalg: {declared}")),
+        });
+    }
 
     let (signed_bytes, sig_part_bytes) = extract_multipart_signed_parts(raw_mime, boundary)?;
     let sig_str = extract_pgp_armor_block(&sig_part_bytes).ok_or_else(|| {
         MimeContextError::Crypto("no OpenPGP signature armor found in second part".into())
     })?;
 
-    let mut res = verify_detached_sha256(&signed_bytes, &sig_str, public_key_armored)?;
-    if micalg.is_some() {
-        res.micalg = micalg;
+    // RFC 3156 §5: normalize line endings of the signed MIME entity to CRLF before verification.
+    let canonical_signed = normalize_bytes_to_crlf(&signed_bytes);
+    let mut res = verify_detached_sha256(&canonical_signed, &sig_str, public_key_armored)?;
+    if res.valid
+        && let (Some(declared), Some(actual)) = (declared_micalg.as_deref(), res.micalg.as_deref())
+        && !declared.eq_ignore_ascii_case(actual)
+    {
+        res.valid = false;
+        res.error = Some(format!(
+            "declared micalg '{declared}' does not match signature hash '{actual}'"
+        ));
     }
     Ok(res)
 }
@@ -354,7 +400,18 @@ pub fn encrypt_multipart_mime(
 
     for armored in recipient_public_keys_armored {
         let pub_key = import_public_key(armored)?;
-        if let Some(sub) = pub_key.public_subkeys.first() {
+        let enc_sub = pub_key
+            .public_subkeys
+            .iter()
+            .find(|sub| {
+                sub.signatures.iter().any(|sig| {
+                    let flags = sig.key_flags();
+                    flags.encrypt_comms() || flags.encrypt_storage()
+                })
+            })
+            .or_else(|| pub_key.public_subkeys.first());
+
+        if let Some(sub) = enc_sub {
             builder
                 .encrypt_to_key(&mut rng, &sub.key)
                 .map_err(|e| MimeContextError::Crypto(format!("encrypt_to_key failed: {e}")))?;
@@ -434,250 +491,9 @@ pub fn decrypt_multipart_mime(
     Ok(plaintext)
 }
 
-/// Inspect a raw MIME message for OpenPGP/MIME, inline PGP, or S/MIME (`.p7m`/`.p7s`) envelopes.
-#[must_use]
-pub fn inspect_crypto_envelope(raw_mime: &[u8]) -> CryptoEnvelopeInfo {
-    let Some(parsed) = MessageParser::new().parse(raw_mime) else {
-        return CryptoEnvelopeInfo {
-            kind: CryptoEnvelopeKind::None,
-            encrypted: false,
-            signed: false,
-            protocol: None,
-            micalg: None,
-            smime_type: None,
-            content_unavailable_reason: None,
-        };
-    };
-
-    for part in parsed.parts() {
-        let Some(ct) = part.content_type() else {
-            continue;
-        };
-        let main = ct.ctype().to_ascii_lowercase();
-        let sub = ct.subtype().unwrap_or("").to_ascii_lowercase();
-        let protocol = ct.attribute("protocol").map(|s| s.to_ascii_lowercase());
-        let micalg = ct.attribute("micalg").map(|s| s.to_ascii_lowercase());
-        let smime_type = ct.attribute("smime-type").map(|s| s.to_ascii_lowercase());
-
-        if main == "multipart" && sub == "encrypted" {
-            return CryptoEnvelopeInfo {
-                kind: CryptoEnvelopeKind::PgpEncrypted,
-                encrypted: true,
-                signed: false,
-                protocol,
-                micalg,
-                smime_type: None,
-                content_unavailable_reason: Some("encrypted".to_string()),
-            };
-        }
-
-        if main == "multipart" && sub == "signed" {
-            let is_smime = protocol
-                .as_deref()
-                .is_some_and(|p| p.contains("pkcs7-signature"));
-            let kind = if is_smime {
-                CryptoEnvelopeKind::SmimeSignedMultipart
-            } else {
-                CryptoEnvelopeKind::PgpSigned
-            };
-            return CryptoEnvelopeInfo {
-                kind,
-                encrypted: false,
-                signed: true,
-                protocol,
-                micalg,
-                smime_type: None,
-                content_unavailable_reason: None,
-            };
-        }
-
-        if main == "application" && (sub == "pkcs7-mime" || sub == "x-pkcs7-mime") {
-            let is_signed = smime_type
-                .as_deref()
-                .is_some_and(|t| t.contains("signed-data"));
-            let is_enveloped = smime_type
-                .as_deref()
-                .is_some_and(|t| t.contains("enveloped-data") || t.contains("auth-enveloped-data"));
-
-            let (kind, encrypted, signed, reason) = if is_signed {
-                (CryptoEnvelopeKind::SmimePkcs7Signed, false, true, None)
-            } else if is_enveloped || smime_type.is_none() {
-                (
-                    CryptoEnvelopeKind::SmimePkcs7Encrypted,
-                    true,
-                    false,
-                    Some("encrypted".to_string()),
-                )
-            } else {
-                (CryptoEnvelopeKind::SmimePkcs7Unknown, false, false, None)
-            };
-
-            return CryptoEnvelopeInfo {
-                kind,
-                encrypted,
-                signed,
-                protocol: Some(format!("{main}/{sub}")),
-                micalg,
-                smime_type,
-                content_unavailable_reason: reason,
-            };
-        }
-
-        if main == "application" && (sub == "pkcs7-signature" || sub == "x-pkcs7-signature") {
-            return CryptoEnvelopeInfo {
-                kind: CryptoEnvelopeKind::SmimeSignedMultipart,
-                encrypted: false,
-                signed: true,
-                protocol: Some(format!("{main}/{sub}")),
-                micalg,
-                smime_type: None,
-                content_unavailable_reason: None,
-            };
-        }
-
-        // Check filename fallback for `.p7m` / `.p7s`
-        if let Some(name) = part.attachment_name() {
-            let lower = name.to_ascii_lowercase();
-            if lower.ends_with(".p7m") {
-                return CryptoEnvelopeInfo {
-                    kind: CryptoEnvelopeKind::SmimePkcs7Encrypted,
-                    encrypted: true,
-                    signed: false,
-                    protocol: Some("application/pkcs7-mime".to_string()),
-                    micalg: None,
-                    smime_type,
-                    content_unavailable_reason: Some("encrypted".to_string()),
-                };
-            }
-            if lower.ends_with(".p7s") {
-                return CryptoEnvelopeInfo {
-                    kind: CryptoEnvelopeKind::SmimeSignedMultipart,
-                    encrypted: false,
-                    signed: true,
-                    protocol: Some("application/pkcs7-signature".to_string()),
-                    micalg: None,
-                    smime_type: None,
-                    content_unavailable_reason: None,
-                };
-            }
-        }
-    }
-
-    if let Some(block) = extract_pgp_armor_block(raw_mime)
-        && block.contains("BEGIN PGP MESSAGE")
-    {
-        return CryptoEnvelopeInfo {
-            kind: CryptoEnvelopeKind::PgpInlineEncrypted,
-            encrypted: true,
-            signed: false,
-            protocol: Some("application/pgp-encrypted".to_string()),
-            micalg: None,
-            smime_type: None,
-            content_unavailable_reason: Some("encrypted".to_string()),
-        };
-    }
-
-    CryptoEnvelopeInfo {
-        kind: CryptoEnvelopeKind::None,
-        encrypted: false,
-        signed: false,
-        protocol: None,
-        micalg: None,
-        smime_type: None,
-        content_unavailable_reason: None,
-    }
-}
-
 fn password_from_opt(pw: Option<&str>) -> Password {
     match pw {
         Some(s) if !s.is_empty() => Password::from(s),
         _ => Password::empty(),
     }
-}
-
-fn normalize_to_crlf(s: &str) -> String {
-    s.replace("\r\n", "\n")
-        .replace('\r', "\n")
-        .replace('\n', "\r\n")
-}
-
-fn random_boundary(prefix: &str) -> String {
-    let mut buf = [0u8; 12];
-    rand::thread_rng().fill_bytes(&mut buf);
-    let mut hex = String::with_capacity(24);
-    for b in buf {
-        use std::fmt::Write as _;
-        let _ = write!(hex, "{b:02x}");
-    }
-    format!("={prefix}-{hex}=")
-}
-
-/// Extract exact wire bytes of part 1 (signed entity) and part 2 (signature part) from
-/// an RFC 3156 `multipart/signed` payload without altering line endings inside part 1.
-fn extract_multipart_signed_parts(
-    raw_mime: &[u8],
-    boundary: &str,
-) -> Result<(Vec<u8>, Vec<u8>), MimeContextError> {
-    let delim = format!("--{boundary}");
-    let delim_bytes = delim.as_bytes();
-
-    let first_pos = find_subslice(raw_mime, delim_bytes).ok_or_else(|| {
-        MimeContextError::Crypto("opening multipart/signed boundary not found".into())
-    })?;
-    let mut part1_start = first_pos + delim_bytes.len();
-    if raw_mime.get(part1_start..part1_start + 2) == Some(b"\r\n") {
-        part1_start += 2;
-    } else if raw_mime.get(part1_start) == Some(&b'\n') {
-        part1_start += 1;
-    }
-
-    let second_rel = find_subslice(&raw_mime[part1_start..], delim_bytes).ok_or_else(|| {
-        MimeContextError::Crypto("second multipart/signed boundary not found".into())
-    })?;
-    let second_pos = part1_start + second_rel;
-
-    // RFC 2046 §5.1.1: The CRLF immediately preceding the boundary delimiter belongs to the boundary.
-    let mut part1_end = second_pos;
-    if part1_end >= 2 && &raw_mime[part1_end - 2..part1_end] == b"\r\n" {
-        part1_end -= 2;
-    } else if part1_end >= 1 && raw_mime[part1_end - 1] == b'\n' {
-        part1_end -= 1;
-    }
-
-    let mut part2_start = second_pos + delim_bytes.len();
-    if raw_mime.get(part2_start..part2_start + 2) == Some(b"\r\n") {
-        part2_start += 2;
-    } else if raw_mime.get(part2_start) == Some(&b'\n') {
-        part2_start += 1;
-    }
-
-    let close_delim = format!("--{boundary}--");
-    let part2_end = find_subslice(&raw_mime[part2_start..], close_delim.as_bytes())
-        .map(|rel| part2_start + rel)
-        .unwrap_or(raw_mime.len());
-
-    Ok((
-        raw_mime[part1_start..part1_end].to_vec(),
-        raw_mime[part2_start..part2_end].to_vec(),
-    ))
-}
-
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return None;
-    }
-    haystack.windows(needle.len()).position(|w| w == needle)
-}
-
-fn extract_pgp_armor_block(bytes: &[u8]) -> Option<String> {
-    let text = std::str::from_utf8(bytes).ok()?;
-    let start = text.find("-----BEGIN PGP ")?;
-    let after_start = &text[start..];
-    let end_marker = after_start.find("-----END PGP ")?;
-    let tail = &after_start[end_marker..];
-    let line_end = tail
-        .find('\n')
-        .map(|p| end_marker + p + 1)
-        .unwrap_or(after_start.len());
-    Some(after_start[..line_end].to_string())
 }

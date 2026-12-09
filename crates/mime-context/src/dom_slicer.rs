@@ -14,7 +14,7 @@ pub use crate::dom_scrub::{
     sanitize_email_html, scrub_mso_and_preheaders,
 };
 use crate::dom_scrub::{
-    escape_html, escape_html_attr, is_void_html_tag, linear_strip_html_tags,
+    build_html_sanitizer, escape_html, escape_html_attr, is_void_html_tag, linear_strip_html_tags,
     normalize_markdown_whitespace, should_drop_hidden_element, strip_preheader_floods,
 };
 
@@ -102,26 +102,24 @@ fn slice_html_context(
 
     collect_blocks_from_element(root_node, &mut state, false);
 
-    let cleaned_full_html = state
-        .blocks
-        .iter()
-        .map(|b| b.html.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    let sanitized_html = Some(sanitize_email_html(&cleaned_full_html, cid_rewriter));
-
+    let sanitizer = build_html_sanitizer(cid_rewriter);
     let converter = HtmlToMarkdown::new();
+    let mut sanitized_chunks: Vec<String> = Vec::with_capacity(state.blocks.len());
     let mut raw_segments: Vec<(RawBlockKind, String)> = Vec::new();
     for block in state.blocks {
-        let safe_chunk = sanitize_email_html(&block.html, cid_rewriter);
+        let safe_chunk = sanitizer.clean(&block.html).to_string();
         let md = converter
             .convert(&safe_chunk)
             .unwrap_or_else(|_| linear_strip_html_tags(&safe_chunk));
         let trimmed = normalize_markdown_whitespace(&md);
+        if !safe_chunk.trim().is_empty() {
+            sanitized_chunks.push(safe_chunk);
+        }
         if !trimmed.is_empty() {
             raw_segments.push((block.kind, trimmed));
         }
     }
+    let sanitized_html = Some(sanitized_chunks.join("\n"));
 
     let merged = merge_adjacent_raw_segments(raw_segments);
     let mut segments = classify_segments(merged);
@@ -174,6 +172,17 @@ impl WalkState {
             self.reply_buf.clear();
         }
     }
+
+    fn push_block(&mut self, kind: RawBlockKind, html: String) {
+        if !html.trim().is_empty() {
+            self.blocks.push(RawBlock { kind, html });
+        }
+    }
+
+    fn render_and_push(&mut self, el: ElementRef<'_>, kind: RawBlockKind) {
+        let rendered = render_clean_subtree(el, &mut self.hidden_dropped);
+        self.push_block(kind, rendered);
+    }
 }
 
 fn collect_blocks_from_element(el: ElementRef<'_>, state: &mut WalkState, in_quote_context: bool) {
@@ -183,10 +192,7 @@ fn collect_blocks_from_element(el: ElementRef<'_>, state: &mut WalkState, in_quo
                 let s = text.text.as_ref();
                 if !s.trim().is_empty() {
                     if state.saw_outlook_divider || in_quote_context {
-                        state.blocks.push(RawBlock {
-                            kind: RawBlockKind::Quote,
-                            html: escape_html(s),
-                        });
+                        state.push_block(RawBlockKind::Quote, escape_html(s));
                     } else {
                         state.reply_buf.push_str(&escape_html(s));
                     }
@@ -204,36 +210,18 @@ fn collect_blocks_from_element(el: ElementRef<'_>, state: &mut WalkState, in_quo
                 if is_outlook_divider(elem) {
                     state.flush_reply();
                     state.saw_outlook_divider = true;
-                    let rendered = render_clean_subtree(child_ref, &mut state.hidden_dropped);
-                    if !rendered.trim().is_empty() {
-                        state.blocks.push(RawBlock {
-                            kind: RawBlockKind::Quote,
-                            html: rendered,
-                        });
-                    }
+                    state.render_and_push(child_ref, RawBlockKind::Quote);
                     continue;
                 }
 
                 if state.saw_outlook_divider {
-                    let rendered = render_clean_subtree(child_ref, &mut state.hidden_dropped);
-                    if !rendered.trim().is_empty() {
-                        state.blocks.push(RawBlock {
-                            kind: RawBlockKind::Quote,
-                            html: rendered,
-                        });
-                    }
+                    state.render_and_push(child_ref, RawBlockKind::Quote);
                     continue;
                 }
 
                 if is_signature_element(elem) {
                     state.flush_reply();
-                    let rendered = render_clean_subtree(child_ref, &mut state.hidden_dropped);
-                    if !rendered.trim().is_empty() {
-                        state.blocks.push(RawBlock {
-                            kind: RawBlockKind::Signature,
-                            html: rendered,
-                        });
-                    }
+                    state.render_and_push(child_ref, RawBlockKind::Signature);
                     continue;
                 }
 
@@ -249,11 +237,7 @@ fn collect_blocks_from_element(el: ElementRef<'_>, state: &mut WalkState, in_quo
                     continue;
                 }
 
-                if matches!(
-                    tag.as_str(),
-                    "div" | "section" | "article" | "main" | "body"
-                ) && subtree_has_quote_or_signature(child_ref)
-                {
+                if is_transparent_container(&tag) && subtree_has_quote_or_signature(child_ref) {
                     collect_blocks_from_element(child_ref, state, in_quote_context);
                     continue;
                 }
@@ -261,10 +245,7 @@ fn collect_blocks_from_element(el: ElementRef<'_>, state: &mut WalkState, in_quo
                 let rendered = render_clean_subtree(child_ref, &mut state.hidden_dropped);
                 if !rendered.trim().is_empty() {
                     if in_quote_context {
-                        state.blocks.push(RawBlock {
-                            kind: RawBlockKind::Quote,
-                            html: rendered,
-                        });
+                        state.push_block(RawBlockKind::Quote, rendered);
                     } else {
                         state.reply_buf.push_str(&rendered);
                     }
@@ -278,26 +259,20 @@ fn collect_blocks_from_element(el: ElementRef<'_>, state: &mut WalkState, in_quo
 
 fn handle_quote_wrapper(wrapper: ElementRef<'_>, state: &mut WalkState) {
     let tag = wrapper.value().name().to_ascii_lowercase();
-    let has_interleaved = tag != "blockquote" && wrapper_has_interleaved_inline_replies(wrapper);
-
-    if !has_interleaved {
-        let rendered = render_clean_subtree(wrapper, &mut state.hidden_dropped);
-        if !rendered.trim().is_empty() {
-            state.blocks.push(RawBlock {
-                kind: RawBlockKind::Quote,
-                html: rendered,
-            });
-        }
+    if tag == "blockquote" || !wrapper_has_interleaved_inline_replies(wrapper) {
+        state.render_and_push(wrapper, RawBlockKind::Quote);
         return;
     }
 
-    for child in wrapper.children() {
+    walk_interleaved_quote_children(wrapper, state);
+    state.flush_reply();
+}
+
+fn walk_interleaved_quote_children(container: ElementRef<'_>, state: &mut WalkState) {
+    for child in container.children() {
         match child.value() {
             Node::Text(text) if !text.text.trim().is_empty() => {
-                state.blocks.push(RawBlock {
-                    kind: RawBlockKind::Reply,
-                    html: format!("<p>{}</p>", escape_html(text.text.trim())),
-                });
+                state.reply_buf.push_str(&escape_html(text.text.as_ref()));
             }
             Node::Element(elem) => {
                 let Some(child_ref) = ElementRef::wrap(child) else {
@@ -310,18 +285,38 @@ fn handle_quote_wrapper(wrapper: ElementRef<'_>, state: &mut WalkState) {
                 if is_quote_attribution(elem) {
                     continue;
                 }
+                if is_outlook_divider(elem) {
+                    state.flush_reply();
+                    state.saw_outlook_divider = true;
+                    state.render_and_push(child_ref, RawBlockKind::Quote);
+                    continue;
+                }
+                if state.saw_outlook_divider {
+                    state.render_and_push(child_ref, RawBlockKind::Quote);
+                    continue;
+                }
+                if is_signature_element(elem) {
+                    state.flush_reply();
+                    state.render_and_push(child_ref, RawBlockKind::Signature);
+                    continue;
+                }
+                if is_quote_wrapper(elem) {
+                    state.flush_reply();
+                    handle_quote_wrapper(child_ref, state);
+                    continue;
+                }
                 let child_tag = elem.name().to_ascii_lowercase();
-                let kind = if child_tag == "blockquote" || is_quote_wrapper(elem) {
-                    RawBlockKind::Quote
-                } else {
-                    RawBlockKind::Reply
-                };
+                if is_transparent_container(&child_tag)
+                    && wrapper_has_interleaved_inline_replies(child_ref)
+                {
+                    state.flush_reply();
+                    walk_interleaved_quote_children(child_ref, state);
+                    state.flush_reply();
+                    continue;
+                }
                 let rendered = render_clean_subtree(child_ref, &mut state.hidden_dropped);
                 if !rendered.trim().is_empty() {
-                    state.blocks.push(RawBlock {
-                        kind,
-                        html: rendered,
-                    });
+                    state.reply_buf.push_str(&rendered);
                 }
             }
             _ => {}
@@ -330,32 +325,52 @@ fn handle_quote_wrapper(wrapper: ElementRef<'_>, state: &mut WalkState) {
 }
 
 fn wrapper_has_interleaved_inline_replies(wrapper: ElementRef<'_>) -> bool {
-    let mut has_nested_blockquote = false;
-    let mut has_unquoted_reply_child = false;
+    let (has_nested_quote, has_unquoted_reply) = inspect_interleaved_children(wrapper);
+    has_nested_quote && has_unquoted_reply
+}
 
-    for child in wrapper.children() {
+fn inspect_interleaved_children(container: ElementRef<'_>) -> (bool, bool) {
+    let mut has_nested_quote = false;
+    let mut has_unquoted_reply = false;
+
+    for child in container.children() {
         match child.value() {
-            Node::Text(t) if !t.text.trim().is_empty() => has_unquoted_reply_child = true,
+            Node::Text(t) if !t.text.trim().is_empty() => has_unquoted_reply = true,
             Node::Element(elem) => {
                 let Some(child_ref) = ElementRef::wrap(child) else {
                     continue;
                 };
-                if should_drop_hidden_element(elem) || is_quote_attribution(elem) {
+                if should_drop_hidden_element(elem)
+                    || is_quote_attribution(elem)
+                    || is_signature_element(elem)
+                {
                     continue;
                 }
-                if elem.name().eq_ignore_ascii_case("blockquote") {
-                    has_nested_blockquote = true;
-                } else if !elem.name().eq_ignore_ascii_case("br")
-                    && !child_ref.text().collect::<String>().trim().is_empty()
-                {
-                    has_unquoted_reply_child = true;
+                if elem.name().eq_ignore_ascii_case("blockquote") || is_quote_wrapper(elem) {
+                    has_nested_quote = true;
+                } else {
+                    let tag = elem.name().to_ascii_lowercase();
+                    if is_transparent_container(&tag)
+                        && subtree_contains_tag(child_ref, "blockquote")
+                    {
+                        let (sub_q, sub_r) = inspect_interleaved_children(child_ref);
+                        has_nested_quote |= sub_q;
+                        has_unquoted_reply |= sub_r;
+                    } else if tag != "br" && !child_ref.text().collect::<String>().trim().is_empty()
+                    {
+                        has_unquoted_reply = true;
+                    }
                 }
             }
             _ => {}
         }
     }
 
-    has_nested_blockquote && has_unquoted_reply_child
+    (has_nested_quote, has_unquoted_reply)
+}
+
+fn is_transparent_container(tag: &str) -> bool {
+    matches!(tag, "div" | "section" | "article" | "main" | "body")
 }
 
 fn unwrap_layout_table_into_walk(
@@ -401,39 +416,48 @@ fn render_clean_subtree(el: ElementRef<'_>, hidden_dropped: &mut usize) -> Strin
     }
 
     if is_void_html_tag(&tag) {
-        let mut out = format!("<{tag}");
-        for (k, v) in elem.attrs() {
-            if is_preserved_attr(&tag, k) {
-                out.push_str(&format!(" {k}=\"{}\"", escape_html_attr(v)));
-            }
-        }
-        out.push('>');
+        let mut out = String::new();
+        write_opening_tag(&mut out, &tag, elem);
         return out;
     }
 
-    let mut inner = String::new();
+    let inner = render_children_html(el, hidden_dropped);
+    let mut out = String::with_capacity(inner.len() + tag.len() * 2 + 16);
+    write_opening_tag(&mut out, &tag, elem);
+    out.push_str(&inner);
+    out.push_str(&format!("</{tag}>"));
+    out
+}
+
+fn render_children_html(el: ElementRef<'_>, hidden_dropped: &mut usize) -> String {
+    let mut out = String::new();
     for child in el.children() {
         match child.value() {
-            Node::Text(t) => inner.push_str(&escape_html(t.text.as_ref())),
+            Node::Text(t) => out.push_str(&escape_html(t.text.as_ref())),
             Node::Element(_) => {
                 if let Some(child_ref) = ElementRef::wrap(child) {
-                    inner.push_str(&render_clean_subtree(child_ref, hidden_dropped));
+                    out.push_str(&render_clean_subtree(child_ref, hidden_dropped));
                 }
             }
             _ => {}
         }
     }
+    out
+}
 
-    let mut out = format!("<{tag}");
+fn write_opening_tag(out: &mut String, tag: &str, elem: &Element) {
+    out.push('<');
+    out.push_str(tag);
     for (k, v) in elem.attrs() {
-        if is_preserved_attr(&tag, k) {
-            out.push_str(&format!(" {k}=\"{}\"", escape_html_attr(v)));
+        if is_preserved_attr(tag, k) {
+            out.push(' ');
+            out.push_str(k);
+            out.push_str("=\"");
+            out.push_str(&escape_html_attr(v));
+            out.push('"');
         }
     }
     out.push('>');
-    out.push_str(&inner);
-    out.push_str(&format!("</{tag}>"));
-    out
 }
 
 fn unwrap_layout_table_html(table: ElementRef<'_>, hidden_dropped: &mut usize) -> String {
@@ -447,18 +471,7 @@ fn unwrap_layout_table_html(table: ElementRef<'_>, hidden_dropped: &mut usize) -
         if matches!(tag.as_str(), "tbody" | "thead" | "tfoot" | "tr") {
             out.push_str(&unwrap_layout_table_html(child, hidden_dropped));
         } else if tag == "td" || tag == "th" {
-            let mut cell_inner = String::new();
-            for gc in child.children() {
-                match gc.value() {
-                    Node::Text(t) => cell_inner.push_str(&escape_html(t.text.as_ref())),
-                    Node::Element(_) => {
-                        if let Some(gc_ref) = ElementRef::wrap(gc) {
-                            cell_inner.push_str(&render_clean_subtree(gc_ref, hidden_dropped));
-                        }
-                    }
-                    _ => {}
-                }
-            }
+            let cell_inner = render_children_html(child, hidden_dropped);
             if !cell_inner.trim().is_empty() {
                 out.push_str("<div>");
                 out.push_str(&cell_inner);

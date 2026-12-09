@@ -496,8 +496,9 @@ fn is_query_param(text: &str, start: usize) -> bool {
                 .take_while(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
                 .count();
             if key_len > 0
-                && let Some(delim) = key_prefix.as_bytes().get(key_prefix.len() - key_len - 1)
-                && (*delim == b'?' || *delim == b'&')
+                && let Some(delim_idx) = key_prefix.len().checked_sub(key_len + 1)
+                && let Some(&delim) = key_prefix.as_bytes().get(delim_idx)
+                && (delim == b'?' || delim == b'&')
             {
                 return true;
             }

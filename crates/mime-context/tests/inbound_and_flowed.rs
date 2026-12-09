@@ -42,6 +42,20 @@ fn decode_utf7_literal_plus_and_tags() {
         decode_utf7(b"1+-1=2 +ADw-b+AD4-ok+ADw-/b+AD4-"),
         "1+1=2 <b>ok</b>"
     );
+    // Truncated/invalid shifted sequences preserve literal `+`, payload, and `-`.
+    assert_eq!(
+        decode_utf7(b"a+1-2 +AB- +ADw-b+AD4-hi+ADw-/b+AD4-"),
+        "a+1-2 +AB- <b>hi</b>"
+    );
+    // Large (> 8 KiB) shifted Base64 run decodes accurately across chunk boundaries.
+    // `ACAA` repeats U+0020 (' ') 3 times per 8 Base64 chars (`ACA` = 1 unit, `ACAAIA` = 2, `ACAAIAAg` = 3).
+    let mut big = Vec::with_capacity(12_000);
+    big.push(b'+');
+    for _ in 0..1200 {
+        big.extend_from_slice(b"ACAAIAAg"); // 3 ASCII spaces = 9600 b64 chars
+    }
+    big.push(b'-');
+    assert_eq!(decode_utf7(&big).len(), 3600);
 }
 
 #[test]

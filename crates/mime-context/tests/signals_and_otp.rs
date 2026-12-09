@@ -366,3 +366,39 @@ fn signals_roundtrip_via_serde_json() {
         serde_json::from_str(&json).expect("deserialize signals");
     assert_eq!(back, sigs);
 }
+
+#[test]
+fn otp_leading_equals_does_not_underflow_and_rfc8058_rejects_comment_spoofing() {
+    // Leading `code=123456` at byte offset 0 must not underflow in `is_query_param`.
+    let otp = extract_otp(Some("code=123456"), "Your verification code is 987654.")
+        .expect("extract real otp");
+    assert_eq!(otp.normalized, "987654");
+
+    // RFC 8058 rejects `List-Unsubscribe=One-Click` smuggled inside an RFC 5322 comment.
+    let trust = parse_topmost_auth_results(
+        &["mx.google.com; dkim=pass header.d=news.example.com".to_string()],
+        Some("digest@news.example.com"),
+    );
+    let mut headers: HashMap<String, Vec<String>> = HashMap::new();
+    headers.insert(
+        "list-unsubscribe".to_string(),
+        vec!["<https://news.example.com/unsub/abc>".to_string()],
+    );
+    headers.insert(
+        "list-unsubscribe-post".to_string(),
+        vec!["(List-Unsubscribe=One-Click)".to_string()],
+    );
+    headers.insert(
+        "dkim-signature".to_string(),
+        vec![
+            "v=1; a=rsa-sha256; d=news.example.com; h=List-Unsubscribe:List-Unsubscribe-Post; b=x"
+                .to_string(),
+        ],
+    );
+    let spoofed = evaluate_rfc8058_unsubscribe(&headers, &trust);
+    assert!(spoofed.rfc8058_one_click_https_url.is_none());
+    assert_eq!(
+        spoofed.rejection_reason.as_deref(),
+        Some("missing_one_click_post_directive")
+    );
+}

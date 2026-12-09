@@ -276,7 +276,8 @@ pub fn evaluate_rfc8058_unsubscribe(
     let mut mailto_url: Option<String> = None;
 
     if let Some(first_unsub) = list_unsub.first() {
-        for uri in extract_angle_bracket_uris(first_unsub) {
+        let cleaned = strip_rfc5322_comments(first_unsub);
+        for uri in extract_angle_bracket_uris(&cleaned) {
             if let Ok(parsed) = Url::parse(&uri) {
                 match parsed.scheme() {
                     "https" if https_url.is_none() => https_url = Some(parsed.to_string()),
@@ -287,48 +288,34 @@ pub fn evaluate_rfc8058_unsubscribe(
         }
     }
 
+    let reject = |reason: Option<&str>| UnsubscribeSignals {
+        rfc8058_one_click_https_url: None,
+        https_url: https_url.clone(),
+        mailto_url: mailto_url.clone(),
+        dkim_covers_unsubscribe: false,
+        rejection_reason: reason.map(ToString::to_string),
+    };
+
     if list_unsub.is_empty() || list_unsub_post.is_empty() {
-        return UnsubscribeSignals {
-            rfc8058_one_click_https_url: None,
-            https_url,
-            mailto_url,
-            dkim_covers_unsubscribe: false,
-            rejection_reason: None,
-        };
+        return reject(None);
     }
 
     if list_unsub.len() > 1 || list_unsub_post.len() > 1 {
-        return UnsubscribeSignals {
-            rfc8058_one_click_https_url: None,
-            https_url,
-            mailto_url,
-            dkim_covers_unsubscribe: false,
-            rejection_reason: Some("duplicate_unsubscribe_headers".to_string()),
-        };
+        return reject(Some("duplicate_unsubscribe_headers"));
     }
 
-    let post_val = list_unsub_post[0].trim();
-    if !post_val
-        .to_ascii_lowercase()
-        .contains("list-unsubscribe=one-click")
-    {
-        return UnsubscribeSignals {
-            rfc8058_one_click_https_url: None,
-            https_url,
-            mailto_url,
-            dkim_covers_unsubscribe: false,
-            rejection_reason: Some("missing_one_click_post_directive".to_string()),
-        };
+    let post_val = strip_rfc5322_comments(&list_unsub_post[0]);
+    let post_compact: String = post_val
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if !post_compact.contains("list-unsubscribe=one-click") {
+        return reject(Some("missing_one_click_post_directive"));
     }
 
     if https_url.is_none() {
-        return UnsubscribeSignals {
-            rfc8058_one_click_https_url: None,
-            https_url,
-            mailto_url,
-            dkim_covers_unsubscribe: false,
-            rejection_reason: Some("missing_https_unsubscribe_uri".to_string()),
-        };
+        return reject(Some("missing_https_unsubscribe_uri"));
     }
 
     let dkim_sigs = headers
@@ -345,13 +332,7 @@ pub fn evaluate_rfc8058_unsubscribe(
         });
 
     if !dkim_covers {
-        return UnsubscribeSignals {
-            rfc8058_one_click_https_url: None,
-            https_url,
-            mailto_url,
-            dkim_covers_unsubscribe: false,
-            rejection_reason: Some("dkim_does_not_cover_unsubscribe_headers".to_string()),
-        };
+        return reject(Some("dkim_does_not_cover_unsubscribe_headers"));
     }
 
     UnsubscribeSignals {
@@ -374,11 +355,13 @@ pub fn evaluate_auto_reply_safety(
     let headers = &msg.headers;
 
     // 1. Null `Return-Path: <>`
-    if let Some(rp) = headers.get("return-path").and_then(|v| v.first()) {
-        let trimmed = rp.trim();
-        if trimmed == "<>" || trimmed.is_empty() {
-            block_reasons.push("null_return_path".to_string());
-        }
+    if headers.get("return-path").is_some_and(|vals| {
+        vals.iter().any(|rp| {
+            let trimmed = rp.trim();
+            trimmed == "<>" || trimmed.is_empty()
+        })
+    }) {
+        block_reasons.push("null_return_path".to_string());
     }
 
     // 2. Automated/system sender address
@@ -389,34 +372,37 @@ pub fn evaluate_auto_reply_safety(
     }
 
     // 3. RFC 3834 `Auto-Submitted` != "no"
-    if let Some(auto_sub) = headers.get("auto-submitted").and_then(|v| v.first()) {
-        let val = auto_sub.trim().to_ascii_lowercase();
-        if !val.is_empty() && val != "no" {
-            block_reasons.push("auto_submitted".to_string());
-        }
+    if headers.get("auto-submitted").is_some_and(|vals| {
+        vals.iter().any(|auto_sub| {
+            let cleaned = strip_rfc5322_comments(auto_sub);
+            let val = cleaned.trim().to_ascii_lowercase();
+            !val.is_empty() && val != "no"
+        })
+    }) {
+        block_reasons.push("auto_submitted".to_string());
     }
 
     // 4. `X-Auto-Response-Suppress`
-    if let Some(suppress) = headers
-        .get("x-auto-response-suppress")
-        .and_then(|v| v.first())
-    {
-        let lower = suppress.to_ascii_lowercase();
-        if lower.contains("all")
-            || lower.contains("autoreply")
-            || lower.contains("oof")
-            || lower.contains("dr")
-        {
-            block_reasons.push("x_auto_response_suppress".to_string());
-        }
+    if headers.get("x-auto-response-suppress").is_some_and(|vals| {
+        vals.iter().any(|suppress| {
+            let lower = suppress.to_ascii_lowercase();
+            lower.contains("all")
+                || lower.contains("autoreply")
+                || lower.contains("oof")
+                || lower.contains("dr")
+        })
+    }) {
+        block_reasons.push("x_auto_response_suppress".to_string());
     }
 
     // 5. `Precedence: bulk | list | junk | auto_reply`
-    if let Some(prec) = headers.get("precedence").and_then(|v| v.first()) {
-        let lower = prec.trim().to_ascii_lowercase();
-        if matches!(lower.as_str(), "bulk" | "list" | "junk" | "auto_reply") {
-            block_reasons.push("bulk_precedence".to_string());
-        }
+    if headers.get("precedence").is_some_and(|vals| {
+        vals.iter().any(|prec| {
+            let lower = prec.trim().to_ascii_lowercase();
+            matches!(lower.as_str(), "bulk" | "list" | "junk" | "auto_reply")
+        })
+    }) {
+        block_reasons.push("bulk_precedence".to_string());
     }
 
     // 6. Mailing list headers

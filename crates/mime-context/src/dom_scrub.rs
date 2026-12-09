@@ -8,6 +8,8 @@ use std::sync::Arc;
 use ammonia::Builder as AmmoniaBuilder;
 use scraper::node::Element;
 
+use crate::{find_ascii_ci, strip_prefix_ascii_ci};
+
 /// Maximum HTML input size processed through DOM parsing (8 MiB).
 pub const MAX_HTML_BYTES: usize = 8 * 1024 * 1024;
 
@@ -36,10 +38,8 @@ impl CidRewriter {
     }
 }
 
-/// Sanitize untrusted email HTML using `ammonia`, blocking `<a href="data:...">` while
-/// allowing `cid:` and safe `data:image/*` URLs on `<img>` and applying `cid_rewriter`.
-#[must_use]
-pub fn sanitize_email_html(html: &str, cid_rewriter: &CidRewriter) -> String {
+/// Build a reusable `ammonia` HTML sanitizer configured for untrusted email HTML.
+pub(crate) fn build_html_sanitizer(cid_rewriter: &CidRewriter) -> AmmoniaBuilder<'static> {
     let rewriter = cid_rewriter.clone();
     let mut schemes = HashSet::new();
     schemes.insert("http");
@@ -68,7 +68,7 @@ pub fn sanitize_email_html(html: &str, cid_rewriter: &CidRewriter) -> String {
             }
 
             if element == "img" && attribute == "src" {
-                if let Some(cid_raw) = strip_prefix_ignore_ascii_case(trimmed, "cid:") {
+                if let Some(cid_raw) = strip_prefix_ascii_ci(trimmed, "cid:") {
                     let clean_cid = cid_raw.trim().trim_matches(['<', '>']);
                     return Some(Cow::Owned(rewriter.rewrite(clean_cid)));
                 }
@@ -93,7 +93,14 @@ pub fn sanitize_email_html(html: &str, cid_rewriter: &CidRewriter) -> String {
             Some(Cow::Borrowed(value))
         });
 
-    builder.clean(html).to_string()
+    builder
+}
+
+/// Sanitize untrusted email HTML using `ammonia`, blocking `<a href="data:...">` while
+/// allowing `cid:` and safe `data:image/*` URLs on `<img>` and applying `cid_rewriter`.
+#[must_use]
+pub fn sanitize_email_html(html: &str, cid_rewriter: &CidRewriter) -> String {
+    build_html_sanitizer(cid_rewriter).clean(html).to_string()
 }
 
 /// Stage 0: Fast O(n) open-element nesting depth check (returns early once limit is exceeded).
@@ -239,7 +246,7 @@ fn style_is_hidden(style: &str) -> bool {
 
     for (prop, val) in parse_inline_css(style) {
         let v = val.to_ascii_lowercase();
-        match prop {
+        match prop.as_str() {
             "display" if v == "none" => return true,
             "visibility" if v == "hidden" || v == "collapse" => return true,
             "mso-hide" if v == "all" => return true,
@@ -282,12 +289,13 @@ fn style_is_hidden(style: &str) -> bool {
     overflow_hidden && tiny_dimension
 }
 
-fn parse_inline_css(style: &str) -> Vec<(&str, &str)> {
+fn parse_inline_css(style: &str) -> Vec<(String, &str)> {
     let mut out = Vec::new();
     for decl in style.split(';') {
         if let Some((k, v)) = decl.split_once(':') {
-            let key = k.trim();
-            let val = v.split("!important").next().unwrap_or(v).trim();
+            let key = k.trim().to_ascii_lowercase();
+            let without_important = find_ascii_ci(v, "!important").map_or(v, |pos| &v[..pos]);
+            let val = without_important.trim();
             if !key.is_empty() && !val.is_empty() {
                 out.push((key, val));
             }
@@ -330,10 +338,10 @@ fn strip_mso_conditional_comments(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
 
-    while let Some(pos) = find_ignore_ascii_case(rest, "<!--[if") {
+    while let Some(pos) = find_ascii_ci(rest, "<!--[if") {
         out.push_str(&rest[..pos]);
         let after = &rest[pos..];
-        if let Some(end) = find_ignore_ascii_case(after, "<![endif]-->") {
+        if let Some(end) = find_ascii_ci(after, "<![endif]-->") {
             rest = &after[end + "<![endif]-->".len()..];
         } else if let Some(end) = after.find("-->") {
             rest = &after[end + 3..];
@@ -463,18 +471,4 @@ pub(crate) fn escape_html(s: &str) -> String {
 
 pub(crate) fn escape_html_attr(s: &str) -> String {
     escape_html(s).replace('"', "&quot;")
-}
-
-fn find_ignore_ascii_case(haystack: &str, needle: &str) -> Option<usize> {
-    haystack
-        .to_ascii_lowercase()
-        .find(&needle.to_ascii_lowercase())
-}
-
-fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        Some(&s[prefix.len()..])
-    } else {
-        None
-    }
 }

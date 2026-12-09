@@ -14,10 +14,10 @@ use mail_builder::mime::MimePart;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::MimeContextError;
 use crate::flowed::encode_flowed;
 use crate::inbound::EmailAddress;
 use crate::signals::Importance;
+use crate::{MimeContextError, find_ascii_ci, hex_encode, strip_prefix_ascii_ci};
 
 /// Maximum number of Message-IDs retained in the `References` header (`[root, ..last19]`).
 pub const MAX_REFERENCES_LEN: usize = 20;
@@ -99,11 +99,12 @@ pub struct BuiltOutboundMime {
     pub extracted_inline_cids: Vec<String>,
 }
 
-/// Normalize a reply subject by stripping redundant `Re:` / `Fwd:` / localized reply
-/// prefixes and prepending a single `Re: `.
+/// Normalize a reply subject by collapsing header line breaks, stripping redundant
+/// `Re:` / `Fwd:` / localized reply prefixes, and prepending a single `Re: `.
 #[must_use]
 pub fn normalize_reply_subject(subject: &str) -> String {
-    let mut s = subject.trim();
+    let collapsed = subject.replace(['\r', '\n', '\0'], " ");
+    let mut s = collapsed.trim();
     loop {
         let lower = s.to_ascii_lowercase();
         let next = if let Some(rest) = strip_reply_prefix(s, &lower) {
@@ -199,7 +200,7 @@ pub fn strip_bcc_headers(raw_mime: &[u8]) -> Vec<u8> {
             }
             continue;
         }
-        if line.len() >= 4 && line[..4].eq_ignore_ascii_case("bcc:") {
+        if strip_prefix_ascii_ci(line, "bcc:").is_some() {
             skipping_bcc = true;
             continue;
         }
@@ -220,11 +221,7 @@ pub fn strip_bcc_headers(raw_mime: &[u8]) -> Vec<u8> {
 pub fn build_outbound_mime(
     req: &OutboundMessageRequest,
 ) -> Result<BuiltOutboundMime, MimeContextError> {
-    if req.to.is_empty() && req.cc.is_empty() && req.bcc.is_empty() {
-        return Err(MimeContextError::Compose(
-            "at least one recipient (to, cc, or bcc) is required".into(),
-        ));
-    }
+    validate_outbound_request(req)?;
 
     let mut builder = MessageBuilder::new();
     builder = builder.from(to_builder_address(&req.from));
@@ -245,49 +242,41 @@ pub fn build_outbound_mime(
     let domain = req
         .from
         .address
+        .trim()
         .rsplit_once('@')
         .map(|(_, d)| d)
         .unwrap_or("corvus.local");
-    let bare_msg_id = req
-        .message_id
-        .as_deref()
-        .map(strip_angle_brackets)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .unwrap_or_else(|| generate_message_id(domain));
+    let bare_msg_id = match req.message_id.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => validate_message_id("message_id", raw)?,
+        _ => generate_message_id(domain),
+    };
     builder = builder.message_id(bare_msg_id.clone());
     builder = builder.date(Utc::now().timestamp());
 
     // Enforce 4-rule reply threading invariants when replying.
-    let (final_subject, in_reply_to, references, thread_id) = if let Some(reply) =
-        &req.reply_context
-    {
-        let parent_id = strip_angle_brackets(&reply.parent_message_id).to_string();
-        if parent_id.is_empty() || !parent_id.contains('@') {
-            return Err(MimeContextError::Compose(
-                    "reply_context.parent_message_id must be a valid RFC 5322 Message-ID containing '@'"
-                        .into(),
-                ));
-        }
-        let refs = build_references_chain(&reply.parent_references, &parent_id);
-        let subj = if req.subject.trim().is_empty() {
-            normalize_reply_subject(&reply.parent_subject)
+    let (final_subject, in_reply_to, references, thread_id) =
+        if let Some(reply) = &req.reply_context {
+            let parent_id =
+                validate_message_id("reply_context.parent_message_id", &reply.parent_message_id)?;
+            let refs = build_references_chain(&reply.parent_references, &parent_id);
+            let subj = if req.subject.trim().is_empty() {
+                normalize_reply_subject(&reply.parent_subject)
+            } else {
+                normalize_reply_subject(&req.subject)
+            };
+
+            builder = builder.in_reply_to(MessageId::new(parent_id.clone()));
+            builder = builder.references(MessageId::new_list(refs.iter().cloned()));
+
+            (
+                subj,
+                Some(format!("<{parent_id}>")),
+                refs,
+                reply.thread_id.clone(),
+            )
         } else {
-            normalize_reply_subject(&req.subject)
+            (req.subject.clone(), None, Vec::new(), None)
         };
-
-        builder = builder.in_reply_to(MessageId::new(parent_id.clone()));
-        builder = builder.references(MessageId::new_list(refs.iter().cloned()));
-
-        (
-            subj,
-            Some(format!("<{parent_id}>")),
-            refs,
-            reply.thread_id.clone(),
-        )
-    } else {
-        (req.subject.clone(), None, Vec::new(), None)
-    };
 
     builder = builder.subject(final_subject.clone());
 
@@ -477,11 +466,13 @@ fn extract_data_uri_images(html: &str) -> (String, Vec<ExtractedInlineImage>) {
 
         if let Some((meta, b64_data)) = uri.split_once(',') {
             let meta_lower = meta.to_ascii_lowercase();
-            if meta_lower.ends_with(";base64") {
-                let mime_type = meta_lower
-                    .trim_start_matches("data:")
-                    .trim_end_matches(";base64")
-                    .to_string();
+            let raw_mime = meta_lower
+                .trim_start_matches("data:")
+                .split(';')
+                .next()
+                .unwrap_or("");
+            if meta_lower.ends_with(";base64") && is_safe_mime_type(raw_mime) {
+                let mime_type = raw_mime.to_string();
                 let compact_b64: String = b64_data
                     .chars()
                     .filter(|c| !c.is_ascii_whitespace())
@@ -534,35 +525,141 @@ fn strip_angle_brackets(s: &str) -> &str {
         .trim()
 }
 
+fn validate_outbound_request(req: &OutboundMessageRequest) -> Result<(), MimeContextError> {
+    if req.to.is_empty() && req.cc.is_empty() && req.bcc.is_empty() {
+        return Err(MimeContextError::Compose(
+            "at least one recipient (to, cc, or bcc) is required".into(),
+        ));
+    }
+
+    validate_email_address("from", &req.from)?;
+    for (field, list) in [
+        ("to", &req.to),
+        ("cc", &req.cc),
+        ("bcc", &req.bcc),
+        ("reply_to", &req.reply_to),
+    ] {
+        for addr in list {
+            validate_email_address(field, addr)?;
+        }
+    }
+
+    reject_header_crlf("subject", &req.subject)?;
+    if let Some(sub_id) = &req.submission_id {
+        reject_header_crlf("submission_id", sub_id)?;
+    }
+
+    if let Some(reply) = &req.reply_context {
+        reject_header_crlf("reply_context.parent_subject", &reply.parent_subject)?;
+        for r in &reply.parent_references {
+            validate_message_id("reply_context.parent_references", r)?;
+        }
+    }
+
+    for att in &req.attachments {
+        reject_header_crlf("attachment.filename", &att.filename)?;
+        if !is_safe_mime_type(&att.mime_type) {
+            return Err(MimeContextError::Compose(format!(
+                "invalid attachment.mime_type: '{}'",
+                att.mime_type
+            )));
+        }
+    }
+
+    if let Some(cal) = &req.calendar_invite {
+        reject_header_crlf("calendar_invite.method", &cal.method)?;
+        if cal.method.trim().is_empty()
+            || !cal
+                .method
+                .trim()
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(MimeContextError::Compose(
+                "calendar_invite.method must be a valid ASCII token".into(),
+            ));
+        }
+        if let Some(fname) = &cal.filename {
+            reject_header_crlf("calendar_invite.filename", fname)?;
+        }
+    }
+
+    Ok(())
+}
+
+fn reject_header_crlf(field: &str, value: &str) -> Result<(), MimeContextError> {
+    if value.contains(['\r', '\n', '\0']) {
+        return Err(MimeContextError::Compose(format!(
+            "header injection rejected in {field}: CR/LF/NUL characters are forbidden"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_email_address(field: &str, addr: &EmailAddress) -> Result<(), MimeContextError> {
+    if let Some(name) = &addr.name {
+        reject_header_crlf(field, name)?;
+    }
+    reject_header_crlf(field, &addr.address)?;
+    let trimmed = addr.address.trim();
+    if trimmed.is_empty()
+        || !trimmed.contains('@')
+        || trimmed
+            .chars()
+            .any(|c| c.is_ascii_whitespace() || matches!(c, '<' | '>' | ',' | ';'))
+    {
+        return Err(MimeContextError::Compose(format!(
+            "invalid email address in {field}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_message_id(field: &str, raw: &str) -> Result<String, MimeContextError> {
+    reject_header_crlf(field, raw)?;
+    let clean = strip_angle_brackets(raw);
+    if clean.is_empty()
+        || !clean.contains('@')
+        || clean
+            .chars()
+            .any(|c| c.is_ascii_whitespace() || matches!(c, '<' | '>'))
+    {
+        return Err(MimeContextError::Compose(format!(
+            "{field} must be a valid RFC 5322 Message-ID containing '@'"
+        )));
+    }
+    Ok(clean.to_string())
+}
+
+fn is_safe_mime_type(mime_type: &str) -> bool {
+    let trimmed = mime_type.trim();
+    let Some((main, sub)) = trimmed.split_once('/') else {
+        return false;
+    };
+    !main.is_empty()
+        && !sub.is_empty()
+        && !sub.contains('/')
+        && main.bytes().all(is_mime_token_byte)
+        && sub.bytes().all(is_mime_token_byte)
+}
+
+fn is_mime_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'+' | b'_')
+}
+
 fn generate_message_id(domain: &str) -> String {
     use rand::RngCore as _;
     let mut buf = [0u8; 12];
     rand::thread_rng().fill_bytes(&mut buf);
-    let mut hex = String::with_capacity(24);
-    for b in buf {
-        use std::fmt::Write as _;
-        let _ = write!(hex, "{b:02x}");
-    }
     let ts = Utc::now().timestamp_millis();
-    format!("{ts}.{hex}@{domain}")
+    format!("{ts}.{}@{domain}", hex_encode(&buf))
 }
 
 fn short_sha256_hex(bytes: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(bytes);
     let digest = h.finalize();
-    let mut hex = String::with_capacity(8);
-    for b in &digest[..4] {
-        use std::fmt::Write as _;
-        let _ = write!(hex, "{b:02x}");
-    }
-    hex
-}
-
-fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
-    haystack
-        .to_ascii_lowercase()
-        .find(&needle.to_ascii_lowercase())
+    hex_encode(&digest[..4])
 }
 
 fn find_header_body_split(bytes: &[u8]) -> (usize, usize) {

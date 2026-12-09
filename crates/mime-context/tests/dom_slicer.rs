@@ -268,3 +268,38 @@ fn oversized_html_triggers_dos_fallback() {
     assert!(sliced.dos_fallback_used);
     assert_eq!(sliced.latest_text, "Safe plain fallback");
 }
+
+#[test]
+fn drops_uppercase_css_0din_bypass_and_handles_utf8_img_src_and_nested_interleaved_replies() {
+    let html = concat!(
+        "<p>Visible intro</p>",
+        "<p style=\"DISPLAY: none !IMPORTANT\">INJECTION UPPERCASE</p>",
+        "<img src=\"https://track.example.com/px.gif\" style=\"WIDTH: 1px; HEIGHT: 1px\">",
+        "<img src=\"日本語\" alt=\"non-ascii\">",
+        "<div class=\"gmail_quote\">",
+        "  <div>",
+        "    <blockquote><p>Question A?</p></blockquote>",
+        "    Yes, <b>ship it</b> today!",
+        "  </div>",
+        "  <div class=\"gmail_signature\">Signed, Bob</div>",
+        "</div>"
+    );
+
+    let sliced = slice_email_context(Some(html), None, &CidRewriter::Keep);
+    assert!(!sliced.latest_markdown.contains("INJECTION UPPERCASE"));
+    assert!(
+        !sliced
+            .sanitized_html
+            .as_deref()
+            .unwrap_or("")
+            .contains("px.gif")
+    );
+    assert!(sliced.latest_markdown.contains("Yes, **ship it** today!"));
+    assert!(!sliced.latest_markdown.contains("Signed, Bob"));
+    assert!(
+        sliced
+            .segments
+            .iter()
+            .any(|s| s.kind == SegmentKind::Signature)
+    );
+}

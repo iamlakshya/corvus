@@ -5,6 +5,8 @@
 use std::collections::HashMap;
 
 use base64::Engine as _;
+use base64::alphabet::STANDARD;
+use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use encoding_rs::Encoding;
 use mail_parser::{Address, HeaderValue, MessageParser, MessagePart, MessageRef};
 use serde::{Deserialize, Serialize};
@@ -12,6 +14,16 @@ use sha2::{Digest, Sha256};
 
 use crate::MimeContextError;
 use crate::flowed::decode_flowed;
+
+const UTF7_B64_ENGINE: GeneralPurpose = GeneralPurpose::new(
+    &STANDARD,
+    GeneralPurposeConfig::new()
+        .with_decode_padding_mode(DecodePaddingMode::Indifferent)
+        .with_decode_allow_trailing_bits(true),
+);
+
+/// Multiple of 8 Base64 chars (48 bits = 3 exact UTF-16BE code units) for bounded scratch decoding.
+const UTF7_B64_CHUNK_BYTES: usize = 8192;
 
 /// Maximum raw MIME input size accepted by `parse_raw_mime` (50 MiB).
 pub const MAX_RAW_MIME_BYTES: usize = 50 * 1024 * 1024;
@@ -117,6 +129,15 @@ pub fn decode_utf7(input: &[u8]) -> String {
     let mut i = 0usize;
 
     while i < input.len() {
+        if input[i] >= 0x80 {
+            let start = i;
+            while i < input.len() && input[i] >= 0x80 {
+                i += 1;
+            }
+            out.push_str(&String::from_utf8_lossy(&input[start..i]));
+            continue;
+        }
+
         if input[i] != b'+' {
             out.push(char::from(input[i]));
             i += 1;
@@ -137,26 +158,21 @@ pub fn decode_utf7(input: &[u8]) -> String {
             end += 1;
         }
 
-        if end == start {
-            out.push('+');
-            i += 1;
-            continue;
-        }
-
         let b64_slice = &input[start..end];
         if let Some(decoded) = decode_utf7_b64_chunk(b64_slice) {
             out.push_str(&decoded);
+            // Explicit `-` shift-out terminator is consumed only when decoding succeeded.
+            i = if end < input.len() && input[end] == b'-' {
+                end + 1
+            } else {
+                end
+            };
         } else {
+            // Invalid/truncated shifted sequence: preserve literal `+`, payload, and any `-`.
             out.push('+');
             out.push_str(&String::from_utf8_lossy(b64_slice));
+            i = end;
         }
-
-        // Explicit `-` shift-out terminator is consumed; any other byte stays.
-        i = if end < input.len() && input[end] == b'-' {
-            end + 1
-        } else {
-            end
-        };
     }
 
     out
@@ -167,23 +183,24 @@ fn is_utf7_b64(b: u8) -> bool {
 }
 
 fn decode_utf7_b64_chunk(b64: &[u8]) -> Option<String> {
-    let mut padded = Vec::with_capacity(b64.len() + 3);
-    padded.extend_from_slice(b64);
-    while !padded.len().is_multiple_of(4) {
-        padded.push(b'=');
+    // At least 3 Base64 chars (18 bits) are required to encode a single 16-bit UTF-16BE unit,
+    // and `len % 4 == 1` is never valid Base64.
+    if b64.len() < 3 || b64.len() % 4 == 1 {
+        return None;
     }
 
-    let raw = base64::engine::general_purpose::STANDARD
-        .decode(&padded)
-        .ok()?;
+    let mut utf16 = Vec::with_capacity((b64.len() * 3) / 8 + 1);
+    let mut raw_buf = Vec::new();
+    for chunk in b64.chunks(UTF7_B64_CHUNK_BYTES) {
+        raw_buf.clear();
+        UTF7_B64_ENGINE.decode_vec(chunk, &mut raw_buf).ok()?;
+        for &pair in raw_buf.as_chunks::<2>().0 {
+            utf16.push(u16::from_be_bytes(pair));
+        }
+    }
 
-    // UTF-7 encodes UTF-16BE code units; ignore trailing padding byte if odd.
-    let pair_count = raw.len() / 2;
-    let mut utf16 = Vec::with_capacity(pair_count);
-    for idx in 0..pair_count {
-        let hi = u16::from(raw[idx * 2]);
-        let lo = u16::from(raw[idx * 2 + 1]);
-        utf16.push((hi << 8) | lo);
+    if utf16.is_empty() {
+        return None;
     }
 
     Some(String::from_utf16_lossy(&utf16))
@@ -365,40 +382,11 @@ fn parse_message_ref(
     let bcc = extract_addresses(msg.headers().bcc());
     let reply_to = extract_addresses(msg.headers().reply_to());
 
-    let mut text_parts: Vec<String> = Vec::new();
-    let mut html_parts: Vec<String> = Vec::new();
-    let mut attachments: Vec<ParsedAttachment> = Vec::new();
-    let mut inline_assets: Vec<ParsedAttachment> = Vec::new();
-    let mut calendar_parts: Vec<CalendarPart> = Vec::new();
-    let mut report_parts: Vec<ReportPart> = Vec::new();
-    let mut attached_messages: Vec<ParsedMimeMessage> = Vec::new();
-    let mut repairs_applied: Vec<String> = Vec::new();
-    let mut visited_parts = 0usize;
+    let mut collector = PartCollector::default();
+    collector.walk(msg.root_part(), depth)?;
 
-    walk_part(
-        msg.root_part(),
-        depth,
-        &mut visited_parts,
-        &mut text_parts,
-        &mut html_parts,
-        &mut attachments,
-        &mut inline_assets,
-        &mut calendar_parts,
-        &mut report_parts,
-        &mut attached_messages,
-        &mut repairs_applied,
-    )?;
-
-    let text_body = if text_parts.is_empty() {
-        None
-    } else {
-        Some(text_parts.join("\n"))
-    };
-    let html_body = if html_parts.is_empty() {
-        None
-    } else {
-        Some(html_parts.join("\n"))
-    };
+    let text_body = (!collector.text_parts.is_empty()).then(|| collector.text_parts.join("\n"));
+    let html_body = (!collector.html_parts.is_empty()).then(|| collector.html_parts.join("\n"));
 
     Ok(ParsedMimeMessage {
         message_id,
@@ -414,206 +402,204 @@ fn parse_message_ref(
         date_rfc2822,
         text_body,
         html_body,
-        attachments,
-        inline_assets,
-        calendar_parts,
-        report_parts,
-        attached_messages,
+        attachments: collector.attachments,
+        inline_assets: collector.inline_assets,
+        calendar_parts: collector.calendar_parts,
+        report_parts: collector.report_parts,
+        attached_messages: collector.attached_messages,
         headers,
-        repairs_applied,
+        repairs_applied: collector.repairs_applied,
         depth,
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn walk_part(
-    part: MessagePart<'_>,
-    depth: usize,
-    visited_parts: &mut usize,
-    text_parts: &mut Vec<String>,
-    html_parts: &mut Vec<String>,
-    attachments: &mut Vec<ParsedAttachment>,
-    inline_assets: &mut Vec<ParsedAttachment>,
-    calendar_parts: &mut Vec<CalendarPart>,
-    report_parts: &mut Vec<ReportPart>,
-    attached_messages: &mut Vec<ParsedMimeMessage>,
-    repairs_applied: &mut Vec<String>,
-) -> Result<(), MimeContextError> {
-    *visited_parts += 1;
-    if *visited_parts > MAX_MIME_PARTS {
-        repairs_applied.push("truncated_excess_mime_parts".to_string());
-        return Ok(());
-    }
-
-    if part.is_multipart() {
-        for child in part.children() {
-            walk_part(
-                child,
-                depth,
-                visited_parts,
-                text_parts,
-                html_parts,
-                attachments,
-                inline_assets,
-                calendar_parts,
-                report_parts,
-                attached_messages,
-                repairs_applied,
-            )?;
-        }
-        return Ok(());
-    }
-
-    let ctype = part
-        .content_type()
-        .map(|ct| match ct.subtype() {
-            Some(sub) => format!("{}/{}", ct.ctype(), sub).to_ascii_lowercase(),
-            None => ct.ctype().to_ascii_lowercase(),
-        })
-        .unwrap_or_else(|| "text/plain".to_string());
-
-    // Isolate embedded `message/rfc822` and `message/global` `.eml` parts recursively (depth <= 3).
-    if ctype == "message/rfc822" || ctype == "message/global" {
-        if depth < MAX_EMBEDDED_MESSAGE_DEPTH {
-            if let Some(nested) = part.nested() {
-                attached_messages.push(parse_message_ref(nested, depth + 1)?);
-                return Ok(());
-            }
-            let raw_bytes = part.decoded();
-            if let Some(nested_msg) = MessageParser::new().parse(&raw_bytes) {
-                attached_messages.push(parse_message_ref(nested_msg.root(), depth + 1)?);
-                return Ok(());
-            }
-        } else {
-            repairs_applied.push("embedded_message_depth_limit_reached".to_string());
-        }
-    }
-
-    let disposition_type = part
-        .content_disposition()
-        .map(|d| d.ctype().to_ascii_lowercase());
-    let is_explicit_attachment = disposition_type.as_deref() == Some("attachment");
-    let content_id = part
-        .content_id()
-        .map(|cid| cid.trim_matches(['<', '>']).to_string());
-    let filename = part
-        .attachment_name()
-        .map(strip_bidi_controls)
-        .filter(|s| !s.is_empty());
-
-    // Machine-readable report parts (`message/delivery-status`, `feedback-report`, MDN).
-    if matches!(
-        ctype.as_str(),
-        "message/delivery-status"
-            | "message/global-delivery-status"
-            | "message/feedback-report"
-            | "message/disposition-notification"
-    ) {
-        let decoded = decode_part_text(part, repairs_applied);
-        report_parts.push(ReportPart {
-            mime_type: ctype,
-            content: decoded,
-        });
-        return Ok(());
-    }
-
-    // Calendar parts (`text/calendar`, `application/ics`).
-    if ctype == "text/calendar" || ctype == "application/ics" {
-        let method = part
-            .content_type()
-            .and_then(|ct| ct.attribute("method"))
-            .map(|m| m.to_ascii_uppercase());
-        let decoded = decode_part_text(part, repairs_applied);
-        calendar_parts.push(CalendarPart {
-            method,
-            filename: filename.clone(),
-            content: decoded,
-        });
-        if !is_explicit_attachment {
-            return Ok(());
-        }
-    }
-
-    // Main body parts: `text/plain` or `text/html` when NOT marked as explicit attachment.
-    if !is_explicit_attachment && filename.is_none() && ctype == "text/plain" {
-        let mut text = decode_part_text(part, repairs_applied);
-        if let Some(ct) = part.content_type()
-            && ct
-                .attribute("format")
-                .is_some_and(|v| v.eq_ignore_ascii_case("flowed"))
-        {
-            let delsp = ct
-                .attribute("delsp")
-                .is_some_and(|v| v.eq_ignore_ascii_case("yes"));
-            text = decode_flowed(&text, delsp);
-            repairs_applied.push("decoded_format_flowed".to_string());
-        }
-        text_parts.push(text);
-        return Ok(());
-    }
-
-    if !is_explicit_attachment && filename.is_none() && ctype == "text/html" {
-        let html = decode_part_text(part, repairs_applied);
-        html_parts.push(html);
-        return Ok(());
-    }
-
-    // Attachment vs inline `cid:` disambiguation:
-    // `Content-Disposition: attachment` ALWAYS wins even if `Content-ID` is present!
-    let bytes = part.decoded().into_owned();
-    let sha256_hex = sha256_hex(&bytes);
-    let disposition = if is_explicit_attachment {
-        AttachmentDisposition::Attachment
-    } else if content_id.is_some() || disposition_type.as_deref() == Some("inline") {
-        AttachmentDisposition::Inline
-    } else {
-        AttachmentDisposition::Attachment
-    };
-
-    let item = ParsedAttachment {
-        filename,
-        mime_type: ctype,
-        size_bytes: bytes.len(),
-        sha256_hex,
-        disposition,
-        content_id,
-        bytes,
-    };
-
-    match disposition {
-        AttachmentDisposition::Attachment => attachments.push(item),
-        AttachmentDisposition::Inline => inline_assets.push(item),
-    }
-
-    Ok(())
+#[derive(Default)]
+struct PartCollector {
+    visited_parts: usize,
+    text_parts: Vec<String>,
+    html_parts: Vec<String>,
+    attachments: Vec<ParsedAttachment>,
+    inline_assets: Vec<ParsedAttachment>,
+    calendar_parts: Vec<CalendarPart>,
+    report_parts: Vec<ReportPart>,
+    attached_messages: Vec<ParsedMimeMessage>,
+    repairs_applied: Vec<String>,
 }
 
-fn decode_part_text(part: MessagePart<'_>, repairs_applied: &mut Vec<String>) -> String {
-    let declared_charset = part
-        .content_type()
-        .and_then(|ct| ct.attribute("charset"))
-        .map(str::trim);
+impl PartCollector {
+    fn record_repair(&mut self, repair: &str) {
+        if !self.repairs_applied.iter().any(|r| r == repair) {
+            self.repairs_applied.push(repair.to_string());
+        }
+    }
 
-    let initial = if let Some(cs) = declared_charset {
-        if cs.eq_ignore_ascii_case("utf-7") || cs.eq_ignore_ascii_case("unicode-1-1-utf-7") {
-            repairs_applied.push("predecoded_utf7".to_string());
-            decode_utf7(&part.decoded())
+    fn walk(&mut self, part: MessagePart<'_>, depth: usize) -> Result<(), MimeContextError> {
+        self.visited_parts += 1;
+        if self.visited_parts > MAX_MIME_PARTS {
+            self.record_repair("truncated_excess_mime_parts");
+            return Ok(());
+        }
+
+        if part.is_multipart() {
+            for child in part.children() {
+                self.walk(child, depth)?;
+            }
+            return Ok(());
+        }
+
+        let ctype = part
+            .content_type()
+            .map(|ct| match ct.subtype() {
+                Some(sub) => format!("{}/{}", ct.ctype(), sub).to_ascii_lowercase(),
+                None => ct.ctype().to_ascii_lowercase(),
+            })
+            .unwrap_or_else(|| "text/plain".to_string());
+
+        // Isolate embedded `message/rfc822` and `message/global` `.eml` parts recursively (depth <= 3).
+        if ctype == "message/rfc822" || ctype == "message/global" {
+            if depth < MAX_EMBEDDED_MESSAGE_DEPTH {
+                if let Some(nested) = part.nested() {
+                    self.attached_messages
+                        .push(parse_message_ref(nested, depth + 1)?);
+                    return Ok(());
+                }
+                let raw_bytes = part.decoded();
+                if let Some(nested_msg) = MessageParser::new().parse(&raw_bytes) {
+                    self.attached_messages
+                        .push(parse_message_ref(nested_msg.root(), depth + 1)?);
+                    return Ok(());
+                }
+            } else {
+                self.record_repair("embedded_message_depth_limit_reached");
+            }
+        }
+
+        let disposition_type = part
+            .content_disposition()
+            .map(|d| d.ctype().to_ascii_lowercase());
+        let is_explicit_attachment = disposition_type.as_deref() == Some("attachment");
+        let content_id = part
+            .content_id()
+            .map(|cid| cid.trim_matches(['<', '>']).to_string());
+        let filename = part
+            .attachment_name()
+            .map(strip_bidi_controls)
+            .filter(|s| !s.is_empty());
+
+        // Machine-readable report parts (`message/delivery-status`, `feedback-report`, MDN).
+        if matches!(
+            ctype.as_str(),
+            "message/delivery-status"
+                | "message/global-delivery-status"
+                | "message/feedback-report"
+                | "message/disposition-notification"
+        ) {
+            let decoded = self.decode_part_text(part);
+            self.report_parts.push(ReportPart {
+                mime_type: ctype,
+                content: decoded,
+            });
+            return Ok(());
+        }
+
+        // Calendar parts (`text/calendar`, `application/ics`).
+        if ctype == "text/calendar" || ctype == "application/ics" {
+            let method = part
+                .content_type()
+                .and_then(|ct| ct.attribute("method"))
+                .map(|m| m.to_ascii_uppercase());
+            let decoded = self.decode_part_text(part);
+            self.calendar_parts.push(CalendarPart {
+                method,
+                filename: filename.clone(),
+                content: decoded,
+            });
+            if !is_explicit_attachment {
+                return Ok(());
+            }
+        }
+
+        // Main body parts: `text/plain` or `text/html` when NOT marked as explicit attachment.
+        if !is_explicit_attachment && filename.is_none() && ctype == "text/plain" {
+            let mut text = self.decode_part_text(part);
+            if let Some(ct) = part.content_type()
+                && ct
+                    .attribute("format")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("flowed"))
+            {
+                let delsp = ct
+                    .attribute("delsp")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("yes"));
+                text = decode_flowed(&text, delsp);
+                self.record_repair("decoded_format_flowed");
+            }
+            self.text_parts.push(text);
+            return Ok(());
+        }
+
+        if !is_explicit_attachment && filename.is_none() && ctype == "text/html" {
+            let html = self.decode_part_text(part);
+            self.html_parts.push(html);
+            return Ok(());
+        }
+
+        // Attachment vs inline `cid:` disambiguation:
+        // `Content-Disposition: attachment` ALWAYS wins even if `Content-ID` is present!
+        let bytes = part.decoded().into_owned();
+        let sha256_hex = sha256_hex(&bytes);
+        let disposition = if is_explicit_attachment {
+            AttachmentDisposition::Attachment
+        } else if content_id.is_some() || disposition_type.as_deref() == Some("inline") {
+            AttachmentDisposition::Inline
+        } else {
+            AttachmentDisposition::Attachment
+        };
+
+        let item = ParsedAttachment {
+            filename,
+            mime_type: ctype,
+            size_bytes: bytes.len(),
+            sha256_hex,
+            disposition,
+            content_id,
+            bytes,
+        };
+
+        match disposition {
+            AttachmentDisposition::Attachment => self.attachments.push(item),
+            AttachmentDisposition::Inline => self.inline_assets.push(item),
+        }
+
+        Ok(())
+    }
+
+    fn decode_part_text(&mut self, part: MessagePart<'_>) -> String {
+        let declared_charset = part
+            .content_type()
+            .and_then(|ct| ct.attribute("charset"))
+            .map(str::trim);
+
+        let initial = if let Some(cs) = declared_charset {
+            if cs.eq_ignore_ascii_case("utf-7") || cs.eq_ignore_ascii_case("unicode-1-1-utf-7") {
+                self.record_repair("predecoded_utf7");
+                decode_utf7(&part.decoded())
+            } else if let Some(text) = part.text() {
+                text.into_owned()
+            } else {
+                decode_raw_charset_part(&part.decoded(), Some(cs))
+            }
         } else if let Some(text) = part.text() {
             text.into_owned()
         } else {
-            decode_raw_charset_part(&part.decoded(), Some(cs))
-        }
-    } else if let Some(text) = part.text() {
-        text.into_owned()
-    } else {
-        decode_raw_charset_part(&part.decoded(), None)
-    };
+            decode_raw_charset_part(&part.decoded(), None)
+        };
 
-    let (repaired, did_repair) = maybe_repair_lenient_qp(&initial);
-    if did_repair {
-        repairs_applied.push("lenient_qp_recovery".to_string());
+        let (repaired, did_repair) = maybe_repair_lenient_qp(&initial);
+        if did_repair {
+            self.record_repair("lenient_qp_recovery");
+        }
+        repaired
     }
-    repaired
 }
 
 fn extract_addresses(list: Option<mail_parser::AddressList<'_>>) -> Vec<EmailAddress> {
@@ -657,11 +643,5 @@ fn header_value_to_string(val: HeaderValue<'_>, raw: &[u8]) -> String {
 fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(hex, "{b:02x}");
-    }
-    hex
+    crate::hex_encode(&hasher.finalize())
 }

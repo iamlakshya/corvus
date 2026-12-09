@@ -230,13 +230,16 @@ fn parse_placeholder_expr(expr: &str) -> (&str, Option<String>) {
     if let Some((lhs, rhs)) = expr.split_once('|') {
         let key = lhs.trim();
         let raw_default = rhs.trim();
-        let unquoted = if (raw_default.starts_with('\'') && raw_default.ends_with('\''))
-            || (raw_default.starts_with('"') && raw_default.ends_with('"'))
-        {
-            raw_default[1..raw_default.len() - 1].to_string()
-        } else {
-            raw_default.to_string()
-        };
+        let unquoted = raw_default
+            .strip_prefix('\'')
+            .and_then(|s| s.strip_suffix('\''))
+            .or_else(|| {
+                raw_default
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+            })
+            .unwrap_or(raw_default)
+            .to_string();
         (key, Some(unquoted))
     } else {
         (expr, None)

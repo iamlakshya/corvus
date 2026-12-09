@@ -372,3 +372,126 @@ fn jpeg_shrinker_strips_exif_even_when_under_1600px() {
     assert_eq!(res.height, 600);
     assert!(!jpeg_contains_app_metadata(&res.bytes));
 }
+
+#[test]
+fn openpgp_rejects_weak_sha1_and_md5_and_normalizes_lf_to_crlf_on_verify() {
+    use pgp::composed::{ArmorOptions, DetachedSignature, KeyType, SecretKeyParamsBuilder};
+    use pgp::crypto::hash::HashAlgorithm;
+    use pgp::types::Password;
+
+    let mut rng = rand::thread_rng();
+    let rsa_secret = SecretKeyParamsBuilder::default()
+        .key_type(KeyType::Rsa(2048))
+        .can_certify(true)
+        .can_sign(true)
+        .primary_user_id("RSA Weak Test <rsa@corvus.local>".to_string())
+        .build()
+        .expect("rsa params")
+        .generate(&mut rng)
+        .expect("rsa keygen");
+    let rsa_pub_armored = rsa_secret
+        .to_public_key()
+        .to_armored_string(ArmorOptions::default())
+        .expect("rsa pub armor");
+
+    let payload = b"Content-Type: text/plain\r\n\r\nHello RFC 3156!\r\n";
+
+    // Reject cryptographically valid RSA+SHA-1 & RSA+MD5 signatures on verify.
+    for weak_alg in [HashAlgorithm::Sha1, HashAlgorithm::Md5] {
+        let weak_sig = DetachedSignature::sign_binary_data(
+            &mut rng,
+            &rsa_secret.primary_key,
+            &Password::empty(),
+            weak_alg,
+            Cursor::new(payload),
+        )
+        .expect("sign with weak hash");
+        let armored = weak_sig
+            .to_armored_string(ArmorOptions::default())
+            .expect("armor");
+        let res = mime_context::crypto::verify_detached_sha256(payload, &armored, &rsa_pub_armored)
+            .expect("verify weak hash");
+        assert!(!res.valid, "weak hash {weak_alg} MUST be rejected");
+        assert!(res.error.as_deref().unwrap_or("").contains("weak"));
+    }
+
+    // RFC 3156 §5: LF-converted multipart/signed message verifies cleanly after CRLF normalization.
+    let kp = generate_pgp_keypair("Weak Hash Test <sec@corvus.local>", None).expect("keygen");
+    let entity = "Content-Type: text/plain; charset=\"utf-8\"\r\n\r\nLine one\r\nLine two";
+    let signed = sign_multipart_mime(entity, &kp.secret_key_armored, None).expect("sign");
+    let lf_wire = String::from_utf8(signed.raw_mime.clone())
+        .expect("utf8")
+        .replace("\r\n", "\n")
+        .into_bytes();
+    let lf_verified =
+        verify_multipart_signed(&lf_wire, &kp.public_key_armored).expect("verify lf wire");
+    assert!(lf_verified.valid);
+
+    // Weak declared `micalg="pgp-sha1"` in Content-Type header MUST also be rejected.
+    let downgraded = String::from_utf8(signed.raw_mime)
+        .expect("utf8")
+        .replace("pgp-sha256", "pgp-sha1")
+        .into_bytes();
+    let downgraded_res =
+        verify_multipart_signed(&downgraded, &kp.public_key_armored).expect("verify downgraded");
+    assert!(!downgraded_res.valid);
+}
+
+#[test]
+fn outbound_blocks_header_injection_and_handles_utf8_bcc_stripping_and_malformed_template() {
+    let base = OutboundMessageRequest {
+        from: EmailAddress {
+            name: Some("Alice".into()),
+            address: "alice@example.com".into(),
+        },
+        to: vec![EmailAddress {
+            name: Some("Bob".into()),
+            address: "bob@example.com".into(),
+        }],
+        cc: vec![],
+        bcc: vec![],
+        reply_to: vec![],
+        subject: "Hello".into(),
+        text_body: Some("Body".into()),
+        html_body: None,
+        attachments: vec![],
+        calendar_invite: None,
+        reply_context: None,
+        submission_id: None,
+        message_id: None,
+        actor_type: ActorType::Human,
+        importance: Importance::Normal,
+        use_format_flowed: false,
+        strip_bcc_from_wire: true,
+    };
+
+    let mut bad_subject = base.clone();
+    bad_subject.subject = "Hi\r\nBcc: evil@attacker.example".into();
+    assert!(build_outbound_mime(&bad_subject).is_err());
+
+    let mut bad_addr = base.clone();
+    bad_addr.to[0].address = "bob@example.com\r\nBcc: evil@attacker.example".into();
+    assert!(build_outbound_mime(&bad_addr).is_err());
+
+    let mut bad_sub_id = base.clone();
+    bad_sub_id.submission_id = Some("sub_1\nX-Injected: pwn".into());
+    assert!(build_outbound_mime(&bad_sub_id).is_err());
+
+    let mut bad_att = base.clone();
+    bad_att.attachments.push(OutboundAttachment {
+        filename: "ok.txt".into(),
+        mime_type: "text/plain\r\nX-Evil: 1".into(),
+        bytes: b"x".to_vec(),
+    });
+    assert!(build_outbound_mime(&bad_att).is_err());
+
+    // Multi-byte UTF-8 header line must not panic on 4-byte `bcc:` check.
+    let utf8_raw = "From: a@example.com\r\n€€€: non-ascii\r\nBcc: hidden@example.com\r\n\r\nBody";
+    let stripped = String::from_utf8(strip_bcc_headers(utf8_raw.as_bytes())).expect("utf8");
+    assert!(!stripped.contains("hidden@example.com"));
+    assert!(stripped.contains("€€€: non-ascii"));
+
+    // Single-quote fallback placeholder must not panic.
+    let res = expand_template("Hi {{name | '}}!", &HashMap::new());
+    assert_eq!(res.rendered, "Hi '!");
+}
