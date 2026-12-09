@@ -38,13 +38,11 @@ impl ScopedMail {
         .await?;
 
         let wf = &self.engine.storage().workflows;
-        let Some(job) = wf.get_automation(automation_id).await? else {
-            return Err(CorvusError::NotFound {
-                resource: "automation",
-                id: automation_id.to_owned(),
-            });
-        };
-        if job.account_id != self.account.id {
+        let exists = wf
+            .get_automation(automation_id)
+            .await?
+            .is_some_and(|j| j.account_id == self.account.id);
+        if !exists {
             return Err(CorvusError::NotFound {
                 resource: "automation",
                 id: automation_id.to_owned(),

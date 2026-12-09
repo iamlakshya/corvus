@@ -152,39 +152,40 @@ pub(crate) async fn execute_undo_payload(
             message_ids,
         } => {
             for message_id in message_ids {
-                if let Some(mut msg) = storage
+                let Some(mut msg) = storage
                     .mail
                     .get_message(message_id)
                     .await?
                     .filter(|m| m.account_id == account_id)
+                else {
+                    continue;
+                };
+                if let Some(driver) = drivers.mail_driver(account_id)
+                    && let Some(loc) = storage
+                        .mail
+                        .get_locator_by_entity(
+                            account_id,
+                            LocatorKind::Message,
+                            &message_id.to_string(),
+                        )
+                        .await?
                 {
-                    if let Some(driver) = drivers.mail_driver(account_id)
-                        && let Some(loc) = storage
-                            .mail
-                            .get_locator_by_entity(
-                                account_id,
-                                LocatorKind::Message,
-                                &message_id.to_string(),
-                            )
-                            .await?
-                    {
-                        let ctx = DriverCtx::new(account_id, Arc::clone(runtime));
-                        driver
-                            .mutate_message(
-                                &ctx,
-                                &loc.remote_id,
-                                &MessageMutation {
-                                    remove_keywords: vec![Keyword::Seen],
-                                    ..MessageMutation::default()
-                                },
-                            )
-                            .await?;
-                    }
-
-                    msg.keywords.retain(|k| *k != Keyword::Seen);
-                    msg.version = msg.version.saturating_add(1);
-                    storage.mail.upsert_message(&msg).await?;
+                    let ctx = DriverCtx::new(account_id, Arc::clone(runtime));
+                    driver
+                        .mutate_message(
+                            &ctx,
+                            &loc.remote_id,
+                            &MessageMutation {
+                                remove_keywords: vec![Keyword::Seen],
+                                ..MessageMutation::default()
+                            },
+                        )
+                        .await?;
                 }
+
+                msg.keywords.retain(|k| *k != Keyword::Seen);
+                msg.version = msg.version.saturating_add(1);
+                storage.mail.upsert_message(&msg).await?;
             }
         }
         UndoPayload::UnblockSender {

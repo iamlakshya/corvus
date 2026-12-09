@@ -13,7 +13,7 @@ use core_model::{
 use serde::{Deserialize, Serialize};
 use storage_core::{LocatorKind, LocatorRecord};
 
-use crate::drivers::DriverCtx;
+use crate::drivers::{DriverCtx, DriverError};
 use crate::mail::ScopedMail;
 
 /// Request payload for copying or moving a message across two accounts.
@@ -176,7 +176,6 @@ impl ScopedMail {
         job.updated_at = Utc::now();
         self.engine.storage().mail.upsert_transfer_job(&job).await?;
 
-        // Stage 1: Fetch raw MIME from source driver into BlobCasStore.
         if job.stage == TransferStage::Fetch {
             let source_driver = self.mail_driver().ok_or_else(|| CorvusError::NotFound {
                 resource: "mail_driver",
@@ -200,13 +199,7 @@ impl ScopedMail {
                 .await
             {
                 Ok(bytes) => bytes,
-                Err(err) => {
-                    job.state = TransferState::Failed;
-                    job.last_error = Some(err.to_string());
-                    job.updated_at = Utc::now();
-                    self.engine.storage().mail.upsert_transfer_job(&job).await?;
-                    return Err(CorvusError::from(err));
-                }
+                Err(err) => return Err(self.record_transfer_failure(&mut job, err).await?),
             };
 
             let blob = self.engine.storage().blobs.put_bytes(raw_bytes).await?;
@@ -216,7 +209,6 @@ impl ScopedMail {
             self.engine.storage().mail.upsert_transfer_job(&job).await?;
         }
 
-        // Stage 2: Upload raw MIME from BlobCasStore to target driver/container.
         if job.stage == TransferStage::Upload {
             let target_driver = self
                 .engine
@@ -273,13 +265,7 @@ impl ScopedMail {
                 .await
             {
                 Ok(id) => id,
-                Err(err) => {
-                    job.state = TransferState::Failed;
-                    job.last_error = Some(err.to_string());
-                    job.updated_at = Utc::now();
-                    self.engine.storage().mail.upsert_transfer_job(&job).await?;
-                    return Err(CorvusError::from(err));
-                }
+                Err(err) => return Err(self.record_transfer_failure(&mut job, err).await?),
             };
 
             let target_message_id = MessageId::new_v7();
@@ -307,7 +293,6 @@ impl ScopedMail {
             self.engine.storage().mail.upsert_transfer_job(&job).await?;
         }
 
-        // Stage 3: Remove source message when `delete_source == true`.
         if job.stage == TransferStage::Remove && job.state != TransferState::Completed {
             if let Some(source_driver) = self.mail_driver()
                 && let Some(loc) = self
@@ -324,11 +309,7 @@ impl ScopedMail {
                     .purge_message(&self.driver_ctx(), &loc.remote_id)
                     .await
             {
-                job.state = TransferState::Failed;
-                job.last_error = Some(err.to_string());
-                job.updated_at = Utc::now();
-                self.engine.storage().mail.upsert_transfer_job(&job).await?;
-                return Err(CorvusError::from(err));
+                return Err(self.record_transfer_failure(&mut job, err).await?);
             }
             let _ = self
                 .engine
@@ -357,5 +338,17 @@ impl ScopedMail {
         .await?;
 
         Ok(job)
+    }
+
+    async fn record_transfer_failure(
+        &self,
+        job: &mut TransferJob,
+        err: DriverError,
+    ) -> Result<CorvusError, CorvusError> {
+        job.state = TransferState::Failed;
+        job.last_error = Some(err.to_string());
+        job.updated_at = Utc::now();
+        self.engine.storage().mail.upsert_transfer_job(job).await?;
+        Ok(CorvusError::from(err))
     }
 }

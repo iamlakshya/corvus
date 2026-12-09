@@ -87,20 +87,9 @@ pub fn normalize_thread_subject(subject: Option<&str>) -> (String, bool) {
     let mut cur = collapsed.as_str();
     let mut had_marker = false;
 
-    loop {
-        let lower = cur.to_ascii_lowercase();
-        let next_opt = strip_single_prefix(cur, &lower);
-        match next_opt {
-            Some(rest) => {
-                let trimmed = rest.trim_start();
-                if trimmed.len() == cur.len() {
-                    break;
-                }
-                had_marker = true;
-                cur = trimmed;
-            }
-            None => break,
-        }
+    while let Some(rest) = strip_single_prefix(cur, &cur.to_ascii_lowercase()) {
+        had_marker = true;
+        cur = rest.trim_start();
     }
 
     (cur.trim().to_ascii_lowercase(), had_marker)
@@ -166,17 +155,14 @@ impl ThreadResolver {
         if !incoming_ids.is_empty() {
             let mut matched_threads: HashMap<ThreadId, DateTime<Utc>> = HashMap::new();
             for msg in existing_messages {
-                if message_intersects_ids(msg, &incoming_ids) {
-                    let ts = msg.sent_at.unwrap_or(msg.received_at);
-                    matched_threads
-                        .entry(msg.thread_id)
-                        .and_modify(|earliest| {
-                            if ts < *earliest {
-                                *earliest = ts;
-                            }
-                        })
-                        .or_insert(ts);
+                if !message_intersects_ids(msg, &incoming_ids) {
+                    continue;
                 }
+                let ts = msg.sent_at.unwrap_or(msg.received_at);
+                matched_threads
+                    .entry(msg.thread_id)
+                    .and_modify(|earliest| *earliest = (*earliest).min(ts))
+                    .or_insert(ts);
             }
 
             if !matched_threads.is_empty() {
@@ -213,14 +199,14 @@ impl ThreadResolver {
                 }
                 let msg_ts = msg.sent_at.unwrap_or(msg.received_at);
                 let delta = (input.timestamp - msg_ts).abs();
-                if delta <= window {
-                    let secs = delta.num_seconds();
-                    let is_better = best.is_none_or(|(best_tid, best_secs)| {
-                        secs < best_secs || (secs == best_secs && msg.thread_id < best_tid)
-                    });
-                    if is_better {
-                        best = Some((msg.thread_id, secs));
-                    }
+                if delta > window {
+                    continue;
+                }
+                let secs = delta.num_seconds();
+                if best.is_none_or(|(best_tid, best_secs)| {
+                    secs < best_secs || (secs == best_secs && msg.thread_id < best_tid)
+                }) {
+                    best = Some((msg.thread_id, secs));
                 }
             }
 
@@ -361,22 +347,13 @@ impl ThreadResolver {
                     participants.push(addr.clone());
                 }
             }
-            for &cid in &msg.container_ids {
-                container_set.insert(cid);
-            }
-            let mut is_seen = false;
-            for kw in &msg.keywords {
-                if *kw == Keyword::Seen {
-                    is_seen = true;
-                }
-                keyword_set.insert(kw.clone());
-            }
+            container_set.extend(msg.container_ids.iter().copied());
+            let is_seen = msg.keywords.contains(&Keyword::Seen);
+            keyword_set.extend(msg.keywords.iter().cloned());
             if !is_seen {
                 unread_count = unread_count.saturating_add(1);
             }
-            if msg.has_attachments {
-                has_attachments = true;
-            }
+            has_attachments |= msg.has_attachments;
         }
 
         let now = Utc::now();

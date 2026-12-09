@@ -47,6 +47,14 @@ pub struct MarkAllReadReceipt {
     pub updated_message_ids: Vec<MessageId>,
 }
 
+#[derive(Default)]
+struct MessageDelta<'a> {
+    add_containers: &'a [ContainerId],
+    remove_containers: &'a [ContainerId],
+    add_keywords: &'a [Keyword],
+    remove_keywords: &'a [Keyword],
+}
+
 impl ScopedMail {
     /// Marks a message read (`true`) or unread (`false`) with 7-day reversible undo.
     pub async fn mark_read(
@@ -72,8 +80,17 @@ impl ScopedMail {
         } else {
             (Vec::new(), vec![Keyword::Seen])
         };
-        self.apply_message_delta(message_id, op, "mail:mark", &[], &[], &add_kw, &rem_kw)
-            .await
+        self.apply_message_delta(
+            message_id,
+            op,
+            "mail:mark",
+            MessageDelta {
+                add_keywords: &add_kw,
+                remove_keywords: &rem_kw,
+                ..MessageDelta::default()
+            },
+        )
+        .await
     }
 
     /// Stars (`true`) or unstars (`false`) a message (`$flagged`) with 7-day undo.
@@ -99,10 +116,11 @@ impl ScopedMail {
             message_id,
             "mail.triage.star",
             "mail:mark",
-            &[],
-            &[],
-            &add_kw,
-            &rem_kw,
+            MessageDelta {
+                add_keywords: &add_kw,
+                remove_keywords: &rem_kw,
+                ..MessageDelta::default()
+            },
         )
         .await
     }
@@ -131,10 +149,11 @@ impl ScopedMail {
             message_id,
             "mail.triage.set_importance",
             "mail:mark",
-            &[],
-            &[],
-            &add_kw,
-            &rem_kw,
+            MessageDelta {
+                add_keywords: &add_kw,
+                remove_keywords: &rem_kw,
+                ..MessageDelta::default()
+            },
         )
         .await
     }
@@ -172,10 +191,11 @@ impl ScopedMail {
             message_id,
             "mail.triage.archive",
             "mail:move",
-            &archive_ids,
-            &inbox_ids,
-            &[],
-            &[],
+            MessageDelta {
+                add_containers: &archive_ids,
+                remove_containers: &inbox_ids,
+                ..MessageDelta::default()
+            },
         )
         .await
     }
@@ -219,10 +239,11 @@ impl ScopedMail {
             message_id,
             "mail.triage.trash",
             "mail:trash",
-            &[trash_id],
-            &remove,
-            &[],
-            &[],
+            MessageDelta {
+                add_containers: &[trash_id],
+                remove_containers: &remove,
+                ..MessageDelta::default()
+            },
         )
         .await
     }
@@ -259,10 +280,12 @@ impl ScopedMail {
             message_id,
             "mail.triage.mark_spam",
             "mail:move",
-            &add,
-            &inbox_ids,
-            &[Keyword::Junk],
-            &[],
+            MessageDelta {
+                add_containers: &add,
+                remove_containers: &inbox_ids,
+                add_keywords: &[Keyword::Junk],
+                ..MessageDelta::default()
+            },
         )
         .await
     }
@@ -277,7 +300,7 @@ impl ScopedMail {
         )
         .await?;
 
-        let _msg = self.get_message(message_id).await?;
+        let _ = self.get_message(message_id).await?;
         let storage = self.engine.storage();
 
         if let Some(driver) = self.mail_driver()
@@ -339,10 +362,11 @@ impl ScopedMail {
             message_id,
             "mail.triage.modify_containers",
             "mail:move",
-            add,
-            remove,
-            &[],
-            &[],
+            MessageDelta {
+                add_containers: add,
+                remove_containers: remove,
+                ..MessageDelta::default()
+            },
         )
         .await
     }
@@ -366,10 +390,11 @@ impl ScopedMail {
             message_id,
             "mail.triage.add_label",
             "mail:label",
-            &add_c,
-            &[],
-            &add_k,
-            &[],
+            MessageDelta {
+                add_containers: &add_c,
+                add_keywords: &add_k,
+                ..MessageDelta::default()
+            },
         )
         .await
     }
@@ -393,10 +418,11 @@ impl ScopedMail {
             message_id,
             "mail.triage.remove_label",
             "mail:label",
-            &[],
-            &rem_c,
-            &[],
-            &rem_k,
+            MessageDelta {
+                remove_containers: &rem_c,
+                remove_keywords: &rem_k,
+                ..MessageDelta::default()
+            },
         )
         .await
     }
@@ -543,7 +569,7 @@ impl ScopedMail {
                 resource: "label",
                 id: label_id.to_string(),
             })?;
-        Ok(match label.container_id {
+        match label.container_id {
             Some(cid) => {
                 if !self.principal.scope.is_container_visible(cid) {
                     return Err(CorvusError::NotFound {
@@ -551,25 +577,21 @@ impl ScopedMail {
                         id: label_id.to_string(),
                     });
                 }
-                (vec![cid], Vec::new())
+                Ok((vec![cid], Vec::new()))
             }
-            None => (
+            None => Ok((
                 Vec::new(),
                 vec![Keyword::Custom(format!("$label:{label_id}"))],
-            ),
-        })
+            )),
+        }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn apply_message_delta(
         &self,
         message_id: MessageId,
         operation: &str,
         required_capability: &str,
-        add_containers: &[ContainerId],
-        remove_containers: &[ContainerId],
-        add_keywords: &[Keyword],
-        remove_keywords: &[Keyword],
+        delta: MessageDelta<'_>,
     ) -> Result<TriageReceipt, CorvusError> {
         let mut msg = self.get_message(message_id).await?;
         let previous_container_ids = msg.container_ids.clone();
@@ -580,32 +602,32 @@ impl ScopedMail {
             add_remote_containers: resolve_remote_container_ids(
                 storage,
                 self.account.id,
-                add_containers,
+                delta.add_containers,
             )
             .await?,
             remove_remote_containers: resolve_remote_container_ids(
                 storage,
                 self.account.id,
-                remove_containers,
+                delta.remove_containers,
             )
             .await?,
-            add_keywords: add_keywords.to_vec(),
-            remove_keywords: remove_keywords.to_vec(),
+            add_keywords: delta.add_keywords.to_vec(),
+            remove_keywords: delta.remove_keywords.to_vec(),
         };
         self.push_driver_mutation(message_id, &mutation).await?;
 
-        for cid in remove_containers {
+        for cid in delta.remove_containers {
             msg.container_ids.retain(|c| c != cid);
         }
-        for &cid in add_containers {
+        for &cid in delta.add_containers {
             if !msg.container_ids.contains(&cid) {
                 msg.container_ids.push(cid);
             }
         }
-        for kw in remove_keywords {
+        for kw in delta.remove_keywords {
             msg.keywords.retain(|k| k != kw);
         }
-        for kw in add_keywords {
+        for kw in delta.add_keywords {
             if !msg.keywords.contains(kw) {
                 msg.keywords.push(kw.clone());
             }

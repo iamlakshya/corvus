@@ -21,22 +21,14 @@ const ARMED_REMINDER_SCAN_HORIZON_DAYS: i64 = 36_500;
 /// RFC 3834 auto-submitted message.
 #[must_use]
 pub fn is_human_reply(msg: &Message) -> bool {
-    if matches!(
+    !matches!(
         msg.signals.category,
         MessageCategory::AutoReplyVacation
             | MessageCategory::BounceDsn
             | MessageCategory::ReadReceiptMdn
             | MessageCategory::AbuseFeedbackReport
             | MessageCategory::BulkMarketing
-    ) {
-        return false;
-    }
-
-    if !msg.signals.auto_reply_safety.allowed {
-        return false;
-    }
-
-    true
+    ) && msg.signals.auto_reply_safety.allowed
 }
 
 impl ScopedWorkflows {
@@ -170,13 +162,12 @@ impl ScopedWorkflows {
             return Ok(false);
         }
 
-        let updated = self
+        Ok(self
             .engine
             .storage()
             .workflows
             .update_reply_reminder_state(reminder_id, ReplyReminderState::Cancelled, Utc::now())
-            .await?;
-        Ok(updated)
+            .await?)
     }
 }
 

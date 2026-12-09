@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use core_model::{
     AccountId, ActorKind, ApprovalId, ApprovalRequest, ApprovalStatus, AuditId, CorvusError,
     GuardrailViolation, Page, PageCursor, PermissionSet, PolicyLayerKind, Principal, SendMode,
@@ -110,27 +110,8 @@ impl ScopedApprovals {
                 ),
             });
         }
-        if approval.expires_at.is_some_and(|exp| exp <= now) {
-            let _ = self
-                .engine
-                .storage()
-                .accounts
-                .update_approval_status(
-                    approval.id,
-                    ApprovalStatus::Pending,
-                    ApprovalStatus::Expired,
-                    Some(self.principal.id),
-                    Some("expired before review"),
-                    now,
-                )
-                .await?;
-            return Err(CorvusError::Conflict {
-                code: "approval.expired".to_owned(),
-                detail: format!("approval '{}' has expired", approval.id),
-            });
-        }
+        self.expire_if_past_due(&approval, now).await?;
 
-        // Load and verify content-addressed payload integrity before claiming approval.
         let blob_bytes = self
             .engine
             .storage()
@@ -314,26 +295,8 @@ impl ScopedApprovals {
         self.ensure_reviewer_authorized(&approval, false).await?;
 
         let now = Utc::now();
-        if approval.status == ApprovalStatus::Pending
-            && approval.expires_at.is_some_and(|exp| exp <= now)
-        {
-            let _ = self
-                .engine
-                .storage()
-                .accounts
-                .update_approval_status(
-                    approval.id,
-                    ApprovalStatus::Pending,
-                    ApprovalStatus::Expired,
-                    Some(self.principal.id),
-                    Some("expired before review"),
-                    now,
-                )
-                .await?;
-            return Err(CorvusError::Conflict {
-                code: "approval.expired".to_owned(),
-                detail: format!("approval '{}' has expired", approval.id),
-            });
+        if approval.status == ApprovalStatus::Pending {
+            self.expire_if_past_due(&approval, now).await?;
         }
 
         let updated = self
@@ -396,22 +359,39 @@ impl ScopedApprovals {
         Ok(approval)
     }
 
+    async fn expire_if_past_due(
+        &self,
+        approval: &ApprovalRequest,
+        now: DateTime<Utc>,
+    ) -> Result<(), CorvusError> {
+        if !approval.expires_at.is_some_and(|exp| exp <= now) {
+            return Ok(());
+        }
+        let _ = self
+            .engine
+            .storage()
+            .accounts
+            .update_approval_status(
+                approval.id,
+                ApprovalStatus::Pending,
+                ApprovalStatus::Expired,
+                Some(self.principal.id),
+                Some("expired before review"),
+                now,
+            )
+            .await?;
+        Err(CorvusError::Conflict {
+            code: "approval.expired".to_owned(),
+            detail: format!("approval '{}' has expired", approval.id),
+        })
+    }
+
     fn is_approval_visible(&self, req: &ApprovalRequest) -> bool {
         if !self.principal.scope.is_account_visible(req.account_id) {
             return false;
         }
-        let is_effective_admin = self
-            .engine
-            .instance_policy()
-            .resolve()
-            .contains(PermissionSet::ADMIN)
-            && self
-                .principal
-                .policy
-                .resolve()
-                .contains(PermissionSet::ADMIN);
         self.principal.actor_kind == ActorKind::Human
-            || is_effective_admin
+            || self.engine.is_effective_admin(&self.principal)
             || req.requested_by == self.principal.id
     }
 

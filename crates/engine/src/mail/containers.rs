@@ -200,11 +200,11 @@ impl ScopedMail {
         }
 
         let mail_store = &self.engine.storage().mail;
-        let existing = mail_store
+        let exists = mail_store
             .get_container(container_id)
             .await?
-            .filter(|c| c.account_id == self.account.id);
-        if existing.is_none() {
+            .is_some_and(|c| c.account_id == self.account.id);
+        if !exists {
             return Err(CorvusError::NotFound {
                 resource: "container",
                 id: container_id.to_string(),

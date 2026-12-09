@@ -8,18 +8,22 @@
 //! `VerifiedOutbound<T>` by value, making guardrail bypass or witness replay a
 //! compile-time error.
 
+use std::fmt::Write as _;
+
 use bytes::Bytes;
 use chrono::{DateTime, Duration, Utc};
 use core_model::{
-    AccountId, ApprovalId, ApprovalRequest, ApprovalStatus, AuditId, AutoReplySafety, CorvusError,
-    DraftId, EffectivePermissions, GuardrailOutcome, OutboundCheckInput, PermissionSet,
-    PolicyLayerKind, Principal, evaluate_outbound_guardrails,
+    AccountId, ActorKind, ApprovalId, ApprovalRequest, ApprovalStatus, AuditId, AutoReplySafety,
+    CorvusError, DraftId, EffectivePermissions, GuardrailOutcome, OutboundCheckInput,
+    PermissionSet, PolicyLayerKind, Principal, evaluate_outbound_guardrails,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use storage_core::{IdempotencyRecord, IdempotencyReservation, IdempotencyState, StorageBundle};
 
-use crate::audit::{AuditRecord, append_audit, emit_outbox_event, ensure_active_principal};
+use crate::audit::{
+    AuditRecord, append_audit, emit_outbox_event, ensure_active_principal, require_capability,
+};
 use crate::drivers::{RawMimePayload, SchedulingPayload, ShareLinkRequest};
 
 /// Default TTL for idempotency reservations (24 hours).
@@ -137,30 +141,19 @@ impl GuardrailGate {
         ensure_active_principal(principal)?;
         ensure_account_in_scope(principal, input.account_id)?;
 
+        require_capability(
+            storage,
+            principal,
+            input.account_id,
+            effective,
+            PermissionSet::MAIL_SEND,
+            "mail.send",
+            "message",
+            None,
+        )
+        .await?;
+
         let now = Utc::now();
-        if let Err(layer) = effective.require(PermissionSet::MAIL_SEND) {
-            let _ = append_audit(
-                storage,
-                AuditRecord {
-                    principal,
-                    account_id: Some(input.account_id),
-                    operation: "mail.send",
-                    resource_kind: "message",
-                    resource_id: None,
-                    allowed: false,
-                    violated_layer: Some(layer),
-                    required_capability: Some("mail:send"),
-                    undo_op: None,
-                    occurred_at: now,
-                },
-            )
-            .await?;
-            return Err(policy_denied_error(
-                layer,
-                PermissionSet::MAIL_SEND,
-                "mail:send capability is not enabled for this principal/account",
-            ));
-        }
 
         let payload_sha256 = if input.submission.payload_sha256.is_empty() {
             sha256_hex(&input.submission.raw_mime.raw_mime)
@@ -367,10 +360,11 @@ impl GuardrailGate {
     pub(crate) fn into_raw_mime_witness(
         verified: VerifiedOutbound<OutboundSubmission>,
     ) -> VerifiedOutbound<RawMimePayload> {
-        let audit_id = verified.audit_id;
-        let stamp_auto_submitted = verified.stamp_auto_submitted;
-        let raw_mime = verified.payload.raw_mime;
-        VerifiedOutbound::new(raw_mime, audit_id, stamp_auto_submitted)
+        VerifiedOutbound::new(
+            verified.payload.raw_mime,
+            verified.audit_id,
+            verified.stamp_auto_submitted,
+        )
     }
 
     /// Mints a [`VerifiedOutbound<RawMimePayload>`] for an approved [`ApprovalRequest`],
@@ -458,32 +452,19 @@ impl GuardrailGate {
     ) -> Result<VerifiedOutbound<SchedulingPayload>, CorvusError> {
         ensure_active_principal(principal)?;
         ensure_account_in_scope(principal, account_id)?;
-        let now = Utc::now();
         let resource_id = payload.calendar_id.to_string();
 
-        if let Err(layer) = effective.require(PermissionSet::CALENDAR_WRITE) {
-            let _ = append_audit(
-                storage,
-                AuditRecord {
-                    principal,
-                    account_id: Some(account_id),
-                    operation: "calendar.scheduling.send",
-                    resource_kind: "calendar",
-                    resource_id: Some(&resource_id),
-                    allowed: false,
-                    violated_layer: Some(layer),
-                    required_capability: Some("calendar:write"),
-                    undo_op: None,
-                    occurred_at: now,
-                },
-            )
-            .await?;
-            return Err(policy_denied_error(
-                layer,
-                PermissionSet::CALENDAR_WRITE,
-                "calendar:write capability is required to send scheduling updates",
-            ));
-        }
+        require_capability(
+            storage,
+            principal,
+            account_id,
+            effective,
+            PermissionSet::CALENDAR_WRITE,
+            "calendar.scheduling.send",
+            "calendar",
+            Some(&resource_id),
+        )
+        .await?;
 
         let audit_id = append_audit(
             storage,
@@ -497,12 +478,15 @@ impl GuardrailGate {
                 violated_layer: None,
                 required_capability: Some("calendar:write"),
                 undo_op: None,
-                occurred_at: now,
+                occurred_at: Utc::now(),
             },
         )
         .await?;
-        let stamp = principal.actor_kind != core_model::ActorKind::Human;
-        Ok(VerifiedOutbound::new(payload, audit_id, stamp))
+        Ok(VerifiedOutbound::new(
+            payload,
+            audit_id,
+            principal.actor_kind != ActorKind::Human,
+        ))
     }
 
     /// Verifies external file sharing permission (`FILES_SHARE`) and mints a witness.
@@ -515,32 +499,19 @@ impl GuardrailGate {
     ) -> Result<VerifiedOutbound<ShareLinkRequest>, CorvusError> {
         ensure_active_principal(principal)?;
         ensure_account_in_scope(principal, account_id)?;
-        let now = Utc::now();
         let resource_id = request.node_id.to_string();
 
-        if let Err(layer) = effective.require(PermissionSet::FILES_SHARE) {
-            let _ = append_audit(
-                storage,
-                AuditRecord {
-                    principal,
-                    account_id: Some(account_id),
-                    operation: "files.share_link.create",
-                    resource_kind: "file_node",
-                    resource_id: Some(&resource_id),
-                    allowed: false,
-                    violated_layer: Some(layer),
-                    required_capability: Some("files:share"),
-                    undo_op: None,
-                    occurred_at: now,
-                },
-            )
-            .await?;
-            return Err(policy_denied_error(
-                layer,
-                PermissionSet::FILES_SHARE,
-                "files:share capability is required to create external share links",
-            ));
-        }
+        require_capability(
+            storage,
+            principal,
+            account_id,
+            effective,
+            PermissionSet::FILES_SHARE,
+            "files.share_link.create",
+            "file_node",
+            Some(&resource_id),
+        )
+        .await?;
 
         let audit_id = append_audit(
             storage,
@@ -554,12 +525,15 @@ impl GuardrailGate {
                 violated_layer: None,
                 required_capability: Some("files:share"),
                 undo_op: None,
-                occurred_at: now,
+                occurred_at: Utc::now(),
             },
         )
         .await?;
-        let stamp = principal.actor_kind != core_model::ActorKind::Human;
-        Ok(VerifiedOutbound::new(request, audit_id, stamp))
+        Ok(VerifiedOutbound::new(
+            request,
+            audit_id,
+            principal.actor_kind != ActorKind::Human,
+        ))
     }
 }
 
@@ -621,24 +595,29 @@ fn ensure_auto_submitted_header(payload: &mut RawMimePayload) {
         line.split_once(':')
             .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("Auto-Submitted"))
     });
-    if !already_present {
-        let mut stamped = Vec::with_capacity(raw.len() + 32);
-        stamped.extend_from_slice(b"Auto-Submitted: auto-generated\r\n");
-        stamped.extend_from_slice(raw);
-        payload.raw_mime = Bytes::from(stamped);
+    if already_present {
+        return;
     }
+    let mut stamped = Vec::with_capacity(raw.len() + 32);
+    stamped.extend_from_slice(b"Auto-Submitted: auto-generated\r\n");
+    stamped.extend_from_slice(raw);
+    payload.raw_mime = Bytes::from(stamped);
+}
+
+/// Encodes `bytes` as lowercase hexadecimal.
+#[must_use]
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
 /// Computes lowercase hex SHA-256 digest of `bytes`.
 #[must_use]
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(digest.len() * 2);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(out, "{b:02x}");
-    }
-    out
+    hex_encode(&Sha256::digest(bytes))
 }
 
 /// Constructs a canonical RFC 9457-ready [`CorvusError::PolicyDenied`] for a failed layer check.

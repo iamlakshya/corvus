@@ -86,12 +86,11 @@ impl SyncSupervisor {
         account_id: AccountId,
         domain: ResourceDomain,
     ) -> Result<u64, CorvusError> {
-        let seq = self
+        Ok(self
             .storage
             .workflows
             .bump_wakeup_seq(account_id, domain)
-            .await?;
-        Ok(seq)
+            .await?)
     }
 
     /// Runs a fenced, coalesced mail delta sync using the registered [`crate::drivers::MailDriver`].

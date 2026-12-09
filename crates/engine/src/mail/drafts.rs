@@ -185,16 +185,7 @@ impl ScopedMail {
             });
         }
 
-        let is_owner = draft.is_owned_by(self.principal.id);
-        let required = if is_owner {
-            if self.effective.allows(PermissionSet::MAIL_DRAFT_OWN) {
-                PermissionSet::MAIL_DRAFT_OWN
-            } else {
-                PermissionSet::MAIL_DRAFT_ANY
-            }
-        } else {
-            PermissionSet::MAIL_DRAFT_ANY
-        };
+        let required = self.draft_write_permission(&draft);
 
         self.require(
             required,
@@ -280,13 +271,7 @@ impl ScopedMail {
             });
         }
 
-        let required = if draft.is_owned_by(self.principal.id)
-            && self.effective.allows(PermissionSet::MAIL_DRAFT_OWN)
-        {
-            PermissionSet::MAIL_DRAFT_OWN
-        } else {
-            PermissionSet::MAIL_DRAFT_ANY
-        };
+        let required = self.draft_write_permission(&draft);
         self.require(
             required,
             "mail.drafts.delete",
@@ -321,6 +306,41 @@ impl ScopedMail {
         Ok(deleted)
     }
 
+    pub(crate) fn draft_write_permission(&self, draft: &Draft) -> PermissionSet {
+        if draft.is_owned_by(self.principal.id)
+            && self.effective.allows(PermissionSet::MAIL_DRAFT_OWN)
+        {
+            PermissionSet::MAIL_DRAFT_OWN
+        } else {
+            PermissionSet::MAIL_DRAFT_ANY
+        }
+    }
+
+    async fn is_thread_visible_for_draft(
+        &self,
+        thread_id: ThreadId,
+        virtual_ids: &BTreeSet<ContainerId>,
+    ) -> Result<bool, CorvusError> {
+        let page = self
+            .engine
+            .storage()
+            .mail
+            .list_messages(&MessageListFilter {
+                account_ids: vec![self.account.id],
+                thread_id: Some(thread_id),
+                include_virtual: true,
+                limit: 500,
+                ..MessageListFilter::default()
+            })
+            .await?;
+        Ok(page.items.is_empty()
+            || page.items.iter().any(|m| {
+                self.principal
+                    .scope
+                    .is_message_visible(&m.container_ids, virtual_ids)
+            }))
+    }
+
     async fn is_draft_visible(
         &self,
         draft: &Draft,
@@ -340,25 +360,12 @@ impl ScopedMail {
         {
             return Ok(false);
         }
-        if let Some(thread_id) = draft.thread_id {
-            let page = mail_store
-                .list_messages(&MessageListFilter {
-                    account_ids: vec![self.account.id],
-                    thread_id: Some(thread_id),
-                    include_virtual: true,
-                    limit: 500,
-                    ..MessageListFilter::default()
-                })
-                .await?;
-            if !page.items.is_empty()
-                && !page.items.iter().any(|m| {
-                    self.principal
-                        .scope
-                        .is_message_visible(&m.container_ids, virtual_ids)
-                })
-            {
-                return Ok(false);
-            }
+        if let Some(thread_id) = draft.thread_id
+            && !self
+                .is_thread_visible_for_draft(thread_id, virtual_ids)
+                .await?
+        {
+            return Ok(false);
         }
         Ok(true)
     }
@@ -368,35 +375,18 @@ impl ScopedMail {
         thread_id: ThreadId,
         virtual_ids: &BTreeSet<ContainerId>,
     ) -> Result<(), CorvusError> {
-        let mail_store = &self.engine.storage().mail;
-        if let Some(thread) = mail_store.get_thread(thread_id).await? {
-            if thread.account_id != self.account.id {
-                return Err(CorvusError::NotFound {
-                    resource: "thread",
-                    id: thread_id.to_string(),
-                });
-            }
-            let page = mail_store
-                .list_messages(&MessageListFilter {
-                    account_ids: vec![self.account.id],
-                    thread_id: Some(thread_id),
-                    include_virtual: true,
-                    limit: 500,
-                    ..MessageListFilter::default()
-                })
-                .await?;
-            if !page.items.is_empty()
-                && !page.items.iter().any(|m| {
-                    self.principal
-                        .scope
-                        .is_message_visible(&m.container_ids, virtual_ids)
-                })
-            {
-                return Err(CorvusError::NotFound {
-                    resource: "thread",
-                    id: thread_id.to_string(),
-                });
-            }
+        let Some(thread) = self.engine.storage().mail.get_thread(thread_id).await? else {
+            return Ok(());
+        };
+        if thread.account_id != self.account.id
+            || !self
+                .is_thread_visible_for_draft(thread_id, virtual_ids)
+                .await?
+        {
+            return Err(CorvusError::NotFound {
+                resource: "thread",
+                id: thread_id.to_string(),
+            });
         }
         Ok(())
     }
@@ -452,13 +442,5 @@ impl ScopedMail {
 }
 
 fn sanitize_header_value(raw: &str) -> String {
-    raw.chars()
-        .map(|c| {
-            if matches!(c, '\r' | '\n' | '\0') {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect()
+    raw.replace(['\r', '\n', '\0'], " ")
 }

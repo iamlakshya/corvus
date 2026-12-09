@@ -126,6 +126,25 @@ impl CorvusEngine {
             principal: principal.clone(),
         }
     }
+
+    pub(crate) fn is_effective_admin(&self, principal: &Principal) -> bool {
+        self.instance_policy()
+            .resolve()
+            .contains(PermissionSet::ADMIN)
+            && principal.policy.resolve().contains(PermissionSet::ADMIN)
+    }
+
+    pub(crate) async fn virtual_container_ids(
+        &self,
+        account_id: AccountId,
+    ) -> Result<BTreeSet<ContainerId>, CorvusError> {
+        let containers = self.storage.mail.list_containers(account_id).await?;
+        Ok(containers
+            .into_iter()
+            .filter(Container::is_virtual)
+            .map(|c| c.id)
+            .collect())
+    }
 }
 
 /// Caller-scoped entry point through which all HTTP routes, MCP tools, CLI commands,
@@ -492,10 +511,9 @@ impl ScopedAudit {
                 id: id.to_string(),
             })?;
 
-        let is_effective_admin = self.is_effective_admin();
         let can_undo_actor = entry.principal_id == self.principal.id
             || self.principal.actor_kind == ActorKind::Human
-            || is_effective_admin;
+            || self.engine.is_effective_admin(&self.principal);
         if !can_undo_actor {
             return Err(CorvusError::PolicyDenied {
                 layer: PolicyLayerKind::Principal,
@@ -578,24 +596,12 @@ impl ScopedAudit {
         Ok(entry)
     }
 
-    fn is_effective_admin(&self) -> bool {
-        self.engine
-            .instance_policy()
-            .resolve()
-            .contains(PermissionSet::ADMIN)
-            && self
-                .principal
-                .policy
-                .resolve()
-                .contains(PermissionSet::ADMIN)
-    }
-
     fn is_audit_visible(&self, entry: &AuditEntry) -> bool {
         match entry.account_id {
             Some(acc_id) => self.principal.scope.is_account_visible(acc_id),
             None => {
                 entry.principal_id == self.principal.id
-                    || self.is_effective_admin()
+                    || self.engine.is_effective_admin(&self.principal)
                     || (self.principal.scope.allowed_accounts.is_none()
                         && self.principal.scope.denied_accounts.is_empty())
             }
@@ -640,23 +646,13 @@ impl ScopedAudit {
             ));
         }
 
-        let virtual_ids: BTreeSet<ContainerId> = self
-            .engine
-            .storage()
-            .mail
-            .list_containers(account_id)
-            .await?
-            .into_iter()
-            .filter(Container::is_virtual)
-            .map(|c| c.id)
-            .collect();
-
         match payload {
             UndoPayload::RestoreMessageState {
                 message_id,
                 previous_container_ids,
                 ..
             } => {
+                let virtual_ids = self.engine.virtual_container_ids(account_id).await?;
                 let msg = self
                     .engine
                     .storage()
@@ -684,6 +680,7 @@ impl ScopedAudit {
                 }
             }
             UndoPayload::RevertMarkAllRead { message_ids, .. } => {
+                let virtual_ids = self.engine.virtual_container_ids(account_id).await?;
                 for &message_id in message_ids {
                     if let Some(msg) = self
                         .engine

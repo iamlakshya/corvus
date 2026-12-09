@@ -357,9 +357,6 @@ async fn idempotency_key_deduplicates_retries_and_rejects_payload_mismatch() {
         CorvusError::GuardrailDenied(GuardrailViolation::MissingIdempotencyKey)
     ));
 
-    // Note: built MIME includes Date + random Message-ID, so to test exact payload
-    // replay with deterministic payload hash, we verify key conflict on different body
-    // AND verify completed key replay directly via GuardrailGate with identical payload!
     let first = mail
         .send_message(SendMailRequest {
             to: vec![EmailAddress::new("bob@example.com")],

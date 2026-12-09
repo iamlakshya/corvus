@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use core_model::{
-    AccountId, AttachmentMeta, AuditId, ConnectedAccount, Container, ContainerId, CorvusError,
+    AccountId, AttachmentMeta, AuditId, ConnectedAccount, ContainerId, CorvusError,
     EffectivePermissions, EmailAddress, Keyword, Message, MessageId, MessageSignals, Page,
     PermissionSet, Principal, Thread, ThreadId, VerificationCode,
 };
@@ -183,17 +183,7 @@ impl ScopedMail {
     }
 
     pub(crate) async fn virtual_container_ids(&self) -> Result<BTreeSet<ContainerId>, CorvusError> {
-        let containers = self
-            .engine
-            .storage()
-            .mail
-            .list_containers(self.account.id)
-            .await?;
-        Ok(containers
-            .into_iter()
-            .filter(Container::is_virtual)
-            .map(|c| c.id)
-            .collect())
+        self.engine.virtual_container_ids(self.account.id).await
     }
 
     pub(crate) fn assert_message_visible(
@@ -259,8 +249,6 @@ impl ScopedMail {
             })
             .collect())
     }
-
-    // ── Messages, Threads & Deduplicated ThreadContext ───────────────────
 
     pub async fn list_messages(
         &self,
@@ -376,7 +364,7 @@ impl ScopedMail {
         .await?;
 
         let mail_store = &self.engine.storage().mail;
-        let _thread = mail_store
+        let _ = mail_store
             .get_thread(thread_id)
             .await?
             .filter(|t| t.account_id == self.account.id)

@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use chrono::{Duration, Utc};
 use core_model::{
-    AuditId, ConnectedAccount, Container, ContainerId, CorvusError, EffectivePermissions, Keyword,
-    Message, MessageId, PermissionSet, Principal, StandardContainerRole,
+    AuditId, ConnectedAccount, ContainerId, CorvusError, EffectivePermissions, Keyword, Message,
+    MessageId, PermissionSet, Principal, StandardContainerRole,
 };
 use storage_core::{AuditUndoOp, LocatorKind};
 
@@ -90,17 +90,7 @@ impl ScopedWorkflows {
     }
 
     pub(crate) async fn virtual_container_ids(&self) -> Result<BTreeSet<ContainerId>, CorvusError> {
-        let containers = self
-            .engine
-            .storage()
-            .mail
-            .list_containers(self.account.id)
-            .await?;
-        Ok(containers
-            .into_iter()
-            .filter(Container::is_virtual)
-            .map(|c| c.id)
-            .collect())
+        self.engine.virtual_container_ids(self.account.id).await
     }
 
     pub(crate) async fn load_visible_message(
@@ -131,8 +121,6 @@ impl ScopedWorkflows {
         }
         Ok(msg)
     }
-
-    // ── Blocked Senders ──────────────────────────────────────────────────
 
     /// Blocks a sender email address for this account and records a 7-day undo entry.
     pub async fn block_sender(&self, address: &str) -> Result<AuditId, CorvusError> {
