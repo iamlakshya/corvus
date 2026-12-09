@@ -1,0 +1,29 @@
+[package]
+name = "blob-cas"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Streaming O(1)-memory SHA-256 content-addressed blob storage (POSIX & S3/object_store) and HKDF-SHA256 + AES-256-GCM envelope credential vault."
+
+[dependencies]
+aes-gcm = "0.10"
+async-trait = "0.1"
+base64 = "0.22"
+bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
+futures = "0.3"
+hex = "0.4"
+hkdf = "0.12"
+object_store = { version = "0.12", features = ["aws"] }
+rand = "0.8"
+secrecy = "0.10"
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["fs", "io-util", "sync"] }
+zeroize = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
