@@ -1,4 +1,7 @@
+#![allow(clippy::expect_used, clippy::unwrap_used)]
 #![forbid(unsafe_code)]
+
+use object_store::ObjectStoreExt;
 
 use std::io::Cursor;
 use std::sync::Arc;

@@ -14,7 +14,7 @@ chrono = { version = "0.4", features = ["serde"] }
 futures = "0.3"
 hex = "0.4"
 hkdf = "0.12"
-object_store = { version = "0.12", features = ["aws"] }
+object_store = { version = "0.14", features = ["aws"] }
 rand = "0.8"
 secrecy = "0.10"
 serde = { version = "1", features = ["derive"] }
@@ -27,3 +27,6 @@ zeroize = "1"
 serde_json = "1"
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+
+[lints]
+workspace = true

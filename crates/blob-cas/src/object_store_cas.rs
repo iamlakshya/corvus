@@ -21,7 +21,7 @@ use object_store::aws::AmazonS3Builder;
 use object_store::local::LocalFileSystem;
 use object_store::memory::InMemory;
 use object_store::path::Path as ObjectPath;
-use object_store::{GetResult, MultipartUpload, ObjectStore, PutPayload};
+use object_store::{GetResult, MultipartUpload, ObjectStore, ObjectStoreExt, PutPayload};
 use secrecy::{ExposeSecret, SecretString};
 use tokio::io::{AsyncRead, ReadBuf};
 
@@ -262,7 +262,7 @@ impl ObjectStoreCas {
         {
             Ok(()) => Ok(false),
             Err(object_store::Error::AlreadyExists { .. }) => Ok(true),
-            Err(object_store::Error::NotImplemented) => {
+            Err(object_store::Error::NotImplemented { .. }) => {
                 if self.exists(digest).await? {
                     return Ok(true);
                 }
