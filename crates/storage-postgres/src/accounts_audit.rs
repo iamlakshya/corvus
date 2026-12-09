@@ -13,76 +13,60 @@ use sqlx::{PgPool, Postgres, QueryBuilder};
 use storage_core::{
     AuditUndoOp, IdempotencyRecord, IdempotencyReservation, StorageError, StorageResult,
 };
-use uuid::Uuid;
 
 use crate::{
-    col, decode_time_cursor, encode_time_cursor, enum_from_str, enum_to_str, map_sqlx_error,
+    RowReader, decode_time_cursor, encode_time_cursor, enum_to_str, map_sqlx_error, paginate_rows,
 };
 
 fn row_to_idempotency(row: &PgRow) -> StorageResult<IdempotencyRecord> {
-    let principal_id: Uuid = col(row, "principal_id", "idempotency_record")?;
-    let state_raw: String = col(row, "state", "idempotency_record")?;
+    let r = RowReader::new(row, "idempotency_record");
     Ok(IdempotencyRecord {
-        principal_id: PrincipalId::from_uuid(principal_id),
-        operation: col(row, "operation", "idempotency_record")?,
-        idempotency_key: col(row, "idempotency_key", "idempotency_record")?,
-        request_payload_sha256: col(row, "request_payload_sha256", "idempotency_record")?,
-        state: enum_from_str(&state_raw, "idempotency_record.state")?,
-        response_json: col(row, "response_json", "idempotency_record")?,
-        created_at: col(row, "created_at", "idempotency_record")?,
-        expires_at: col(row, "expires_at", "idempotency_record")?,
+        principal_id: r.id("principal_id", PrincipalId::from_uuid)?,
+        operation: r.get("operation")?,
+        idempotency_key: r.get("idempotency_key")?,
+        request_payload_sha256: r.get("request_payload_sha256")?,
+        state: r.enum_val("state")?,
+        response_json: r.get("response_json")?,
+        created_at: r.get("created_at")?,
+        expires_at: r.get("expires_at")?,
     })
 }
 
 fn row_to_audit(row: &PgRow) -> StorageResult<AuditEntry> {
-    let id: Uuid = col(row, "id", "audit_entry")?;
-    let principal_id: Uuid = col(row, "principal_id", "audit_entry")?;
-    let actor_raw: String = col(row, "actor_kind", "audit_entry")?;
-    let account_uuid: Option<Uuid> = col(row, "account_id", "audit_entry")?;
-    let violated_raw: Option<String> = col(row, "violated_layer", "audit_entry")?;
-
+    let r = RowReader::new(row, "audit_entry");
     Ok(AuditEntry {
-        id: AuditId::from_uuid(id),
-        principal_id: PrincipalId::from_uuid(principal_id),
-        actor_kind: enum_from_str(&actor_raw, "audit_entry.actor_kind")?,
-        account_id: account_uuid.map(AccountId::from_uuid),
-        operation: col(row, "operation", "audit_entry")?,
-        resource_kind: col(row, "resource_kind", "audit_entry")?,
-        resource_id: col(row, "resource_id", "audit_entry")?,
-        allowed: col(row, "allowed", "audit_entry")?,
-        violated_layer: violated_raw
-            .as_deref()
-            .map(|v| enum_from_str(v, "audit_entry.violated_layer"))
-            .transpose()?,
-        required_capability: col(row, "required_capability", "audit_entry")?,
-        undoable: col(row, "undoable", "audit_entry")?,
-        undone_at: col(row, "undone_at", "audit_entry")?,
-        occurred_at: col(row, "occurred_at", "audit_entry")?,
+        id: r.id("id", AuditId::from_uuid)?,
+        principal_id: r.id("principal_id", PrincipalId::from_uuid)?,
+        actor_kind: r.enum_val("actor_kind")?,
+        account_id: r.opt_id("account_id", AccountId::from_uuid)?,
+        operation: r.get("operation")?,
+        resource_kind: r.get("resource_kind")?,
+        resource_id: r.get("resource_id")?,
+        allowed: r.get("allowed")?,
+        violated_layer: r.opt_enum("violated_layer")?,
+        required_capability: r.get("required_capability")?,
+        undoable: r.get("undoable")?,
+        undone_at: r.get("undone_at")?,
+        occurred_at: r.get("occurred_at")?,
     })
 }
 
 fn row_to_approval(row: &PgRow) -> StorageResult<ApprovalRequest> {
-    let id: Uuid = col(row, "id", "approval_request")?;
-    let account_id: Uuid = col(row, "account_id", "approval_request")?;
-    let requested_by: Uuid = col(row, "requested_by", "approval_request")?;
-    let draft_id: Option<Uuid> = col(row, "draft_id", "approval_request")?;
-    let reviewed_by: Option<Uuid> = col(row, "reviewed_by", "approval_request")?;
-    let status_raw: String = col(row, "status", "approval_request")?;
-
+    let r = RowReader::new(row, "approval_request");
     Ok(ApprovalRequest {
-        id: ApprovalId::from_uuid(id),
-        account_id: AccountId::from_uuid(account_id),
-        requested_by: PrincipalId::from_uuid(requested_by),
-        draft_id: draft_id.map(DraftId::from_uuid),
-        recipients: col(row, "recipients", "approval_request")?,
-        subject: col(row, "subject", "approval_request")?,
-        payload_sha256: col(row, "payload_sha256", "approval_request")?,
-        status: enum_from_str(&status_raw, "approval_request.status")?,
-        reviewed_by: reviewed_by.map(PrincipalId::from_uuid),
-        review_note: col(row, "review_note", "approval_request")?,
-        created_at: col(row, "created_at", "approval_request")?,
-        expires_at: col(row, "expires_at", "approval_request")?,
-        reviewed_at: col(row, "reviewed_at", "approval_request")?,
+        id: r.id("id", ApprovalId::from_uuid)?,
+        account_id: r.id("account_id", AccountId::from_uuid)?,
+        requested_by: r.id("requested_by", PrincipalId::from_uuid)?,
+        draft_id: r.opt_id("draft_id", DraftId::from_uuid)?,
+        recipients: r.get("recipients")?,
+        subject: r.get("subject")?,
+        payload_sha256: r.get("payload_sha256")?,
+        status: r.enum_val("status")?,
+        reviewed_by: r.opt_id("reviewed_by", PrincipalId::from_uuid)?,
+        review_note: r.get("review_note")?,
+        created_at: r.get("created_at")?,
+        expires_at: r.get("expires_at")?,
+        reviewed_at: r.get("reviewed_at")?,
     })
 }
 
@@ -92,70 +76,70 @@ pub(crate) async fn reserve_idempotency(
     now: DateTime<Utc>,
 ) -> StorageResult<IdempotencyReservation> {
     let state = enum_to_str(&record.state, "idempotency_record.state")?;
-    let mut tx = pool
-        .begin()
+
+    // Single-roundtrip atomic upsert on the hot path; only queries the existing row on
+    // conflict with a live entry, retrying once if a concurrent sweep deleted it in between.
+    for _ in 0..2 {
+        let inserted = sqlx::query(
+            r"
+            INSERT INTO idempotency_records (
+                principal_id, operation, idempotency_key, request_payload_sha256,
+                state, response_json, created_at, expires_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            ON CONFLICT (principal_id, operation, idempotency_key) DO UPDATE
+            SET request_payload_sha256 = EXCLUDED.request_payload_sha256,
+                state = EXCLUDED.state,
+                response_json = EXCLUDED.response_json,
+                created_at = EXCLUDED.created_at,
+                expires_at = EXCLUDED.expires_at
+            WHERE idempotency_records.expires_at <= $9
+            RETURNING idempotency_key
+            ",
+        )
+        .bind(record.principal_id.as_uuid())
+        .bind(&record.operation)
+        .bind(&record.idempotency_key)
+        .bind(&record.request_payload_sha256)
+        .bind(&state)
+        .bind(&record.response_json)
+        .bind(record.created_at)
+        .bind(record.expires_at)
+        .bind(now)
+        .fetch_optional(pool)
         .await
         .map_err(|e| map_sqlx_error(e, "idempotency_record", &record.idempotency_key))?;
 
-    let inserted = sqlx::query(
-        r"
-        INSERT INTO idempotency_records (
-            principal_id, operation, idempotency_key, request_payload_sha256,
-            state, response_json, created_at, expires_at
-        )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-        ON CONFLICT (principal_id, operation, idempotency_key) DO UPDATE
-        SET request_payload_sha256 = EXCLUDED.request_payload_sha256,
-            state = EXCLUDED.state,
-            response_json = EXCLUDED.response_json,
-            created_at = EXCLUDED.created_at,
-            expires_at = EXCLUDED.expires_at
-        WHERE idempotency_records.expires_at <= $9
-        RETURNING idempotency_key
-        ",
-    )
-    .bind(record.principal_id.as_uuid())
-    .bind(&record.operation)
-    .bind(&record.idempotency_key)
-    .bind(&record.request_payload_sha256)
-    .bind(&state)
-    .bind(&record.response_json)
-    .bind(record.created_at)
-    .bind(record.expires_at)
-    .bind(now)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(|e| map_sqlx_error(e, "idempotency_record", &record.idempotency_key))?;
+        if inserted.is_some() {
+            return Ok(IdempotencyReservation::Acquired);
+        }
 
-    if inserted.is_some() {
-        tx.commit()
-            .await
-            .map_err(|e| map_sqlx_error(e, "idempotency_record", &record.idempotency_key))?;
-        return Ok(IdempotencyReservation::Acquired);
+        let existing_row = sqlx::query(
+            r"
+            SELECT principal_id, operation, idempotency_key, request_payload_sha256,
+                   state, response_json, created_at, expires_at
+            FROM idempotency_records
+            WHERE principal_id = $1 AND operation = $2 AND idempotency_key = $3
+            ",
+        )
+        .bind(record.principal_id.as_uuid())
+        .bind(&record.operation)
+        .bind(&record.idempotency_key)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| map_sqlx_error(e, "idempotency_record", &record.idempotency_key))?;
+
+        if let Some(row) = existing_row {
+            return Ok(IdempotencyReservation::Existing(row_to_idempotency(&row)?));
+        }
     }
 
-    let existing_row = sqlx::query(
-        r"
-        SELECT principal_id, operation, idempotency_key, request_payload_sha256,
-               state, response_json, created_at, expires_at
-        FROM idempotency_records
-        WHERE principal_id = $1 AND operation = $2 AND idempotency_key = $3
-        ",
-    )
-    .bind(record.principal_id.as_uuid())
-    .bind(&record.operation)
-    .bind(&record.idempotency_key)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(|e| map_sqlx_error(e, "idempotency_record", &record.idempotency_key))?;
-
-    tx.commit()
-        .await
-        .map_err(|e| map_sqlx_error(e, "idempotency_record", &record.idempotency_key))?;
-
-    Ok(IdempotencyReservation::Existing(row_to_idempotency(
-        &existing_row,
-    )?))
+    Err(StorageError::Conflict {
+        detail: format!(
+            "concurrent contention reserving idempotency key '{}'",
+            record.idempotency_key
+        ),
+    })
 }
 
 pub(crate) async fn complete_idempotency(
@@ -306,13 +290,13 @@ pub(crate) async fn get_audit_with_undo(
     };
 
     let entry = row_to_audit(&row)?;
-    let undo_id: Option<Uuid> = col(&row, "undo_audit_id", "audit_undo_op")?;
-    let undo = if let Some(uid) = undo_id {
+    let ur = RowReader::new(&row, "audit_undo_op");
+    let undo = if let Some(audit_id) = ur.opt_id("undo_audit_id", AuditId::from_uuid)? {
         Some(AuditUndoOp {
-            audit_id: AuditId::from_uuid(uid),
-            op_kind: col(&row, "undo_op_kind", "audit_undo_op")?,
-            inverse_payload_json: col(&row, "undo_payload", "audit_undo_op")?,
-            expires_at: col(&row, "undo_expires_at", "audit_undo_op")?,
+            audit_id,
+            op_kind: ur.get("undo_op_kind")?,
+            inverse_payload_json: ur.get("undo_payload")?,
+            expires_at: ur.get("undo_expires_at")?,
         })
     } else {
         None
@@ -362,24 +346,9 @@ pub(crate) async fn list_audit(
         .await
         .map_err(|e| map_sqlx_error(e, "audit_entry", "list"))?;
 
-    let mut items: Vec<AuditEntry> = rows
-        .iter()
-        .map(row_to_audit)
-        .collect::<StorageResult<_>>()?;
-    let has_more = items.len() > limit as usize;
-    if has_more {
-        items.truncate(limit as usize);
-    }
-    let next_cursor = if has_more {
-        items
-            .last()
-            .map(|last| encode_time_cursor(last.occurred_at, last.id.as_uuid()))
-            .transpose()?
-    } else {
-        None
-    };
-
-    Ok(Page::new(items, next_cursor, None))
+    paginate_rows(&rows, limit, row_to_audit, |last| {
+        encode_time_cursor(last.occurred_at, last.id.as_uuid())
+    })
 }
 
 pub(crate) async fn mark_audit_undone(
@@ -491,24 +460,9 @@ pub(crate) async fn list_approvals(
         .await
         .map_err(|e| map_sqlx_error(e, "approval_request", "list"))?;
 
-    let mut items: Vec<ApprovalRequest> = rows
-        .iter()
-        .map(row_to_approval)
-        .collect::<StorageResult<_>>()?;
-    let has_more = items.len() > limit as usize;
-    if has_more {
-        items.truncate(limit as usize);
-    }
-    let next_cursor = if has_more {
-        items
-            .last()
-            .map(|last| encode_time_cursor(last.created_at, last.id.as_uuid()))
-            .transpose()?
-    } else {
-        None
-    };
-
-    Ok(Page::new(items, next_cursor, None))
+    paginate_rows(&rows, limit, row_to_approval, |last| {
+        encode_time_cursor(last.created_at, last.id.as_uuid())
+    })
 }
 
 pub(crate) async fn update_approval_status(

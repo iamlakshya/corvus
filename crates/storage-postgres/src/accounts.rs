@@ -12,6 +12,7 @@ use core_model::{
     PrincipalId, Profile, ProfileId,
 };
 use sqlx::postgres::PgRow;
+use sqlx::{Postgres, QueryBuilder};
 use storage_core::{
     AccountAndPrincipalStore, AuditUndoOp, IdempotencyRecord, IdempotencyReservation, StorageError,
     StorageHealth, StorageResult,
@@ -20,129 +21,100 @@ use uuid::Uuid;
 
 use crate::accounts_audit;
 use crate::{
-    PostgresStorage, SCHEMA_VERSION, col, enum_from_str, enum_to_str, from_json_value, i32_to_u16,
-    map_sqlx_error, to_json_value,
+    PostgresStorage, RowReader, SCHEMA_VERSION, enum_to_str, map_sqlx_error, to_json_value,
 };
 
 fn row_to_profile(row: &PgRow) -> StorageResult<Profile> {
-    let id: Uuid = col(row, "id", "profile")?;
-    let account_uuids: Vec<Uuid> = col(row, "account_ids", "profile")?;
+    let r = RowReader::new(row, "profile");
     Ok(Profile {
-        id: ProfileId::from_uuid(id),
-        name: col(row, "name", "profile")?,
-        color: col(row, "color", "profile")?,
-        account_ids: account_uuids
-            .into_iter()
-            .map(AccountId::from_uuid)
-            .collect(),
-        is_default: col(row, "is_default", "profile")?,
-        created_at: col(row, "created_at", "profile")?,
-        updated_at: col(row, "updated_at", "profile")?,
+        id: r.id("id", ProfileId::from_uuid)?,
+        name: r.get("name")?,
+        color: r.get("color")?,
+        account_ids: r.id_vec("account_ids", AccountId::from_uuid)?,
+        is_default: r.get("is_default")?,
+        created_at: r.get("created_at")?,
+        updated_at: r.get("updated_at")?,
     })
 }
 
 fn row_to_account(row: &PgRow) -> StorageResult<ConnectedAccount> {
-    let id: Uuid = col(row, "id", "connected_account")?;
-    let status_raw: String = col(row, "status", "connected_account")?;
-    let policy_val: serde_json::Value = col(row, "policy_json", "connected_account")?;
-    let ceiling_str: String = col(row, "grant_ceiling_bits", "connected_account")?;
+    let r = RowReader::new(row, "connected_account");
+    let ceiling_str: String = r.get("grant_ceiling_bits")?;
     let ceiling_bits: u128 = ceiling_str
         .parse()
         .map_err(|err| StorageError::Serialization {
             detail: format!("invalid grant_ceiling_bits '{ceiling_str}': {err}"),
         })?;
-    let profile_uuids: Vec<Uuid> = col(row, "profile_ids", "connected_account")?;
 
     Ok(ConnectedAccount {
-        id: AccountId::from_uuid(id),
-        display_name: col(row, "display_name", "connected_account")?,
-        primary_email: col(row, "primary_email", "connected_account")?,
-        provider_hint: col(row, "provider_hint", "connected_account")?,
-        status: enum_from_str(&status_raw, "connected_account.status")?,
-        policy: from_json_value(policy_val, "connected_account.policy")?,
+        id: r.id("id", AccountId::from_uuid)?,
+        display_name: r.get("display_name")?,
+        primary_email: r.get("primary_email")?,
+        provider_hint: r.get("provider_hint")?,
+        status: r.enum_val("status")?,
+        policy: r.json("policy_json")?,
         grant_ceiling: PermissionSet::from_bits_truncate(ceiling_bits),
-        profile_ids: profile_uuids
-            .into_iter()
-            .map(ProfileId::from_uuid)
-            .collect(),
-        created_at: col(row, "created_at", "connected_account")?,
-        updated_at: col(row, "updated_at", "connected_account")?,
+        profile_ids: r.id_vec("profile_ids", ProfileId::from_uuid)?,
+        created_at: r.get("created_at")?,
+        updated_at: r.get("updated_at")?,
     })
 }
 
 fn row_to_binding(row: &PgRow) -> StorageResult<EndpointBinding> {
-    let id: Uuid = col(row, "id", "endpoint_binding")?;
-    let account_id: Uuid = col(row, "account_id", "endpoint_binding")?;
-    let domain_raw: String = col(row, "domain", "endpoint_binding")?;
-    let protocol_raw: String = col(row, "protocol", "endpoint_binding")?;
-    let port_opt: Option<i32> = col(row, "port", "endpoint_binding")?;
-
+    let r = RowReader::new(row, "endpoint_binding");
     Ok(EndpointBinding {
-        id: BindingId::from_uuid(id),
-        account_id: AccountId::from_uuid(account_id),
-        domain: enum_from_str(&domain_raw, "endpoint_binding.domain")?,
-        protocol: enum_from_str(&protocol_raw, "endpoint_binding.protocol")?,
-        endpoint_url: col(row, "endpoint_url", "endpoint_binding")?,
-        port: port_opt
-            .map(|p| i32_to_u16(p, "endpoint_binding.port"))
-            .transpose()?,
-        use_tls: col(row, "use_tls", "endpoint_binding")?,
-        credential_ref: col(row, "credential_ref", "endpoint_binding")?,
-        proxy_id: col(row, "proxy_id", "endpoint_binding")?,
-        quirk_profile: col(row, "quirk_profile", "endpoint_binding")?,
-        enabled: col(row, "enabled", "endpoint_binding")?,
-        created_at: col(row, "created_at", "endpoint_binding")?,
-        updated_at: col(row, "updated_at", "endpoint_binding")?,
+        id: r.id("id", BindingId::from_uuid)?,
+        account_id: r.id("account_id", AccountId::from_uuid)?,
+        domain: r.enum_val("domain")?,
+        protocol: r.enum_val("protocol")?,
+        endpoint_url: r.get("endpoint_url")?,
+        port: r.opt_u16("port")?,
+        use_tls: r.get("use_tls")?,
+        credential_ref: r.get("credential_ref")?,
+        proxy_id: r.get("proxy_id")?,
+        quirk_profile: r.get("quirk_profile")?,
+        enabled: r.get("enabled")?,
+        created_at: r.get("created_at")?,
+        updated_at: r.get("updated_at")?,
     })
 }
 
 fn row_to_mta_relay(row: &PgRow) -> StorageResult<MtaRelay> {
-    let id: Uuid = col(row, "id", "mta_relay")?;
-    let port_i32: i32 = col(row, "port", "mta_relay")?;
-    let default_from_val: serde_json::Value = col(row, "default_from_json", "mta_relay")?;
-
+    let r = RowReader::new(row, "mta_relay");
     Ok(MtaRelay {
-        id: MtaId::from_uuid(id),
-        name: col(row, "name", "mta_relay")?,
-        host: col(row, "host", "mta_relay")?,
-        port: i32_to_u16(port_i32, "mta_relay.port")?,
-        use_tls: col(row, "use_tls", "mta_relay")?,
-        starttls: col(row, "starttls", "mta_relay")?,
-        username: col(row, "username", "mta_relay")?,
-        credential_ref: col(row, "credential_ref", "mta_relay")?,
-        default_from: from_json_value(default_from_val, "mta_relay.default_from")?,
-        allowed_from_domains: col(row, "allowed_from_domains", "mta_relay")?,
-        enabled: col(row, "enabled", "mta_relay")?,
-        created_at: col(row, "created_at", "mta_relay")?,
-        updated_at: col(row, "updated_at", "mta_relay")?,
+        id: r.id("id", MtaId::from_uuid)?,
+        name: r.get("name")?,
+        host: r.get("host")?,
+        port: r.u16_col("port")?,
+        use_tls: r.get("use_tls")?,
+        starttls: r.get("starttls")?,
+        username: r.get("username")?,
+        credential_ref: r.get("credential_ref")?,
+        default_from: r.json("default_from_json")?,
+        allowed_from_domains: r.get("allowed_from_domains")?,
+        enabled: r.get("enabled")?,
+        created_at: r.get("created_at")?,
+        updated_at: r.get("updated_at")?,
     })
 }
 
 fn row_to_principal(row: &PgRow) -> StorageResult<Principal> {
-    let id: Uuid = col(row, "id", "principal")?;
-    let actor_raw: String = col(row, "actor_kind", "principal")?;
-    let send_raw: String = col(row, "send_mode", "principal")?;
-    let e2ee_raw: String = col(row, "e2ee_policy", "principal")?;
-    let framing_raw: String = col(row, "content_framing", "principal")?;
-    let policy_val: serde_json::Value = col(row, "policy_json", "principal")?;
-    let scope_val: serde_json::Value = col(row, "scope_json", "principal")?;
-    let guardrails_val: serde_json::Value = col(row, "guardrails_json", "principal")?;
-
+    let r = RowReader::new(row, "principal");
     Ok(Principal {
-        id: PrincipalId::from_uuid(id),
-        name: col(row, "name", "principal")?,
-        actor_kind: enum_from_str(&actor_raw, "principal.actor_kind")?,
-        policy: from_json_value(policy_val, "principal.policy")?,
-        scope: from_json_value(scope_val, "principal.scope")?,
-        send_mode: enum_from_str(&send_raw, "principal.send_mode")?,
-        e2ee_policy: enum_from_str(&e2ee_raw, "principal.e2ee_policy")?,
-        content_framing: enum_from_str(&framing_raw, "principal.content_framing")?,
-        guardrails: from_json_value(guardrails_val, "principal.guardrails")?,
-        token_hash: col(row, "token_hash", "principal")?,
-        revoked: col(row, "revoked", "principal")?,
-        expires_at: col(row, "expires_at", "principal")?,
-        created_at: col(row, "created_at", "principal")?,
-        updated_at: col(row, "updated_at", "principal")?,
+        id: r.id("id", PrincipalId::from_uuid)?,
+        name: r.get("name")?,
+        actor_kind: r.enum_val("actor_kind")?,
+        policy: r.json("policy_json")?,
+        scope: r.json("scope_json")?,
+        send_mode: r.enum_val("send_mode")?,
+        e2ee_policy: r.enum_val("e2ee_policy")?,
+        content_framing: r.enum_val("content_framing")?,
+        guardrails: r.json("guardrails_json")?,
+        token_hash: r.get("token_hash")?,
+        revoked: r.get("revoked")?,
+        expires_at: r.get("expires_at")?,
+        created_at: r.get("created_at")?,
+        updated_at: r.get("updated_at")?,
     })
 }
 
@@ -305,32 +277,23 @@ impl AccountAndPrincipalStore for PostgresStorage {
         &self,
         profile_id: Option<ProfileId>,
     ) -> StorageResult<Vec<ConnectedAccount>> {
-        let rows = if let Some(pid) = profile_id {
-            sqlx::query(
-                r"
-                SELECT id, display_name, primary_email, provider_hint, status,
-                       policy_json, grant_ceiling_bits, profile_ids, created_at, updated_at
-                FROM connected_accounts
-                WHERE $1 = ANY(profile_ids)
-                ORDER BY created_at ASC, id ASC
-                ",
-            )
-            .bind(pid.as_uuid())
-            .fetch_all(&self.pool)
-            .await
-        } else {
-            sqlx::query(
-                r"
-                SELECT id, display_name, primary_email, provider_hint, status,
-                       policy_json, grant_ceiling_bits, profile_ids, created_at, updated_at
-                FROM connected_accounts
-                ORDER BY created_at ASC, id ASC
-                ",
-            )
-            .fetch_all(&self.pool)
-            .await
+        let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(
+            "SELECT id, display_name, primary_email, provider_hint, status, \
+             policy_json, grant_ceiling_bits, profile_ids, created_at, updated_at \
+             FROM connected_accounts",
+        );
+        if let Some(pid) = profile_id {
+            qb.push(" WHERE ")
+                .push_bind(pid.as_uuid())
+                .push(" = ANY(profile_ids)");
         }
-        .map_err(|e| map_sqlx_error(e, "connected_account", "list"))?;
+        qb.push(" ORDER BY created_at ASC, id ASC");
+
+        let rows = qb
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| map_sqlx_error(e, "connected_account", "list"))?;
 
         rows.iter().map(row_to_account).collect()
     }

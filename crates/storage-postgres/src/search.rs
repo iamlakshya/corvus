@@ -20,22 +20,74 @@ use uuid::Uuid;
 use crate::search_sql::{
     SearchParam, build_lexical_search_plan, cosine_similarity, format_pgvector_literal,
 };
-use crate::{PostgresStorage, col, map_sqlx_error, u32_to_i32};
+use crate::{PostgresStorage, RowReader, map_sqlx_error, u32_to_i32};
 
 fn row_to_saved_search(row: &PgRow) -> StorageResult<SavedSearch> {
-    let profile_id: Option<Uuid> = col(row, "profile_id", "saved_search")?;
-    let acc_uuids: Vec<Uuid> = col(row, "account_ids", "saved_search")?;
-
+    let r = RowReader::new(row, "saved_search");
     Ok(SavedSearch {
-        id: col(row, "id", "saved_search")?,
-        name: col(row, "name", "saved_search")?,
-        profile_id: profile_id.map(ProfileId::from_uuid),
-        account_ids: acc_uuids.into_iter().map(AccountId::from_uuid).collect(),
-        query: col(row, "query", "saved_search")?,
-        unread_badge_enabled: col(row, "unread_badge_enabled", "saved_search")?,
-        created_at: col(row, "created_at", "saved_search")?,
-        updated_at: col(row, "updated_at", "saved_search")?,
+        id: r.get("id")?,
+        name: r.get("name")?,
+        profile_id: r.opt_id("profile_id", ProfileId::from_uuid)?,
+        account_ids: r.id_vec("account_ids", AccountId::from_uuid)?,
+        query: r.get("query")?,
+        unread_badge_enabled: r.get("unread_badge_enabled")?,
+        created_at: r.get("created_at")?,
+        updated_at: r.get("updated_at")?,
     })
+}
+
+fn embedding_dims(embedding: &[f32]) -> StorageResult<i32> {
+    let len_u32 = u32::try_from(embedding.len()).map_err(|_| StorageError::InvalidInput {
+        detail: "embedding dimension exceeds u32".to_owned(),
+    })?;
+    u32_to_i32(len_u32, "message_embeddings.dimensions")
+}
+
+fn halfvec_index_dim(dims: i32) -> Option<&'static str> {
+    match dims {
+        384 => Some("384"),
+        768 => Some("768"),
+        1536 => Some("1536"),
+        _ => None,
+    }
+}
+
+fn push_vector_scope_filters<'a>(
+    qb: &mut QueryBuilder<'a, Postgres>,
+    account_ids: &[AccountId],
+    profile_id: Option<ProfileId>,
+    include_spam_trash: bool,
+    model_id: &'a str,
+    dims: i32,
+) {
+    qb.push(" WHERE me.model_id = ")
+        .push_bind(model_id)
+        .push(" AND me.dimensions = ")
+        .push_bind(dims);
+
+    if !account_ids.is_empty() {
+        let uuids: Vec<Uuid> = account_ids.iter().map(AccountId::as_uuid).collect();
+        qb.push(" AND me.account_id = ANY(")
+            .push_bind(uuids)
+            .push(")");
+    }
+    if let Some(pid) = profile_id {
+        qb.push(
+            " AND EXISTS (SELECT 1 FROM connected_accounts ca \
+             WHERE ca.id = me.account_id AND ",
+        )
+        .push_bind(pid.as_uuid())
+        .push(" = ANY(ca.profile_ids))");
+    }
+    if !include_spam_trash {
+        qb.push(
+            " AND NOT EXISTS (\
+             SELECT 1 FROM messages m WHERE m.id = me.message_id \
+             AND ('$junk' = ANY(m.keywords) OR EXISTS (\
+                 SELECT 1 FROM containers c WHERE c.id = ANY(m.container_ids) \
+                 AND COALESCE(c.role_override, c.role) IN ('trash', 'junk'))))",
+        );
+    }
 }
 
 impl PostgresStorage {
@@ -71,13 +123,13 @@ impl PostgresStorage {
         let now = Utc::now();
         let mut boosts = HashMap::with_capacity(rows.len());
         for row in rows {
-            let id: Uuid = col(&row, "id", "message")?;
-            let received_at: DateTime<Utc> = col(&row, "received_at", "message")?;
-            let is_unread: bool = col(&row, "is_unread", "message")?;
-            let affinity_i64: i64 = col(&row, "affinity_score", "message")?;
+            let r = RowReader::new(&row, "message");
+            let mid = r.id("id", MessageId::from_uuid)?;
+            let received_at: DateTime<Utc> = r.get("received_at")?;
+            let is_unread: bool = r.get("is_unread")?;
+            let affinity_i64: i64 = r.get("affinity_score")?;
             let age_secs = (now - received_at).num_seconds().max(0);
             let age_days = (age_secs as f32) / 86_400.0;
-            let mid = MessageId::from_uuid(id);
             boosts.insert(
                 mid,
                 AffinityBoost {
@@ -89,6 +141,121 @@ impl PostgresStorage {
             );
         }
         Ok(boosts)
+    }
+
+    async fn search_vector_scoped(
+        &self,
+        account_ids: &[AccountId],
+        profile_id: Option<ProfileId>,
+        include_spam_trash: bool,
+        embedding: QueryEmbedding<'_>,
+        limit: u32,
+    ) -> StorageResult<Vec<VectorHit>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let literal = format_pgvector_literal(embedding.vector)?;
+        let dims = embedding_dims(embedding.vector)?;
+
+        if self.extensions.has_pgvector {
+            let mut qb: QueryBuilder<'_, Postgres> =
+                QueryBuilder::new("SELECT me.message_id, me.account_id, (1.0 - (me.embedding <=> ");
+            qb.push_bind(&literal)
+                .push("::vector))::real AS cosine_sim FROM message_embeddings me");
+            push_vector_scope_filters(
+                &mut qb,
+                account_ids,
+                profile_id,
+                include_spam_trash,
+                embedding.model_id,
+                dims,
+            );
+
+            if let Some(dim_str) = self
+                .extensions
+                .has_halfvec
+                .then(|| halfvec_index_dim(dims))
+                .flatten()
+            {
+                qb.push(" ORDER BY (me.embedding::halfvec(")
+                    .push(dim_str)
+                    .push(") <=> ")
+                    .push_bind(&literal)
+                    .push("::halfvec(")
+                    .push(dim_str)
+                    .push(")) ASC, me.message_id ASC LIMIT ")
+                    .push_bind(i64::from(limit));
+            } else {
+                qb.push(" ORDER BY (me.embedding <=> ")
+                    .push_bind(&literal)
+                    .push("::vector) ASC, me.message_id ASC LIMIT ")
+                    .push_bind(i64::from(limit));
+            }
+
+            let rows = qb
+                .build()
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| map_sqlx_error(e, "message_embedding", "search_vector"))?;
+
+            return rows
+                .iter()
+                .enumerate()
+                .map(|(idx, row)| {
+                    let r = RowReader::new(row, "message_embedding");
+                    Ok(VectorHit {
+                        message_id: r.id("message_id", MessageId::from_uuid)?,
+                        account_id: r.id("account_id", AccountId::from_uuid)?,
+                        rank: idx + 1,
+                        cosine_similarity: r.get("cosine_sim")?,
+                    })
+                })
+                .collect();
+        }
+
+        let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(
+            "SELECT me.message_id, me.account_id, me.embedding FROM message_embeddings me",
+        );
+        push_vector_scope_filters(
+            &mut qb,
+            account_ids,
+            profile_id,
+            include_spam_trash,
+            embedding.model_id,
+            dims,
+        );
+
+        let rows = qb
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| map_sqlx_error(e, "message_embedding", "search_vector_fallback"))?;
+
+        let mut scored: Vec<(MessageId, AccountId, f32)> = Vec::with_capacity(rows.len());
+        for row in rows {
+            let r = RowReader::new(&row, "message_embedding");
+            let message_id = r.id("message_id", MessageId::from_uuid)?;
+            let account_id = r.id("account_id", AccountId::from_uuid)?;
+            let stored: Vec<f32> = r.get("embedding")?;
+            let sim = cosine_similarity(embedding.vector, &stored);
+            scored.push((message_id, account_id, sim));
+        }
+
+        scored.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+        scored.truncate(limit as usize);
+
+        Ok(scored
+            .into_iter()
+            .enumerate()
+            .map(
+                |(idx, (message_id, account_id, cosine_similarity))| VectorHit {
+                    message_id,
+                    account_id,
+                    rank: idx + 1,
+                    cosine_similarity,
+                },
+            )
+            .collect())
     }
 }
 
@@ -157,61 +324,52 @@ impl SearchAndVectorStore for PostgresStorage {
         embedding: &[f32],
     ) -> StorageResult<()> {
         let literal = format_pgvector_literal(embedding)?;
-        let dims = u32_to_i32(
-            u32::try_from(embedding.len()).map_err(|_| StorageError::InvalidInput {
-                detail: "embedding dimension exceeds u32".to_owned(),
-            })?,
-            "message_embeddings.dimensions",
-        )?;
+        let dims = embedding_dims(embedding)?;
 
-        if self.extensions.has_pgvector {
-            sqlx::query(
-                r"
-                INSERT INTO message_embeddings (
-                    message_id, account_id, model_id, dimensions, embedding, updated_at
-                )
-                VALUES ($1, $2, $3, $4, $5::vector, NOW())
-                ON CONFLICT (message_id) DO UPDATE
-                SET account_id = EXCLUDED.account_id,
-                    model_id = EXCLUDED.model_id,
-                    dimensions = EXCLUDED.dimensions,
-                    embedding = EXCLUDED.embedding,
-                    updated_at = NOW()
-                ",
+        let sql = if self.extensions.has_pgvector {
+            r"
+            INSERT INTO message_embeddings (
+                message_id, account_id, model_id, dimensions, embedding, updated_at
             )
-            .bind(message_id.as_uuid())
-            .bind(account_id.as_uuid())
-            .bind(model_id)
-            .bind(dims)
-            .bind(&literal)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| map_sqlx_error(e, "message_embedding", message_id.to_string()))?;
+            VALUES ($1, $2, $3, $4, $5::vector, NOW())
+            ON CONFLICT (message_id) DO UPDATE
+            SET account_id = EXCLUDED.account_id,
+                model_id = EXCLUDED.model_id,
+                dimensions = EXCLUDED.dimensions,
+                embedding = EXCLUDED.embedding,
+                updated_at = NOW()
+            "
         } else {
-            let raw_vec: Vec<f32> = embedding.to_vec();
-            sqlx::query(
-                r"
-                INSERT INTO message_embeddings (
-                    message_id, account_id, model_id, dimensions, embedding, updated_at
-                )
-                VALUES ($1, $2, $3, $4, $5, NOW())
-                ON CONFLICT (message_id) DO UPDATE
-                SET account_id = EXCLUDED.account_id,
-                    model_id = EXCLUDED.model_id,
-                    dimensions = EXCLUDED.dimensions,
-                    embedding = EXCLUDED.embedding,
-                    updated_at = NOW()
-                ",
+            r"
+            INSERT INTO message_embeddings (
+                message_id, account_id, model_id, dimensions, embedding, updated_at
             )
+            VALUES ($1, $2, $3, $4, $5, NOW())
+            ON CONFLICT (message_id) DO UPDATE
+            SET account_id = EXCLUDED.account_id,
+                model_id = EXCLUDED.model_id,
+                dimensions = EXCLUDED.dimensions,
+                embedding = EXCLUDED.embedding,
+                updated_at = NOW()
+            "
+        };
+
+        let query = sqlx::query(sql)
             .bind(message_id.as_uuid())
             .bind(account_id.as_uuid())
             .bind(model_id)
-            .bind(dims)
-            .bind(&raw_vec)
+            .bind(dims);
+
+        let query = if self.extensions.has_pgvector {
+            query.bind(literal)
+        } else {
+            query.bind(embedding)
+        };
+
+        query
             .execute(&self.pool)
             .await
             .map_err(|e| map_sqlx_error(e, "message_embedding", message_id.to_string()))?;
-        }
         Ok(())
     }
 
@@ -241,19 +399,18 @@ impl SearchAndVectorStore for PostgresStorage {
             .await
             .map_err(|e| map_sqlx_error(e, "message_search_index", "search_lexical"))?;
 
-        let mut hits = Vec::with_capacity(rows.len());
-        for (idx, row) in rows.iter().enumerate() {
-            let message_id: Uuid = col(row, "message_id", "message_search_index")?;
-            let account_id: Uuid = col(row, "account_id", "message_search_index")?;
-            let score: f32 = col(row, "score", "message_search_index")?;
-            hits.push(LexicalHit {
-                message_id: MessageId::from_uuid(message_id),
-                account_id: AccountId::from_uuid(account_id),
-                rank: idx + 1,
-                bm25_score: score,
-            });
-        }
-        Ok(hits)
+        rows.iter()
+            .enumerate()
+            .map(|(idx, row)| {
+                let r = RowReader::new(row, "message_search_index");
+                Ok(LexicalHit {
+                    message_id: r.id("message_id", MessageId::from_uuid)?,
+                    account_id: r.id("account_id", AccountId::from_uuid)?,
+                    rank: idx + 1,
+                    bm25_score: r.get("score")?,
+                })
+            })
+            .collect()
     }
 
     async fn search_vector(
@@ -262,114 +419,8 @@ impl SearchAndVectorStore for PostgresStorage {
         embedding: QueryEmbedding<'_>,
         limit: u32,
     ) -> StorageResult<Vec<VectorHit>> {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        let literal = format_pgvector_literal(embedding.vector)?;
-        let dims = u32_to_i32(
-            u32::try_from(embedding.vector.len()).map_err(|_| StorageError::InvalidInput {
-                detail: "embedding dimension exceeds u32".to_owned(),
-            })?,
-            "message_embeddings.dimensions",
-        )?;
-
-        if self.extensions.has_pgvector {
-            let use_halfvec_index = self.extensions.has_halfvec && matches!(dims, 384 | 768 | 1536);
-            let mut qb: QueryBuilder<'_, Postgres> =
-                QueryBuilder::new("SELECT message_id, account_id, (1.0 - (embedding <=> ");
-            qb.push_bind(&literal)
-                .push("::vector))::real AS cosine_sim FROM message_embeddings WHERE model_id = ")
-                .push_bind(embedding.model_id)
-                .push(" AND dimensions = ")
-                .push_bind(dims);
-
-            if !account_ids.is_empty() {
-                let uuids: Vec<Uuid> = account_ids.iter().map(AccountId::as_uuid).collect();
-                qb.push(" AND account_id = ANY(").push_bind(uuids).push(")");
-            }
-
-            if use_halfvec_index {
-                qb.push(" ORDER BY (embedding::halfvec(")
-                    .push(dims.to_string())
-                    .push(") <=> ")
-                    .push_bind(&literal)
-                    .push("::halfvec(")
-                    .push(dims.to_string())
-                    .push(")) ASC, message_id ASC LIMIT ")
-                    .push_bind(i64::from(limit));
-            } else {
-                qb.push(" ORDER BY (embedding <=> ")
-                    .push_bind(&literal)
-                    .push("::vector) ASC, message_id ASC LIMIT ")
-                    .push_bind(i64::from(limit));
-            }
-
-            let rows = qb
-                .build()
-                .fetch_all(&self.pool)
-                .await
-                .map_err(|e| map_sqlx_error(e, "message_embedding", "search_vector"))?;
-
-            let mut hits = Vec::with_capacity(rows.len());
-            for (idx, row) in rows.iter().enumerate() {
-                let message_id: Uuid = col(row, "message_id", "message_embedding")?;
-                let account_id: Uuid = col(row, "account_id", "message_embedding")?;
-                let cosine_sim: f32 = col(row, "cosine_sim", "message_embedding")?;
-                hits.push(VectorHit {
-                    message_id: MessageId::from_uuid(message_id),
-                    account_id: AccountId::from_uuid(account_id),
-                    rank: idx + 1,
-                    cosine_similarity: cosine_sim,
-                });
-            }
-            return Ok(hits);
-        }
-
-        let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(
-            "SELECT message_id, account_id, embedding FROM message_embeddings WHERE model_id = ",
-        );
-        qb.push_bind(embedding.model_id)
-            .push(" AND dimensions = ")
-            .push_bind(dims);
-        if !account_ids.is_empty() {
-            let uuids: Vec<Uuid> = account_ids.iter().map(AccountId::as_uuid).collect();
-            qb.push(" AND account_id = ANY(").push_bind(uuids).push(")");
-        }
-
-        let rows = qb
-            .build()
-            .fetch_all(&self.pool)
+        self.search_vector_scoped(account_ids, None, true, embedding, limit)
             .await
-            .map_err(|e| map_sqlx_error(e, "message_embedding", "search_vector_fallback"))?;
-
-        let mut scored: Vec<(MessageId, AccountId, f32)> = Vec::with_capacity(rows.len());
-        for row in rows {
-            let message_id: Uuid = col(&row, "message_id", "message_embedding")?;
-            let account_id: Uuid = col(&row, "account_id", "message_embedding")?;
-            let stored: Vec<f32> = col(&row, "embedding", "message_embedding")?;
-            let sim = cosine_similarity(embedding.vector, &stored);
-            scored.push((
-                MessageId::from_uuid(message_id),
-                AccountId::from_uuid(account_id),
-                sim,
-            ));
-        }
-
-        scored.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
-        scored.truncate(limit as usize);
-
-        Ok(scored
-            .into_iter()
-            .enumerate()
-            .map(
-                |(idx, (message_id, account_id, cosine_similarity))| VectorHit {
-                    message_id,
-                    account_id,
-                    rank: idx + 1,
-                    cosine_similarity,
-                },
-            )
-            .collect())
     }
 
     async fn search_hybrid(
@@ -383,14 +434,24 @@ impl SearchAndVectorStore for PostgresStorage {
             return Ok(Vec::new());
         }
         let candidate_pool = limit.saturating_mul(4).max(50);
-        let lexical = self.search_lexical(query, candidate_pool).await?;
-        let semantic = match embedding {
-            Some(emb) => {
-                self.search_vector(&query.account_ids, emb, candidate_pool)
-                    .await?
+
+        let lexical_fut = self.search_lexical(query, candidate_pool);
+        let semantic_fut = async {
+            match embedding {
+                Some(emb) => {
+                    self.search_vector_scoped(
+                        &query.account_ids,
+                        query.profile_id,
+                        query.include_spam_trash,
+                        emb,
+                        candidate_pool,
+                    )
+                    .await
+                }
+                None => Ok(Vec::new()),
             }
-            None => Vec::new(),
         };
+        let (lexical, semantic) = futures::try_join!(lexical_fut, semantic_fut)?;
 
         let mut candidate_ids: Vec<MessageId> = lexical
             .iter()
@@ -458,32 +519,20 @@ impl SearchAndVectorStore for PostgresStorage {
         &self,
         profile_id: Option<ProfileId>,
     ) -> StorageResult<Vec<SavedSearch>> {
-        let rows = if let Some(pid) = profile_id {
-            sqlx::query(
-                r"
-                SELECT id, name, profile_id, account_ids, query,
-                       unread_badge_enabled, created_at, updated_at
-                FROM saved_searches
-                WHERE profile_id = $1
-                ORDER BY name ASC, id ASC
-                ",
-            )
-            .bind(pid.as_uuid())
-            .fetch_all(&self.pool)
-            .await
-        } else {
-            sqlx::query(
-                r"
-                SELECT id, name, profile_id, account_ids, query,
-                       unread_badge_enabled, created_at, updated_at
-                FROM saved_searches
-                ORDER BY name ASC, id ASC
-                ",
-            )
-            .fetch_all(&self.pool)
-            .await
+        let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(
+            "SELECT id, name, profile_id, account_ids, query, \
+             unread_badge_enabled, created_at, updated_at FROM saved_searches",
+        );
+        if let Some(pid) = profile_id {
+            qb.push(" WHERE profile_id = ").push_bind(pid.as_uuid());
         }
-        .map_err(|e| map_sqlx_error(e, "saved_search", "list"))?;
+        qb.push(" ORDER BY name ASC, id ASC");
+
+        let rows = qb
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| map_sqlx_error(e, "saved_search", "list"))?;
 
         rows.iter().map(row_to_saved_search).collect()
     }

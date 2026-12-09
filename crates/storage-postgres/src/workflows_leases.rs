@@ -4,15 +4,15 @@
 //! preserving wakeup sequences across release, and `FOR UPDATE SKIP LOCKED` multi-worker
 //! [`ScheduledAutomation`] claiming.
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use core_model::{AccountId, ResourceDomain};
 use sqlx::PgPool;
 use sqlx::postgres::PgRow;
-use storage_core::{ScheduledAutomation, StorageError, StorageResult, SyncCheckpoint, SyncLease};
+use storage_core::{ScheduledAutomation, StorageResult, SyncCheckpoint, SyncLease};
 use uuid::Uuid;
 
 use crate::{
-    col, enum_from_str, enum_to_str, i32_to_u32, i64_to_u64, map_sqlx_error, u32_to_i32, u64_to_i64,
+    RowReader, enum_to_str, i64_to_u64, map_sqlx_error, ttl_expiry, u32_to_i32, u64_to_i64,
 };
 
 /// SQL CTE used by [`claim_due_automations`] for lock-free multi-worker claiming.
@@ -43,53 +43,35 @@ RETURNING sa.id, sa.account_id, sa.kind, sa.state, sa.run_at, sa.payload_json,
 ";
 
 fn row_to_sync_lease(row: &PgRow) -> StorageResult<SyncLease> {
-    let account_id: Uuid = col(row, "account_id", "sync_lease")?;
-    let domain_raw: String = col(row, "domain", "sync_lease")?;
-    let lease_epoch_i64: i64 = col(row, "lease_epoch", "sync_lease")?;
-    let pending_i64: i64 = col(row, "pending_wakeup_seq", "sync_lease")?;
-    let processed_i64: i64 = col(row, "processed_wakeup_seq", "sync_lease")?;
-
+    let r = RowReader::new(row, "sync_lease");
     Ok(SyncLease {
-        account_id: AccountId::from_uuid(account_id),
-        domain: enum_from_str(&domain_raw, "sync_lease.domain")?,
-        holder_id: col(row, "holder_id", "sync_lease")?,
-        lease_epoch: i64_to_u64(lease_epoch_i64, "sync_lease.lease_epoch")?,
-        expires_at: col(row, "expires_at", "sync_lease")?,
-        pending_wakeup_seq: i64_to_u64(pending_i64, "sync_lease.pending_wakeup_seq")?,
-        processed_wakeup_seq: i64_to_u64(processed_i64, "sync_lease.processed_wakeup_seq")?,
+        account_id: r.id("account_id", AccountId::from_uuid)?,
+        domain: r.enum_val("domain")?,
+        holder_id: r.get("holder_id")?,
+        lease_epoch: r.u64_col("lease_epoch")?,
+        expires_at: r.get("expires_at")?,
+        pending_wakeup_seq: r.u64_col("pending_wakeup_seq")?,
+        processed_wakeup_seq: r.u64_col("processed_wakeup_seq")?,
     })
 }
 
 fn row_to_automation(row: &PgRow) -> StorageResult<ScheduledAutomation> {
-    let account_id: Uuid = col(row, "account_id", "scheduled_automation")?;
-    let kind_raw: String = col(row, "kind", "scheduled_automation")?;
-    let state_raw: String = col(row, "state", "scheduled_automation")?;
-    let attempt_i32: i32 = col(row, "attempt", "scheduled_automation")?;
-    let max_attempts_i32: i32 = col(row, "max_attempts", "scheduled_automation")?;
-
+    let r = RowReader::new(row, "scheduled_automation");
     Ok(ScheduledAutomation {
-        id: col(row, "id", "scheduled_automation")?,
-        account_id: AccountId::from_uuid(account_id),
-        kind: enum_from_str(&kind_raw, "scheduled_automation.kind")?,
-        state: enum_from_str(&state_raw, "scheduled_automation.state")?,
-        run_at: col(row, "run_at", "scheduled_automation")?,
-        payload_json: col(row, "payload_json", "scheduled_automation")?,
-        attempt: i32_to_u32(attempt_i32, "scheduled_automation.attempt")?,
-        max_attempts: i32_to_u32(max_attempts_i32, "scheduled_automation.max_attempts")?,
-        claim_token: col(row, "claim_token", "scheduled_automation")?,
-        claim_expires_at: col(row, "claim_expires_at", "scheduled_automation")?,
-        last_error: col(row, "last_error", "scheduled_automation")?,
-        created_at: col(row, "created_at", "scheduled_automation")?,
-        updated_at: col(row, "updated_at", "scheduled_automation")?,
+        id: r.get("id")?,
+        account_id: r.id("account_id", AccountId::from_uuid)?,
+        kind: r.enum_val("kind")?,
+        state: r.enum_val("state")?,
+        run_at: r.get("run_at")?,
+        payload_json: r.get("payload_json")?,
+        attempt: r.u32_col("attempt")?,
+        max_attempts: r.u32_col("max_attempts")?,
+        claim_token: r.get("claim_token")?,
+        claim_expires_at: r.get("claim_expires_at")?,
+        last_error: r.get("last_error")?,
+        created_at: r.get("created_at")?,
+        updated_at: r.get("updated_at")?,
     })
-}
-
-fn ttl_expiry(now: DateTime<Utc>, ttl_secs: u64) -> StorageResult<DateTime<Utc>> {
-    let secs = u64_to_i64(ttl_secs, "lease_ttl_secs")?;
-    now.checked_add_signed(Duration::seconds(secs))
-        .ok_or_else(|| StorageError::InvalidInput {
-            detail: format!("lease ttl_secs overflows timestamp: {ttl_secs}"),
-        })
 }
 
 pub(crate) async fn get_sync_checkpoint(
@@ -116,14 +98,13 @@ pub(crate) async fn get_sync_checkpoint(
     let Some(row) = row else {
         return Ok(None);
     };
-    let acc_uuid: Uuid = col(&row, "account_id", "sync_checkpoint")?;
-    let dom_raw: String = col(&row, "domain", "sync_checkpoint")?;
+    let r = RowReader::new(&row, "sync_checkpoint");
     Ok(Some(SyncCheckpoint {
-        account_id: AccountId::from_uuid(acc_uuid),
-        domain: enum_from_str(&dom_raw, "sync_checkpoint.domain")?,
-        scope_key: col(&row, "scope_key", "sync_checkpoint")?,
-        cursor: col(&row, "cursor", "sync_checkpoint")?,
-        updated_at: col(&row, "updated_at", "sync_checkpoint")?,
+        account_id: r.id("account_id", AccountId::from_uuid)?,
+        domain: r.enum_val("domain")?,
+        scope_key: r.get("scope_key")?,
+        cursor: r.get("cursor")?,
+        updated_at: r.get("updated_at")?,
     }))
 }
 
@@ -270,6 +251,8 @@ pub(crate) async fn release_sync_lease(
           AND domain = $2
           AND holder_id = $3
           AND lease_epoch = $4
+          AND lease_epoch > 0
+          AND expires_at > TO_TIMESTAMP(0)
         ",
     )
     .bind(account_id.as_uuid())
@@ -328,6 +311,8 @@ pub(crate) async fn ack_wakeup_seq(
         WHERE account_id = $1
           AND domain = $2
           AND lease_epoch = $3
+          AND lease_epoch > 0
+          AND expires_at > TO_TIMESTAMP(0)
         ",
     )
     .bind(account_id.as_uuid())
@@ -468,47 +453,26 @@ pub(crate) async fn fail_automation(
     error: &str,
     retry_at: Option<DateTime<Utc>>,
 ) -> StorageResult<bool> {
-    let res = if let Some(next_run) = retry_at {
-        sqlx::query(
-            r"
-            UPDATE scheduled_automations
-            SET state = 'pending',
-                run_at = $4,
-                last_error = $3,
-                claim_token = NULL,
-                claim_expires_at = NULL,
-                updated_at = NOW()
-            WHERE id = $1
-              AND state = 'claimed'
-              AND claim_token = $2
-            ",
-        )
-        .bind(id)
-        .bind(claim_token)
-        .bind(error)
-        .bind(next_run)
-        .execute(pool)
-        .await
-    } else {
-        sqlx::query(
-            r"
-            UPDATE scheduled_automations
-            SET state = 'failed',
-                last_error = $3,
-                claim_token = NULL,
-                claim_expires_at = NULL,
-                updated_at = NOW()
-            WHERE id = $1
-              AND state = 'claimed'
-              AND claim_token = $2
-            ",
-        )
-        .bind(id)
-        .bind(claim_token)
-        .bind(error)
-        .execute(pool)
-        .await
-    }
+    let res = sqlx::query(
+        r"
+        UPDATE scheduled_automations
+        SET state = CASE WHEN $4::timestamptz IS NOT NULL THEN 'pending' ELSE 'failed' END,
+            run_at = COALESCE($4, run_at),
+            last_error = $3,
+            claim_token = NULL,
+            claim_expires_at = NULL,
+            updated_at = NOW()
+        WHERE id = $1
+          AND state = 'claimed'
+          AND claim_token = $2
+        ",
+    )
+    .bind(id)
+    .bind(claim_token)
+    .bind(error)
+    .bind(retry_at)
+    .execute(pool)
+    .await
     .map_err(|e| map_sqlx_error(e, "scheduled_automation", id))?;
 
     Ok(res.rows_affected() > 0)

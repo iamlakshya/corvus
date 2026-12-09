@@ -8,266 +8,105 @@ use core_model::{
     AccountId, Calendar, CalendarEvent, CalendarId, EditedFields, EventId, EventOccurrenceOverride,
     EventReminder, Invitation, InvitationId, MessageId, ReminderState,
 };
-use sqlx::Row;
 use sqlx::postgres::PgRow;
 use storage_core::{CalendarStore, StorageResult};
-use uuid::Uuid;
 
-use crate::{
-    PostgresStorage, enum_from_str, enum_to_str, from_json_value, i32_to_u32, map_sqlx_error,
-    to_json_value, u32_to_i32,
-};
+use crate::{PostgresStorage, RowReader, enum_to_str, map_sqlx_error, to_json_value, u32_to_i32};
 
 fn row_to_calendar(row: &PgRow) -> StorageResult<Calendar> {
-    let id: Uuid = row
-        .try_get("id")
-        .map_err(|e| map_sqlx_error(e, "calendar", "id"))?;
-    let account_id: Uuid = row
-        .try_get("account_id")
-        .map_err(|e| map_sqlx_error(e, "calendar", id.to_string()))?;
-
+    let r = RowReader::new(row, "calendar");
     Ok(Calendar {
-        id: CalendarId::from_uuid(id),
-        account_id: AccountId::from_uuid(account_id),
-        name: row
-            .try_get("name")
-            .map_err(|e| map_sqlx_error(e, "calendar", id.to_string()))?,
-        description: row
-            .try_get("description")
-            .map_err(|e| map_sqlx_error(e, "calendar", id.to_string()))?,
-        color: row
-            .try_get("color")
-            .map_err(|e| map_sqlx_error(e, "calendar", id.to_string()))?,
-        timezone: row
-            .try_get("timezone")
-            .map_err(|e| map_sqlx_error(e, "calendar", id.to_string()))?,
-        read_only: row
-            .try_get("read_only")
-            .map_err(|e| map_sqlx_error(e, "calendar", id.to_string()))?,
-        is_primary: row
-            .try_get("is_primary")
-            .map_err(|e| map_sqlx_error(e, "calendar", id.to_string()))?,
-        sync_enabled: row
-            .try_get("sync_enabled")
-            .map_err(|e| map_sqlx_error(e, "calendar", id.to_string()))?,
-        created_at: row
-            .try_get("created_at")
-            .map_err(|e| map_sqlx_error(e, "calendar", id.to_string()))?,
-        updated_at: row
-            .try_get("updated_at")
-            .map_err(|e| map_sqlx_error(e, "calendar", id.to_string()))?,
+        id: r.id("id", CalendarId::from_uuid)?,
+        account_id: r.id("account_id", AccountId::from_uuid)?,
+        name: r.get("name")?,
+        description: r.get("description")?,
+        color: r.get("color")?,
+        timezone: r.get("timezone")?,
+        read_only: r.get("read_only")?,
+        is_primary: r.get("is_primary")?,
+        sync_enabled: r.get("sync_enabled")?,
+        created_at: r.get("created_at")?,
+        updated_at: r.get("updated_at")?,
     })
 }
 
 fn row_to_event(row: &PgRow) -> StorageResult<CalendarEvent> {
-    let id: Uuid = row
-        .try_get("id")
-        .map_err(|e| map_sqlx_error(e, "calendar_event", "id"))?;
-    let calendar_id: Uuid = row
-        .try_get("calendar_id")
-        .map_err(|e| map_sqlx_error(e, "calendar_event", id.to_string()))?;
-    let account_id: Uuid = row
-        .try_get("account_id")
-        .map_err(|e| map_sqlx_error(e, "calendar_event", id.to_string()))?;
-    let status_raw: String = row
-        .try_get("status")
-        .map_err(|e| map_sqlx_error(e, "calendar_event", id.to_string()))?;
-    let transp_raw: String = row
-        .try_get("transparency")
-        .map_err(|e| map_sqlx_error(e, "calendar_event", id.to_string()))?;
-    let organizer_val: Option<serde_json::Value> = row
-        .try_get("organizer_json")
-        .map_err(|e| map_sqlx_error(e, "calendar_event", id.to_string()))?;
-    let attendees_val: serde_json::Value = row
-        .try_get("attendees_json")
-        .map_err(|e| map_sqlx_error(e, "calendar_event", id.to_string()))?;
-    let edited_i16: i16 = row
-        .try_get("edited_fields")
-        .map_err(|e| map_sqlx_error(e, "calendar_event", id.to_string()))?;
-    let seq_i32: i32 = row
-        .try_get("sequence")
-        .map_err(|e| map_sqlx_error(e, "calendar_event", id.to_string()))?;
-
+    let r = RowReader::new(row, "calendar_event");
+    let edited_bits = r.u8_from_i16("edited_fields")?;
     Ok(CalendarEvent {
-        id: EventId::from_uuid(id),
-        calendar_id: CalendarId::from_uuid(calendar_id),
-        account_id: AccountId::from_uuid(account_id),
-        series_uid: row
-            .try_get("series_uid")
-            .map_err(|e| map_sqlx_error(e, "calendar_event", id.to_string()))?,
-        recurrence_id: row
-            .try_get("recurrence_id")
-            .map_err(|e| map_sqlx_error(e, "calendar_event", id.to_string()))?,
-        rrule: row
-            .try_get("rrule")
-            .map_err(|e| map_sqlx_error(e, "calendar_event", id.to_string()))?,
-        summary: row
-            .try_get("summary")
-            .map_err(|e| map_sqlx_error(e, "calendar_event", id.to_string()))?,
-        description: row
-            .try_get("description")
-            .map_err(|e| map_sqlx_error(e, "calendar_event", id.to_string()))?,
-        location: row
-            .try_get("location")
-            .map_err(|e| map_sqlx_error(e, "calendar_event", id.to_string()))?,
-        join_url: row
-            .try_get("join_url")
-            .map_err(|e| map_sqlx_error(e, "calendar_event", id.to_string()))?,
-        starts_at: row
-            .try_get("starts_at")
-            .map_err(|e| map_sqlx_error(e, "calendar_event", id.to_string()))?,
-        ends_at: row
-            .try_get("ends_at")
-            .map_err(|e| map_sqlx_error(e, "calendar_event", id.to_string()))?,
-        all_day: row
-            .try_get("all_day")
-            .map_err(|e| map_sqlx_error(e, "calendar_event", id.to_string()))?,
-        timezone: row
-            .try_get("timezone")
-            .map_err(|e| map_sqlx_error(e, "calendar_event", id.to_string()))?,
-        status: enum_from_str(&status_raw, "calendar_event.status")?,
-        transparency: enum_from_str(&transp_raw, "calendar_event.transparency")?,
-        organizer: organizer_val
-            .map(|v| from_json_value(v, "calendar_event.organizer"))
-            .transpose()?,
-        attendees: from_json_value(attendees_val, "calendar_event.attendees")?,
-        edited_fields: EditedFields::from_bits_truncate(u8::try_from(edited_i16).unwrap_or(0)),
-        sequence: i32_to_u32(seq_i32, "calendar_event.sequence")?,
-        created_at: row
-            .try_get("created_at")
-            .map_err(|e| map_sqlx_error(e, "calendar_event", id.to_string()))?,
-        updated_at: row
-            .try_get("updated_at")
-            .map_err(|e| map_sqlx_error(e, "calendar_event", id.to_string()))?,
+        id: r.id("id", EventId::from_uuid)?,
+        calendar_id: r.id("calendar_id", CalendarId::from_uuid)?,
+        account_id: r.id("account_id", AccountId::from_uuid)?,
+        series_uid: r.get("series_uid")?,
+        recurrence_id: r.get("recurrence_id")?,
+        rrule: r.get("rrule")?,
+        summary: r.get("summary")?,
+        description: r.get("description")?,
+        location: r.get("location")?,
+        join_url: r.get("join_url")?,
+        starts_at: r.get("starts_at")?,
+        ends_at: r.get("ends_at")?,
+        all_day: r.get("all_day")?,
+        timezone: r.get("timezone")?,
+        status: r.enum_val("status")?,
+        transparency: r.enum_val("transparency")?,
+        organizer: r.opt_json("organizer_json")?,
+        attendees: r.json("attendees_json")?,
+        edited_fields: EditedFields::from_bits_truncate(edited_bits),
+        sequence: r.u32_col("sequence")?,
+        created_at: r.get("created_at")?,
+        updated_at: r.get("updated_at")?,
     })
 }
 
 fn row_to_override(row: &PgRow) -> StorageResult<EventOccurrenceOverride> {
-    let series_event_id: Uuid = row
-        .try_get("series_event_id")
-        .map_err(|e| map_sqlx_error(e, "event_override", "series_event_id"))?;
-    let edited_i16: i16 = row
-        .try_get("edited_fields")
-        .map_err(|e| map_sqlx_error(e, "event_override", series_event_id.to_string()))?;
-
+    let r = RowReader::new(row, "event_override");
+    let edited_bits = r.u8_from_i16("edited_fields")?;
     Ok(EventOccurrenceOverride {
-        series_event_id: EventId::from_uuid(series_event_id),
-        recurrence_id: row
-            .try_get("recurrence_id")
-            .map_err(|e| map_sqlx_error(e, "event_override", series_event_id.to_string()))?,
-        cancelled: row
-            .try_get("cancelled")
-            .map_err(|e| map_sqlx_error(e, "event_override", series_event_id.to_string()))?,
-        summary: row
-            .try_get("summary")
-            .map_err(|e| map_sqlx_error(e, "event_override", series_event_id.to_string()))?,
-        description: row
-            .try_get("description")
-            .map_err(|e| map_sqlx_error(e, "event_override", series_event_id.to_string()))?,
-        location: row
-            .try_get("location")
-            .map_err(|e| map_sqlx_error(e, "event_override", series_event_id.to_string()))?,
-        starts_at: row
-            .try_get("starts_at")
-            .map_err(|e| map_sqlx_error(e, "event_override", series_event_id.to_string()))?,
-        ends_at: row
-            .try_get("ends_at")
-            .map_err(|e| map_sqlx_error(e, "event_override", series_event_id.to_string()))?,
-        join_url: row
-            .try_get("join_url")
-            .map_err(|e| map_sqlx_error(e, "event_override", series_event_id.to_string()))?,
-        edited_fields: EditedFields::from_bits_truncate(u8::try_from(edited_i16).unwrap_or(0)),
+        series_event_id: r.id("series_event_id", EventId::from_uuid)?,
+        recurrence_id: r.get("recurrence_id")?,
+        cancelled: r.get("cancelled")?,
+        summary: r.get("summary")?,
+        description: r.get("description")?,
+        location: r.get("location")?,
+        starts_at: r.get("starts_at")?,
+        ends_at: r.get("ends_at")?,
+        join_url: r.get("join_url")?,
+        edited_fields: EditedFields::from_bits_truncate(edited_bits),
     })
 }
 
 fn row_to_invitation(row: &PgRow) -> StorageResult<Invitation> {
-    let id: Uuid = row
-        .try_get("id")
-        .map_err(|e| map_sqlx_error(e, "invitation", "id"))?;
-    let account_id: Uuid = row
-        .try_get("account_id")
-        .map_err(|e| map_sqlx_error(e, "invitation", id.to_string()))?;
-    let message_id: Uuid = row
-        .try_get("message_id")
-        .map_err(|e| map_sqlx_error(e, "invitation", id.to_string()))?;
-    let calendar_event_id: Option<Uuid> = row
-        .try_get("calendar_event_id")
-        .map_err(|e| map_sqlx_error(e, "invitation", id.to_string()))?;
-    let method_raw: String = row
-        .try_get("method")
-        .map_err(|e| map_sqlx_error(e, "invitation", id.to_string()))?;
-    let organizer_val: serde_json::Value = row
-        .try_get("organizer_json")
-        .map_err(|e| map_sqlx_error(e, "invitation", id.to_string()))?;
-    let part_stat_raw: String = row
-        .try_get("part_stat")
-        .map_err(|e| map_sqlx_error(e, "invitation", id.to_string()))?;
-    let route_raw: String = row
-        .try_get("answer_route")
-        .map_err(|e| map_sqlx_error(e, "invitation", id.to_string()))?;
-    let seq_i32: i32 = row
-        .try_get("sequence")
-        .map_err(|e| map_sqlx_error(e, "invitation", id.to_string()))?;
-
+    let r = RowReader::new(row, "invitation");
     Ok(Invitation {
-        id: InvitationId::from_uuid(id),
-        account_id: AccountId::from_uuid(account_id),
-        message_id: MessageId::from_uuid(message_id),
-        calendar_event_id: calendar_event_id.map(EventId::from_uuid),
-        series_uid: row
-            .try_get("series_uid")
-            .map_err(|e| map_sqlx_error(e, "invitation", id.to_string()))?,
-        recurrence_id: row
-            .try_get("recurrence_id")
-            .map_err(|e| map_sqlx_error(e, "invitation", id.to_string()))?,
-        method: enum_from_str(&method_raw, "invitation.method")?,
-        organizer: from_json_value(organizer_val, "invitation.organizer")?,
-        summary: row
-            .try_get("summary")
-            .map_err(|e| map_sqlx_error(e, "invitation", id.to_string()))?,
-        starts_at: row
-            .try_get("starts_at")
-            .map_err(|e| map_sqlx_error(e, "invitation", id.to_string()))?,
-        ends_at: row
-            .try_get("ends_at")
-            .map_err(|e| map_sqlx_error(e, "invitation", id.to_string()))?,
-        part_stat: enum_from_str(&part_stat_raw, "invitation.part_stat")?,
-        answer_route: enum_from_str(&route_raw, "invitation.answer_route")?,
-        sequence: i32_to_u32(seq_i32, "invitation.sequence")?,
-        responded_at: row
-            .try_get("responded_at")
-            .map_err(|e| map_sqlx_error(e, "invitation", id.to_string()))?,
+        id: r.id("id", InvitationId::from_uuid)?,
+        account_id: r.id("account_id", AccountId::from_uuid)?,
+        message_id: r.id("message_id", MessageId::from_uuid)?,
+        calendar_event_id: r.opt_id("calendar_event_id", EventId::from_uuid)?,
+        series_uid: r.get("series_uid")?,
+        recurrence_id: r.get("recurrence_id")?,
+        method: r.enum_val("method")?,
+        organizer: r.json("organizer_json")?,
+        summary: r.get("summary")?,
+        starts_at: r.get("starts_at")?,
+        ends_at: r.get("ends_at")?,
+        part_stat: r.enum_val("part_stat")?,
+        answer_route: r.enum_val("answer_route")?,
+        sequence: r.u32_col("sequence")?,
+        responded_at: r.get("responded_at")?,
     })
 }
 
 fn row_to_reminder(row: &PgRow) -> StorageResult<EventReminder> {
-    let id: String = row
-        .try_get("id")
-        .map_err(|e| map_sqlx_error(e, "event_reminder", "id"))?;
-    let event_id: Uuid = row
-        .try_get("event_id")
-        .map_err(|e| map_sqlx_error(e, "event_reminder", &id))?;
-    let account_id: Uuid = row
-        .try_get("account_id")
-        .map_err(|e| map_sqlx_error(e, "event_reminder", &id))?;
-    let state_raw: String = row
-        .try_get("state")
-        .map_err(|e| map_sqlx_error(e, "event_reminder", &id))?;
-
+    let r = RowReader::new(row, "event_reminder");
     Ok(EventReminder {
-        id: id.clone(),
-        event_id: EventId::from_uuid(event_id),
-        account_id: AccountId::from_uuid(account_id),
-        trigger_at: row
-            .try_get("trigger_at")
-            .map_err(|e| map_sqlx_error(e, "event_reminder", &id))?,
-        snoozed_until: row
-            .try_get("snoozed_until")
-            .map_err(|e| map_sqlx_error(e, "event_reminder", &id))?,
-        state: enum_from_str(&state_raw, "event_reminder.state")?,
-        updated_at: row
-            .try_get("updated_at")
-            .map_err(|e| map_sqlx_error(e, "event_reminder", &id))?,
+        id: r.get("id")?,
+        event_id: r.id("event_id", EventId::from_uuid)?,
+        account_id: r.id("account_id", AccountId::from_uuid)?,
+        trigger_at: r.get("trigger_at")?,
+        snoozed_until: r.get("snoozed_until")?,
+        state: r.enum_val("state")?,
+        updated_at: r.get("updated_at")?,
     })
 }
 

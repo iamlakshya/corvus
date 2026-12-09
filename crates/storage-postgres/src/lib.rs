@@ -16,13 +16,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use blob_cas::{CasBackend, KeyringVault};
-use chrono::{DateTime, Utc};
-use core_model::PageCursor;
-use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use sqlx::{PgPool, Row};
 use storage_core::{BackendCapabilities, StorageBundle, StorageError, StorageResult};
-use uuid::Uuid;
 
 pub mod accounts;
 pub mod accounts_audit;
@@ -34,6 +30,7 @@ pub mod mail;
 pub mod mail_aux;
 pub mod mail_messages;
 pub mod outbox;
+mod row;
 pub mod search;
 pub mod search_sql;
 pub mod workflows;
@@ -44,6 +41,12 @@ pub use outbox::{OUTBOX_NOTIFY_CHANNEL, OutboxNotification, OutboxNotificationSt
 pub use search_sql::{
     SearchParam, SearchQueryPlan, build_lexical_search_plan, cosine_similarity,
     format_pgvector_literal,
+};
+
+pub(crate) use row::{
+    RowReader, decode_name_cursor, decode_time_cursor, encode_name_cursor, encode_time_cursor,
+    enum_to_str, escape_like_pattern, i64_to_u64, paginate_rows, to_json_value, ttl_expiry,
+    u32_to_i32, u64_to_i64,
 };
 
 /// Embedded forward-only PostgreSQL migrations compiled directly into the binary.
@@ -244,11 +247,24 @@ pub const fn capabilities_for_extensions(extensions: PgExtensionFlags) -> Backen
     }
 }
 
+/// Probes installed PostgreSQL extensions and verifies that `message_embeddings.embedding`
+/// actually uses the native `vector` column type (preventing SQLSTATE 42804 mismatches if
+/// `pgvector` is installed after an initial `REAL[]` fallback migration).
 async fn probe_extensions(pool: &PgPool) -> StorageResult<PgExtensionFlags> {
     let row = sqlx::query(
         r"
         SELECT
-            EXISTS(SELECT 1 FROM pg_extension WHERE extname = 'vector') AS has_pgvector,
+            EXISTS(SELECT 1 FROM pg_extension WHERE extname = 'vector')
+                AND COALESCE((
+                    SELECT t.typname = 'vector'
+                    FROM pg_attribute a
+                    JOIN pg_class c ON c.oid = a.attrelid
+                    JOIN pg_type t ON t.oid = a.atttypid
+                    WHERE c.relname = 'message_embeddings'
+                      AND pg_table_is_visible(c.oid)
+                      AND a.attname = 'embedding'
+                      AND NOT a.attisdropped
+                ), FALSE) AS has_pgvector,
             EXISTS(SELECT 1 FROM pg_type WHERE typname = 'halfvec') AS has_halfvec,
             EXISTS(SELECT 1 FROM pg_extension WHERE extname = 'pg_trgm') AS has_pg_trgm
         ",
@@ -257,10 +273,15 @@ async fn probe_extensions(pool: &PgPool) -> StorageResult<PgExtensionFlags> {
     .await
     .map_err(|err| map_sqlx_error(err, "pg_extension", "probe"))?;
 
+    let r = RowReader::new(&row, "pg_extension");
+    let has_pgvector: bool = r.get("has_pgvector")?;
+    let has_halfvec_type: bool = r.get("has_halfvec")?;
+    let has_pg_trgm: bool = r.get("has_pg_trgm")?;
+
     Ok(PgExtensionFlags {
-        has_pgvector: row.try_get("has_pgvector").unwrap_or(false),
-        has_halfvec: row.try_get("has_halfvec").unwrap_or(false),
-        has_pg_trgm: row.try_get("has_pg_trgm").unwrap_or(false),
+        has_pgvector,
+        has_halfvec: has_pgvector && has_halfvec_type,
+        has_pg_trgm,
     })
 }
 
@@ -318,159 +339,6 @@ pub fn map_sqlx_error(
     }
 }
 
-pub(crate) fn col<'r, T>(
-    row: &'r sqlx::postgres::PgRow,
-    name: &str,
-    entity: &'static str,
-) -> StorageResult<T>
-where
-    T: sqlx::Decode<'r, sqlx::Postgres> + sqlx::Type<sqlx::Postgres>,
-{
-    row.try_get(name)
-        .map_err(|e| map_sqlx_error(e, entity, name))
-}
-
-pub(crate) fn u64_to_i64(value: u64, field: &str) -> StorageResult<i64> {
-    i64::try_from(value).map_err(|_| StorageError::InvalidInput {
-        detail: format!("{field} exceeds PostgreSQL BIGINT range: {value}"),
-    })
-}
-
-pub(crate) fn i64_to_u64(value: i64, field: &str) -> StorageResult<u64> {
-    u64::try_from(value).map_err(|_| StorageError::Serialization {
-        detail: format!("negative value {value} read for unsigned field {field}"),
-    })
-}
-
-pub(crate) fn u32_to_i32(value: u32, field: &str) -> StorageResult<i32> {
-    i32::try_from(value).map_err(|_| StorageError::InvalidInput {
-        detail: format!("{field} exceeds PostgreSQL INTEGER range: {value}"),
-    })
-}
-
-pub(crate) fn i32_to_u32(value: i32, field: &str) -> StorageResult<u32> {
-    u32::try_from(value).map_err(|_| StorageError::Serialization {
-        detail: format!("negative value {value} read for unsigned field {field}"),
-    })
-}
-
-pub(crate) fn i32_to_u16(value: i32, field: &str) -> StorageResult<u16> {
-    u16::try_from(value).map_err(|_| StorageError::Serialization {
-        detail: format!("out-of-range value {value} read for u16 field {field}"),
-    })
-}
-
-pub(crate) fn enum_to_str<T: Serialize>(value: &T, field: &str) -> StorageResult<String> {
-    match serde_json::to_value(value) {
-        Ok(serde_json::Value::String(s)) => Ok(s),
-        Ok(other) => Err(StorageError::Serialization {
-            detail: format!("expected string enum serialization for {field}, got {other}"),
-        }),
-        Err(err) => Err(StorageError::Serialization {
-            detail: format!("failed to serialize {field}: {err}"),
-        }),
-    }
-}
-
-pub(crate) fn enum_from_str<T: for<'de> Deserialize<'de>>(
-    raw: &str,
-    field: &str,
-) -> StorageResult<T> {
-    serde_json::from_value(serde_json::Value::String(raw.to_owned())).map_err(|err| {
-        StorageError::Serialization {
-            detail: format!("invalid enum value '{raw}' for {field}: {err}"),
-        }
-    })
-}
-
-pub(crate) fn to_json_value<T: Serialize>(
-    value: &T,
-    field: &str,
-) -> StorageResult<serde_json::Value> {
-    serde_json::to_value(value).map_err(|err| StorageError::Serialization {
-        detail: format!("failed to serialize {field} to JSONB: {err}"),
-    })
-}
-
-pub(crate) fn from_json_value<T: for<'de> Deserialize<'de>>(
-    value: serde_json::Value,
-    field: &str,
-) -> StorageResult<T> {
-    serde_json::from_value(value).map_err(|err| StorageError::Serialization {
-        detail: format!("failed to deserialize {field} from JSONB: {err}"),
-    })
-}
-
-#[derive(Serialize, Deserialize)]
-struct TimeKeysetCursor {
-    ts: DateTime<Utc>,
-    id: Uuid,
-}
-
-#[derive(Serialize, Deserialize)]
-struct NameKeysetCursor {
-    name: String,
-    id: Uuid,
-}
-
-/// Encodes a `(timestamp, uuid)` keyset pagination cursor.
-pub(crate) fn encode_time_cursor(ts: DateTime<Utc>, id: Uuid) -> StorageResult<PageCursor> {
-    let raw = serde_json::to_string(&TimeKeysetCursor { ts, id }).map_err(|err| {
-        StorageError::Serialization {
-            detail: format!("failed to encode time cursor: {err}"),
-        }
-    })?;
-    Ok(PageCursor::new(raw))
-}
-
-/// Decodes a `(timestamp, uuid)` keyset pagination cursor.
-pub(crate) fn decode_time_cursor(cursor: &PageCursor) -> StorageResult<(DateTime<Utc>, Uuid)> {
-    let parsed: TimeKeysetCursor =
-        serde_json::from_str(cursor.as_str()).map_err(|err| StorageError::InvalidInput {
-            detail: format!("invalid time pagination cursor: {err}"),
-        })?;
-    Ok((parsed.ts, parsed.id))
-}
-
-/// Encodes a `(name, uuid)` keyset pagination cursor.
-pub(crate) fn encode_name_cursor(name: &str, id: Uuid) -> StorageResult<PageCursor> {
-    let raw = serde_json::to_string(&NameKeysetCursor {
-        name: name.to_owned(),
-        id,
-    })
-    .map_err(|err| StorageError::Serialization {
-        detail: format!("failed to encode name cursor: {err}"),
-    })?;
-    Ok(PageCursor::new(raw))
-}
-
-/// Decodes a `(name, uuid)` keyset pagination cursor.
-pub(crate) fn decode_name_cursor(cursor: &PageCursor) -> StorageResult<(String, Uuid)> {
-    let parsed: NameKeysetCursor =
-        serde_json::from_str(cursor.as_str()).map_err(|err| StorageError::InvalidInput {
-            detail: format!("invalid name pagination cursor: {err}"),
-        })?;
-    Ok((parsed.name, parsed.id))
-}
-
-/// Escapes `%`, `_`, and `\` for PostgreSQL `ILIKE ... ESCAPE '\'` patterns.
-#[must_use]
-pub(crate) fn escape_like_pattern(input: &str) -> String {
-    let mut out = String::with_capacity(input.len() + 2);
-    out.push('%');
-    for ch in input.chars() {
-        match ch {
-            '\\' | '%' | '_' => {
-                out.push('\\');
-                out.push(ch);
-            }
-            other => out.push(other),
-        }
-    }
-    out.push('%');
-    out
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -480,6 +348,7 @@ mod tests {
     fn migration_sql_contains_required_postgres_17_and_neon_features() {
         assert!(INITIAL_MIGRATION_SQL.contains("CREATE EXTENSION IF NOT EXISTS pg_trgm;"));
         assert!(INITIAL_MIGRATION_SQL.contains("CREATE EXTENSION IF NOT EXISTS vector;"));
+        assert!(INITIAL_MIGRATION_SQL.contains("insufficient_privilege"));
         assert!(INITIAL_MIGRATION_SQL.contains("COMPRESSION lz4"));
         assert!(INITIAL_MIGRATION_SQL.contains("TSVECTOR GENERATED ALWAYS AS"));
         assert!(INITIAL_MIGRATION_SQL.contains("USING GIN"));
@@ -555,38 +424,5 @@ mod tests {
         assert!(!without_vec.native_vector_index);
         assert!(without_vec.cross_process_notify);
         assert!(without_vec.multi_writer_leases);
-    }
-
-    #[test]
-    fn keyset_cursors_roundtrip_and_reject_malformed_tokens() {
-        let now = Utc::now();
-        let id = Uuid::now_v7();
-
-        let tc = encode_time_cursor(now, id).unwrap();
-        let (ts_out, id_out) = decode_time_cursor(&tc).unwrap();
-        assert_eq!(ts_out, now);
-        assert_eq!(id_out, id);
-
-        let nc = encode_name_cursor("Alice Smith", id).unwrap();
-        let (name_out, nid_out) = decode_name_cursor(&nc).unwrap();
-        assert_eq!(name_out, "Alice Smith");
-        assert_eq!(nid_out, id);
-
-        assert!(matches!(
-            decode_time_cursor(&PageCursor::new("not-json")),
-            Err(StorageError::InvalidInput { .. })
-        ));
-        assert!(matches!(
-            decode_name_cursor(&PageCursor::new("{}")),
-            Err(StorageError::InvalidInput { .. })
-        ));
-    }
-
-    #[test]
-    fn escape_like_pattern_neutralizes_wildcards() {
-        assert_eq!(
-            escape_like_pattern("100%_done\\ok"),
-            "%100\\%\\_done\\\\ok%"
-        );
     }
 }

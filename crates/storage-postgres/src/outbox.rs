@@ -5,20 +5,19 @@
 //! and a [`PgListener`] helper (`corvus_events`) for sub-2 ms SSE/WebSocket wakeup.
 
 use async_trait::async_trait;
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use core_model::{AccountId, EventSeqId, WebhookId};
 use serde::{Deserialize, Serialize};
-use sqlx::Row;
 use sqlx::postgres::{PgListener, PgRow};
 use storage_core::{
     EventOutboxStore, NewOutboxEvent, OutboxEvent, StorageError, StorageResult, WebhookDelivery,
-    WebhookDeliveryOutcome, WebhookSubscription,
+    WebhookDeliveryOutcome, WebhookDeliveryState, WebhookSubscription,
 };
 use uuid::Uuid;
 
 use crate::{
-    PostgresStorage, enum_from_str, enum_to_str, i32_to_u16, i32_to_u32, i64_to_u64,
-    map_sqlx_error, u32_to_i32, u64_to_i64,
+    PostgresStorage, RowReader, enum_to_str, i64_to_u64, map_sqlx_error, ttl_expiry, u32_to_i32,
+    u64_to_i64,
 };
 
 /// PostgreSQL `LISTEN / NOTIFY` channel emitted by `trg_events_notify` on every outbox insert.
@@ -106,137 +105,53 @@ impl PostgresStorage {
 }
 
 fn row_to_outbox_event(row: &PgRow) -> StorageResult<OutboxEvent> {
-    let seq_i64: i64 = row
-        .try_get("seq")
-        .map_err(|e| map_sqlx_error(e, "outbox_event", "seq"))?;
-    let id: Uuid = row
-        .try_get("id")
-        .map_err(|e| map_sqlx_error(e, "outbox_event", seq_i64.to_string()))?;
-    let account_id: Option<Uuid> = row
-        .try_get("account_id")
-        .map_err(|e| map_sqlx_error(e, "outbox_event", id.to_string()))?;
-
+    let r = RowReader::new(row, "outbox_event");
     Ok(OutboxEvent {
-        seq: i64_to_u64(seq_i64, "events.seq")?,
-        id: EventSeqId::from_uuid(id),
-        event_type: row
-            .try_get("event_type")
-            .map_err(|e| map_sqlx_error(e, "outbox_event", id.to_string()))?,
-        schema_version: row
-            .try_get("schema_version")
-            .map_err(|e| map_sqlx_error(e, "outbox_event", id.to_string()))?,
-        account_id: account_id.map(AccountId::from_uuid),
-        resource_kind: row
-            .try_get("resource_kind")
-            .map_err(|e| map_sqlx_error(e, "outbox_event", id.to_string()))?,
-        resource_id: row
-            .try_get("resource_id")
-            .map_err(|e| map_sqlx_error(e, "outbox_event", id.to_string()))?,
-        payload_json: row
-            .try_get("payload_json")
-            .map_err(|e| map_sqlx_error(e, "outbox_event", id.to_string()))?,
-        occurred_at: row
-            .try_get("occurred_at")
-            .map_err(|e| map_sqlx_error(e, "outbox_event", id.to_string()))?,
+        seq: r.u64_col("seq")?,
+        id: r.id("id", EventSeqId::from_uuid)?,
+        event_type: r.get("event_type")?,
+        schema_version: r.get("schema_version")?,
+        account_id: r.opt_id("account_id", AccountId::from_uuid)?,
+        resource_kind: r.get("resource_kind")?,
+        resource_id: r.get("resource_id")?,
+        payload_json: r.get("payload_json")?,
+        occurred_at: r.get("occurred_at")?,
     })
 }
 
 fn row_to_webhook(row: &PgRow) -> StorageResult<WebhookSubscription> {
-    let id: Uuid = row
-        .try_get("id")
-        .map_err(|e| map_sqlx_error(e, "webhook", "id"))?;
-    let account_uuids: Vec<Uuid> = row
-        .try_get("account_ids")
-        .map_err(|e| map_sqlx_error(e, "webhook", id.to_string()))?;
-    let mode_raw: String = row
-        .try_get("payload_mode")
-        .map_err(|e| map_sqlx_error(e, "webhook", id.to_string()))?;
-    let failures_i32: i32 = row
-        .try_get("consecutive_failures")
-        .map_err(|e| map_sqlx_error(e, "webhook", id.to_string()))?;
-
+    let r = RowReader::new(row, "webhook");
     Ok(WebhookSubscription {
-        id: WebhookId::from_uuid(id),
-        url: row
-            .try_get("url")
-            .map_err(|e| map_sqlx_error(e, "webhook", id.to_string()))?,
-        secret_ref: row
-            .try_get("secret_ref")
-            .map_err(|e| map_sqlx_error(e, "webhook", id.to_string()))?,
-        previous_secret_ref: row
-            .try_get("previous_secret_ref")
-            .map_err(|e| map_sqlx_error(e, "webhook", id.to_string()))?,
-        event_types: row
-            .try_get("event_types")
-            .map_err(|e| map_sqlx_error(e, "webhook", id.to_string()))?,
-        account_ids: account_uuids
-            .into_iter()
-            .map(AccountId::from_uuid)
-            .collect(),
-        payload_mode: enum_from_str(&mode_raw, "webhook.payload_mode")?,
-        filter_expr: row
-            .try_get("filter_expr")
-            .map_err(|e| map_sqlx_error(e, "webhook", id.to_string()))?,
-        enabled: row
-            .try_get("enabled")
-            .map_err(|e| map_sqlx_error(e, "webhook", id.to_string()))?,
-        consecutive_failures: i32_to_u32(failures_i32, "webhook.consecutive_failures")?,
-        created_at: row
-            .try_get("created_at")
-            .map_err(|e| map_sqlx_error(e, "webhook", id.to_string()))?,
-        updated_at: row
-            .try_get("updated_at")
-            .map_err(|e| map_sqlx_error(e, "webhook", id.to_string()))?,
+        id: r.id("id", WebhookId::from_uuid)?,
+        url: r.get("url")?,
+        secret_ref: r.get("secret_ref")?,
+        previous_secret_ref: r.get("previous_secret_ref")?,
+        event_types: r.get("event_types")?,
+        account_ids: r.id_vec("account_ids", AccountId::from_uuid)?,
+        payload_mode: r.enum_val("payload_mode")?,
+        filter_expr: r.get("filter_expr")?,
+        enabled: r.get("enabled")?,
+        consecutive_failures: r.u32_col("consecutive_failures")?,
+        created_at: r.get("created_at")?,
+        updated_at: r.get("updated_at")?,
     })
 }
 
 fn row_to_delivery(row: &PgRow) -> StorageResult<WebhookDelivery> {
-    let id: String = row
-        .try_get("id")
-        .map_err(|e| map_sqlx_error(e, "webhook_delivery", "id"))?;
-    let webhook_id: Uuid = row
-        .try_get("webhook_id")
-        .map_err(|e| map_sqlx_error(e, "webhook_delivery", &id))?;
-    let event_seq_i64: i64 = row
-        .try_get("event_seq")
-        .map_err(|e| map_sqlx_error(e, "webhook_delivery", &id))?;
-    let attempt_i32: i32 = row
-        .try_get("attempt")
-        .map_err(|e| map_sqlx_error(e, "webhook_delivery", &id))?;
-    let state_raw: String = row
-        .try_get("state")
-        .map_err(|e| map_sqlx_error(e, "webhook_delivery", &id))?;
-    let http_status_opt: Option<i32> = row
-        .try_get("http_status")
-        .map_err(|e| map_sqlx_error(e, "webhook_delivery", &id))?;
-
+    let r = RowReader::new(row, "webhook_delivery");
     Ok(WebhookDelivery {
-        id: id.clone(),
-        webhook_id: WebhookId::from_uuid(webhook_id),
-        event_seq: i64_to_u64(event_seq_i64, "webhook_delivery.event_seq")?,
-        attempt: i32_to_u32(attempt_i32, "webhook_delivery.attempt")?,
-        state: enum_from_str(&state_raw, "webhook_delivery.state")?,
-        claim_token: row
-            .try_get("claim_token")
-            .map_err(|e| map_sqlx_error(e, "webhook_delivery", &id))?,
-        claim_expires_at: row
-            .try_get("claim_expires_at")
-            .map_err(|e| map_sqlx_error(e, "webhook_delivery", &id))?,
-        http_status: http_status_opt
-            .map(|s| i32_to_u16(s, "webhook_delivery.http_status"))
-            .transpose()?,
-        error_message: row
-            .try_get("error_message")
-            .map_err(|e| map_sqlx_error(e, "webhook_delivery", &id))?,
-        next_attempt_at: row
-            .try_get("next_attempt_at")
-            .map_err(|e| map_sqlx_error(e, "webhook_delivery", &id))?,
-        created_at: row
-            .try_get("created_at")
-            .map_err(|e| map_sqlx_error(e, "webhook_delivery", &id))?,
-        updated_at: row
-            .try_get("updated_at")
-            .map_err(|e| map_sqlx_error(e, "webhook_delivery", &id))?,
+        id: r.get("id")?,
+        webhook_id: r.id("webhook_id", WebhookId::from_uuid)?,
+        event_seq: r.u64_col("event_seq")?,
+        attempt: r.u32_col("attempt")?,
+        state: r.enum_val("state")?,
+        claim_token: r.get("claim_token")?,
+        claim_expires_at: r.get("claim_expires_at")?,
+        http_status: r.opt_u16("http_status")?,
+        error_message: r.get("error_message")?,
+        next_attempt_at: r.get("next_attempt_at")?,
+        created_at: r.get("created_at")?,
+        updated_at: r.get("updated_at")?,
     })
 }
 
@@ -442,12 +357,7 @@ impl EventOutboxStore for PostgresStorage {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let secs = u64_to_i64(lease_ttl_secs, "lease_ttl_secs")?;
-        let claim_expires_at =
-            now.checked_add_signed(Duration::seconds(secs))
-                .ok_or_else(|| StorageError::InvalidInput {
-                    detail: format!("lease_ttl_secs overflows timestamp: {lease_ttl_secs}"),
-                })?;
+        let claim_expires_at = ttl_expiry(now, lease_ttl_secs)?;
         let claim_prefix = format!("{worker_id}:{}", Uuid::now_v7());
 
         let rows = sqlx::query(CLAIM_DUE_WEBHOOK_DELIVERIES_SQL)
@@ -468,6 +378,11 @@ impl EventOutboxStore for PostgresStorage {
         claim_token: &str,
         outcome: &WebhookDeliveryOutcome<'_>,
     ) -> StorageResult<bool> {
+        if outcome.state == WebhookDeliveryState::InFlight {
+            return Err(StorageError::InvalidInput {
+                detail: "webhook delivery outcome state must not be in_flight".to_owned(),
+            });
+        }
         let state = enum_to_str(&outcome.state, "webhook_delivery.state")?;
         let http_status = outcome.http_status.map(i32::from);
 

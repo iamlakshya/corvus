@@ -7,29 +7,27 @@ use core_model::{
     AccountId, AttachmentId, AttachmentMeta, ContainerId, DraftId, EmailTemplate, MessageId,
     ReturnedReceipt, SenderIdentity, Signature, TransferId, TransferJob,
 };
-use sqlx::PgPool;
 use sqlx::postgres::PgRow;
+use sqlx::{PgPool, Postgres, QueryBuilder};
 use storage_core::{LocatorKind, LocatorRecord, StorageResult};
-use uuid::Uuid;
 
-use crate::{col, enum_from_str, enum_to_str, i64_to_u64, map_sqlx_error, u64_to_i64};
+use crate::{RowReader, enum_to_str, map_sqlx_error, u64_to_i64};
 
 fn row_to_sender_identity(row: &PgRow) -> StorageResult<SenderIdentity> {
-    let account_id: Uuid = col(row, "account_id", "sender_identity")?;
-    let ver_raw: String = col(row, "verification_state", "sender_identity")?;
+    let r = RowReader::new(row, "sender_identity");
     Ok(SenderIdentity {
-        id: col(row, "id", "sender_identity")?,
-        account_id: AccountId::from_uuid(account_id),
-        email: col(row, "email", "sender_identity")?,
-        display_name: col(row, "display_name", "sender_identity")?,
-        reply_to: col(row, "reply_to", "sender_identity")?,
-        auto_cc: col(row, "auto_cc", "sender_identity")?,
-        auto_bcc: col(row, "auto_bcc", "sender_identity")?,
-        is_wildcard: col(row, "is_wildcard", "sender_identity")?,
-        is_default: col(row, "is_default", "sender_identity")?,
-        verification_state: enum_from_str(&ver_raw, "sender_identity.verification_state")?,
-        delivery_enabled: col(row, "delivery_enabled", "sender_identity")?,
-        signature_id: col(row, "signature_id", "sender_identity")?,
+        id: r.get("id")?,
+        account_id: r.id("account_id", AccountId::from_uuid)?,
+        email: r.get("email")?,
+        display_name: r.get("display_name")?,
+        reply_to: r.get("reply_to")?,
+        auto_cc: r.get("auto_cc")?,
+        auto_bcc: r.get("auto_bcc")?,
+        is_wildcard: r.get("is_wildcard")?,
+        is_default: r.get("is_default")?,
+        verification_state: r.enum_val("verification_state")?,
+        delivery_enabled: r.get("delivery_enabled")?,
+        signature_id: r.get("signature_id")?,
     })
 }
 
@@ -110,16 +108,16 @@ pub(crate) async fn delete_sender_identity(pool: &PgPool, id: &str) -> StorageRe
 }
 
 fn row_to_signature(row: &PgRow) -> StorageResult<Signature> {
-    let account_id: Uuid = col(row, "account_id", "signature")?;
+    let r = RowReader::new(row, "signature");
     Ok(Signature {
-        id: col(row, "id", "signature")?,
-        account_id: AccountId::from_uuid(account_id),
-        name: col(row, "name", "signature")?,
-        text_body: col(row, "text_body", "signature")?,
-        html_body: col(row, "html_body", "signature")?,
-        is_default_new: col(row, "is_default_new", "signature")?,
-        is_default_reply: col(row, "is_default_reply", "signature")?,
-        updated_at: col(row, "updated_at", "signature")?,
+        id: r.get("id")?,
+        account_id: r.id("account_id", AccountId::from_uuid)?,
+        name: r.get("name")?,
+        text_body: r.get("text_body")?,
+        html_body: r.get("html_body")?,
+        is_default_new: r.get("is_default_new")?,
+        is_default_reply: r.get("is_default_reply")?,
+        updated_at: r.get("updated_at")?,
     })
 }
 
@@ -185,17 +183,17 @@ pub(crate) async fn delete_signature(pool: &PgPool, id: &str) -> StorageResult<b
 }
 
 fn row_to_template(row: &PgRow) -> StorageResult<EmailTemplate> {
-    let account_id: Option<Uuid> = col(row, "account_id", "email_template")?;
+    let r = RowReader::new(row, "email_template");
     Ok(EmailTemplate {
-        id: col(row, "id", "email_template")?,
-        account_id: account_id.map(AccountId::from_uuid),
-        name: col(row, "name", "email_template")?,
-        subject_template: col(row, "subject_template", "email_template")?,
-        body_markdown: col(row, "body_markdown", "email_template")?,
-        body_html: col(row, "body_html", "email_template")?,
-        placeholders: col(row, "placeholders", "email_template")?,
-        created_at: col(row, "created_at", "email_template")?,
-        updated_at: col(row, "updated_at", "email_template")?,
+        id: r.get("id")?,
+        account_id: r.opt_id("account_id", AccountId::from_uuid)?,
+        name: r.get("name")?,
+        subject_template: r.get("subject_template")?,
+        body_markdown: r.get("body_markdown")?,
+        body_html: r.get("body_html")?,
+        placeholders: r.get("placeholders")?,
+        created_at: r.get("created_at")?,
+        updated_at: r.get("updated_at")?,
     })
 }
 
@@ -236,32 +234,20 @@ pub(crate) async fn list_templates(
     pool: &PgPool,
     account_id: Option<AccountId>,
 ) -> StorageResult<Vec<EmailTemplate>> {
-    let rows = if let Some(aid) = account_id {
-        sqlx::query(
-            r"
-            SELECT id, account_id, name, subject_template, body_markdown,
-                   body_html, placeholders, created_at, updated_at
-            FROM email_templates
-            WHERE account_id = $1
-            ORDER BY name ASC, id ASC
-            ",
-        )
-        .bind(aid.as_uuid())
-        .fetch_all(pool)
-        .await
-    } else {
-        sqlx::query(
-            r"
-            SELECT id, account_id, name, subject_template, body_markdown,
-                   body_html, placeholders, created_at, updated_at
-            FROM email_templates
-            ORDER BY name ASC, id ASC
-            ",
-        )
-        .fetch_all(pool)
-        .await
+    let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(
+        "SELECT id, account_id, name, subject_template, body_markdown, \
+         body_html, placeholders, created_at, updated_at FROM email_templates",
+    );
+    if let Some(aid) = account_id {
+        qb.push(" WHERE account_id = ").push_bind(aid.as_uuid());
     }
-    .map_err(|e| map_sqlx_error(e, "email_template", "list"))?;
+    qb.push(" ORDER BY name ASC, id ASC");
+
+    let rows = qb
+        .build()
+        .fetch_all(pool)
+        .await
+        .map_err(|e| map_sqlx_error(e, "email_template", "list"))?;
 
     rows.iter().map(row_to_template).collect()
 }
@@ -325,28 +311,21 @@ pub(crate) async fn list_blocked_senders(
 }
 
 fn row_to_attachment(row: &PgRow) -> StorageResult<AttachmentMeta> {
-    let id: Uuid = col(row, "id", "attachment")?;
-    let message_id: Option<Uuid> = col(row, "message_id", "attachment")?;
-    let draft_id: Option<Uuid> = col(row, "draft_id", "attachment")?;
-    let account_id: Uuid = col(row, "account_id", "attachment")?;
-    let size_i64: i64 = col(row, "size_bytes", "attachment")?;
-    let location_raw: String = col(row, "location", "attachment")?;
-    let avail_raw: String = col(row, "availability", "attachment")?;
-
+    let r = RowReader::new(row, "attachment");
     Ok(AttachmentMeta {
-        id: AttachmentId::from_uuid(id),
-        message_id: message_id.map(MessageId::from_uuid),
-        draft_id: draft_id.map(DraftId::from_uuid),
-        account_id: AccountId::from_uuid(account_id),
-        blob_sha256: col(row, "blob_sha256", "attachment")?,
-        filename: col(row, "filename", "attachment")?,
-        mime_type: col(row, "mime_type", "attachment")?,
-        size_bytes: i64_to_u64(size_i64, "attachment.size_bytes")?,
-        disposition: col(row, "disposition", "attachment")?,
-        content_id: col(row, "content_id", "attachment")?,
-        location: enum_from_str(&location_raw, "attachment.location")?,
-        is_likely_decorative: col(row, "is_likely_decorative", "attachment")?,
-        availability: enum_from_str(&avail_raw, "attachment.availability")?,
+        id: r.id("id", AttachmentId::from_uuid)?,
+        message_id: r.opt_id("message_id", MessageId::from_uuid)?,
+        draft_id: r.opt_id("draft_id", DraftId::from_uuid)?,
+        account_id: r.id("account_id", AccountId::from_uuid)?,
+        blob_sha256: r.get("blob_sha256")?,
+        filename: r.get("filename")?,
+        mime_type: r.get("mime_type")?,
+        size_bytes: r.u64_col("size_bytes")?,
+        disposition: r.get("disposition")?,
+        content_id: r.get("content_id")?,
+        location: r.enum_val("location")?,
+        is_likely_decorative: r.get("is_likely_decorative")?,
+        availability: r.enum_val("availability")?,
     })
 }
 
@@ -459,29 +438,21 @@ pub(crate) async fn list_attachments_for_draft(
 }
 
 fn row_to_transfer(row: &PgRow) -> StorageResult<TransferJob> {
-    let id: Uuid = col(row, "id", "transfer_job")?;
-    let source_account_id: Uuid = col(row, "source_account_id", "transfer_job")?;
-    let source_message_id: Uuid = col(row, "source_message_id", "transfer_job")?;
-    let target_account_id: Uuid = col(row, "target_account_id", "transfer_job")?;
-    let target_container_id: Uuid = col(row, "target_container_id", "transfer_job")?;
-    let target_message_id: Option<Uuid> = col(row, "target_message_id", "transfer_job")?;
-    let stage_raw: String = col(row, "stage", "transfer_job")?;
-    let state_raw: String = col(row, "state", "transfer_job")?;
-
+    let r = RowReader::new(row, "transfer_job");
     Ok(TransferJob {
-        id: TransferId::from_uuid(id),
-        source_account_id: AccountId::from_uuid(source_account_id),
-        source_message_id: MessageId::from_uuid(source_message_id),
-        target_account_id: AccountId::from_uuid(target_account_id),
-        target_container_id: ContainerId::from_uuid(target_container_id),
-        delete_source: col(row, "delete_source", "transfer_job")?,
-        stage: enum_from_str(&stage_raw, "transfer_job.stage")?,
-        state: enum_from_str(&state_raw, "transfer_job.state")?,
-        blob_sha256: col(row, "blob_sha256", "transfer_job")?,
-        target_message_id: target_message_id.map(MessageId::from_uuid),
-        last_error: col(row, "last_error", "transfer_job")?,
-        created_at: col(row, "created_at", "transfer_job")?,
-        updated_at: col(row, "updated_at", "transfer_job")?,
+        id: r.id("id", TransferId::from_uuid)?,
+        source_account_id: r.id("source_account_id", AccountId::from_uuid)?,
+        source_message_id: r.id("source_message_id", MessageId::from_uuid)?,
+        target_account_id: r.id("target_account_id", AccountId::from_uuid)?,
+        target_container_id: r.id("target_container_id", ContainerId::from_uuid)?,
+        delete_source: r.get("delete_source")?,
+        stage: r.enum_val("stage")?,
+        state: r.enum_val("state")?,
+        blob_sha256: r.get("blob_sha256")?,
+        target_message_id: r.opt_id("target_message_id", MessageId::from_uuid)?,
+        last_error: r.get("last_error")?,
+        created_at: r.get("created_at")?,
+        updated_at: r.get("updated_at")?,
     })
 }
 
@@ -550,15 +521,13 @@ pub(crate) async fn get_transfer_job(
 }
 
 fn row_to_receipt(row: &PgRow) -> StorageResult<ReturnedReceipt> {
-    let message_id: Uuid = col(row, "message_id", "returned_receipt")?;
-    let account_id: Uuid = col(row, "account_id", "returned_receipt")?;
-    let status_raw: String = col(row, "status", "returned_receipt")?;
+    let r = RowReader::new(row, "returned_receipt");
     Ok(ReturnedReceipt {
-        message_id: MessageId::from_uuid(message_id),
-        account_id: AccountId::from_uuid(account_id),
-        disposition_notification_to: col(row, "disposition_notification_to", "returned_receipt")?,
-        status: enum_from_str(&status_raw, "returned_receipt.status")?,
-        acted_at: col(row, "acted_at", "returned_receipt")?,
+        message_id: r.id("message_id", MessageId::from_uuid)?,
+        account_id: r.id("account_id", AccountId::from_uuid)?,
+        disposition_notification_to: r.get("disposition_notification_to")?,
+        status: r.enum_val("status")?,
+        acted_at: r.get("acted_at")?,
     })
 }
 
@@ -610,16 +579,15 @@ pub(crate) async fn get_returned_receipt(
 }
 
 fn row_to_locator(row: &PgRow) -> StorageResult<LocatorRecord> {
-    let account_id: Uuid = col(row, "account_id", "locator")?;
-    let kind_raw: String = col(row, "kind", "locator")?;
+    let r = RowReader::new(row, "locator");
     Ok(LocatorRecord {
-        account_id: AccountId::from_uuid(account_id),
-        kind: enum_from_str(&kind_raw, "locator.kind")?,
-        entity_id: col(row, "entity_id", "locator")?,
-        remote_id: col(row, "remote_id", "locator")?,
-        secondary_key: col(row, "secondary_key", "locator")?,
-        etag_or_modseq: col(row, "etag_or_modseq", "locator")?,
-        updated_at: col(row, "updated_at", "locator")?,
+        account_id: r.id("account_id", AccountId::from_uuid)?,
+        kind: r.enum_val("kind")?,
+        entity_id: r.get("entity_id")?,
+        remote_id: r.get("remote_id")?,
+        secondary_key: r.get("secondary_key")?,
+        etag_or_modseq: r.get("etag_or_modseq")?,
+        updated_at: r.get("updated_at")?,
     })
 }
 

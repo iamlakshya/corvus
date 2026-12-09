@@ -10,14 +10,14 @@ use async_trait::async_trait;
 use blob_cas::{CasBackend, CasError, KeyringVault, Sha256Digest, VaultError};
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
+use sqlx::PgPool;
 use sqlx::postgres::PgRow;
-use sqlx::{PgPool, Row};
 use storage_core::{
     BlobCasStore, BlobMeta, SealedSecret, SecretAad, SecretPurpose, SecretVaultStore, StorageError,
     StorageResult,
 };
 
-use crate::{i64_to_u64, map_sqlx_error, u64_to_i64};
+use crate::{RowReader, i64_to_u64, map_sqlx_error, u64_to_i64};
 
 /// Default per-blob size ceiling (256 MiB) enforced by [`PostgresBlobCasStore`].
 pub const DEFAULT_MAX_BLOB_BYTES: u64 = 256 * 1024 * 1024;
@@ -181,26 +181,13 @@ impl PostgresBlobCasStore {
 }
 
 fn row_to_blob_meta(row: &PgRow) -> StorageResult<BlobMeta> {
-    let sha256: String = row
-        .try_get("sha256")
-        .map_err(|e| map_sqlx_error(e, "blob", "sha256"))?;
-    let size_i64: i64 = row
-        .try_get("size_bytes")
-        .map_err(|e| map_sqlx_error(e, "blob", &sha256))?;
-    let ref_i64: i64 = row
-        .try_get("ref_count")
-        .map_err(|e| map_sqlx_error(e, "blob", &sha256))?;
-
+    let r = RowReader::new(row, "blob");
     Ok(BlobMeta {
-        sha256: sha256.clone(),
-        size_bytes: i64_to_u64(size_i64, "blobs.size_bytes")?,
-        ref_count: i64_to_u64(ref_i64, "blobs.ref_count")?,
-        pinned: row
-            .try_get("pinned")
-            .map_err(|e| map_sqlx_error(e, "blob", &sha256))?,
-        created_at: row
-            .try_get("created_at")
-            .map_err(|e| map_sqlx_error(e, "blob", &sha256))?,
+        sha256: r.get("sha256")?,
+        size_bytes: r.u64_col("size_bytes")?,
+        ref_count: r.u64_col("ref_count")?,
+        pinned: r.get("pinned")?,
+        created_at: r.get("created_at")?,
     })
 }
 
@@ -342,23 +329,20 @@ impl BlobCasStore for PostgresBlobCasStore {
             .await
             .map_err(|e| map_sqlx_error(e, "blob", "sweep"))?;
 
+        // Hold FOR UPDATE SKIP LOCKED locks while deleting from the CAS backend so
+        // concurrent increment_ref / set_pinned cannot race with physical deletion,
+        // and any transient CAS failure leaves unswept rows in PostgreSQL for retry.
         let candidates: Vec<String> = sqlx::query_scalar(
             r"
-            WITH stale AS (
-                SELECT sha256
-                FROM blobs
-                WHERE ref_count = 0
-                  AND pinned = FALSE
-                  AND created_at <= $1
-                  AND COALESCE(unreferenced_since, created_at) <= $1
-                ORDER BY COALESCE(unreferenced_since, created_at) ASC, sha256 ASC
-                FOR UPDATE SKIP LOCKED
-                LIMIT $2
-            )
-            DELETE FROM blobs b
-            USING stale
-            WHERE b.sha256 = stale.sha256
-            RETURNING b.sha256
+            SELECT sha256
+            FROM blobs
+            WHERE ref_count = 0
+              AND pinned = FALSE
+              AND created_at <= $1
+              AND COALESCE(unreferenced_since, created_at) <= $1
+            ORDER BY COALESCE(unreferenced_since, created_at) ASC, sha256 ASC
+            FOR UPDATE SKIP LOCKED
+            LIMIT $2
             ",
         )
         .bind(older_than)
@@ -367,18 +351,44 @@ impl BlobCasStore for PostgresBlobCasStore {
         .await
         .map_err(|e| map_sqlx_error(e, "blob", "sweep"))?;
 
+        if candidates.is_empty() {
+            tx.commit()
+                .await
+                .map_err(|e| map_sqlx_error(e, "blob", "sweep_commit"))?;
+            return Ok(0);
+        }
+
+        let mut deleted_shas = Vec::with_capacity(candidates.len());
+        let mut first_err: Option<StorageError> = None;
+        for sha_hex in candidates {
+            match Sha256Digest::from_hex(&sha_hex) {
+                Ok(digest) => match self.cas.delete(&digest).await {
+                    Ok(_) | Err(CasError::BlobNotFound(_)) => deleted_shas.push(sha_hex),
+                    Err(err) => {
+                        first_err = Some(map_cas_error(err));
+                        break;
+                    }
+                },
+                Err(_) => deleted_shas.push(sha_hex),
+            }
+        }
+
+        if !deleted_shas.is_empty() {
+            sqlx::query("DELETE FROM blobs WHERE sha256 = ANY($1)")
+                .bind(&deleted_shas)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| map_sqlx_error(e, "blob", "sweep_delete"))?;
+        }
+
         tx.commit()
             .await
             .map_err(|e| map_sqlx_error(e, "blob", "sweep_commit"))?;
 
-        let mut removed = 0u64;
-        for sha_hex in candidates {
-            if let Ok(digest) = Sha256Digest::from_hex(&sha_hex) {
-                let _ = self.cas.delete(&digest).await.map_err(map_cas_error)?;
-            }
-            removed = removed.saturating_add(1);
+        if let Some(err) = first_err {
+            return Err(err);
         }
-        Ok(removed)
+        Ok(deleted_shas.len() as u64)
     }
 }
 

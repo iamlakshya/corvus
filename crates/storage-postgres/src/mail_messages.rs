@@ -13,110 +13,76 @@ use storage_core::{MessageListFilter, StorageResult};
 use uuid::Uuid;
 
 use crate::{
-    col, decode_time_cursor, encode_time_cursor, from_json_value, i32_to_u32, i64_to_u64,
-    map_sqlx_error, to_json_value, u32_to_i32, u64_to_i64,
+    RowReader, decode_time_cursor, encode_time_cursor, map_sqlx_error, paginate_rows,
+    to_json_value, u32_to_i32, u64_to_i64,
 };
 
 fn row_to_message(row: &PgRow) -> StorageResult<Message> {
-    let id: Uuid = col(row, "id", "message")?;
-    let account_id: Uuid = col(row, "account_id", "message")?;
-    let thread_id: Uuid = col(row, "thread_id", "message")?;
-    let version_i64: i64 = col(row, "version", "message")?;
-    let container_uuids: Vec<Uuid> = col(row, "container_ids", "message")?;
-    let kw_raw: Vec<String> = col(row, "keywords", "message")?;
-    let from_val: serde_json::Value = col(row, "from_json", "message")?;
-    let sender_val: Option<serde_json::Value> = col(row, "sender_json", "message")?;
-    let to_val: serde_json::Value = col(row, "to_json", "message")?;
-    let cc_val: serde_json::Value = col(row, "cc_json", "message")?;
-    let bcc_val: serde_json::Value = col(row, "bcc_json", "message")?;
-    let reply_to_val: serde_json::Value = col(row, "reply_to_json", "message")?;
-    let size_i64: i64 = col(row, "size_bytes", "message")?;
-    let signals_val: serde_json::Value = col(row, "signals_json", "message")?;
-
+    let r = RowReader::new(row, "message");
+    let kw_raw: Vec<String> = r.get("keywords")?;
     Ok(Message {
-        id: MessageId::from_uuid(id),
-        account_id: AccountId::from_uuid(account_id),
-        thread_id: ThreadId::from_uuid(thread_id),
-        version: i64_to_u64(version_i64, "message.version")?,
-        container_ids: container_uuids
-            .into_iter()
-            .map(ContainerId::from_uuid)
-            .collect(),
+        id: r.id("id", MessageId::from_uuid)?,
+        account_id: r.id("account_id", AccountId::from_uuid)?,
+        thread_id: r.id("thread_id", ThreadId::from_uuid)?,
+        version: r.u64_col("version")?,
+        container_ids: r.id_vec("container_ids", ContainerId::from_uuid)?,
         keywords: kw_raw
             .iter()
             .map(|k| Keyword::parse_normalized(k))
             .collect(),
-        rfc_message_id: col(row, "rfc_message_id", "message")?,
-        in_reply_to: col(row, "in_reply_to", "message")?,
-        references: col(row, "message_references", "message")?,
-        subject: col(row, "subject", "message")?,
-        normalized_subject: col(row, "normalized_subject", "message")?,
-        from: from_json_value(from_val, "message.from")?,
-        sender: sender_val
-            .map(|v| from_json_value(v, "message.sender"))
-            .transpose()?,
-        to: from_json_value(to_val, "message.to")?,
-        cc: from_json_value(cc_val, "message.cc")?,
-        bcc: from_json_value(bcc_val, "message.bcc")?,
-        reply_to: from_json_value(reply_to_val, "message.reply_to")?,
-        sent_at: col(row, "sent_at", "message")?,
-        received_at: col(row, "received_at", "message")?,
-        size_bytes: i64_to_u64(size_i64, "message.size_bytes")?,
-        snippet: col(row, "snippet", "message")?,
-        has_attachments: col(row, "has_attachments", "message")?,
-        signals: from_json_value(signals_val, "message.signals")?,
+        rfc_message_id: r.get("rfc_message_id")?,
+        in_reply_to: r.get("in_reply_to")?,
+        references: r.get("message_references")?,
+        subject: r.get("subject")?,
+        normalized_subject: r.get("normalized_subject")?,
+        from: r.json("from_json")?,
+        sender: r.opt_json("sender_json")?,
+        to: r.json("to_json")?,
+        cc: r.json("cc_json")?,
+        bcc: r.json("bcc_json")?,
+        reply_to: r.json("reply_to_json")?,
+        sent_at: r.get("sent_at")?,
+        received_at: r.get("received_at")?,
+        size_bytes: r.u64_col("size_bytes")?,
+        snippet: r.get("snippet")?,
+        has_attachments: r.get("has_attachments")?,
+        signals: r.json("signals_json")?,
     })
 }
 
 fn row_to_message_body(row: &PgRow) -> StorageResult<MessageBody> {
-    let message_id: Uuid = col(row, "message_id", "message_body")?;
-    let segments_val: serde_json::Value = col(row, "segments_json", "message_body")?;
-    let proj_i32: i32 = col(row, "projection_version", "message_body")?;
-
+    let r = RowReader::new(row, "message_body");
     Ok(MessageBody {
-        message_id: MessageId::from_uuid(message_id),
-        latest_markdown: col(row, "latest_markdown", "message_body")?,
-        latest_text: col(row, "latest_text", "message_body")?,
-        segments: from_json_value(segments_val, "message_body.segments")?,
-        sanitized_html: col(row, "sanitized_html", "message_body")?,
-        raw_text: col(row, "raw_text", "message_body")?,
-        clean_fallback_used: col(row, "clean_fallback_used", "message_body")?,
-        projection_version: i32_to_u32(proj_i32, "message_body.projection_version")?,
+        message_id: r.id("message_id", MessageId::from_uuid)?,
+        latest_markdown: r.get("latest_markdown")?,
+        latest_text: r.get("latest_text")?,
+        segments: r.json("segments_json")?,
+        sanitized_html: r.get("sanitized_html")?,
+        raw_text: r.get("raw_text")?,
+        clean_fallback_used: r.get("clean_fallback_used")?,
+        projection_version: r.u32_col("projection_version")?,
     })
 }
 
 fn row_to_draft(row: &PgRow) -> StorageResult<Draft> {
-    let id: Uuid = col(row, "id", "draft")?;
-    let account_id: Uuid = col(row, "account_id", "draft")?;
-    let thread_id: Option<Uuid> = col(row, "thread_id", "draft")?;
-    let in_reply_to: Option<Uuid> = col(row, "in_reply_to_message_id", "draft")?;
-    let owner: Option<Uuid> = col(row, "owner_principal", "draft")?;
-    let version_i64: i64 = col(row, "version", "draft")?;
-    let from_val: Option<serde_json::Value> = col(row, "from_json", "draft")?;
-    let to_val: serde_json::Value = col(row, "to_json", "draft")?;
-    let cc_val: serde_json::Value = col(row, "cc_json", "draft")?;
-    let bcc_val: serde_json::Value = col(row, "bcc_json", "draft")?;
-    let att_uuids: Vec<Uuid> = col(row, "attachment_ids", "draft")?;
-
+    let r = RowReader::new(row, "draft");
     Ok(Draft {
-        id: DraftId::from_uuid(id),
-        account_id: AccountId::from_uuid(account_id),
-        thread_id: thread_id.map(ThreadId::from_uuid),
-        in_reply_to_message_id: in_reply_to.map(MessageId::from_uuid),
-        owner_principal: owner.map(PrincipalId::from_uuid),
-        version: i64_to_u64(version_i64, "draft.version")?,
-        from: from_val
-            .map(|v| from_json_value(v, "draft.from"))
-            .transpose()?,
-        to: from_json_value(to_val, "draft.to")?,
-        cc: from_json_value(cc_val, "draft.cc")?,
-        bcc: from_json_value(bcc_val, "draft.bcc")?,
-        subject: col(row, "subject", "draft")?,
-        body_markdown: col(row, "body_markdown", "draft")?,
-        body_html: col(row, "body_html", "draft")?,
-        attachment_ids: att_uuids.into_iter().map(AttachmentId::from_uuid).collect(),
-        created_at: col(row, "created_at", "draft")?,
-        updated_at: col(row, "updated_at", "draft")?,
+        id: r.id("id", DraftId::from_uuid)?,
+        account_id: r.id("account_id", AccountId::from_uuid)?,
+        thread_id: r.opt_id("thread_id", ThreadId::from_uuid)?,
+        in_reply_to_message_id: r.opt_id("in_reply_to_message_id", MessageId::from_uuid)?,
+        owner_principal: r.opt_id("owner_principal", PrincipalId::from_uuid)?,
+        version: r.u64_col("version")?,
+        from: r.opt_json("from_json")?,
+        to: r.json("to_json")?,
+        cc: r.json("cc_json")?,
+        bcc: r.json("bcc_json")?,
+        subject: r.get("subject")?,
+        body_markdown: r.get("body_markdown")?,
+        body_html: r.get("body_html")?,
+        attachment_ids: r.id_vec("attachment_ids", AttachmentId::from_uuid)?,
+        created_at: r.get("created_at")?,
+        updated_at: r.get("updated_at")?,
     })
 }
 
@@ -310,23 +276,9 @@ pub(crate) async fn list_messages(
         .await
         .map_err(|e| map_sqlx_error(e, "message", "list"))?;
 
-    let mut items: Vec<Message> = rows
-        .iter()
-        .map(row_to_message)
-        .collect::<StorageResult<_>>()?;
-    let has_more = items.len() > filter.limit as usize;
-    if has_more {
-        items.truncate(filter.limit as usize);
-    }
-    let next_cursor = if has_more {
-        items
-            .last()
-            .map(|last| encode_time_cursor(last.received_at, last.id.as_uuid()))
-            .transpose()?
-    } else {
-        None
-    };
-    Ok(Page::new(items, next_cursor, None))
+    paginate_rows(&rows, filter.limit, row_to_message, |last| {
+        encode_time_cursor(last.received_at, last.id.as_uuid())
+    })
 }
 
 pub(crate) async fn delete_message(pool: &PgPool, id: MessageId) -> StorageResult<bool> {

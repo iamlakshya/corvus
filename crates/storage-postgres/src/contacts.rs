@@ -9,13 +9,13 @@ use core_model::{
     LearnedContactId, Page, PageCursor, SavedContact,
 };
 use sqlx::postgres::PgRow;
-use sqlx::{Postgres, QueryBuilder, Row};
+use sqlx::{Postgres, QueryBuilder};
 use storage_core::{ContactsStore, StorageResult};
 use uuid::Uuid;
 
 use crate::{
-    PostgresStorage, decode_name_cursor, encode_name_cursor, escape_like_pattern, from_json_value,
-    i64_to_u64, map_sqlx_error, to_json_value,
+    PostgresStorage, RowReader, decode_name_cursor, encode_name_cursor, escape_like_pattern,
+    map_sqlx_error, paginate_rows, to_json_value,
 };
 
 fn build_contact_search_blob(contact: &SavedContact) -> String {
@@ -42,163 +42,67 @@ fn build_contact_search_blob(contact: &SavedContact) -> String {
 }
 
 fn row_to_address_book(row: &PgRow) -> StorageResult<AddressBook> {
-    let id: Uuid = row
-        .try_get("id")
-        .map_err(|e| map_sqlx_error(e, "address_book", "id"))?;
-    let account_id: Uuid = row
-        .try_get("account_id")
-        .map_err(|e| map_sqlx_error(e, "address_book", id.to_string()))?;
-
+    let r = RowReader::new(row, "address_book");
     Ok(AddressBook {
-        id: AddressBookId::from_uuid(id),
-        account_id: AccountId::from_uuid(account_id),
-        name: row
-            .try_get("name")
-            .map_err(|e| map_sqlx_error(e, "address_book", id.to_string()))?,
-        description: row
-            .try_get("description")
-            .map_err(|e| map_sqlx_error(e, "address_book", id.to_string()))?,
-        read_only: row
-            .try_get("read_only")
-            .map_err(|e| map_sqlx_error(e, "address_book", id.to_string()))?,
-        is_primary: row
-            .try_get("is_primary")
-            .map_err(|e| map_sqlx_error(e, "address_book", id.to_string()))?,
-        sync_enabled: row
-            .try_get("sync_enabled")
-            .map_err(|e| map_sqlx_error(e, "address_book", id.to_string()))?,
-        created_at: row
-            .try_get("created_at")
-            .map_err(|e| map_sqlx_error(e, "address_book", id.to_string()))?,
-        updated_at: row
-            .try_get("updated_at")
-            .map_err(|e| map_sqlx_error(e, "address_book", id.to_string()))?,
+        id: r.id("id", AddressBookId::from_uuid)?,
+        account_id: r.id("account_id", AccountId::from_uuid)?,
+        name: r.get("name")?,
+        description: r.get("description")?,
+        read_only: r.get("read_only")?,
+        is_primary: r.get("is_primary")?,
+        sync_enabled: r.get("sync_enabled")?,
+        created_at: r.get("created_at")?,
+        updated_at: r.get("updated_at")?,
     })
 }
 
 fn row_to_contact(row: &PgRow) -> StorageResult<SavedContact> {
-    let id: Uuid = row
-        .try_get("id")
-        .map_err(|e| map_sqlx_error(e, "saved_contact", "id"))?;
-    let address_book_id: Uuid = row
-        .try_get("address_book_id")
-        .map_err(|e| map_sqlx_error(e, "saved_contact", id.to_string()))?;
-    let account_id: Uuid = row
-        .try_get("account_id")
-        .map_err(|e| map_sqlx_error(e, "saved_contact", id.to_string()))?;
-    let values_val: serde_json::Value = row
-        .try_get("values_json")
-        .map_err(|e| map_sqlx_error(e, "saved_contact", id.to_string()))?;
-
+    let r = RowReader::new(row, "saved_contact");
     Ok(SavedContact {
-        id: ContactId::from_uuid(id),
-        address_book_id: AddressBookId::from_uuid(address_book_id),
-        account_id: AccountId::from_uuid(account_id),
-        uid: row
-            .try_get("uid")
-            .map_err(|e| map_sqlx_error(e, "saved_contact", id.to_string()))?,
-        full_name: row
-            .try_get("full_name")
-            .map_err(|e| map_sqlx_error(e, "saved_contact", id.to_string()))?,
-        given_name: row
-            .try_get("given_name")
-            .map_err(|e| map_sqlx_error(e, "saved_contact", id.to_string()))?,
-        family_name: row
-            .try_get("family_name")
-            .map_err(|e| map_sqlx_error(e, "saved_contact", id.to_string()))?,
-        nickname: row
-            .try_get("nickname")
-            .map_err(|e| map_sqlx_error(e, "saved_contact", id.to_string()))?,
-        organization: row
-            .try_get("organization")
-            .map_err(|e| map_sqlx_error(e, "saved_contact", id.to_string()))?,
-        title: row
-            .try_get("title")
-            .map_err(|e| map_sqlx_error(e, "saved_contact", id.to_string()))?,
-        notes: row
-            .try_get("notes")
-            .map_err(|e| map_sqlx_error(e, "saved_contact", id.to_string()))?,
-        values: from_json_value(values_val, "saved_contact.values")?,
-        groups: row
-            .try_get("groups")
-            .map_err(|e| map_sqlx_error(e, "saved_contact", id.to_string()))?,
-        photo_blob_sha256: row
-            .try_get("photo_blob_sha256")
-            .map_err(|e| map_sqlx_error(e, "saved_contact", id.to_string()))?,
-        etag: row
-            .try_get("etag")
-            .map_err(|e| map_sqlx_error(e, "saved_contact", id.to_string()))?,
-        has_conflict: row
-            .try_get("has_conflict")
-            .map_err(|e| map_sqlx_error(e, "saved_contact", id.to_string()))?,
-        created_at: row
-            .try_get("created_at")
-            .map_err(|e| map_sqlx_error(e, "saved_contact", id.to_string()))?,
-        updated_at: row
-            .try_get("updated_at")
-            .map_err(|e| map_sqlx_error(e, "saved_contact", id.to_string()))?,
+        id: r.id("id", ContactId::from_uuid)?,
+        address_book_id: r.id("address_book_id", AddressBookId::from_uuid)?,
+        account_id: r.id("account_id", AccountId::from_uuid)?,
+        uid: r.get("uid")?,
+        full_name: r.get("full_name")?,
+        given_name: r.get("given_name")?,
+        family_name: r.get("family_name")?,
+        nickname: r.get("nickname")?,
+        organization: r.get("organization")?,
+        title: r.get("title")?,
+        notes: r.get("notes")?,
+        values: r.json("values_json")?,
+        groups: r.get("groups")?,
+        photo_blob_sha256: r.get("photo_blob_sha256")?,
+        etag: r.get("etag")?,
+        has_conflict: r.get("has_conflict")?,
+        created_at: r.get("created_at")?,
+        updated_at: r.get("updated_at")?,
     })
 }
 
 fn row_to_conflict(row: &PgRow) -> StorageResult<ContactConflict> {
-    let contact_id: Uuid = row
-        .try_get("contact_id")
-        .map_err(|e| map_sqlx_error(e, "contact_conflict", "contact_id"))?;
-    let account_id: Uuid = row
-        .try_get("account_id")
-        .map_err(|e| map_sqlx_error(e, "contact_conflict", contact_id.to_string()))?;
-    let local_val: serde_json::Value = row
-        .try_get("local_snapshot_json")
-        .map_err(|e| map_sqlx_error(e, "contact_conflict", contact_id.to_string()))?;
-    let remote_val: serde_json::Value = row
-        .try_get("remote_snapshot_json")
-        .map_err(|e| map_sqlx_error(e, "contact_conflict", contact_id.to_string()))?;
-
+    let r = RowReader::new(row, "contact_conflict");
     Ok(ContactConflict {
-        contact_id: ContactId::from_uuid(contact_id),
-        account_id: AccountId::from_uuid(account_id),
-        local_etag: row
-            .try_get("local_etag")
-            .map_err(|e| map_sqlx_error(e, "contact_conflict", contact_id.to_string()))?,
-        remote_etag: row
-            .try_get("remote_etag")
-            .map_err(|e| map_sqlx_error(e, "contact_conflict", contact_id.to_string()))?,
-        local_snapshot: from_json_value(local_val, "contact_conflict.local_snapshot")?,
-        remote_snapshot: from_json_value(remote_val, "contact_conflict.remote_snapshot")?,
-        detected_at: row
-            .try_get("detected_at")
-            .map_err(|e| map_sqlx_error(e, "contact_conflict", contact_id.to_string()))?,
+        contact_id: r.id("contact_id", ContactId::from_uuid)?,
+        account_id: r.id("account_id", AccountId::from_uuid)?,
+        local_etag: r.get("local_etag")?,
+        remote_etag: r.get("remote_etag")?,
+        local_snapshot: r.json("local_snapshot_json")?,
+        remote_snapshot: r.json("remote_snapshot_json")?,
+        detected_at: r.get("detected_at")?,
     })
 }
 
 fn row_to_learned(row: &PgRow) -> StorageResult<LearnedContact> {
-    let id: Uuid = row
-        .try_get("id")
-        .map_err(|e| map_sqlx_error(e, "learned_contact", "id"))?;
-    let account_id: Uuid = row
-        .try_get("account_id")
-        .map_err(|e| map_sqlx_error(e, "learned_contact", id.to_string()))?;
-    let send_i64: i64 = row
-        .try_get("send_count")
-        .map_err(|e| map_sqlx_error(e, "learned_contact", id.to_string()))?;
-    let recv_i64: i64 = row
-        .try_get("recv_count")
-        .map_err(|e| map_sqlx_error(e, "learned_contact", id.to_string()))?;
-
+    let r = RowReader::new(row, "learned_contact");
     Ok(LearnedContact {
-        id: LearnedContactId::from_uuid(id),
-        account_id: AccountId::from_uuid(account_id),
-        email: row
-            .try_get("email")
-            .map_err(|e| map_sqlx_error(e, "learned_contact", id.to_string()))?,
-        display_name: row
-            .try_get("display_name")
-            .map_err(|e| map_sqlx_error(e, "learned_contact", id.to_string()))?,
-        send_count: i64_to_u64(send_i64, "learned_contact.send_count")?,
-        recv_count: i64_to_u64(recv_i64, "learned_contact.recv_count")?,
-        last_seen_at: row
-            .try_get("last_seen_at")
-            .map_err(|e| map_sqlx_error(e, "learned_contact", id.to_string()))?,
+        id: r.id("id", LearnedContactId::from_uuid)?,
+        account_id: r.id("account_id", AccountId::from_uuid)?,
+        email: r.get("email")?,
+        display_name: r.get("display_name")?,
+        send_count: r.u64_col("send_count")?,
+        recv_count: r.u64_col("recv_count")?,
+        last_seen_at: r.get("last_seen_at")?,
     })
 }
 
@@ -391,23 +295,9 @@ impl ContactsStore for PostgresStorage {
             .await
             .map_err(|e| map_sqlx_error(e, "saved_contact", address_book_id.to_string()))?;
 
-        let mut items: Vec<SavedContact> = rows
-            .iter()
-            .map(row_to_contact)
-            .collect::<StorageResult<_>>()?;
-        let has_more = items.len() > limit as usize;
-        if has_more {
-            items.truncate(limit as usize);
-        }
-        let next_cursor = if has_more {
-            items
-                .last()
-                .map(|last| encode_name_cursor(&last.full_name, last.id.as_uuid()))
-                .transpose()?
-        } else {
-            None
-        };
-        Ok(Page::new(items, next_cursor, None))
+        paginate_rows(&rows, limit, row_to_contact, |last| {
+            encode_name_cursor(&last.full_name, last.id.as_uuid())
+        })
     }
 
     async fn search_contacts(

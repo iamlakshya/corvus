@@ -19,100 +19,84 @@ use storage_core::{
 use uuid::Uuid;
 
 use crate::{
-    PostgresStorage, col, enum_from_str, enum_to_str, from_json_value, i32_to_u32, map_sqlx_error,
-    to_json_value, u32_to_i32, workflows_leases,
+    PostgresStorage, RowReader, enum_to_str, map_sqlx_error, to_json_value, u32_to_i32,
+    workflows_leases,
 };
 
 pub use crate::workflows_leases::CLAIM_DUE_AUTOMATIONS_SQL;
 
 fn row_to_rule(row: &PgRow) -> StorageResult<MailRule> {
-    let id: Uuid = col(row, "id", "mail_rule")?;
-    let account_id: Uuid = col(row, "account_id", "mail_rule")?;
-    let match_raw: String = col(row, "match_mode", "mail_rule")?;
-    let cond_val: serde_json::Value = col(row, "conditions_json", "mail_rule")?;
-    let act_val: serde_json::Value = col(row, "actions_json", "mail_rule")?;
-
+    let r = RowReader::new(row, "mail_rule");
     Ok(MailRule {
-        id: RuleId::from_uuid(id),
-        account_id: AccountId::from_uuid(account_id),
-        name: col(row, "name", "mail_rule")?,
-        enabled: col(row, "enabled", "mail_rule")?,
-        priority: col(row, "priority", "mail_rule")?,
-        match_mode: enum_from_str(&match_raw, "mail_rule.match_mode")?,
-        conditions: from_json_value(cond_val, "mail_rule.conditions")?,
-        actions: from_json_value(act_val, "mail_rule.actions")?,
-        stop_processing: col(row, "stop_processing", "mail_rule")?,
-        offload_to_server: col(row, "offload_to_server", "mail_rule")?,
-        created_at: col(row, "created_at", "mail_rule")?,
-        updated_at: col(row, "updated_at", "mail_rule")?,
+        id: r.id("id", RuleId::from_uuid)?,
+        account_id: r.id("account_id", AccountId::from_uuid)?,
+        name: r.get("name")?,
+        enabled: r.get("enabled")?,
+        priority: r.get("priority")?,
+        match_mode: r.enum_val("match_mode")?,
+        conditions: r.json("conditions_json")?,
+        actions: r.json("actions_json")?,
+        stop_processing: r.get("stop_processing")?,
+        offload_to_server: r.get("offload_to_server")?,
+        created_at: r.get("created_at")?,
+        updated_at: r.get("updated_at")?,
     })
 }
 
 fn row_to_mirror(row: &PgRow) -> StorageResult<ServerRuleMirror> {
-    let rule_id: Uuid = col(row, "rule_id", "server_rule_mirror")?;
-    let account_id: Uuid = col(row, "account_id", "server_rule_mirror")?;
+    let r = RowReader::new(row, "server_rule_mirror");
     Ok(ServerRuleMirror {
-        account_id: AccountId::from_uuid(account_id),
-        rule_id: RuleId::from_uuid(rule_id),
-        remote_rule_id: col(row, "remote_rule_id", "server_rule_mirror")?,
-        synced_hash: col(row, "synced_hash", "server_rule_mirror")?,
-        synced_at: col(row, "synced_at", "server_rule_mirror")?,
+        account_id: r.id("account_id", AccountId::from_uuid)?,
+        rule_id: r.id("rule_id", RuleId::from_uuid)?,
+        remote_rule_id: r.get("remote_rule_id")?,
+        synced_hash: r.get("synced_hash")?,
+        synced_at: r.get("synced_at")?,
     })
 }
 
 fn row_to_auto_reply(row: &PgRow) -> StorageResult<AutoReplyConfig> {
-    let account_id: Uuid = col(row, "account_id", "auto_reply")?;
-    let interval_i32: i32 = col(row, "min_interval_days", "auto_reply")?;
-
+    let r = RowReader::new(row, "auto_reply");
     Ok(AutoReplyConfig {
-        account_id: AccountId::from_uuid(account_id),
-        enabled: col(row, "enabled", "auto_reply")?,
-        subject: col(row, "subject", "auto_reply")?,
-        body_text: col(row, "body_text", "auto_reply")?,
-        body_html: col(row, "body_html", "auto_reply")?,
-        starts_at: col(row, "starts_at", "auto_reply")?,
-        ends_at: col(row, "ends_at", "auto_reply")?,
-        contacts_only: col(row, "contacts_only", "auto_reply")?,
-        internal_only: col(row, "internal_only", "auto_reply")?,
-        min_interval_days: i32_to_u32(interval_i32, "auto_reply.min_interval_days")?,
-        saved_at: col(row, "saved_at", "auto_reply")?,
+        account_id: r.id("account_id", AccountId::from_uuid)?,
+        enabled: r.get("enabled")?,
+        subject: r.get("subject")?,
+        body_text: r.get("body_text")?,
+        body_html: r.get("body_html")?,
+        starts_at: r.get("starts_at")?,
+        ends_at: r.get("ends_at")?,
+        contacts_only: r.get("contacts_only")?,
+        internal_only: r.get("internal_only")?,
+        min_interval_days: r.u32_col("min_interval_days")?,
+        saved_at: r.get("saved_at")?,
     })
 }
 
 fn row_to_snooze(row: &PgRow) -> StorageResult<SnoozeRecord> {
-    let account_id: Uuid = col(row, "account_id", "snooze")?;
-    let thread_id: Uuid = col(row, "thread_id", "snooze")?;
-    let orig_uuids: Vec<Uuid> = col(row, "original_container_ids", "snooze")?;
-    let state_raw: String = col(row, "state", "snooze")?;
-
+    let r = RowReader::new(row, "snooze");
     Ok(SnoozeRecord {
-        id: col(row, "id", "snooze")?,
-        account_id: AccountId::from_uuid(account_id),
-        thread_id: ThreadId::from_uuid(thread_id),
-        original_container_ids: orig_uuids.into_iter().map(ContainerId::from_uuid).collect(),
-        snooze_until: col(row, "snooze_until", "snooze")?,
-        unsnooze_on_reply: col(row, "unsnooze_on_reply", "snooze")?,
-        state: enum_from_str(&state_raw, "snooze.state")?,
-        created_at: col(row, "created_at", "snooze")?,
-        updated_at: col(row, "updated_at", "snooze")?,
+        id: r.get("id")?,
+        account_id: r.id("account_id", AccountId::from_uuid)?,
+        thread_id: r.id("thread_id", ThreadId::from_uuid)?,
+        original_container_ids: r.id_vec("original_container_ids", ContainerId::from_uuid)?,
+        snooze_until: r.get("snooze_until")?,
+        unsnooze_on_reply: r.get("unsnooze_on_reply")?,
+        state: r.enum_val("state")?,
+        created_at: r.get("created_at")?,
+        updated_at: r.get("updated_at")?,
     })
 }
 
 fn row_to_reply_reminder(row: &PgRow) -> StorageResult<ReplyReminder> {
-    let account_id: Uuid = col(row, "account_id", "reply_reminder")?;
-    let message_id: Uuid = col(row, "message_id", "reply_reminder")?;
-    let thread_id: Uuid = col(row, "thread_id", "reply_reminder")?;
-    let state_raw: String = col(row, "state", "reply_reminder")?;
-
+    let r = RowReader::new(row, "reply_reminder");
     Ok(ReplyReminder {
-        id: col(row, "id", "reply_reminder")?,
-        account_id: AccountId::from_uuid(account_id),
-        message_id: MessageId::from_uuid(message_id),
-        thread_id: ThreadId::from_uuid(thread_id),
-        remind_at: col(row, "remind_at", "reply_reminder")?,
-        state: enum_from_str(&state_raw, "reply_reminder.state")?,
-        created_at: col(row, "created_at", "reply_reminder")?,
-        updated_at: col(row, "updated_at", "reply_reminder")?,
+        id: r.get("id")?,
+        account_id: r.id("account_id", AccountId::from_uuid)?,
+        message_id: r.id("message_id", MessageId::from_uuid)?,
+        thread_id: r.id("thread_id", ThreadId::from_uuid)?,
+        remind_at: r.get("remind_at")?,
+        state: r.enum_val("state")?,
+        created_at: r.get("created_at")?,
+        updated_at: r.get("updated_at")?,
     })
 }
 
@@ -199,30 +183,29 @@ impl WorkflowAndLeaseStore for PostgresStorage {
         account_id: AccountId,
         ordered_rule_ids: &[RuleId],
     ) -> StorageResult<()> {
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| map_sqlx_error(e, "mail_rule", account_id.to_string()))?;
-
-        for (idx, rule_id) in ordered_rule_ids.iter().enumerate() {
-            let priority = i32::try_from(idx).map_err(|_| StorageError::InvalidInput {
-                detail: "rule count exceeds i32 priority range".to_owned(),
-            })?;
-            sqlx::query(
-                "UPDATE mail_rules SET priority = $3, updated_at = NOW() WHERE id = $1 AND account_id = $2",
-            )
-            .bind(rule_id.as_uuid())
-            .bind(account_id.as_uuid())
-            .bind(priority)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| map_sqlx_error(e, "mail_rule", rule_id.to_string()))?;
+        if ordered_rule_ids.is_empty() {
+            return Ok(());
         }
+        let _ = i32::try_from(ordered_rule_ids.len()).map_err(|_| StorageError::InvalidInput {
+            detail: "rule count exceeds i32 priority range".to_owned(),
+        })?;
+        let rule_uuids: Vec<Uuid> = ordered_rule_ids.iter().map(RuleId::as_uuid).collect();
 
-        tx.commit()
-            .await
-            .map_err(|e| map_sqlx_error(e, "mail_rule", account_id.to_string()))?;
+        sqlx::query(
+            r"
+            UPDATE mail_rules AS mr
+            SET priority = (ord.pos - 1)::integer,
+                updated_at = NOW()
+            FROM UNNEST($1::uuid[]) WITH ORDINALITY AS ord(id, pos)
+            WHERE mr.id = ord.id
+              AND mr.account_id = $2
+            ",
+        )
+        .bind(&rule_uuids)
+        .bind(account_id.as_uuid())
+        .execute(&self.pool)
+        .await
+        .map_err(|e| map_sqlx_error(e, "mail_rule", account_id.to_string()))?;
         Ok(())
     }
 

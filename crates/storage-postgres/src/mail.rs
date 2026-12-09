@@ -18,94 +18,65 @@ use storage_core::{
 use uuid::Uuid;
 
 use crate::{
-    PostgresStorage, col, decode_time_cursor, encode_time_cursor, enum_from_str, enum_to_str,
-    from_json_value, i32_to_u32, i64_to_u64, mail_aux, mail_messages, map_sqlx_error,
-    to_json_value, u32_to_i32, u64_to_i64,
+    PostgresStorage, RowReader, decode_time_cursor, encode_time_cursor, enum_to_str, mail_aux,
+    mail_messages, map_sqlx_error, paginate_rows, to_json_value, u32_to_i32, u64_to_i64,
 };
 
 fn row_to_container(row: &PgRow) -> StorageResult<Container> {
-    let id: Uuid = col(row, "id", "container")?;
-    let account_id: Uuid = col(row, "account_id", "container")?;
-    let parent_id: Option<Uuid> = col(row, "parent_id", "container")?;
-    let kind_raw: String = col(row, "kind", "container")?;
-    let role_raw: Option<String> = col(row, "role", "container")?;
-    let role_override_raw: Option<String> = col(row, "role_override", "container")?;
-    let total_i64: i64 = col(row, "total_messages", "container")?;
-    let unread_i64: i64 = col(row, "unread_messages", "container")?;
-
+    let r = RowReader::new(row, "container");
     Ok(Container {
-        id: ContainerId::from_uuid(id),
-        account_id: AccountId::from_uuid(account_id),
-        parent_id: parent_id.map(ContainerId::from_uuid),
-        name: col(row, "name", "container")?,
-        full_path: col(row, "full_path", "container")?,
-        kind: enum_from_str(&kind_raw, "container.kind")?,
-        role: role_raw
-            .as_deref()
-            .map(|r| enum_from_str(r, "container.role"))
-            .transpose()?,
-        role_override: role_override_raw
-            .as_deref()
-            .map(|r| enum_from_str(r, "container.role_override"))
-            .transpose()?,
-        is_exclusive: col(row, "is_exclusive", "container")?,
-        is_selectable: col(row, "is_selectable", "container")?,
-        sync_enabled: col(row, "sync_enabled", "container")?,
-        visible: col(row, "visible", "container")?,
-        oldest_first: col(row, "oldest_first", "container")?,
-        color: col(row, "color", "container")?,
-        total_messages: i64_to_u64(total_i64, "container.total_messages")?,
-        unread_messages: i64_to_u64(unread_i64, "container.unread_messages")?,
+        id: r.id("id", ContainerId::from_uuid)?,
+        account_id: r.id("account_id", AccountId::from_uuid)?,
+        parent_id: r.opt_id("parent_id", ContainerId::from_uuid)?,
+        name: r.get("name")?,
+        full_path: r.get("full_path")?,
+        kind: r.enum_val("kind")?,
+        role: r.opt_enum("role")?,
+        role_override: r.opt_enum("role_override")?,
+        is_exclusive: r.get("is_exclusive")?,
+        is_selectable: r.get("is_selectable")?,
+        sync_enabled: r.get("sync_enabled")?,
+        visible: r.get("visible")?,
+        oldest_first: r.get("oldest_first")?,
+        color: r.get("color")?,
+        total_messages: r.u64_col("total_messages")?,
+        unread_messages: r.u64_col("unread_messages")?,
     })
 }
 
 fn row_to_label(row: &PgRow) -> StorageResult<Label> {
-    let id: Uuid = col(row, "id", "label")?;
-    let account_id: Uuid = col(row, "account_id", "label")?;
-    let container_id: Option<Uuid> = col(row, "container_id", "label")?;
-
+    let r = RowReader::new(row, "label");
     Ok(Label {
-        id: LabelId::from_uuid(id),
-        account_id: AccountId::from_uuid(account_id),
-        name: col(row, "name", "label")?,
-        color: col(row, "color", "label")?,
-        container_id: container_id.map(ContainerId::from_uuid),
+        id: r.id("id", LabelId::from_uuid)?,
+        account_id: r.id("account_id", AccountId::from_uuid)?,
+        name: r.get("name")?,
+        color: r.get("color")?,
+        container_id: r.opt_id("container_id", ContainerId::from_uuid)?,
     })
 }
 
 fn row_to_thread(row: &PgRow) -> StorageResult<Thread> {
-    let id: Uuid = col(row, "id", "thread")?;
-    let account_id: Uuid = col(row, "account_id", "thread")?;
-    let msg_uuids: Vec<Uuid> = col(row, "message_ids", "thread")?;
-    let draft_uuids: Vec<Uuid> = col(row, "draft_ids", "thread")?;
-    let container_uuids: Vec<Uuid> = col(row, "container_ids", "thread")?;
-    let kw_raw: Vec<String> = col(row, "keywords", "thread")?;
-    let participants_val: serde_json::Value = col(row, "participants_json", "thread")?;
-    let msg_count: i32 = col(row, "message_count", "thread")?;
-    let unread_count: i32 = col(row, "unread_count", "thread")?;
-
+    let r = RowReader::new(row, "thread");
+    let kw_raw: Vec<String> = r.get("keywords")?;
     Ok(Thread {
-        id: ThreadId::from_uuid(id),
-        account_id: AccountId::from_uuid(account_id),
-        subject: col(row, "subject", "thread")?,
-        normalized_subject: col(row, "normalized_subject", "thread")?,
-        message_ids: msg_uuids.into_iter().map(MessageId::from_uuid).collect(),
-        draft_ids: draft_uuids.into_iter().map(DraftId::from_uuid).collect(),
-        participants: from_json_value(participants_val, "thread.participants")?,
-        container_ids: container_uuids
-            .into_iter()
-            .map(ContainerId::from_uuid)
-            .collect(),
+        id: r.id("id", ThreadId::from_uuid)?,
+        account_id: r.id("account_id", AccountId::from_uuid)?,
+        subject: r.get("subject")?,
+        normalized_subject: r.get("normalized_subject")?,
+        message_ids: r.id_vec("message_ids", MessageId::from_uuid)?,
+        draft_ids: r.id_vec("draft_ids", DraftId::from_uuid)?,
+        participants: r.json("participants_json")?,
+        container_ids: r.id_vec("container_ids", ContainerId::from_uuid)?,
         keywords: kw_raw
             .iter()
             .map(|k| Keyword::parse_normalized(k))
             .collect(),
-        snippet: col(row, "snippet", "thread")?,
-        message_count: i32_to_u32(msg_count, "thread.message_count")?,
-        unread_count: i32_to_u32(unread_count, "thread.unread_count")?,
-        has_attachments: col(row, "has_attachments", "thread")?,
-        first_message_at: col(row, "first_message_at", "thread")?,
-        last_message_at: col(row, "last_message_at", "thread")?,
+        snippet: r.get("snippet")?,
+        message_count: r.u32_col("message_count")?,
+        unread_count: r.u32_col("unread_count")?,
+        has_attachments: r.get("has_attachments")?,
+        first_message_at: r.get("first_message_at")?,
+        last_message_at: r.get("last_message_at")?,
     })
 }
 
@@ -442,23 +413,9 @@ impl MailStore for PostgresStorage {
             .await
             .map_err(|e| map_sqlx_error(e, "thread", "list"))?;
 
-        let mut items: Vec<Thread> = rows
-            .iter()
-            .map(row_to_thread)
-            .collect::<StorageResult<_>>()?;
-        let has_more = items.len() > filter.limit as usize;
-        if has_more {
-            items.truncate(filter.limit as usize);
-        }
-        let next_cursor = if has_more {
-            items
-                .last()
-                .map(|last| encode_time_cursor(last.last_message_at, last.id.as_uuid()))
-                .transpose()?
-        } else {
-            None
-        };
-        Ok(Page::new(items, next_cursor, None))
+        paginate_rows(&rows, filter.limit, row_to_thread, |last| {
+            encode_time_cursor(last.last_message_at, last.id.as_uuid())
+        })
     }
 
     async fn upsert_message(&self, message: &Message) -> StorageResult<()> {

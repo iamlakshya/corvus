@@ -4145,14 +4145,11 @@ dependencies = [
  "chrono",
  "core-model",
  "futures",
- "object_store",
  "serde",
  "serde_json",
  "sqlx 0.8.6",
  "storage-core",
- "thiserror",
  "tokio",
- "tracing",
  "uuid",
 ]
 

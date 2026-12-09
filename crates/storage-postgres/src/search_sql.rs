@@ -101,6 +101,10 @@ fn parse_timestamp_filter(raw: &str) -> StorageResult<DateTime<Utc>> {
     })
 }
 
+/// Maximum supported nesting depth of [`SearchExpr`] boolean trees to prevent
+/// stack overflow on adversarial queries.
+const MAX_SEARCH_AST_DEPTH: usize = 64;
+
 fn parse_size_bytes_filter(raw: &str) -> StorageResult<i64> {
     let trimmed = raw.trim().to_ascii_uppercase();
     let (num_str, multiplier): (&str, i64) = if let Some(s) = trimmed.strip_suffix("GB") {
@@ -126,6 +130,11 @@ fn parse_size_bytes_filter(raw: &str) -> StorageResult<i64> {
         .map_err(|_| StorageError::InvalidInput {
             detail: format!("invalid byte size filter '{raw}'"),
         })?;
+    if base < 0 {
+        return Err(StorageError::InvalidInput {
+            detail: format!("byte size filter must not be negative: '{raw}'"),
+        });
+    }
     base.checked_mul(multiplier)
         .ok_or_else(|| StorageError::InvalidInput {
             detail: format!("byte size filter overflows i64: '{raw}'"),
@@ -164,7 +173,16 @@ fn collect_rank_terms(expr: &SearchExpr, out: &mut Vec<String>) {
     }
 }
 
-fn compile_expr(expr: &SearchExpr, params: &mut Vec<SearchParam>) -> StorageResult<String> {
+fn compile_expr(
+    expr: &SearchExpr,
+    params: &mut Vec<SearchParam>,
+    depth: usize,
+) -> StorageResult<String> {
+    if depth > MAX_SEARCH_AST_DEPTH {
+        return Err(StorageError::InvalidInput {
+            detail: format!("search query exceeds maximum nesting depth ({MAX_SEARCH_AST_DEPTH})"),
+        });
+    }
     match expr {
         SearchExpr::And { children } => {
             if children.is_empty() {
@@ -172,7 +190,7 @@ fn compile_expr(expr: &SearchExpr, params: &mut Vec<SearchParam>) -> StorageResu
             }
             let parts: Vec<String> = children
                 .iter()
-                .map(|c| compile_expr(c, params))
+                .map(|c| compile_expr(c, params, depth + 1))
                 .collect::<StorageResult<_>>()?;
             Ok(format!("({})", parts.join(" AND ")))
         }
@@ -182,12 +200,12 @@ fn compile_expr(expr: &SearchExpr, params: &mut Vec<SearchParam>) -> StorageResu
             }
             let parts: Vec<String> = children
                 .iter()
-                .map(|c| compile_expr(c, params))
+                .map(|c| compile_expr(c, params, depth + 1))
                 .collect::<StorageResult<_>>()?;
             Ok(format!("({})", parts.join(" OR ")))
         }
         SearchExpr::Not { child } => {
-            let inner = compile_expr(child, params)?;
+            let inner = compile_expr(child, params, depth + 1)?;
             Ok(format!("(NOT ({inner}))"))
         }
         SearchExpr::Term { value } => {
@@ -214,22 +232,17 @@ fn compile_filter(
     params: &mut Vec<SearchParam>,
 ) -> StorageResult<String> {
     match field {
-        SearchFilterField::From => {
+        SearchFilterField::From | SearchFilterField::To | SearchFilterField::Cc => {
+            let col_name = match field {
+                SearchFilterField::From => "from_json",
+                SearchFilterField::To => "to_json",
+                SearchFilterField::Cc => "cc_json",
+                _ => unreachable!(),
+            };
             let p = push_param(params, SearchParam::Text(escape_like_pattern(value)));
             Ok(format!(
-                "(idx.participants_text ILIKE {p} ESCAPE '\\' OR COALESCE(m.from_json::text, '') ILIKE {p} ESCAPE '\\')"
-            ))
-        }
-        SearchFilterField::To => {
-            let p = push_param(params, SearchParam::Text(escape_like_pattern(value)));
-            Ok(format!(
-                "(idx.participants_text ILIKE {p} ESCAPE '\\' OR COALESCE(m.to_json::text, '') ILIKE {p} ESCAPE '\\')"
-            ))
-        }
-        SearchFilterField::Cc => {
-            let p = push_param(params, SearchParam::Text(escape_like_pattern(value)));
-            Ok(format!(
-                "(idx.participants_text ILIKE {p} ESCAPE '\\' OR COALESCE(m.cc_json::text, '') ILIKE {p} ESCAPE '\\')"
+                "((m.id IS NOT NULL AND COALESCE(m.{col_name}::text, '') ILIKE {p} ESCAPE '\\') \
+                 OR (m.id IS NULL AND idx.participants_text ILIKE {p} ESCAPE '\\'))"
             ))
         }
         SearchFilterField::Subject => {
@@ -366,15 +379,14 @@ pub fn build_lexical_search_plan(
     }
 
     if let Some(expr) = &query.expr {
-        clauses.push(compile_expr(expr, &mut params)?);
+        clauses.push(compile_expr(expr, &mut params, 0)?);
     } else if !rank_text.is_empty() {
-        let p_raw = push_param(&mut params, SearchParam::Text(rank_text.clone()));
         let p_like = push_param(
             &mut params,
             SearchParam::Text(escape_like_pattern(&rank_text)),
         );
         clauses.push(format!(
-            "(idx.search_tsv @@ websearch_to_tsquery('english', {p_raw}) OR idx.combined_trgm ILIKE {p_like} ESCAPE '\\')"
+            "(idx.search_tsv @@ websearch_to_tsquery('english', {p_rank}) OR idx.combined_trgm ILIKE {p_like} ESCAPE '\\')"
         ));
     }
 
@@ -480,5 +492,67 @@ mod tests {
 
         let opposite = cosine_similarity(&[1.0, 0.0], &[-1.0, 0.0]);
         assert!((opposite + 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn search_sql_parameterizes_untrusted_input_and_enforces_bounds() {
+        let injection = "'; DROP TABLE messages; --";
+        let query = SearchQueryAst {
+            raw_query: injection.to_owned(),
+            mode: SearchMode::Hybrid,
+            expr: Some(SearchExpr::And {
+                children: vec![
+                    SearchExpr::Filter {
+                        field: SearchFilterField::From,
+                        value: injection.to_owned(),
+                    },
+                    SearchExpr::Term {
+                        value: injection.to_owned(),
+                    },
+                ],
+            }),
+            account_ids: Vec::new(),
+            profile_id: None,
+            include_spam_trash: true,
+            limit: 10,
+            cursor: None,
+        };
+        let plan = build_lexical_search_plan(&query, 10).unwrap();
+        assert!(!plan.sql.contains("DROP TABLE"));
+        assert!(
+            plan.sql
+                .contains("m.id IS NOT NULL AND COALESCE(m.from_json::text, '')")
+        );
+
+        // Reject negative size filters.
+        let bad_size = SearchQueryAst {
+            expr: Some(SearchExpr::Filter {
+                field: SearchFilterField::LargerThan,
+                value: "-5MB".to_owned(),
+            }),
+            ..query.clone()
+        };
+        assert!(matches!(
+            build_lexical_search_plan(&bad_size, 10),
+            Err(StorageError::InvalidInput { .. })
+        ));
+
+        // Reject excessive AST nesting depth.
+        let mut deep = SearchExpr::Term {
+            value: "leaf".to_owned(),
+        };
+        for _ in 0..=MAX_SEARCH_AST_DEPTH {
+            deep = SearchExpr::Not {
+                child: Box::new(deep),
+            };
+        }
+        let deep_query = SearchQueryAst {
+            expr: Some(deep),
+            ..query
+        };
+        assert!(matches!(
+            build_lexical_search_plan(&deep_query, 10),
+            Err(StorageError::InvalidInput { .. })
+        ));
     }
 }

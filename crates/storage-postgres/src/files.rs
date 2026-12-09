@@ -8,207 +8,83 @@ use core_model::{
     PageCursor,
 };
 use sqlx::postgres::PgRow;
-use sqlx::{Postgres, QueryBuilder, Row};
+use sqlx::{Postgres, QueryBuilder};
 use storage_core::{FilesStore, StorageResult};
 use uuid::Uuid;
 
 use crate::{
-    PostgresStorage, decode_name_cursor, encode_name_cursor, enum_from_str, enum_to_str,
-    escape_like_pattern, i64_to_u64, map_sqlx_error, u64_to_i64,
+    PostgresStorage, RowReader, decode_name_cursor, encode_name_cursor, enum_to_str,
+    escape_like_pattern, map_sqlx_error, paginate_rows, u64_to_i64,
 };
 
 fn row_to_file_space(row: &PgRow) -> StorageResult<FileSpace> {
-    let id: Uuid = row
-        .try_get("id")
-        .map_err(|e| map_sqlx_error(e, "file_space", "id"))?;
-    let account_id: Uuid = row
-        .try_get("account_id")
-        .map_err(|e| map_sqlx_error(e, "file_space", id.to_string()))?;
-    let kind_raw: String = row
-        .try_get("kind")
-        .map_err(|e| map_sqlx_error(e, "file_space", id.to_string()))?;
-    let quota_used: Option<i64> = row
-        .try_get("quota_used_bytes")
-        .map_err(|e| map_sqlx_error(e, "file_space", id.to_string()))?;
-    let quota_total: Option<i64> = row
-        .try_get("quota_total_bytes")
-        .map_err(|e| map_sqlx_error(e, "file_space", id.to_string()))?;
-
+    let r = RowReader::new(row, "file_space");
     Ok(FileSpace {
-        id: FileSpaceId::from_uuid(id),
-        account_id: AccountId::from_uuid(account_id),
-        name: row
-            .try_get("name")
-            .map_err(|e| map_sqlx_error(e, "file_space", id.to_string()))?,
-        kind: enum_from_str(&kind_raw, "file_space.kind")?,
-        root_path: row
-            .try_get("root_path")
-            .map_err(|e| map_sqlx_error(e, "file_space", id.to_string()))?,
-        quota_used_bytes: quota_used
-            .map(|v| i64_to_u64(v, "file_space.quota_used_bytes"))
-            .transpose()?,
-        quota_total_bytes: quota_total
-            .map(|v| i64_to_u64(v, "file_space.quota_total_bytes"))
-            .transpose()?,
-        read_only: row
-            .try_get("read_only")
-            .map_err(|e| map_sqlx_error(e, "file_space", id.to_string()))?,
-        created_at: row
-            .try_get("created_at")
-            .map_err(|e| map_sqlx_error(e, "file_space", id.to_string()))?,
-        updated_at: row
-            .try_get("updated_at")
-            .map_err(|e| map_sqlx_error(e, "file_space", id.to_string()))?,
+        id: r.id("id", FileSpaceId::from_uuid)?,
+        account_id: r.id("account_id", AccountId::from_uuid)?,
+        name: r.get("name")?,
+        kind: r.enum_val("kind")?,
+        root_path: r.get("root_path")?,
+        quota_used_bytes: r.opt_u64("quota_used_bytes")?,
+        quota_total_bytes: r.opt_u64("quota_total_bytes")?,
+        read_only: r.get("read_only")?,
+        created_at: r.get("created_at")?,
+        updated_at: r.get("updated_at")?,
     })
 }
 
 fn row_to_file_node(row: &PgRow) -> StorageResult<FileNode> {
-    let id: Uuid = row
-        .try_get("id")
-        .map_err(|e| map_sqlx_error(e, "file_node", "id"))?;
-    let space_id: Uuid = row
-        .try_get("space_id")
-        .map_err(|e| map_sqlx_error(e, "file_node", id.to_string()))?;
-    let account_id: Uuid = row
-        .try_get("account_id")
-        .map_err(|e| map_sqlx_error(e, "file_node", id.to_string()))?;
-    let parent_id: Option<Uuid> = row
-        .try_get("parent_id")
-        .map_err(|e| map_sqlx_error(e, "file_node", id.to_string()))?;
-    let kind_raw: String = row
-        .try_get("kind")
-        .map_err(|e| map_sqlx_error(e, "file_node", id.to_string()))?;
-    let size_i64: i64 = row
-        .try_get("size_bytes")
-        .map_err(|e| map_sqlx_error(e, "file_node", id.to_string()))?;
-
+    let r = RowReader::new(row, "file_node");
     Ok(FileNode {
-        id: FileNodeId::from_uuid(id),
-        space_id: FileSpaceId::from_uuid(space_id),
-        account_id: AccountId::from_uuid(account_id),
-        parent_id: parent_id.map(FileNodeId::from_uuid),
-        name: row
-            .try_get("name")
-            .map_err(|e| map_sqlx_error(e, "file_node", id.to_string()))?,
-        full_path: row
-            .try_get("full_path")
-            .map_err(|e| map_sqlx_error(e, "file_node", id.to_string()))?,
-        kind: enum_from_str(&kind_raw, "file_node.kind")?,
-        mime_type: row
-            .try_get("mime_type")
-            .map_err(|e| map_sqlx_error(e, "file_node", id.to_string()))?,
-        size_bytes: i64_to_u64(size_i64, "file_node.size_bytes")?,
-        blob_sha256: row
-            .try_get("blob_sha256")
-            .map_err(|e| map_sqlx_error(e, "file_node", id.to_string()))?,
-        etag: row
-            .try_get("etag")
-            .map_err(|e| map_sqlx_error(e, "file_node", id.to_string()))?,
-        locked_by: row
-            .try_get("locked_by")
-            .map_err(|e| map_sqlx_error(e, "file_node", id.to_string()))?,
-        lock_expires_at: row
-            .try_get("lock_expires_at")
-            .map_err(|e| map_sqlx_error(e, "file_node", id.to_string()))?,
-        modified_at: row
-            .try_get("modified_at")
-            .map_err(|e| map_sqlx_error(e, "file_node", id.to_string()))?,
-        created_at: row
-            .try_get("created_at")
-            .map_err(|e| map_sqlx_error(e, "file_node", id.to_string()))?,
+        id: r.id("id", FileNodeId::from_uuid)?,
+        space_id: r.id("space_id", FileSpaceId::from_uuid)?,
+        account_id: r.id("account_id", AccountId::from_uuid)?,
+        parent_id: r.opt_id("parent_id", FileNodeId::from_uuid)?,
+        name: r.get("name")?,
+        full_path: r.get("full_path")?,
+        kind: r.enum_val("kind")?,
+        mime_type: r.get("mime_type")?,
+        size_bytes: r.u64_col("size_bytes")?,
+        blob_sha256: r.get("blob_sha256")?,
+        etag: r.get("etag")?,
+        locked_by: r.get("locked_by")?,
+        lock_expires_at: r.get("lock_expires_at")?,
+        modified_at: r.get("modified_at")?,
+        created_at: r.get("created_at")?,
     })
 }
 
 fn row_to_file_op(row: &PgRow) -> StorageResult<FileOpRecord> {
-    let id: String = row
-        .try_get("id")
-        .map_err(|e| map_sqlx_error(e, "file_op", "id"))?;
-    let account_id: Uuid = row
-        .try_get("account_id")
-        .map_err(|e| map_sqlx_error(e, "file_op", &id))?;
-    let space_id: Uuid = row
-        .try_get("space_id")
-        .map_err(|e| map_sqlx_error(e, "file_op", &id))?;
-    let node_id: Option<Uuid> = row
-        .try_get("node_id")
-        .map_err(|e| map_sqlx_error(e, "file_op", &id))?;
-    let kind_raw: String = row
-        .try_get("kind")
-        .map_err(|e| map_sqlx_error(e, "file_op", &id))?;
-    let state_raw: String = row
-        .try_get("state")
-        .map_err(|e| map_sqlx_error(e, "file_op", &id))?;
-    let transferred_i64: i64 = row
-        .try_get("bytes_transferred")
-        .map_err(|e| map_sqlx_error(e, "file_op", &id))?;
-    let total_i64: Option<i64> = row
-        .try_get("total_bytes")
-        .map_err(|e| map_sqlx_error(e, "file_op", &id))?;
-
+    let r = RowReader::new(row, "file_op");
     Ok(FileOpRecord {
-        id: id.clone(),
-        account_id: AccountId::from_uuid(account_id),
-        space_id: FileSpaceId::from_uuid(space_id),
-        node_id: node_id.map(FileNodeId::from_uuid),
-        kind: enum_from_str(&kind_raw, "file_op.kind")?,
-        state: enum_from_str(&state_raw, "file_op.state")?,
-        bytes_transferred: i64_to_u64(transferred_i64, "file_op.bytes_transferred")?,
-        total_bytes: total_i64
-            .map(|v| i64_to_u64(v, "file_op.total_bytes"))
-            .transpose()?,
-        error_message: row
-            .try_get("error_message")
-            .map_err(|e| map_sqlx_error(e, "file_op", &id))?,
-        created_at: row
-            .try_get("created_at")
-            .map_err(|e| map_sqlx_error(e, "file_op", &id))?,
-        updated_at: row
-            .try_get("updated_at")
-            .map_err(|e| map_sqlx_error(e, "file_op", &id))?,
+        id: r.get("id")?,
+        account_id: r.id("account_id", AccountId::from_uuid)?,
+        space_id: r.id("space_id", FileSpaceId::from_uuid)?,
+        node_id: r.opt_id("node_id", FileNodeId::from_uuid)?,
+        kind: r.enum_val("kind")?,
+        state: r.enum_val("state")?,
+        bytes_transferred: r.u64_col("bytes_transferred")?,
+        total_bytes: r.opt_u64("total_bytes")?,
+        error_message: r.get("error_message")?,
+        created_at: r.get("created_at")?,
+        updated_at: r.get("updated_at")?,
     })
 }
 
 fn row_to_share_link(row: &PgRow) -> StorageResult<CloudShareLink> {
-    let id: String = row
-        .try_get("id")
-        .map_err(|e| map_sqlx_error(e, "cloud_share_link", "id"))?;
-    let account_id: Uuid = row
-        .try_get("account_id")
-        .map_err(|e| map_sqlx_error(e, "cloud_share_link", &id))?;
-    let provider_raw: String = row
-        .try_get("provider")
-        .map_err(|e| map_sqlx_error(e, "cloud_share_link", &id))?;
-    let file_node_id: Option<Uuid> = row
-        .try_get("file_node_id")
-        .map_err(|e| map_sqlx_error(e, "cloud_share_link", &id))?;
-    let size_i64: i64 = row
-        .try_get("size_bytes")
-        .map_err(|e| map_sqlx_error(e, "cloud_share_link", &id))?;
-
+    let r = RowReader::new(row, "cloud_share_link");
     Ok(CloudShareLink {
-        id: id.clone(),
-        account_id: AccountId::from_uuid(account_id),
-        provider: enum_from_str(&provider_raw, "cloud_share_link.provider")?,
-        file_node_id: file_node_id.map(FileNodeId::from_uuid),
-        filename: row
-            .try_get("filename")
-            .map_err(|e| map_sqlx_error(e, "cloud_share_link", &id))?,
-        size_bytes: i64_to_u64(size_i64, "cloud_share_link.size_bytes")?,
-        url: row
-            .try_get("url")
-            .map_err(|e| map_sqlx_error(e, "cloud_share_link", &id))?,
-        password_protected: row
-            .try_get("password_protected")
-            .map_err(|e| map_sqlx_error(e, "cloud_share_link", &id))?,
-        expires_at: row
-            .try_get("expires_at")
-            .map_err(|e| map_sqlx_error(e, "cloud_share_link", &id))?,
-        revoked: row
-            .try_get("revoked")
-            .map_err(|e| map_sqlx_error(e, "cloud_share_link", &id))?,
-        created_at: row
-            .try_get("created_at")
-            .map_err(|e| map_sqlx_error(e, "cloud_share_link", &id))?,
+        id: r.get("id")?,
+        account_id: r.id("account_id", AccountId::from_uuid)?,
+        provider: r.enum_val("provider")?,
+        file_node_id: r.opt_id("file_node_id", FileNodeId::from_uuid)?,
+        filename: r.get("filename")?,
+        size_bytes: r.u64_col("size_bytes")?,
+        url: r.get("url")?,
+        password_protected: r.get("password_protected")?,
+        expires_at: r.get("expires_at")?,
+        revoked: r.get("revoked")?,
+        created_at: r.get("created_at")?,
     })
 }
 
@@ -405,23 +281,9 @@ impl FilesStore for PostgresStorage {
             .await
             .map_err(|e| map_sqlx_error(e, "file_node", space_id.to_string()))?;
 
-        let mut items: Vec<FileNode> = rows
-            .iter()
-            .map(row_to_file_node)
-            .collect::<StorageResult<_>>()?;
-        let has_more = items.len() > limit as usize;
-        if has_more {
-            items.truncate(limit as usize);
-        }
-        let next_cursor = if has_more {
-            items
-                .last()
-                .map(|last| encode_name_cursor(&last.name, last.id.as_uuid()))
-                .transpose()?
-        } else {
-            None
-        };
-        Ok(Page::new(items, next_cursor, None))
+        paginate_rows(&rows, limit, row_to_file_node, |last| {
+            encode_name_cursor(&last.name, last.id.as_uuid())
+        })
     }
 
     async fn search_file_nodes(
