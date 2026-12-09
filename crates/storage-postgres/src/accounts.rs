@@ -1,8 +1,6 @@
-#![forbid(unsafe_code)]
-
 //! PostgreSQL implementation of [`storage_core::AccountAndPrincipalStore`] (health,
 //! profiles, connected accounts, bindings, MTA relays, and principals; idempotency,
-//! audit, and approvals delegate to [`crate::accounts_audit`]).
+//! audit, and approvals delegate to `accounts_audit`).
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -121,43 +119,41 @@ fn row_to_principal(row: &PgRow) -> StorageResult<Principal> {
 #[async_trait]
 impl AccountAndPrincipalStore for PostgresStorage {
     async fn health_check(&self) -> StorageResult<StorageHealth> {
-        let ping_res = sqlx::query_scalar::<_, i32>("SELECT 1")
+        if let Err(err) = sqlx::query_scalar::<_, i32>("SELECT 1")
             .fetch_one(&self.pool)
-            .await;
-
-        match ping_res {
-            Ok(_) => {
-                let applied_version = sqlx::query_scalar::<_, Option<i64>>(
-                    "SELECT MAX(version) FROM _sqlx_migrations WHERE success = TRUE",
-                )
-                .fetch_one(&self.pool)
-                .await
-                .ok()
-                .flatten()
-                .and_then(|v| u32::try_from(v).ok())
-                .unwrap_or(SCHEMA_VERSION);
-
-                Ok(StorageHealth {
-                    backend_name: "postgres".to_owned(),
-                    healthy: true,
-                    schema_version: applied_version,
-                    capabilities: self.capabilities(),
-                    detail: Some(format!(
-                        "pgvector={}, halfvec={}, pg_trgm={}",
-                        self.extensions.has_pgvector,
-                        self.extensions.has_halfvec,
-                        self.extensions.has_pg_trgm
-                    )),
-                })
-            }
-            Err(err) => Ok(StorageHealth {
+            .await
+        {
+            return Ok(StorageHealth {
                 backend_name: "postgres".to_owned(),
                 healthy: false,
                 schema_version: 0,
                 capabilities: self.capabilities(),
                 detail: Some(err.to_string()),
-            }),
+            });
         }
+
+        let applied_version = sqlx::query_scalar::<_, Option<i64>>(
+            "SELECT MAX(version) FROM _sqlx_migrations WHERE success = TRUE",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(SCHEMA_VERSION);
+
+        Ok(StorageHealth {
+            backend_name: "postgres".to_owned(),
+            healthy: true,
+            schema_version: applied_version,
+            capabilities: self.capabilities(),
+            detail: Some(format!(
+                "pgvector={}, halfvec={}, pg_trgm={}",
+                self.extensions.has_pgvector,
+                self.extensions.has_halfvec,
+                self.extensions.has_pg_trgm
+            )),
+        })
     }
 
     async fn upsert_profile(&self, profile: &Profile) -> StorageResult<()> {

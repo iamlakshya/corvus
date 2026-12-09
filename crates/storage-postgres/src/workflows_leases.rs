@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! PostgreSQL persistence helpers for sync checkpoints, fenced [`SyncLease`] coordination
 //! preserving wakeup sequences across release, and `FOR UPDATE SKIP LOCKED` multi-worker
 //! [`ScheduledAutomation`] claiming.
@@ -15,7 +13,7 @@ use crate::{
     RowReader, enum_to_str, i64_to_u64, map_sqlx_error, ttl_expiry, u32_to_i32, u64_to_i64,
 };
 
-/// SQL CTE used by [`claim_due_automations`] for lock-free multi-worker claiming.
+/// SQL CTE used by [`storage_core::WorkflowAndLeaseStore::claim_due_automations`] for lock-free multi-worker claiming.
 pub const CLAIM_DUE_AUTOMATIONS_SQL: &str = r"
 WITH due AS (
     SELECT id

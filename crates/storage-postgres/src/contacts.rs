@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! PostgreSQL implementation of [`storage_core::ContactsStore`].
 
 use async_trait::async_trait;
@@ -19,25 +17,21 @@ use crate::{
 };
 
 fn build_contact_search_blob(contact: &SavedContact) -> String {
-    let mut parts = vec![contact.full_name.clone()];
-    if let Some(v) = &contact.given_name {
-        parts.push(v.clone());
-    }
-    if let Some(v) = &contact.family_name {
-        parts.push(v.clone());
-    }
-    if let Some(v) = &contact.nickname {
-        parts.push(v.clone());
-    }
-    if let Some(v) = &contact.organization {
-        parts.push(v.clone());
-    }
-    if let Some(v) = &contact.title {
-        parts.push(v.clone());
-    }
-    for line in &contact.values {
-        parts.push(line.value.clone());
-    }
+    let mut parts: Vec<&str> = Vec::with_capacity(6 + contact.values.len());
+    parts.push(&contact.full_name);
+    parts.extend(
+        [
+            &contact.given_name,
+            &contact.family_name,
+            &contact.nickname,
+            &contact.organization,
+            &contact.title,
+        ]
+        .into_iter()
+        .flatten()
+        .map(String::as_str),
+    );
+    parts.extend(contact.values.iter().map(|line| line.value.as_str()));
     parts.join(" ")
 }
 

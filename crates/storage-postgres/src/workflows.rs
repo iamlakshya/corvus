@@ -1,9 +1,7 @@
-#![forbid(unsafe_code)]
-
 //! PostgreSQL implementation of [`storage_core::WorkflowAndLeaseStore`] (mail rules,
 //! server rule mirrors, CAS out-of-office auto-replies, snoozes, and reply reminders;
-//! sync checkpoints, fenced [`SyncLease`]s, and `FOR UPDATE SKIP LOCKED` scheduled
-//! automations delegate to [`crate::workflows_leases`]).
+//! sync checkpoints, fenced `SyncLease`s, and `FOR UPDATE SKIP LOCKED` scheduled
+//! automations delegate to `workflows_leases`).
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -295,40 +293,7 @@ impl WorkflowAndLeaseStore for PostgresStorage {
     ) -> StorageResult<bool> {
         let interval = u32_to_i32(config.min_interval_days, "auto_reply.min_interval_days")?;
 
-        if let Some(expected) = expected_saved_at {
-            let res = sqlx::query(
-                r"
-                UPDATE auto_replies
-                SET enabled = $2,
-                    subject = $3,
-                    body_text = $4,
-                    body_html = $5,
-                    starts_at = $6,
-                    ends_at = $7,
-                    contacts_only = $8,
-                    internal_only = $9,
-                    min_interval_days = $10,
-                    saved_at = $11
-                WHERE account_id = $1 AND saved_at = $12
-                ",
-            )
-            .bind(config.account_id.as_uuid())
-            .bind(config.enabled)
-            .bind(&config.subject)
-            .bind(&config.body_text)
-            .bind(&config.body_html)
-            .bind(config.starts_at)
-            .bind(config.ends_at)
-            .bind(config.contacts_only)
-            .bind(config.internal_only)
-            .bind(interval)
-            .bind(config.saved_at)
-            .bind(expected)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| map_sqlx_error(e, "auto_reply", config.account_id.to_string()))?;
-            Ok(res.rows_affected() > 0)
-        } else {
+        let Some(expected) = expected_saved_at else {
             let inserted = sqlx::query(
                 r"
                 INSERT INTO auto_replies (
@@ -354,8 +319,41 @@ impl WorkflowAndLeaseStore for PostgresStorage {
             .fetch_optional(&self.pool)
             .await
             .map_err(|e| map_sqlx_error(e, "auto_reply", config.account_id.to_string()))?;
-            Ok(inserted.is_some())
-        }
+            return Ok(inserted.is_some());
+        };
+
+        let res = sqlx::query(
+            r"
+            UPDATE auto_replies
+            SET enabled = $2,
+                subject = $3,
+                body_text = $4,
+                body_html = $5,
+                starts_at = $6,
+                ends_at = $7,
+                contacts_only = $8,
+                internal_only = $9,
+                min_interval_days = $10,
+                saved_at = $11
+            WHERE account_id = $1 AND saved_at = $12
+            ",
+        )
+        .bind(config.account_id.as_uuid())
+        .bind(config.enabled)
+        .bind(&config.subject)
+        .bind(&config.body_text)
+        .bind(&config.body_html)
+        .bind(config.starts_at)
+        .bind(config.ends_at)
+        .bind(config.contacts_only)
+        .bind(config.internal_only)
+        .bind(interval)
+        .bind(config.saved_at)
+        .bind(expected)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| map_sqlx_error(e, "auto_reply", config.account_id.to_string()))?;
+        Ok(res.rows_affected() > 0)
     }
 
     async fn upsert_snooze(&self, snooze: &SnoozeRecord) -> StorageResult<()> {

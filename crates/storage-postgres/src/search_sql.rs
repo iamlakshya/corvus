@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! Pure PostgreSQL search SQL query compiler (`tsvector` + `pg_trgm`), `pgvector`
 //! literal formatter, and cosine similarity fallback helper.
 
@@ -106,24 +104,20 @@ fn parse_timestamp_filter(raw: &str) -> StorageResult<DateTime<Utc>> {
 const MAX_SEARCH_AST_DEPTH: usize = 64;
 
 fn parse_size_bytes_filter(raw: &str) -> StorageResult<i64> {
+    const SUFFIXES: &[(&str, i64)] = &[
+        ("GB", 1024 * 1024 * 1024),
+        ("G", 1024 * 1024 * 1024),
+        ("MB", 1024 * 1024),
+        ("M", 1024 * 1024),
+        ("KB", 1024),
+        ("K", 1024),
+        ("B", 1),
+    ];
     let trimmed = raw.trim().to_ascii_uppercase();
-    let (num_str, multiplier): (&str, i64) = if let Some(s) = trimmed.strip_suffix("GB") {
-        (s, 1024 * 1024 * 1024)
-    } else if let Some(s) = trimmed.strip_suffix('G') {
-        (s, 1024 * 1024 * 1024)
-    } else if let Some(s) = trimmed.strip_suffix("MB") {
-        (s, 1024 * 1024)
-    } else if let Some(s) = trimmed.strip_suffix('M') {
-        (s, 1024 * 1024)
-    } else if let Some(s) = trimmed.strip_suffix("KB") {
-        (s, 1024)
-    } else if let Some(s) = trimmed.strip_suffix('K') {
-        (s, 1024)
-    } else if let Some(s) = trimmed.strip_suffix('B') {
-        (s, 1)
-    } else {
-        (trimmed.as_str(), 1)
-    };
+    let (num_str, multiplier) = SUFFIXES
+        .iter()
+        .find_map(|&(suffix, mult)| trimmed.strip_suffix(suffix).map(|s| (s, mult)))
+        .unwrap_or((trimmed.as_str(), 1));
     let base: i64 = num_str
         .trim()
         .parse()
@@ -146,21 +140,19 @@ fn push_param(params: &mut Vec<SearchParam>, param: SearchParam) -> String {
     format!("${}", params.len())
 }
 
-fn collect_rank_terms(expr: &SearchExpr, out: &mut Vec<String>) {
+fn collect_rank_terms(expr: &SearchExpr, out: &mut Vec<String>, depth: usize) {
+    if depth > MAX_SEARCH_AST_DEPTH {
+        return;
+    }
     match expr {
         SearchExpr::And { children } | SearchExpr::Or { children } => {
             for child in children {
-                collect_rank_terms(child, out);
+                collect_rank_terms(child, out, depth + 1);
             }
         }
-        SearchExpr::Not { .. } => {}
-        SearchExpr::Term { value } | SearchExpr::Phrase { value } => {
-            let trimmed = value.trim();
-            if !trimmed.is_empty() {
-                out.push(trimmed.to_owned());
-            }
-        }
-        SearchExpr::Filter {
+        SearchExpr::Term { value }
+        | SearchExpr::Phrase { value }
+        | SearchExpr::Filter {
             field: SearchFilterField::Subject,
             value,
         } => {
@@ -169,7 +161,7 @@ fn collect_rank_terms(expr: &SearchExpr, out: &mut Vec<String>) {
                 out.push(trimmed.to_owned());
             }
         }
-        SearchExpr::Filter { .. } => {}
+        SearchExpr::Not { .. } | SearchExpr::Filter { .. } => {}
     }
 }
 
@@ -208,22 +200,31 @@ fn compile_expr(
             let inner = compile_expr(child, params, depth + 1)?;
             Ok(format!("(NOT ({inner}))"))
         }
-        SearchExpr::Term { value } => {
+        SearchExpr::Term { value } | SearchExpr::Phrase { value } => {
+            let ts_fn = match expr {
+                SearchExpr::Phrase { .. } => "phraseto_tsquery",
+                _ => "plainto_tsquery",
+            };
             let p_ts = push_param(params, SearchParam::Text(value.clone()));
             let p_like = push_param(params, SearchParam::Text(escape_like_pattern(value)));
             Ok(format!(
-                "(idx.search_tsv @@ plainto_tsquery('english', {p_ts}) OR idx.combined_trgm ILIKE {p_like} ESCAPE '\\')"
-            ))
-        }
-        SearchExpr::Phrase { value } => {
-            let p_ts = push_param(params, SearchParam::Text(value.clone()));
-            let p_like = push_param(params, SearchParam::Text(escape_like_pattern(value)));
-            Ok(format!(
-                "(idx.search_tsv @@ phraseto_tsquery('english', {p_ts}) OR idx.combined_trgm ILIKE {p_like} ESCAPE '\\')"
+                "(idx.search_tsv @@ {ts_fn}('english', {p_ts}) OR idx.combined_trgm ILIKE {p_like} ESCAPE '\\')"
             ))
         }
         SearchExpr::Filter { field, value } => compile_filter(*field, value, params),
     }
+}
+
+fn compile_participant_filter(
+    col_name: &str,
+    value: &str,
+    params: &mut Vec<SearchParam>,
+) -> String {
+    let p = push_param(params, SearchParam::Text(escape_like_pattern(value)));
+    format!(
+        "((m.id IS NOT NULL AND COALESCE(m.{col_name}::text, '') ILIKE {p} ESCAPE '\\') \
+         OR (m.id IS NULL AND idx.participants_text ILIKE {p} ESCAPE '\\'))"
+    )
 }
 
 fn compile_filter(
@@ -232,19 +233,9 @@ fn compile_filter(
     params: &mut Vec<SearchParam>,
 ) -> StorageResult<String> {
     match field {
-        SearchFilterField::From | SearchFilterField::To | SearchFilterField::Cc => {
-            let col_name = match field {
-                SearchFilterField::From => "from_json",
-                SearchFilterField::To => "to_json",
-                SearchFilterField::Cc => "cc_json",
-                _ => unreachable!(),
-            };
-            let p = push_param(params, SearchParam::Text(escape_like_pattern(value)));
-            Ok(format!(
-                "((m.id IS NOT NULL AND COALESCE(m.{col_name}::text, '') ILIKE {p} ESCAPE '\\') \
-                 OR (m.id IS NULL AND idx.participants_text ILIKE {p} ESCAPE '\\'))"
-            ))
-        }
+        SearchFilterField::From => Ok(compile_participant_filter("from_json", value, params)),
+        SearchFilterField::To => Ok(compile_participant_filter("to_json", value, params)),
+        SearchFilterField::Cc => Ok(compile_participant_filter("cc_json", value, params)),
         SearchFilterField::Subject => {
             let p = push_param(params, SearchParam::Text(escape_like_pattern(value)));
             Ok(format!("(idx.subject ILIKE {p} ESCAPE '\\')"))
@@ -345,7 +336,7 @@ pub fn build_lexical_search_plan(
     let mut params = Vec::new();
     let mut rank_terms = Vec::new();
     if let Some(expr) = &query.expr {
-        collect_rank_terms(expr, &mut rank_terms);
+        collect_rank_terms(expr, &mut rank_terms, 0);
     }
     let rank_text = if !rank_terms.is_empty() {
         rank_terms.join(" ")

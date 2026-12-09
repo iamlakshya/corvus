@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! Auxiliary mail persistence helpers (sender identities, signatures, templates,
 //! blocked senders, attachment metadata, transfer jobs, MDN receipts, and protocol locators).
 

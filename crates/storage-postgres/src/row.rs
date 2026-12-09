@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! Shared PostgreSQL row decoding, checked numeric/enum/JSON conversions,
 //! keyset pagination, TTL calculation, and LIKE pattern escaping helpers.
 
@@ -38,57 +36,55 @@ impl<'r> RowReader<'r> {
 
     pub(crate) fn enum_val<T: DeserializeOwned>(&self, col: &str) -> StorageResult<T> {
         let raw: String = self.get(col)?;
-        enum_from_str(&raw, &format!("{}.{col}", self.entity))
+        enum_from_str(&raw, self.entity, col)
     }
 
     pub(crate) fn opt_enum<T: DeserializeOwned>(&self, col: &str) -> StorageResult<Option<T>> {
         let raw: Option<String> = self.get(col)?;
         raw.as_deref()
-            .map(|v| enum_from_str(v, &format!("{}.{col}", self.entity)))
+            .map(|v| enum_from_str(v, self.entity, col))
             .transpose()
     }
 
     pub(crate) fn json<T: DeserializeOwned>(&self, col: &str) -> StorageResult<T> {
         let val: serde_json::Value = self.get(col)?;
-        from_json_value(val, &format!("{}.{col}", self.entity))
+        from_json_value(val, self.entity, col)
     }
 
     pub(crate) fn opt_json<T: DeserializeOwned>(&self, col: &str) -> StorageResult<Option<T>> {
         let val: Option<serde_json::Value> = self.get(col)?;
-        val.map(|v| from_json_value(v, &format!("{}.{col}", self.entity)))
+        val.map(|v| from_json_value(v, self.entity, col))
             .transpose()
     }
 
     pub(crate) fn u64_col(&self, col: &str) -> StorageResult<u64> {
         let raw: i64 = self.get(col)?;
-        i64_to_u64(raw, &format!("{}.{col}", self.entity))
+        i64_to_u64_col(raw, self.entity, col)
     }
 
     pub(crate) fn opt_u64(&self, col: &str) -> StorageResult<Option<u64>> {
         let raw: Option<i64> = self.get(col)?;
-        raw.map(|v| i64_to_u64(v, &format!("{}.{col}", self.entity)))
-            .transpose()
+        raw.map(|v| i64_to_u64_col(v, self.entity, col)).transpose()
     }
 
     pub(crate) fn u32_col(&self, col: &str) -> StorageResult<u32> {
         let raw: i32 = self.get(col)?;
-        i32_to_u32(raw, &format!("{}.{col}", self.entity))
+        i32_to_u32(raw, self.entity, col)
     }
 
     pub(crate) fn u16_col(&self, col: &str) -> StorageResult<u16> {
         let raw: i32 = self.get(col)?;
-        i32_to_u16(raw, &format!("{}.{col}", self.entity))
+        i32_to_u16(raw, self.entity, col)
     }
 
     pub(crate) fn opt_u16(&self, col: &str) -> StorageResult<Option<u16>> {
         let raw: Option<i32> = self.get(col)?;
-        raw.map(|v| i32_to_u16(v, &format!("{}.{col}", self.entity)))
-            .transpose()
+        raw.map(|v| i32_to_u16(v, self.entity, col)).transpose()
     }
 
     pub(crate) fn u8_from_i16(&self, col: &str) -> StorageResult<u8> {
         let raw: i16 = self.get(col)?;
-        i16_to_u8(raw, &format!("{}.{col}", self.entity))
+        i16_to_u8(raw, self.entity, col)
     }
 
     pub(crate) fn id<T>(&self, col: &str, wrap: fn(Uuid) -> T) -> StorageResult<T> {
@@ -117,27 +113,33 @@ pub(crate) fn i64_to_u64(value: i64, field: &str) -> StorageResult<u64> {
     })
 }
 
+fn i64_to_u64_col(value: i64, entity: &str, col: &str) -> StorageResult<u64> {
+    u64::try_from(value).map_err(|_| StorageError::Serialization {
+        detail: format!("negative value {value} read for unsigned field {entity}.{col}"),
+    })
+}
+
 pub(crate) fn u32_to_i32(value: u32, field: &str) -> StorageResult<i32> {
     i32::try_from(value).map_err(|_| StorageError::InvalidInput {
         detail: format!("{field} exceeds PostgreSQL INTEGER range: {value}"),
     })
 }
 
-pub(crate) fn i32_to_u32(value: i32, field: &str) -> StorageResult<u32> {
+fn i32_to_u32(value: i32, entity: &str, col: &str) -> StorageResult<u32> {
     u32::try_from(value).map_err(|_| StorageError::Serialization {
-        detail: format!("negative value {value} read for unsigned field {field}"),
+        detail: format!("negative value {value} read for unsigned field {entity}.{col}"),
     })
 }
 
-pub(crate) fn i32_to_u16(value: i32, field: &str) -> StorageResult<u16> {
+fn i32_to_u16(value: i32, entity: &str, col: &str) -> StorageResult<u16> {
     u16::try_from(value).map_err(|_| StorageError::Serialization {
-        detail: format!("out-of-range value {value} read for u16 field {field}"),
+        detail: format!("out-of-range value {value} read for u16 field {entity}.{col}"),
     })
 }
 
-pub(crate) fn i16_to_u8(value: i16, field: &str) -> StorageResult<u8> {
+fn i16_to_u8(value: i16, entity: &str, col: &str) -> StorageResult<u8> {
     u8::try_from(value).map_err(|_| StorageError::Serialization {
-        detail: format!("out-of-range value {value} read for u8 field {field}"),
+        detail: format!("out-of-range value {value} read for u8 field {entity}.{col}"),
     })
 }
 
@@ -161,10 +163,10 @@ pub(crate) fn enum_to_str<T: Serialize>(value: &T, field: &str) -> StorageResult
     }
 }
 
-pub(crate) fn enum_from_str<T: DeserializeOwned>(raw: &str, field: &str) -> StorageResult<T> {
+fn enum_from_str<T: DeserializeOwned>(raw: &str, entity: &str, col: &str) -> StorageResult<T> {
     serde_json::from_value(serde_json::Value::String(raw.to_owned())).map_err(|err| {
         StorageError::Serialization {
-            detail: format!("invalid enum value '{raw}' for {field}: {err}"),
+            detail: format!("invalid enum value '{raw}' for {entity}.{col}: {err}"),
         }
     })
 }
@@ -178,12 +180,13 @@ pub(crate) fn to_json_value<T: Serialize>(
     })
 }
 
-pub(crate) fn from_json_value<T: DeserializeOwned>(
+fn from_json_value<T: DeserializeOwned>(
     value: serde_json::Value,
-    field: &str,
+    entity: &str,
+    col: &str,
 ) -> StorageResult<T> {
     serde_json::from_value(value).map_err(|err| StorageError::Serialization {
-        detail: format!("failed to deserialize {field} from JSONB: {err}"),
+        detail: format!("failed to deserialize {entity}.{col} from JSONB: {err}"),
     })
 }
 
@@ -199,7 +202,6 @@ struct NameKeysetCursor {
     id: Uuid,
 }
 
-/// Encodes a `(timestamp, uuid)` keyset pagination cursor.
 pub(crate) fn encode_time_cursor(ts: DateTime<Utc>, id: Uuid) -> StorageResult<PageCursor> {
     let raw = serde_json::to_string(&TimeKeysetCursor { ts, id }).map_err(|err| {
         StorageError::Serialization {
@@ -209,7 +211,6 @@ pub(crate) fn encode_time_cursor(ts: DateTime<Utc>, id: Uuid) -> StorageResult<P
     Ok(PageCursor::new(raw))
 }
 
-/// Decodes a `(timestamp, uuid)` keyset pagination cursor.
 pub(crate) fn decode_time_cursor(cursor: &PageCursor) -> StorageResult<(DateTime<Utc>, Uuid)> {
     let parsed: TimeKeysetCursor =
         serde_json::from_str(cursor.as_str()).map_err(|err| StorageError::InvalidInput {
@@ -218,7 +219,6 @@ pub(crate) fn decode_time_cursor(cursor: &PageCursor) -> StorageResult<(DateTime
     Ok((parsed.ts, parsed.id))
 }
 
-/// Encodes a `(name, uuid)` keyset pagination cursor.
 pub(crate) fn encode_name_cursor(name: &str, id: Uuid) -> StorageResult<PageCursor> {
     let raw = serde_json::to_string(&NameKeysetCursor {
         name: name.to_owned(),
@@ -230,7 +230,6 @@ pub(crate) fn encode_name_cursor(name: &str, id: Uuid) -> StorageResult<PageCurs
     Ok(PageCursor::new(raw))
 }
 
-/// Decodes a `(name, uuid)` keyset pagination cursor.
 pub(crate) fn decode_name_cursor(cursor: &PageCursor) -> StorageResult<(String, Uuid)> {
     let parsed: NameKeysetCursor =
         serde_json::from_str(cursor.as_str()).map_err(|err| StorageError::InvalidInput {
@@ -320,13 +319,13 @@ mod tests {
 
     #[test]
     fn numeric_range_and_ttl_helpers_reject_overflows() {
-        assert_eq!(i16_to_u8(255, "edited").unwrap(), 255);
+        assert_eq!(i16_to_u8(255, "event", "edited").unwrap(), 255);
         assert!(matches!(
-            i16_to_u8(-1, "edited"),
+            i16_to_u8(-1, "event", "edited"),
             Err(StorageError::Serialization { .. })
         ));
         assert!(matches!(
-            i16_to_u8(256, "edited"),
+            i16_to_u8(256, "event", "edited"),
             Err(StorageError::Serialization { .. })
         ));
         assert!(matches!(

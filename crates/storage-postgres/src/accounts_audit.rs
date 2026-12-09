@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! PostgreSQL persistence helpers for idempotency reservations, append-only audit logs,
 //! 7-day reversible undo operations, send approvals, and outbound send rate accounting.
 

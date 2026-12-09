@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! Adapters bridging [`blob_cas::KeyringVault`] and [`blob_cas::CasBackend`] + PostgreSQL
 //! `blobs` ref-count metadata into [`storage_core::SecretVaultStore`] and
 //! [`storage_core::BlobCasStore`].
@@ -359,17 +357,18 @@ impl BlobCasStore for PostgresBlobCasStore {
         }
 
         let mut deleted_shas = Vec::with_capacity(candidates.len());
-        let mut first_err: Option<StorageError> = None;
+        let mut first_err = None;
         for sha_hex in candidates {
-            match Sha256Digest::from_hex(&sha_hex) {
-                Ok(digest) => match self.cas.delete(&digest).await {
-                    Ok(_) | Err(CasError::BlobNotFound(_)) => deleted_shas.push(sha_hex),
-                    Err(err) => {
-                        first_err = Some(map_cas_error(err));
-                        break;
-                    }
-                },
-                Err(_) => deleted_shas.push(sha_hex),
+            let Ok(digest) = Sha256Digest::from_hex(&sha_hex) else {
+                deleted_shas.push(sha_hex);
+                continue;
+            };
+            match self.cas.delete(&digest).await {
+                Ok(_) | Err(CasError::BlobNotFound(_)) => deleted_shas.push(sha_hex),
+                Err(err) => {
+                    first_err = Some(map_cas_error(err));
+                    break;
+                }
             }
         }
 

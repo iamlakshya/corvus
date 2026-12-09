@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! PostgreSQL implementation of [`storage_core::EventOutboxStore`] with `BIGSERIAL`
 //! monotonic sequence allocation, `FOR UPDATE SKIP LOCKED` webhook delivery claiming,
 //! and a [`PgListener`] helper (`corvus_events`) for sub-2 ms SSE/WebSocket wakeup.

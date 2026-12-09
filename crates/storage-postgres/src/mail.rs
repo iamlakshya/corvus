@@ -1,8 +1,6 @@
-#![forbid(unsafe_code)]
-
 //! PostgreSQL implementation of [`storage_core::MailStore`] (containers, labels,
-//! threads; message/body/draft persistence delegates to [`crate::mail_messages`],
-//! and auxiliary entities/locators delegate to [`crate::mail_aux`]).
+//! threads; message/body/draft persistence delegates to `mail_messages`,
+//! and auxiliary entities/locators delegate to `mail_aux`).
 
 use async_trait::async_trait;
 use core_model::{

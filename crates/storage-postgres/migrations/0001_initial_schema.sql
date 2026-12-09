@@ -100,9 +100,6 @@ CREATE TABLE IF NOT EXISTS principals (
     updated_at TIMESTAMPTZ NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_principals_token_hash
-    ON principals (token_hash);
-
 CREATE TABLE IF NOT EXISTS idempotency_records (
     principal_id UUID NOT NULL,
     operation TEXT NOT NULL,

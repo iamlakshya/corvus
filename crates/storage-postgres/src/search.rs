@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! PostgreSQL implementation of [`storage_core::SearchAndVectorStore`] fusing weighted
 //! `tsvector` + `pg_trgm` lexical hits with `pgvector` `halfvec` HNSW cosine hits via
 //! [`storage_core::compute_rrf_fusion`].
@@ -20,7 +18,7 @@ use uuid::Uuid;
 use crate::search_sql::{
     SearchParam, build_lexical_search_plan, cosine_similarity, format_pgvector_literal,
 };
-use crate::{PostgresStorage, RowReader, map_sqlx_error, u32_to_i32};
+use crate::{PostgresStorage, RowReader, map_sqlx_error};
 
 fn row_to_saved_search(row: &PgRow) -> StorageResult<SavedSearch> {
     let r = RowReader::new(row, "saved_search");
@@ -37,10 +35,12 @@ fn row_to_saved_search(row: &PgRow) -> StorageResult<SavedSearch> {
 }
 
 fn embedding_dims(embedding: &[f32]) -> StorageResult<i32> {
-    let len_u32 = u32::try_from(embedding.len()).map_err(|_| StorageError::InvalidInput {
-        detail: "embedding dimension exceeds u32".to_owned(),
-    })?;
-    u32_to_i32(len_u32, "message_embeddings.dimensions")
+    i32::try_from(embedding.len()).map_err(|_| StorageError::InvalidInput {
+        detail: format!(
+            "message_embeddings.dimensions exceeds PostgreSQL INTEGER range: {}",
+            embedding.len()
+        ),
+    })
 }
 
 fn halfvec_index_dim(dims: i32) -> Option<&'static str> {

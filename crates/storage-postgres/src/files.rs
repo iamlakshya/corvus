@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! PostgreSQL implementation of [`storage_core::FilesStore`].
 
 use async_trait::async_trait;

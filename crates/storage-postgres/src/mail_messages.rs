@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! PostgreSQL persistence helpers for messages, vertically partitioned LZ4-compressed
 //! message bodies, and drafts with CAS principal ownership handoff.
 

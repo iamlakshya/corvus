@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! PostgreSQL implementation of [`storage_core::CalendarStore`].
 
 use async_trait::async_trait;
