@@ -1,0 +1,29 @@
+[package]
+name = "storage-sqlite"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "Zero-daemon embedded SQLite SOLID storage adapter (WAL, FTS5, cosine RRF, atomic leases) for Corvus."
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+blob-cas.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+core-model.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+storage-core.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+object_store = "0.14"
+storage-conformance.workspace = true
+tempfile = "3"
