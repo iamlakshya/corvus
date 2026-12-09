@@ -3,7 +3,10 @@ all-features = true
 
 [advisories]
 version = 2
-ignore = []
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono transitive ecosystem compatibility; tracked for future jiff migration" },
+    { id = "RUSTSEC-2026-0542", reason = "humantime transitive dep of object_store 0.14 (informational unmaintained)" },
+]
 
 [licenses]
 version = 2
@@ -22,6 +25,7 @@ allow = [
     "MPL-2.0",
     "BSL-1.0",
     "0BSD",
+    "CDLA-Permissive-2.0",
 ]
 
 [licenses.private]
