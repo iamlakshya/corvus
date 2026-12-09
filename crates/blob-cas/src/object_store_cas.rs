@@ -21,15 +21,15 @@ use object_store::aws::AmazonS3Builder;
 use object_store::local::LocalFileSystem;
 use object_store::memory::InMemory;
 use object_store::path::Path as ObjectPath;
-use object_store::{MultipartUpload, ObjectStore, PutPayload};
-use rand::RngCore;
-use rand::rngs::OsRng;
+use object_store::{GetResult, MultipartUpload, ObjectStore, PutPayload};
 use secrecy::{ExposeSecret, SecretString};
-use sha2::{Digest, Sha256};
-use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
+use tokio::io::{AsyncRead, ReadBuf};
 
 use crate::CasBackend;
-use crate::hash_stream::{CasError, STREAM_CHUNK_SIZE, Sha256Digest, StoredBlobMeta, SweepReport};
+use crate::hash_stream::{
+    BoundedChunkReader, CasError, HashingStreamResult, STAGING_DIR_NAME, STAGING_FILE_PREFIX,
+    STREAM_CHUNK_SIZE, Sha256Digest, StoredBlobMeta, SweepReport, next_staging_filename,
+};
 
 /// Default object key prefix (`blobs/ab/cd/<sha256>`).
 pub const DEFAULT_OBJECT_PREFIX: &str = "blobs";
@@ -39,9 +39,6 @@ pub const DEFAULT_MULTIPART_CHUNK_SIZE: usize = 5 * 1024 * 1024;
 
 /// Minimum allowed multipart chunk size (64 KiB).
 pub const MIN_MULTIPART_CHUNK_SIZE: usize = STREAM_CHUNK_SIZE;
-
-const STAGING_SEGMENT: &str = ".staging";
-const STAGING_PREFIX: &str = "tmp-";
 
 /// Configuration for connecting `ObjectStoreCas` to AWS S3, Cloudflare R2, Garage, or MinIO.
 #[derive(Clone)]
@@ -191,20 +188,15 @@ impl ObjectStoreCas {
     /// Computes the canonical object path `<prefix>/ab/cd/<64-hex-sha256>`.
     #[must_use]
     pub fn object_path(&self, digest: &Sha256Digest) -> ObjectPath {
-        let rel = digest.relative_path();
-        if self.prefix.is_empty() {
-            ObjectPath::from(rel)
-        } else {
-            ObjectPath::from(format!("{}/{rel}", self.prefix))
-        }
+        self.prefixed_path(&digest.relative_path())
     }
 
-    /// Sweeps orphaned staging objects under `<prefix>/.staging/` older than `older_than`.
+    /// Sweeps orphaned `tmp-*` staging objects under `<prefix>/.staging/` older than `older_than`.
     pub async fn sweep_orphaned_staging(
         &self,
         older_than: Duration,
     ) -> Result<SweepReport, CasError> {
-        let staging_prefix = self.staging_prefix_path();
+        let staging_prefix = self.prefixed_path(STAGING_DIR_NAME);
         let cutoff = Utc::now()
             - chrono::Duration::from_std(older_than)
                 .map_err(|err| CasError::InvalidConfig(format!("invalid sweep duration: {err}")))?;
@@ -213,40 +205,163 @@ impl ObjectStoreCas {
         let mut stream = self.store.list(Some(&staging_prefix));
 
         while let Some(meta) = stream.try_next().await? {
+            if !meta
+                .location
+                .filename()
+                .is_some_and(|name| name.starts_with(STAGING_FILE_PREFIX))
+            {
+                continue;
+            }
+
             if meta.last_modified <= cutoff {
                 match self.store.delete(&meta.location).await {
-                    Ok(()) => {
-                        report.removed_files = report.removed_files.saturating_add(1);
-                        report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(meta.size);
-                    }
+                    Ok(()) => report.record_removed(meta.size),
                     Err(object_store::Error::NotFound { .. }) => {}
                     Err(err) => return Err(CasError::ObjectStore(err)),
                 }
             } else {
-                report.retained_files = report.retained_files.saturating_add(1);
+                report.record_retained();
             }
         }
 
         Ok(report)
     }
 
-    fn staging_prefix_path(&self) -> ObjectPath {
+    fn prefixed_path(&self, suffix: &str) -> ObjectPath {
         if self.prefix.is_empty() {
-            ObjectPath::from(STAGING_SEGMENT)
+            ObjectPath::from(suffix)
         } else {
-            ObjectPath::from(format!("{}/{STAGING_SEGMENT}", self.prefix))
+            ObjectPath::from(format!("{}/{suffix}", self.prefix))
         }
     }
 
     fn next_staging_path(&self) -> ObjectPath {
-        let mut random_bytes = [0u8; 16];
-        OsRng.fill_bytes(&mut random_bytes);
-        let name = format!("{STAGING_PREFIX}{}", hex::encode(random_bytes));
-        if self.prefix.is_empty() {
-            ObjectPath::from(format!("{STAGING_SEGMENT}/{name}"))
-        } else {
-            ObjectPath::from(format!("{}/{STAGING_SEGMENT}/{name}", self.prefix))
+        let rel = format!("{STAGING_DIR_NAME}/{}", next_staging_filename());
+        self.prefixed_path(&rel)
+    }
+
+    async fn get_object(&self, digest: &Sha256Digest) -> Result<GetResult, CasError> {
+        let path = self.object_path(digest);
+        self.store.get(&path).await.map_err(|err| match err {
+            object_store::Error::NotFound { .. } => CasError::BlobNotFound(*digest),
+            other => CasError::ObjectStore(other),
+        })
+    }
+
+    async fn promote_staged(
+        &self,
+        staging_path: &ObjectPath,
+        final_path: &ObjectPath,
+        digest: &Sha256Digest,
+    ) -> Result<bool, CasError> {
+        match self
+            .store
+            .copy_if_not_exists(staging_path, final_path)
+            .await
+        {
+            Ok(()) => Ok(false),
+            Err(object_store::Error::AlreadyExists { .. }) => Ok(true),
+            Err(object_store::Error::NotImplemented) => {
+                if self.exists(digest).await? {
+                    Ok(true)
+                } else {
+                    self.store.copy(staging_path, final_path).await?;
+                    Ok(false)
+                }
+            }
+            Err(err) => Err(CasError::ObjectStore(err)),
         }
+    }
+}
+
+/// Manages bounded-memory buffering and lazy multipart staging for a single `ObjectStoreCas` put.
+struct MultipartStaging<'a> {
+    cas: &'a ObjectStoreCas,
+    part_buf: Vec<u8>,
+    active: Option<(ObjectPath, Box<dyn MultipartUpload>)>,
+}
+
+impl<'a> MultipartStaging<'a> {
+    fn new(cas: &'a ObjectStoreCas) -> Self {
+        Self {
+            cas,
+            part_buf: Vec::new(),
+            active: None,
+        }
+    }
+
+    async fn stream_from(
+        &mut self,
+        reader: Pin<Box<dyn AsyncRead + Send + '_>>,
+        max_bytes: u64,
+    ) -> Result<HashingStreamResult, CasError> {
+        let mut chunks = BoundedChunkReader::new(reader, Some(max_bytes));
+        while let Some(chunk) = chunks.next_chunk().await? {
+            self.push_chunk(chunk).await?;
+        }
+        Ok(chunks.finish())
+    }
+
+    async fn push_chunk(&mut self, chunk: &[u8]) -> Result<(), CasError> {
+        self.part_buf.extend_from_slice(chunk);
+        if self.part_buf.len() >= self.cas.multipart_chunk_size {
+            let upload = match self.active.as_mut() {
+                Some((_, upload)) => upload,
+                None => {
+                    let staging_path = self.cas.next_staging_path();
+                    let upload = self.cas.store.put_multipart(&staging_path).await?;
+                    &mut self.active.insert((staging_path, upload)).1
+                }
+            };
+            let payload = PutPayload::from(Bytes::from(std::mem::take(&mut self.part_buf)));
+            upload.put_part(payload).await?;
+        }
+        Ok(())
+    }
+
+    async fn abort(mut self) {
+        if let Some((_, mut upload)) = self.active.take() {
+            let _ = upload.abort().await;
+        }
+    }
+
+    async fn commit(
+        mut self,
+        digest: Sha256Digest,
+        size_bytes: u64,
+    ) -> Result<StoredBlobMeta, CasError> {
+        let final_path = self.cas.object_path(&digest);
+        let Some((staging_path, mut upload)) = self.active.take() else {
+            // Single-part payload (<= multipart_chunk_size): check dedup before sending payload.
+            if self.cas.exists(&digest).await? {
+                return Ok(StoredBlobMeta::new(digest, size_bytes, true));
+            }
+            let payload = PutPayload::from(Bytes::from(self.part_buf));
+            self.cas.store.put(&final_path, payload).await?;
+            return Ok(StoredBlobMeta::new(digest, size_bytes, false));
+        };
+
+        if !self.part_buf.is_empty() {
+            let payload = PutPayload::from(Bytes::from(self.part_buf));
+            if let Err(err) = upload.put_part(payload).await {
+                let _ = upload.abort().await;
+                return Err(CasError::ObjectStore(err));
+            }
+        }
+
+        if let Err(err) = upload.complete().await {
+            let _ = upload.abort().await;
+            return Err(CasError::ObjectStore(err));
+        }
+
+        let promote_result = self
+            .cas
+            .promote_staged(&staging_path, &final_path, &digest)
+            .await;
+        let _ = self.cas.store.delete(&staging_path).await;
+        let deduplicated = promote_result?;
+
+        Ok(StoredBlobMeta::new(digest, size_bytes, deduplicated))
     }
 }
 
@@ -264,137 +379,15 @@ fn normalize_prefix(raw: &str) -> Result<String, CasError> {
 impl CasBackend for ObjectStoreCas {
     async fn put_stream<'a>(
         &'a self,
-        mut reader: Pin<Box<dyn AsyncRead + Send + 'a>>,
+        reader: Pin<Box<dyn AsyncRead + Send + 'a>>,
         max_bytes: u64,
     ) -> Result<StoredBlobMeta, CasError> {
-        let mut read_buf = vec![0u8; STREAM_CHUNK_SIZE];
-        let mut part_buf = Vec::new();
-        let mut hasher = Sha256::new();
-        let mut total: u64 = 0;
-
-        let mut active_multipart: Option<(ObjectPath, Box<dyn MultipartUpload>)> = None;
-
-        loop {
-            let read_len = match reader.read(&mut read_buf).await {
-                Ok(n) => n,
-                Err(err) => {
-                    if let Some((_, mut upload)) = active_multipart {
-                        let _ = upload.abort().await;
-                    }
-                    return Err(CasError::Io(err));
-                }
-            };
-
-            if read_len == 0 {
-                break;
-            }
-
-            let next_total = match total.checked_add(read_len as u64) {
-                Some(v) if v <= max_bytes => v,
-                _ => {
-                    if let Some((_, mut upload)) = active_multipart {
-                        let _ = upload.abort().await;
-                    }
-                    return Err(CasError::MaxSizeExceeded {
-                        limit_bytes: max_bytes,
-                    });
-                }
-            };
-
-            let chunk = &read_buf[..read_len];
-            hasher.update(chunk);
-            part_buf.extend_from_slice(chunk);
-            total = next_total;
-
-            if part_buf.len() >= self.multipart_chunk_size {
-                if active_multipart.is_none() {
-                    let staging_path = self.next_staging_path();
-                    let upload = self.store.put_multipart(&staging_path).await?;
-                    active_multipart = Some((staging_path, upload));
-                }
-
-                if let Some((_, upload)) = active_multipart.as_mut() {
-                    let payload = PutPayload::from(Bytes::from(std::mem::take(&mut part_buf)));
-                    if let Err(err) = upload.put_part(payload).await {
-                        let _ = upload.abort().await;
-                        return Err(CasError::ObjectStore(err));
-                    }
-                }
-            }
-        }
-
-        let digest_bytes: [u8; 32] = hasher.finalize().into();
-        let digest = Sha256Digest::from_bytes(digest_bytes);
-        let final_path = self.object_path(&digest);
-
-        match active_multipart {
-            None => {
-                if self.exists(&digest).await? {
-                    return Ok(StoredBlobMeta {
-                        digest,
-                        size_bytes: total,
-                        deduplicated: true,
-                        stored_at: Utc::now(),
-                    });
-                }
-
-                let payload = PutPayload::from(Bytes::from(part_buf));
-                self.store.put(&final_path, payload).await?;
-
-                Ok(StoredBlobMeta {
-                    digest,
-                    size_bytes: total,
-                    deduplicated: false,
-                    stored_at: Utc::now(),
-                })
-            }
-            Some((staging_path, mut upload)) => {
-                if !part_buf.is_empty() {
-                    let payload = PutPayload::from(Bytes::from(part_buf));
-                    if let Err(err) = upload.put_part(payload).await {
-                        let _ = upload.abort().await;
-                        return Err(CasError::ObjectStore(err));
-                    }
-                }
-
-                if let Err(err) = upload.complete().await {
-                    let _ = upload.abort().await;
-                    return Err(CasError::ObjectStore(err));
-                }
-
-                let deduplicated = match self
-                    .store
-                    .copy_if_not_exists(&staging_path, &final_path)
-                    .await
-                {
-                    Ok(()) => false,
-                    Err(object_store::Error::AlreadyExists { .. }) => true,
-                    Err(object_store::Error::NotImplemented) => {
-                        if self.exists(&digest).await? {
-                            true
-                        } else {
-                            if let Err(copy_err) = self.store.copy(&staging_path, &final_path).await
-                            {
-                                let _ = self.store.delete(&staging_path).await;
-                                return Err(CasError::ObjectStore(copy_err));
-                            }
-                            false
-                        }
-                    }
-                    Err(err) => {
-                        let _ = self.store.delete(&staging_path).await;
-                        return Err(CasError::ObjectStore(err));
-                    }
-                };
-
-                let _ = self.store.delete(&staging_path).await;
-
-                Ok(StoredBlobMeta {
-                    digest,
-                    size_bytes: total,
-                    deduplicated,
-                    stored_at: Utc::now(),
-                })
+        let mut staging = MultipartStaging::new(self);
+        match staging.stream_from(reader, max_bytes).await {
+            Ok(hashed) => staging.commit(hashed.digest, hashed.size_bytes).await,
+            Err(err) => {
+                staging.abort().await;
+                Err(err)
             }
         }
     }
@@ -403,20 +396,12 @@ impl CasBackend for ObjectStoreCas {
         &self,
         digest: &Sha256Digest,
     ) -> Result<Pin<Box<dyn AsyncRead + Send>>, CasError> {
-        let path = self.object_path(digest);
-        let result = self.store.get(&path).await.map_err(|err| match err {
-            object_store::Error::NotFound { .. } => CasError::BlobNotFound(*digest),
-            other => CasError::ObjectStore(other),
-        })?;
+        let result = self.get_object(digest).await?;
         Ok(Box::pin(StreamAsyncRead::new(result.into_stream())))
     }
 
     async fn get_bytes(&self, digest: &Sha256Digest) -> Result<Bytes, CasError> {
-        let path = self.object_path(digest);
-        let result = self.store.get(&path).await.map_err(|err| match err {
-            object_store::Error::NotFound { .. } => CasError::BlobNotFound(*digest),
-            other => CasError::ObjectStore(other),
-        })?;
+        let result = self.get_object(digest).await?;
         Ok(result.bytes().await?)
     }
 
@@ -431,6 +416,7 @@ impl CasBackend for ObjectStoreCas {
 
     async fn delete(&self, digest: &Sha256Digest) -> Result<bool, CasError> {
         let path = self.object_path(digest);
+        // S3 DeleteObject returns 204 even for missing keys; probe existence for consistent bool.
         if !self.exists(digest).await? {
             return Ok(false);
         }

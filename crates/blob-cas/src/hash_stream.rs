@@ -4,6 +4,8 @@ use std::fmt;
 use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
+use rand::RngCore;
+use rand::rngs::OsRng;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -11,6 +13,19 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Fixed 64 KiB chunk size used for O(1)-memory streaming reads and writes.
 pub const STREAM_CHUNK_SIZE: usize = 64 * 1024;
+
+/// Shared staging directory / object-prefix segment used by CAS backends.
+pub(crate) const STAGING_DIR_NAME: &str = ".staging";
+
+/// Shared prefix for in-flight staging files/objects created by CAS backends.
+pub(crate) const STAGING_FILE_PREFIX: &str = "tmp-";
+
+/// Generates a collision-resistant CSPRNG staging filename (`tmp-<32-hex>`).
+pub(crate) fn next_staging_filename() -> String {
+    let mut random_bytes = [0u8; 16];
+    OsRng.fill_bytes(&mut random_bytes);
+    format!("{STAGING_FILE_PREFIX}{}", hex::encode(random_bytes))
+}
 
 /// Errors returned by content-addressed blob storage operations.
 #[derive(Debug, Error)]
@@ -77,12 +92,10 @@ impl Sha256Digest {
             )));
         }
 
-        for &b in raw {
-            if !matches!(b, b'0'..=b'9' | b'a'..=b'f') {
-                return Err(CasError::InvalidDigest(
-                    "digest must contain only lowercase ASCII hex characters [0-9a-f]".to_owned(),
-                ));
-            }
+        if !raw.iter().all(|&b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return Err(CasError::InvalidDigest(
+                "digest must contain only lowercase ASCII hex characters [0-9a-f]".to_owned(),
+            ));
         }
 
         let mut out = [0u8; 32];
@@ -170,6 +183,19 @@ pub struct StoredBlobMeta {
     pub stored_at: DateTime<Utc>,
 }
 
+impl StoredBlobMeta {
+    /// Creates a `StoredBlobMeta` stamped with the current UTC time.
+    #[must_use]
+    pub(crate) fn new(digest: Sha256Digest, size_bytes: u64, deduplicated: bool) -> Self {
+        Self {
+            digest,
+            size_bytes,
+            deduplicated,
+            stored_at: Utc::now(),
+        }
+    }
+}
+
 /// Summary report returned by orphaned staging cleanup sweeps.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SweepReport {
@@ -179,6 +205,17 @@ pub struct SweepReport {
     pub reclaimed_bytes: u64,
     /// Number of recent staging files retained because they are newer than `older_than`.
     pub retained_files: u64,
+}
+
+impl SweepReport {
+    pub(crate) fn record_removed(&mut self, bytes: u64) {
+        self.removed_files = self.removed_files.saturating_add(1);
+        self.reclaimed_bytes = self.reclaimed_bytes.saturating_add(bytes);
+    }
+
+    pub(crate) fn record_retained(&mut self) {
+        self.retained_files = self.retained_files.saturating_add(1);
+    }
 }
 
 /// Output of a streaming SHA-256 pass over an `AsyncRead`.
@@ -197,10 +234,65 @@ pub fn compute_sha256_bytes(data: &[u8]) -> Sha256Digest {
     Sha256Digest::from_bytes(digest.into())
 }
 
+/// Fixed-buffer O(1)-memory chunk reader that incrementally hashes streamed bytes with SHA-256
+/// and optionally enforces a strict `max_bytes` ceiling before yielding each chunk.
+pub(crate) struct BoundedChunkReader<R> {
+    reader: R,
+    buf: Vec<u8>,
+    hasher: Sha256,
+    total: u64,
+    max_bytes: Option<u64>,
+}
+
+impl<R: AsyncRead + Unpin> BoundedChunkReader<R> {
+    pub(crate) fn new(reader: R, max_bytes: Option<u64>) -> Self {
+        Self {
+            reader,
+            buf: vec![0u8; STREAM_CHUNK_SIZE],
+            hasher: Sha256::new(),
+            total: 0,
+            max_bytes,
+        }
+    }
+
+    pub(crate) async fn next_chunk(&mut self) -> Result<Option<&[u8]>, CasError> {
+        let read_len = self.reader.read(&mut self.buf).await?;
+        if read_len == 0 {
+            return Ok(None);
+        }
+
+        let next_total = match self.max_bytes {
+            Some(limit_bytes) => {
+                let next = self
+                    .total
+                    .checked_add(read_len as u64)
+                    .ok_or(CasError::MaxSizeExceeded { limit_bytes })?;
+                if next > limit_bytes {
+                    return Err(CasError::MaxSizeExceeded { limit_bytes });
+                }
+                next
+            }
+            None => self.total.saturating_add(read_len as u64),
+        };
+
+        let chunk = &self.buf[..read_len];
+        self.hasher.update(chunk);
+        self.total = next_total;
+        Ok(Some(chunk))
+    }
+
+    pub(crate) fn finish(self) -> HashingStreamResult {
+        HashingStreamResult {
+            digest: Sha256Digest::from_bytes(self.hasher.finalize().into()),
+            size_bytes: self.total,
+        }
+    }
+}
+
 /// Streams bytes from `reader` into `writer` in fixed 64 KiB chunks while computing SHA-256
 /// and strictly enforcing `max_bytes` without buffering the full payload in memory.
 pub async fn stream_hash_to_writer<R, W>(
-    mut reader: R,
+    reader: R,
     writer: &mut W,
     max_bytes: u64,
 ) -> Result<HashingStreamResult, CasError>
@@ -208,70 +300,29 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut buf = vec![0u8; STREAM_CHUNK_SIZE];
-    let mut hasher = Sha256::new();
-    let mut total: u64 = 0;
-
-    loop {
-        let read_len = reader.read(&mut buf).await?;
-        if read_len == 0 {
-            break;
-        }
-
-        let next_total = total
-            .checked_add(read_len as u64)
-            .ok_or(CasError::MaxSizeExceeded {
-                limit_bytes: max_bytes,
-            })?;
-        if next_total > max_bytes {
-            return Err(CasError::MaxSizeExceeded {
-                limit_bytes: max_bytes,
-            });
-        }
-
-        let chunk = &buf[..read_len];
-        hasher.update(chunk);
+    let mut chunks = BoundedChunkReader::new(reader, Some(max_bytes));
+    while let Some(chunk) = chunks.next_chunk().await? {
         writer.write_all(chunk).await?;
-        total = next_total;
     }
-
     writer.flush().await?;
-    let digest_bytes: [u8; 32] = hasher.finalize().into();
-
-    Ok(HashingStreamResult {
-        digest: Sha256Digest::from_bytes(digest_bytes),
-        size_bytes: total,
-    })
+    Ok(chunks.finish())
 }
 
 /// Verifies that an `AsyncRead` stream matches the expected SHA-256 digest in O(1) memory.
-pub async fn verify_reader_digest<R>(
-    mut reader: R,
-    expected: &Sha256Digest,
-) -> Result<u64, CasError>
+pub async fn verify_reader_digest<R>(reader: R, expected: &Sha256Digest) -> Result<u64, CasError>
 where
     R: AsyncRead + Unpin,
 {
-    let mut buf = vec![0u8; STREAM_CHUNK_SIZE];
-    let mut hasher = Sha256::new();
-    let mut total: u64 = 0;
+    let mut chunks = BoundedChunkReader::new(reader, None);
+    while chunks.next_chunk().await?.is_some() {}
 
-    loop {
-        let read_len = reader.read(&mut buf).await?;
-        if read_len == 0 {
-            break;
-        }
-        hasher.update(&buf[..read_len]);
-        total = total.saturating_add(read_len as u64);
-    }
-
-    let actual = Sha256Digest::from_bytes(hasher.finalize().into());
-    if &actual != expected {
+    let result = chunks.finish();
+    if &result.digest != expected {
         return Err(CasError::IntegrityMismatch {
             expected: *expected,
-            actual,
+            actual: result.digest,
         });
     }
 
-    Ok(total)
+    Ok(result.size_bytes)
 }

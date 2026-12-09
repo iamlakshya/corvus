@@ -11,20 +11,14 @@ use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use chrono::Utc;
-use rand::RngCore;
-use rand::rngs::OsRng;
 use tokio::fs::{self, OpenOptions};
 use tokio::io::AsyncRead;
 
 use crate::CasBackend;
 use crate::hash_stream::{
-    CasError, Sha256Digest, StoredBlobMeta, SweepReport, stream_hash_to_writer,
-    verify_reader_digest,
+    CasError, STAGING_DIR_NAME, STAGING_FILE_PREFIX, Sha256Digest, StoredBlobMeta, SweepReport,
+    next_staging_filename, stream_hash_to_writer,
 };
-
-const STAGING_DIR_NAME: &str = ".staging";
-const STAGING_FILE_PREFIX: &str = "tmp-";
 
 /// Crash-safe local filesystem CAS using `.staging/` temporary writes, `sync_data` (`datasync`),
 /// 2-level hex fanout (`ab/cd/<sha256>`), and atomic POSIX `rename`.
@@ -74,12 +68,6 @@ impl LocalPosixCas {
             .join(hex_str)
     }
 
-    /// Streams and verifies an existing blob on disk against its expected SHA-256 digest.
-    pub async fn verify_blob(&self, digest: &Sha256Digest) -> Result<u64, CasError> {
-        let reader = self.get_reader(digest).await?;
-        verify_reader_digest(reader, digest).await
-    }
-
     /// Removes orphaned temporary files from `<root>/.staging` whose modification age is at least
     /// `older_than`.
     ///
@@ -101,10 +89,10 @@ impl LocalPosixCas {
 
         while let Some(entry) = entries.next_entry().await? {
             let file_name = entry.file_name();
-            let Some(name_str) = file_name.to_str() else {
-                continue;
-            };
-            if !name_str.starts_with(STAGING_FILE_PREFIX) {
+            if !file_name
+                .to_str()
+                .is_some_and(|name| name.starts_with(STAGING_FILE_PREFIX))
+            {
                 continue;
             }
 
@@ -122,30 +110,108 @@ impl LocalPosixCas {
 
             if age >= older_than {
                 match fs::remove_file(entry.path()).await {
-                    Ok(()) => {
-                        report.removed_files = report.removed_files.saturating_add(1);
-                        report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(meta.len());
-                    }
+                    Ok(()) => report.record_removed(meta.len()),
                     Err(err) if err.kind() == ErrorKind::NotFound => {}
                     Err(err) => return Err(CasError::Io(err)),
                 }
             } else {
-                report.retained_files = report.retained_files.saturating_add(1);
+                report.record_retained();
             }
         }
 
         Ok(report)
     }
 
-    fn next_staging_path(&self) -> PathBuf {
-        let mut random_bytes = [0u8; 16];
-        OsRng.fill_bytes(&mut random_bytes);
-        let name = format!("{STAGING_FILE_PREFIX}{}", hex::encode(random_bytes));
-        self.staging_dir.join(name)
+    async fn stage_and_commit<'a>(
+        &'a self,
+        guard: &mut StagingFileGuard,
+        reader: Pin<Box<dyn AsyncRead + Send + 'a>>,
+        max_bytes: u64,
+    ) -> Result<StoredBlobMeta, CasError> {
+        let mut staging_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(guard.path())
+            .await?;
+
+        let stream_result = stream_hash_to_writer(reader, &mut staging_file, max_bytes).await?;
+        staging_file.sync_data().await?;
+        let staged_len = staging_file.metadata().await?.len();
+        // Close fd prior to verifying metadata and renaming.
+        drop(staging_file);
+
+        if staged_len != stream_result.size_bytes {
+            return Err(CasError::Io(std::io::Error::other(format!(
+                "staged file size mismatch: expected {} bytes, found {staged_len} bytes",
+                stream_result.size_bytes,
+            ))));
+        }
+
+        let final_path = self.blob_path(&stream_result.digest);
+        if fs::try_exists(&final_path).await? {
+            return Ok(StoredBlobMeta::new(
+                stream_result.digest,
+                stream_result.size_bytes,
+                true,
+            ));
+        }
+
+        if let Some(parent) = final_path.parent() {
+            fs::create_dir_all(parent).await?;
+        }
+
+        fs::rename(guard.path(), &final_path).await?;
+        guard.disarm();
+
+        Ok(StoredBlobMeta::new(
+            stream_result.digest,
+            stream_result.size_bytes,
+            false,
+        ))
+    }
+}
+
+/// Ensures an uncommitted staging file is deleted on error, deduplication, or future cancellation.
+struct StagingFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl StagingFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
     }
 
-    async fn cleanup_staging_file(path: &Path) {
-        let _ = fs::remove_file(path).await;
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    async fn cleanup(mut self) {
+        if self.armed {
+            self.armed = false;
+            let _ = fs::remove_file(&self.path).await;
+        }
+    }
+}
+
+impl Drop for StagingFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            // Best-effort fallback if the upload future is dropped/cancelled mid-flight.
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn map_not_found(digest: &Sha256Digest, err: std::io::Error) -> CasError {
+    if err.kind() == ErrorKind::NotFound {
+        CasError::BlobNotFound(*digest)
+    } else {
+        CasError::Io(err)
     }
 }
 
@@ -157,83 +223,13 @@ impl CasBackend for LocalPosixCas {
         max_bytes: u64,
     ) -> Result<StoredBlobMeta, CasError> {
         fs::create_dir_all(&self.staging_dir).await?;
-        let staging_path = self.next_staging_path();
+        let mut guard = StagingFileGuard::new(self.staging_dir.join(next_staging_filename()));
 
-        let mut staging_file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&staging_path)
-            .await?;
-
-        let stream_result = match stream_hash_to_writer(reader, &mut staging_file, max_bytes).await
-        {
-            Ok(res) => res,
-            Err(err) => {
-                drop(staging_file);
-                Self::cleanup_staging_file(&staging_path).await;
-                return Err(err);
-            }
-        };
-
-        if let Err(err) = staging_file.sync_data().await {
-            drop(staging_file);
-            Self::cleanup_staging_file(&staging_path).await;
-            return Err(CasError::Io(err));
-        }
-
-        // Explicitly close the file descriptor prior to verifying metadata and renaming.
-        drop(staging_file);
-
-        // Verify staged file size and normalized digest before committing to the CAS tree.
-        let staged_meta = match fs::metadata(&staging_path).await {
-            Ok(meta) => meta,
-            Err(err) => {
-                Self::cleanup_staging_file(&staging_path).await;
-                return Err(CasError::Io(err));
-            }
-        };
-
-        if staged_meta.len() != stream_result.size_bytes {
-            Self::cleanup_staging_file(&staging_path).await;
-            return Err(CasError::Io(std::io::Error::other(format!(
-                "staged file size mismatch: expected {} bytes, found {} bytes",
-                stream_result.size_bytes,
-                staged_meta.len()
-            ))));
-        }
-
-        // Re-validate digest format via strict parser before using it to construct paths.
-        let verified_digest = Sha256Digest::from_hex(&stream_result.digest.to_hex())?;
-        let final_path = self.blob_path(&verified_digest);
-
-        if fs::try_exists(&final_path).await? {
-            Self::cleanup_staging_file(&staging_path).await;
-            return Ok(StoredBlobMeta {
-                digest: verified_digest,
-                size_bytes: stream_result.size_bytes,
-                deduplicated: true,
-                stored_at: Utc::now(),
-            });
-        }
-
-        if let Some(parent) = final_path.parent()
-            && let Err(err) = fs::create_dir_all(parent).await
-        {
-            Self::cleanup_staging_file(&staging_path).await;
-            return Err(CasError::Io(err));
-        }
-
-        if let Err(err) = fs::rename(&staging_path, &final_path).await {
-            Self::cleanup_staging_file(&staging_path).await;
-            return Err(CasError::Io(err));
-        }
-
-        Ok(StoredBlobMeta {
-            digest: verified_digest,
-            size_bytes: stream_result.size_bytes,
-            deduplicated: false,
-            stored_at: Utc::now(),
-        })
+        let result = self.stage_and_commit(&mut guard, reader, max_bytes).await;
+        // No-op if `stage_and_commit` disarmed the guard after atomic rename; removes staging
+        // file asynchronously on deduplication or any intermediate error.
+        guard.cleanup().await;
+        result
     }
 
     async fn get_reader(
@@ -241,25 +237,17 @@ impl CasBackend for LocalPosixCas {
         digest: &Sha256Digest,
     ) -> Result<Pin<Box<dyn AsyncRead + Send>>, CasError> {
         let path = self.blob_path(digest);
-        let file = fs::File::open(&path).await.map_err(|err| {
-            if err.kind() == ErrorKind::NotFound {
-                CasError::BlobNotFound(*digest)
-            } else {
-                CasError::Io(err)
-            }
-        })?;
+        let file = fs::File::open(&path)
+            .await
+            .map_err(|err| map_not_found(digest, err))?;
         Ok(Box::pin(file))
     }
 
     async fn get_bytes(&self, digest: &Sha256Digest) -> Result<Bytes, CasError> {
         let path = self.blob_path(digest);
-        let raw = fs::read(&path).await.map_err(|err| {
-            if err.kind() == ErrorKind::NotFound {
-                CasError::BlobNotFound(*digest)
-            } else {
-                CasError::Io(err)
-            }
-        })?;
+        let raw = fs::read(&path)
+            .await
+            .map_err(|err| map_not_found(digest, err))?;
         Ok(Bytes::from(raw))
     }
 

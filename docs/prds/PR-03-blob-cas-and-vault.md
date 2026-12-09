@@ -22,7 +22,7 @@ Mail attachments and raw MIME payloads range from kilobytes to tens of megabytes
 2. **HKDF-SHA256 + AES-256-GCM Envelope Credential Vault (`KeyringVault`):**
    - Extracts HKDF-SHA256 PRKs (`salt = b"corvus.vault.v1"`) **once at construction** for the active master key and any historical `retired_keys`.
    - Derives per-purpose 256-bit AES subkeys via `HKDF-Expand(prk, info = purpose)`.
-   - Seals secrets with a fresh random 96-bit CSPRNG nonce (`OsRng`) and **mandatory AAD** `format!("{account_id}:{purpose}")`, producing `enc:v1:<key_id>:<base64url_nonce>:<base64url_ciphertext>`.
+   - Seals secrets with a fresh random 96-bit CSPRNG nonce (`OsRng`) and **mandatory canonical length-prefixed AAD** over `(scheme, version, key_id, account_id, purpose)`, producing `enc:v1:<key_id>:<base64url_nonce>:<base64url_ciphertext>`.
    - Defeats row-transplant and cross-purpose substitution attacks and enables zero-downtime key rotation (`k1 -> k2`) via `needs_reencrypt()` and `rotate_envelope()`.
 
 ### Non-Goals
@@ -54,9 +54,9 @@ Mail attachments and raw MIME payloads range from kilobytes to tens of megabytes
 
 ### 2.4 Vault Cryptographic & AAD Invariants
 1. **Domain Separation:** `HKDF-Extract(salt = b"corvus.vault.v1", ikm = master_secret_32b)` runs once per key at vault construction. Per-purpose subkeys derive from `HKDF-Expand(prk, info = purpose.as_bytes())`, cryptographically separating e.g. `oauth_refresh_token` from `webhook_signing_secret`.
-2. **Mandatory AAD Binding:** Every `seal` and `open` binds `AAD = format!("{account_id}:{purpose}")`. `account_id` must be non-empty and must not contain `:`; `purpose` must be non-empty. Transplanting an encrypted row from `acc_alice` to `acc_bob` (or swapping `oauth_access_token` with `oauth_refresh_token`) causes AES-256-GCM authentication failure (`VaultError::DecryptionFailed`).
+2. **Mandatory Canonical Length-Prefixed AAD Binding:** Every `seal` and `open` authenticates big-endian `u32` length-prefixed AAD over `(ENVELOPE_SCHEME, ENVELOPE_VERSION, key_id, account_id, purpose)`. This mathematically eliminates delimiter collisions (e.g., `("a:b", "c")` vs `("a", "b:c")`), binds envelope header metadata (`scheme`, `version`, `key_id`) under the GCM tag, and rejects cross-account row transplants and cross-purpose substitutions with `VaultError::DecryptionFailed`.
 3. **Nonce Freshness:** Every `seal` draws a fresh 96-bit random nonce from `OsRng`. Encrypting identical plaintexts under identical `(account_id, purpose)` produces distinct ciphertexts.
-4. **Memory Hygiene:** Pre-extracted PRKs, ephemeral per-purpose subkeys, and decrypted plaintexts (`Zeroizing<Vec<u8>>`) are zeroized on drop. `KeyringVault`'s `Debug` implementation prints only key IDs, never key bytes.
+4. **Memory Hygiene:** Pre-extracted PRKs, ephemeral per-purpose subkeys, expanded `Aes256Gcm` round keys (`aes-gcm/zeroize`), and decrypted plaintexts (`Zeroizing<Vec<u8>>`) are zeroized on drop. `KeyringVault`'s `Debug` implementation prints only key IDs, never key bytes.
 5. **Zero-Downtime Key Rotation (`k1 -> k2`):** Operators load `active_key_id = "k2"` with `retired_keys = { "k1": <old_key> }`. Existing `enc:v1:k1:...` envelopes continue decrypting seamlessly, `needs_reencrypt(envelope)` returns `true`, and background or read-path workers call `rotate_envelope(envelope, account_id, purpose)` to re-seal under `k2`. Once all rows migrate, `k1` is removed from configuration.
 
 ---
@@ -110,13 +110,13 @@ flowchart LR
     subgraph Rotate["Zero-Downtime Rotation: rotate_envelope(env_k1, account_id, purpose)"]
         ENV1["enc:v1:k1:<nonce>:<ct>"] --> PARSE["Parse Header & Lookup key_id='k1'"]
         PARSE --> EXP1["HKDF-Expand(PRK(k1), info=purpose)"]
-        EXP1 --> DEC["AES-256-GCM Open\nAAD='{account_id}:{purpose}'"]
+        EXP1 --> DEC["AES-256-GCM Open\nLength-Prefixed AAD(enc,v1,k1,account_id,purpose)"]
         DEC -->|"AAD/Tag Mismatch"| ERR["Err(VaultError::DecryptionFailed)"]
         DEC -->|"Verified"| PT["Zeroizing<Vec<u8>> Plaintext"]
-        PT --> CHECK{"needs_reencrypt?\n(key_id != 'k2')"}
+        PT --> CHECK{"key_id != 'k2'?"}
         CHECK -->|"false"| SAME["Return Verified Envelope Unchanged"]
         CHECK -->|"true"| EXP2["HKDF-Expand(PRK(k2), info=purpose)"]
-        EXP2 --> ENC["AES-256-GCM Seal\nFresh 96-bit OsRng Nonce\nAAD='{account_id}:{purpose}'"]
+        EXP2 --> ENC["AES-256-GCM Seal\nFresh 96-bit OsRng Nonce\nLength-Prefixed AAD(enc,v1,k2,account_id,purpose)"]
         ENC --> ENV2["enc:v1:k2:<new_nonce>:<new_ct>"]
     end
 

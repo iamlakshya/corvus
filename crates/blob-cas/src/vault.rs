@@ -1,33 +1,37 @@
-//! HKDF-SHA256 + AES-256-GCM envelope credential vault with mandatory AAD binding and
-//! zero-downtime key rotation (`KeyringVault`).
+//! HKDF-SHA256 + AES-256-GCM envelope credential vault with mandatory domain-separated AAD
+//! binding and zero-downtime key rotation (`KeyringVault`).
 //!
 //! Envelope format:
 //! `enc:v1:<key_id>:<base64url_nonce>:<base64url_ciphertext>`
 //!
 //! Cryptographic invariants:
-//! - Master key PRK is extracted once at construction using `HKDF-SHA256(salt = b"corvus.vault.v1", ikm = master_secret)`
-//!   and stored in `Zeroizing<[u8; 32]>`.
-//! - Per-purpose 256-bit subkeys are derived via `HKDF-Expand(prk, info = purpose)`.
-//! - Every `seal` generates a fresh 96-bit CSPRNG nonce (`OsRng`) and binds
-//!   `AAD = format!("{account_id}:{purpose}")`, defeating cross-account row-transplant and
-//!   cross-purpose substitution attacks.
+//! - Master key PRK is extracted once at construction using
+//!   `HKDF-SHA256(salt = b"corvus.vault.v1", ikm = master_secret)` and stored in
+//!   `Zeroizing<[u8; 32]>`.
+//! - Per-purpose 256-bit subkeys are derived via `HKDF-Expand(prk, info = purpose)` and
+//!   consumed immediately into a zeroizing `Aes256Gcm` cipher instance.
+//! - Every `seal` generates a fresh 96-bit CSPRNG nonce (`OsRng`) and authenticates canonical
+//!   big-endian length-prefixed AAD over `(scheme, version, key_id, account_id, purpose)`,
+//!   mathematically eliminating delimiter collisions (e.g. `("a:b", "c")` vs `("a", "b:c")`),
+//!   cross-account row transplants, cross-purpose substitutions, and header rewrites.
 //! - Historical `retired_keys` remain decryptable for zero-downtime rotation via
 //!   `needs_reencrypt()` and `rotate_envelope()`.
 
 use std::collections::HashMap;
 use std::fmt;
+use std::mem::size_of;
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
 use hkdf::Hkdf;
 use rand::RngCore;
 use rand::rngs::OsRng;
 use secrecy::{ExposeSecret, SecretBox};
 use sha2::Sha256;
 use thiserror::Error;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Fixed domain-separation HKDF salt for Corvus Vault v1.
 pub const VAULT_HKDF_SALT: &[u8] = b"corvus.vault.v1";
@@ -62,7 +66,7 @@ pub enum VaultError {
     #[error("invalid master key material: {0}")]
     InvalidMasterKey(String),
 
-    /// Invalid AAD context (`account_id` or `purpose` empty, or `account_id` contains `:`).
+    /// Invalid AAD context (`account_id` or `purpose` empty or oversized).
     #[error("invalid vault AAD context: {0}")]
     InvalidContext(String),
 
@@ -94,19 +98,20 @@ struct ExtractedKey {
 
 impl ExtractedKey {
     fn from_master_secret(master_secret: &[u8; MASTER_KEY_LEN]) -> Self {
-        let (prk_bytes, _) = Hkdf::<Sha256>::extract(Some(VAULT_HKDF_SALT), master_secret);
+        let (mut prk_bytes, _) = Hkdf::<Sha256>::extract(Some(VAULT_HKDF_SALT), master_secret);
         let mut prk = Zeroizing::new([0u8; MASTER_KEY_LEN]);
         prk.copy_from_slice(prk_bytes.as_slice());
+        prk_bytes.zeroize();
         Self { prk }
     }
 
-    fn derive_subkey(&self, purpose: &str) -> Result<Zeroizing<[u8; MASTER_KEY_LEN]>, VaultError> {
+    fn cipher_for_purpose(&self, purpose: &str) -> Result<Aes256Gcm, VaultError> {
         let hkdf = Hkdf::<Sha256>::from_prk(self.prk.as_slice())
             .map_err(|_| VaultError::KeyDerivationFailed)?;
         let mut subkey = Zeroizing::new([0u8; MASTER_KEY_LEN]);
         hkdf.expand(purpose.as_bytes(), subkey.as_mut_slice())
             .map_err(|_| VaultError::KeyDerivationFailed)?;
-        Ok(subkey)
+        Ok(Aes256Gcm::new(subkey.as_ref().into()))
     }
 }
 
@@ -118,20 +123,19 @@ struct ParsedEnvelope<'a> {
     ciphertext: Vec<u8>,
 }
 
-/// HKDF-SHA256 + AES-256-GCM credential vault supporting mandatory AAD binding and
-/// zero-downtime key rotation across retired keys.
+/// HKDF-SHA256 + AES-256-GCM credential vault supporting mandatory domain-separated AAD binding
+/// and zero-downtime key rotation across retired keys.
 pub struct KeyringVault {
     active_key_id: String,
-    keys: HashMap<String, ExtractedKey>,
+    active_key: ExtractedKey,
+    retired_keys: HashMap<String, ExtractedKey>,
 }
 
 impl fmt::Debug for KeyringVault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut key_ids: Vec<&str> = self.keys.keys().map(String::as_str).collect();
-        key_ids.sort_unstable();
         f.debug_struct("KeyringVault")
             .field("active_key_id", &self.active_key_id)
-            .field("loaded_key_ids", &key_ids)
+            .field("retired_key_ids", &self.retired_key_ids())
             .finish()
     }
 }
@@ -147,38 +151,50 @@ impl KeyringVault {
         let active_key_id = active_key_id.into();
         validate_key_id(&active_key_id)?;
 
-        let mut keys = HashMap::with_capacity(retired_keys.len().saturating_add(1));
-        let active_extracted =
-            ExtractedKey::from_master_secret(active_master_secret.expose_secret());
-        keys.insert(active_key_id.clone(), active_extracted);
+        let active_key = ExtractedKey::from_master_secret(active_master_secret.expose_secret());
+        let mut retired = HashMap::with_capacity(retired_keys.len());
 
         for (retired_id, retired_secret) in retired_keys {
             validate_key_id(&retired_id)?;
             if retired_id == active_key_id {
                 return Err(VaultError::DuplicateKeyId(retired_id));
             }
-            let extracted = ExtractedKey::from_master_secret(retired_secret.expose_secret());
-            keys.insert(retired_id, extracted);
+            retired.insert(
+                retired_id,
+                ExtractedKey::from_master_secret(retired_secret.expose_secret()),
+            );
         }
 
         Ok(Self {
             active_key_id,
-            keys,
+            active_key,
+            retired_keys: retired,
         })
     }
 
     /// Convenience constructor accepting raw `[u8; 32]` master key arrays (immediately wrapped
-    /// in `SecretBox` and extracted into zeroizing PRKs).
+    /// in `SecretBox`, extracted into zeroizing PRKs, and zeroized on the stack).
     pub fn from_raw_keys(
         active_key_id: impl Into<String>,
-        active_master_secret: [u8; MASTER_KEY_LEN],
+        mut active_master_secret: [u8; MASTER_KEY_LEN],
         retired_keys: HashMap<String, [u8; MASTER_KEY_LEN]>,
     ) -> Result<Self, VaultError> {
-        let active_box = SecretBox::new(Box::new(active_master_secret));
+        let active_box = SecretBox::init_with_mut(|dst: &mut [u8; MASTER_KEY_LEN]| {
+            dst.copy_from_slice(&active_master_secret);
+        });
+        active_master_secret.zeroize();
+
         let retired_boxes = retired_keys
             .into_iter()
-            .map(|(k, v)| (k, SecretBox::new(Box::new(v))))
+            .map(|(id, mut raw)| {
+                let boxed = SecretBox::init_with_mut(|dst: &mut [u8; MASTER_KEY_LEN]| {
+                    dst.copy_from_slice(&raw);
+                });
+                raw.zeroize();
+                (id, boxed)
+            })
             .collect();
+
         Self::new(active_key_id, active_box, retired_boxes)
     }
 
@@ -191,18 +207,14 @@ impl KeyringVault {
     /// Returns a sorted list of retired key identifiers loaded for decryption/rotation.
     #[must_use]
     pub fn retired_key_ids(&self) -> Vec<&str> {
-        let mut ids: Vec<&str> = self
-            .keys
-            .keys()
-            .map(String::as_str)
-            .filter(|id| *id != self.active_key_id)
-            .collect();
+        let mut ids: Vec<&str> = self.retired_keys.keys().map(String::as_str).collect();
         ids.sort_unstable();
         ids
     }
 
     /// Encrypts `plaintext` under the active key's per-`purpose` HKDF-SHA256 subkey using
-    /// AES-256-GCM with a fresh random 96-bit nonce and mandatory AAD `"{account_id}:{purpose}"`.
+    /// AES-256-GCM with a fresh random 96-bit nonce and length-prefixed AAD binding
+    /// `(scheme, version, key_id, account_id, purpose)`.
     ///
     /// Returns an envelope formatted as:
     /// `enc:v1:<key_id>:<base64url_nonce>:<base64url_ciphertext>`
@@ -212,15 +224,8 @@ impl KeyringVault {
         account_id: &str,
         purpose: &str,
     ) -> Result<String, VaultError> {
-        let aad = build_aad(account_id, purpose)?;
-        let active_key = self
-            .keys
-            .get(&self.active_key_id)
-            .ok_or_else(|| VaultError::UnknownKeyId(self.active_key_id.clone()))?;
-
-        let subkey = active_key.derive_subkey(purpose)?;
-        let cipher = Aes256Gcm::new_from_slice(subkey.as_slice())
-            .map_err(|_| VaultError::EncryptionFailed)?;
+        let aad = build_aad(&self.active_key_id, account_id, purpose)?;
+        let cipher = self.active_key.cipher_for_purpose(purpose)?;
 
         let mut nonce_bytes = [0u8; AES_GCM_NONCE_LEN];
         OsRng.fill_bytes(&mut nonce_bytes);
@@ -231,7 +236,7 @@ impl KeyringVault {
                 nonce,
                 Payload {
                     msg: plaintext,
-                    aad: aad.as_bytes(),
+                    aad: &aad,
                 },
             )
             .map_err(|_| VaultError::EncryptionFailed)?;
@@ -245,7 +250,8 @@ impl KeyringVault {
         ))
     }
 
-    /// Decrypts and authenticates an envelope against mandatory AAD `"{account_id}:{purpose}"`.
+    /// Decrypts and authenticates an envelope against length-prefixed AAD binding
+    /// `(scheme, version, key_id, account_id, purpose)`.
     ///
     /// Supports both the active key and any loaded retired key. Rejects wrong `account_id`,
     /// wrong `purpose`, unknown `key_id`, malformed envelopes, and tampered ciphertexts.
@@ -255,30 +261,8 @@ impl KeyringVault {
         account_id: &str,
         purpose: &str,
     ) -> Result<Zeroizing<Vec<u8>>, VaultError> {
-        let aad = build_aad(account_id, purpose)?;
         let parsed = parse_envelope(envelope)?;
-
-        let key = self
-            .keys
-            .get(parsed.key_id)
-            .ok_or_else(|| VaultError::UnknownKeyId(parsed.key_id.to_owned()))?;
-
-        let subkey = key.derive_subkey(purpose)?;
-        let cipher = Aes256Gcm::new_from_slice(subkey.as_slice())
-            .map_err(|_| VaultError::DecryptionFailed)?;
-        let nonce = Nonce::from_slice(&parsed.nonce);
-
-        let plaintext = cipher
-            .decrypt(
-                nonce,
-                Payload {
-                    msg: parsed.ciphertext.as_slice(),
-                    aad: aad.as_bytes(),
-                },
-            )
-            .map_err(|_| VaultError::DecryptionFailed)?;
-
-        Ok(Zeroizing::new(plaintext))
+        self.open_parsed(&parsed, account_id, purpose)
     }
 
     /// Returns `true` if `envelope` is a valid v1 envelope sealed with a `key_id` other than the
@@ -287,10 +271,7 @@ impl KeyringVault {
     /// Returns `false` if the envelope is already sealed under `active_key_id` or is malformed.
     #[must_use]
     pub fn needs_reencrypt(&self, envelope: &str) -> bool {
-        match parse_envelope(envelope) {
-            Ok(parsed) => parsed.key_id != self.active_key_id,
-            Err(_) => false,
-        }
+        parse_envelope(envelope).is_ok_and(|parsed| parsed.key_id != self.active_key_id)
     }
 
     /// Re-encrypts `envelope` under the current `active_key_id` after verifying authenticity with
@@ -304,11 +285,46 @@ impl KeyringVault {
         account_id: &str,
         purpose: &str,
     ) -> Result<String, VaultError> {
-        let plaintext = self.open(envelope, account_id, purpose)?;
-        if !self.needs_reencrypt(envelope) {
+        let parsed = parse_envelope(envelope)?;
+        let plaintext = self.open_parsed(&parsed, account_id, purpose)?;
+        if parsed.key_id == self.active_key_id {
             return Ok(envelope.to_owned());
         }
         self.seal(plaintext.as_slice(), account_id, purpose)
+    }
+
+    fn key_for_id(&self, key_id: &str) -> Result<&ExtractedKey, VaultError> {
+        if key_id == self.active_key_id {
+            Ok(&self.active_key)
+        } else {
+            self.retired_keys
+                .get(key_id)
+                .ok_or_else(|| VaultError::UnknownKeyId(key_id.to_owned()))
+        }
+    }
+
+    fn open_parsed(
+        &self,
+        parsed: &ParsedEnvelope<'_>,
+        account_id: &str,
+        purpose: &str,
+    ) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+        let aad = build_aad(parsed.key_id, account_id, purpose)?;
+        let key = self.key_for_id(parsed.key_id)?;
+        let cipher = key.cipher_for_purpose(purpose)?;
+        let nonce = Nonce::from_slice(&parsed.nonce);
+
+        let plaintext = cipher
+            .decrypt(
+                nonce,
+                Payload {
+                    msg: parsed.ciphertext.as_slice(),
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| VaultError::DecryptionFailed)?;
+
+        Ok(Zeroizing::new(plaintext))
     }
 }
 
@@ -322,10 +338,13 @@ pub fn parse_master_key_hex(hex_str: &str) -> Result<SecretBox<[u8; MASTER_KEY_L
             trimmed.len()
         )));
     }
-    let mut key = Zeroizing::new([0u8; MASTER_KEY_LEN]);
-    hex::decode_to_slice(trimmed, key.as_mut_slice())
-        .map_err(|err| VaultError::InvalidMasterKey(err.to_string()))?;
-    Ok(SecretBox::new(Box::new(*key)))
+    let mut decode_result = Ok(());
+    let secret = SecretBox::init_with_mut(|dst: &mut [u8; MASTER_KEY_LEN]| {
+        decode_result = hex::decode_to_slice(trimmed, dst.as_mut_slice())
+            .map_err(|err| VaultError::InvalidMasterKey(err.to_string()));
+    });
+    decode_result?;
+    Ok(secret)
 }
 
 /// Parses a standard or URL-safe base64 string (with or without padding) into a 32-byte
@@ -334,20 +353,23 @@ pub fn parse_master_key_base64(
     b64_str: &str,
 ) -> Result<SecretBox<[u8; MASTER_KEY_LEN]>, VaultError> {
     let trimmed = b64_str.trim().trim_end_matches('=');
-    let decoded = URL_SAFE_NO_PAD
-        .decode(trimmed)
-        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(trimmed))
-        .map_err(|err| VaultError::InvalidMasterKey(err.to_string()))?;
-    let decoded = Zeroizing::new(decoded);
+    let decoded = Zeroizing::new(
+        URL_SAFE_NO_PAD
+            .decode(trimmed)
+            .or_else(|_| STANDARD_NO_PAD.decode(trimmed))
+            .map_err(|err| VaultError::InvalidMasterKey(err.to_string()))?,
+    );
     if decoded.len() != MASTER_KEY_LEN {
         return Err(VaultError::InvalidMasterKey(format!(
             "expected {MASTER_KEY_LEN} decoded bytes, got {}",
             decoded.len()
         )));
     }
-    let mut key = Zeroizing::new([0u8; MASTER_KEY_LEN]);
-    key.copy_from_slice(decoded.as_slice());
-    Ok(SecretBox::new(Box::new(*key)))
+    Ok(SecretBox::init_with_mut(
+        |dst: &mut [u8; MASTER_KEY_LEN]| {
+            dst.copy_from_slice(decoded.as_slice());
+        },
+    ))
 }
 
 fn validate_key_id(key_id: &str) -> Result<(), VaultError> {
@@ -367,15 +389,21 @@ fn validate_key_id(key_id: &str) -> Result<(), VaultError> {
     Ok(())
 }
 
-fn build_aad(account_id: &str, purpose: &str) -> Result<String, VaultError> {
+fn push_len_prefixed(out: &mut Vec<u8>, field: &[u8]) -> Result<(), VaultError> {
+    let len = u32::try_from(field.len()).map_err(|_| {
+        VaultError::InvalidContext("AAD field exceeds maximum u32 length".to_owned())
+    })?;
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(field);
+    Ok(())
+}
+
+/// Builds canonical, collision-free length-prefixed AAD bytes over
+/// `(ENVELOPE_SCHEME, ENVELOPE_VERSION, key_id, account_id, purpose)`.
+fn build_aad(key_id: &str, account_id: &str, purpose: &str) -> Result<Vec<u8>, VaultError> {
     if account_id.is_empty() {
         return Err(VaultError::InvalidContext(
             "account_id must not be empty".to_owned(),
-        ));
-    }
-    if account_id.contains(':') {
-        return Err(VaultError::InvalidContext(
-            "account_id must not contain ':'".to_owned(),
         ));
     }
     if purpose.is_empty() {
@@ -383,32 +411,36 @@ fn build_aad(account_id: &str, purpose: &str) -> Result<String, VaultError> {
             "purpose must not be empty".to_owned(),
         ));
     }
-    Ok(format!("{account_id}:{purpose}"))
+
+    let capacity = ENVELOPE_SCHEME.len()
+        + ENVELOPE_VERSION.len()
+        + key_id.len()
+        + account_id.len()
+        + purpose.len()
+        + 5 * size_of::<u32>();
+    let mut aad = Vec::with_capacity(capacity);
+    push_len_prefixed(&mut aad, ENVELOPE_SCHEME.as_bytes())?;
+    push_len_prefixed(&mut aad, ENVELOPE_VERSION.as_bytes())?;
+    push_len_prefixed(&mut aad, key_id.as_bytes())?;
+    push_len_prefixed(&mut aad, account_id.as_bytes())?;
+    push_len_prefixed(&mut aad, purpose.as_bytes())?;
+    Ok(aad)
 }
 
 fn parse_envelope(envelope: &str) -> Result<ParsedEnvelope<'_>, VaultError> {
-    let mut parts = envelope.split(':');
-    let scheme = parts
-        .next()
-        .ok_or_else(|| VaultError::MalformedEnvelope("missing scheme".to_owned()))?;
-    let version = parts
-        .next()
-        .ok_or_else(|| VaultError::MalformedEnvelope("missing version".to_owned()))?;
-    let key_id = parts
-        .next()
-        .ok_or_else(|| VaultError::MalformedEnvelope("missing key_id".to_owned()))?;
-    let nonce_b64 = parts
-        .next()
-        .ok_or_else(|| VaultError::MalformedEnvelope("missing nonce".to_owned()))?;
-    let ct_b64 = parts
-        .next()
-        .ok_or_else(|| VaultError::MalformedEnvelope("missing ciphertext".to_owned()))?;
-
-    if parts.next().is_some() {
+    let mut parts = envelope.splitn(6, ':');
+    let (Some(scheme), Some(version), Some(key_id), Some(nonce_b64), Some(ct_b64), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
         return Err(VaultError::MalformedEnvelope(
-            "unexpected trailing ':' segment".to_owned(),
+            "expected 5 ':'-delimited segments (enc:v1:<key_id>:<nonce>:<ciphertext>)".to_owned(),
         ));
-    }
+    };
 
     if scheme != ENVELOPE_SCHEME {
         return Err(VaultError::MalformedEnvelope(format!(
@@ -425,14 +457,12 @@ fn parse_envelope(envelope: &str) -> Result<ParsedEnvelope<'_>, VaultError> {
     let nonce_vec = URL_SAFE_NO_PAD
         .decode(nonce_b64)
         .map_err(|err| VaultError::MalformedEnvelope(format!("invalid base64url nonce: {err}")))?;
-    if nonce_vec.len() != AES_GCM_NONCE_LEN {
-        return Err(VaultError::MalformedEnvelope(format!(
+    let nonce: [u8; AES_GCM_NONCE_LEN] = nonce_vec.try_into().map_err(|bad: Vec<u8>| {
+        VaultError::MalformedEnvelope(format!(
             "expected {AES_GCM_NONCE_LEN}-byte nonce, got {} bytes",
-            nonce_vec.len()
-        )));
-    }
-    let mut nonce = [0u8; AES_GCM_NONCE_LEN];
-    nonce.copy_from_slice(&nonce_vec);
+            bad.len()
+        ))
+    })?;
 
     let ciphertext = URL_SAFE_NO_PAD.decode(ct_b64).map_err(|err| {
         VaultError::MalformedEnvelope(format!("invalid base64url ciphertext: {err}"))

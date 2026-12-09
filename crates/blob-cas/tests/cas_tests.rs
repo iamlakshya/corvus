@@ -369,12 +369,25 @@ async fn object_store_cas_in_memory_parity_with_posix() {
             .expect("get_bytes");
         assert_eq!(bytes.as_ref(), payload.as_slice());
 
+        assert_eq!(
+            backend.verify_blob(&expected_digest).await.expect("verify"),
+            payload.len() as u64
+        );
+
         assert!(backend.delete(&expected_digest).await.expect("delete 1"));
         assert!(!backend.delete(&expected_digest).await.expect("delete 2"));
         assert!(matches!(
             backend.get_reader(&expected_digest).await,
             Err(CasError::BlobNotFound(d)) if d == expected_digest
         ));
+
+        // Verify put_bytes is also callable through dynamic CasBackend dispatch.
+        let small = backend
+            .put_bytes(Bytes::from_static(b"dyn-put-bytes"), 1024)
+            .await
+            .expect("dyn put_bytes");
+        assert_eq!(small.size_bytes, 13);
+        assert!(backend.delete(&small.digest).await.expect("delete small"));
     }
 
     // Verify canonical key prefix format `blobs/ab/cd/<sha256>`.
@@ -530,10 +543,18 @@ fn object_store_cas_s3_config_builder_and_validation() {
 async fn object_store_cas_sweep_orphaned_staging_reclaims_stale_objects() {
     let cas = ObjectStoreCas::in_memory();
     let orphan_path = ObjectPath::from("blobs/.staging/tmp-abandoned-upload");
+    let unrelated_path = ObjectPath::from("blobs/.staging/keep-me.note");
     cas.inner_store()
         .put(&orphan_path, PutPayload::from(Bytes::from(vec![9u8; 512])))
         .await
         .expect("seed orphan");
+    cas.inner_store()
+        .put(
+            &unrelated_path,
+            PutPayload::from(Bytes::from_static(b"note")),
+        )
+        .await
+        .expect("seed unrelated");
 
     let report = cas
         .sweep_orphaned_staging(Duration::ZERO)
@@ -542,4 +563,49 @@ async fn object_store_cas_sweep_orphaned_staging_reclaims_stale_objects() {
     assert_eq!(report.removed_files, 1);
     assert_eq!(report.reclaimed_bytes, 512);
     assert_eq!(report.retained_files, 0);
+    assert!(cas.inner_store().head(&orphan_path).await.is_err());
+    assert!(cas.inner_store().head(&unrelated_path).await.is_ok());
+}
+
+#[tokio::test]
+async fn posix_cas_cancelled_put_future_cleans_staging_via_drop_guard() {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncRead, ReadBuf};
+
+    struct StallingReader {
+        sent_first: bool,
+    }
+
+    impl AsyncRead for StallingReader {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            if !self.sent_first {
+                self.sent_first = true;
+                buf.put_slice(b"partial-in-flight-chunk");
+                Poll::Ready(Ok(()))
+            } else {
+                Poll::Pending
+            }
+        }
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cas = LocalPosixCas::open(tmp.path()).await.expect("open cas");
+
+    let timed_out = tokio::time::timeout(
+        Duration::from_millis(50),
+        cas.put_reader(StallingReader { sent_first: false }, 1024),
+    )
+    .await;
+    assert!(timed_out.is_err(), "upload should time out and drop future");
+
+    assert_eq!(
+        count_dir_entries(cas.staging_dir()).await,
+        0,
+        "StagingFileGuard::drop must clean up staging file when put future is cancelled"
+    );
 }

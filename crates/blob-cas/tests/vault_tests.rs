@@ -285,13 +285,70 @@ fn vault_constructor_and_context_validation_and_debug_redaction() {
         Err(VaultError::InvalidContext(_))
     ));
     assert!(matches!(
-        vault.seal(b"x", "acc:colon", "oauth.refresh_token"),
-        Err(VaultError::InvalidContext(_))
-    ));
-    assert!(matches!(
         vault.seal(b"x", "acc_1", ""),
         Err(VaultError::InvalidContext(_))
     ));
+}
+
+#[test]
+fn vault_aad_domain_separation_prevents_delimiter_collisions() {
+    let vault =
+        KeyringVault::from_raw_keys("k1", test_key(0x91), HashMap::new()).expect("construct vault");
+
+    // Length-prefixed AAD allows ':' safely while guaranteeing ("a:b", "c") != ("a", "b:c").
+    let env_ab_c = vault.seal(b"secret-1", "a:b", "c").expect("seal (a:b, c)");
+    assert_eq!(
+        vault
+            .open(&env_ab_c, "a:b", "c")
+            .expect("open (a:b, c)")
+            .as_slice(),
+        b"secret-1"
+    );
+    assert_eq!(
+        vault.open(&env_ab_c, "a", "b:c"),
+        Err(VaultError::DecryptionFailed)
+    );
+
+    let env_a_bc = vault.seal(b"secret-2", "a", "b:c").expect("seal (a, b:c)");
+    assert_eq!(
+        vault
+            .open(&env_a_bc, "a", "b:c")
+            .expect("open (a, b:c)")
+            .as_slice(),
+        b"secret-2"
+    );
+    assert_eq!(
+        vault.open(&env_a_bc, "a:b", "c"),
+        Err(VaultError::DecryptionFailed)
+    );
+
+    // Adjacent boundary shift without delimiters must also fail authentication.
+    let env_shift = vault.seal(b"secret-3", "ab", "c").expect("seal (ab, c)");
+    assert_eq!(
+        vault.open(&env_shift, "a", "bc"),
+        Err(VaultError::DecryptionFailed)
+    );
+}
+
+#[test]
+fn vault_aad_authenticates_envelope_key_id_header() {
+    // Even if two key IDs happen to carry identical key material, rewriting the header key_id
+    // must fail AES-256-GCM AAD authentication.
+    let shared_key = test_key(0x55);
+    let mut retired = HashMap::new();
+    retired.insert("k1".to_owned(), shared_key);
+    let vault = KeyringVault::from_raw_keys("k2", shared_key, retired).expect("construct vault");
+
+    let env_k2 = vault
+        .seal(b"header-bound-secret", "acc_01", "oauth.refresh_token")
+        .expect("seal k2");
+    let forged_k1 = env_k2.replacen("enc:v1:k2:", "enc:v1:k1:", 1);
+    assert_ne!(forged_k1, env_k2);
+
+    assert_eq!(
+        vault.open(&forged_k1, "acc_01", "oauth.refresh_token"),
+        Err(VaultError::DecryptionFailed)
+    );
 }
 
 #[test]

@@ -55,10 +55,7 @@ pub trait CasBackend: Send + Sync {
     }
 
     /// Convenience wrapper storing an in-memory [`Bytes`] buffer while enforcing `max_bytes`.
-    async fn put_bytes(&self, bytes: Bytes, max_bytes: u64) -> Result<StoredBlobMeta, CasError>
-    where
-        Self: Sized,
-    {
+    async fn put_bytes(&self, bytes: Bytes, max_bytes: u64) -> Result<StoredBlobMeta, CasError> {
         self.put_stream(Box::pin(Cursor::new(bytes)), max_bytes)
             .await
     }
@@ -71,6 +68,12 @@ pub trait CasBackend: Send + Sync {
 
     /// Reads the entire blob identified by `digest` into a [`Bytes`] buffer.
     async fn get_bytes(&self, digest: &Sha256Digest) -> Result<Bytes, CasError>;
+
+    /// Streams and verifies a stored blob against its expected SHA-256 digest in O(1) memory.
+    async fn verify_blob(&self, digest: &Sha256Digest) -> Result<u64, CasError> {
+        let reader = self.get_reader(digest).await?;
+        verify_reader_digest(reader, digest).await
+    }
 
     /// Returns `true` if a blob with `digest` currently exists in the store.
     async fn exists(&self, digest: &Sha256Digest) -> Result<bool, CasError>;

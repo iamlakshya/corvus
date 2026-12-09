@@ -17,6 +17,7 @@ All storage backends expose a single async trait (`CasBackend`) supporting both 
 | `put_bytes` | `async fn put_bytes(&self, bytes: Bytes, max_bytes: u64) -> Result<StoredBlobMeta, CasError>` | Convenience wrapper for small in-memory payloads while still enforcing `max_bytes`. |
 | `get_reader` | `async fn get_reader(&self, digest: &Sha256Digest) -> Result<Pin<Box<dyn AsyncRead + Send>>, CasError>` | Returns an $O(1)$-memory streaming reader (`CasError::BlobNotFound` if absent). |
 | `get_bytes` | `async fn get_bytes(&self, digest: &Sha256Digest) -> Result<Bytes, CasError>` | Reads the full blob into `Bytes` (`CasError::BlobNotFound` if absent). |
+| `verify_blob` | `async fn verify_blob(&self, digest: &Sha256Digest) -> Result<u64, CasError>` | Streams a stored blob in 64 KiB chunks and verifies its SHA-256 digest (`CasError::IntegrityMismatch` on corruption). |
 | `exists` | `async fn exists(&self, digest: &Sha256Digest) -> Result<bool, CasError>` | Checks presence without reading blob content. |
 | `delete` | `async fn delete(&self, digest: &Sha256Digest) -> Result<bool, CasError>` | Idempotent removal: returns `Ok(true)` if removed, `Ok(false)` if already absent. |
 
@@ -83,8 +84,8 @@ enc:v1:<key_id>:<base64url_nonce>:<base64url_ciphertext>
 
 - **Extract (Once at Construction):** `PRK = HKDF-SHA256-Extract(salt = b"corvus.vault.v1", ikm = master_key_32_bytes)` stored in `Zeroizing<[u8; 32]>`.
 - **Expand (Per Operation):** `subkey = HKDF-SHA256-Expand(PRK, info = purpose.as_bytes(), len = 32)` stored in `Zeroizing<[u8; 32]>`.
-- **Mandatory AAD:** `aad = format!("{account_id}:{purpose}")`.
-  - `account_id`: must be non-empty and must not contain `:`.
+- **Mandatory Canonical AAD:** Big-endian `u32` length-prefixed sequence `len(scheme) || scheme || len(version) || version || len(key_id) || key_id || len(account_id) || account_id || len(purpose) || purpose`.
+  - `account_id`: must be non-empty (any UTF-8 value is safely domain-separated without delimiter ambiguity).
   - `purpose`: must be non-empty (e.g., `oauth.refresh_token`, `oauth.access_token`, `webhook.signing_secret`).
 
 ### 2.3 API Summary
