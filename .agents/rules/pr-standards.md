@@ -13,7 +13,7 @@ Every pull request (`PR-01` through `PR-18` and all subsequent changes) MUST pas
 - Any PR modifying `/v1` routes, webhooks, SSE/WS events, or MCP tools MUST update the corresponding `docs/endpoints/<domain>.md` file and regenerate `openapi/openapi.v1.json` (zero-drift checked in CI).
 
 ## 3. Clean-Room & Architectural Seams
-- **Clean-room permissive OSS only (`MIT OR Apache-2.0`):** Never copy source code, SQL migrations, or proto definitions from copyleft (`AGPL`/`GPL`/`LGPL`) or proprietary repositories. Every new crate dependency must pass `cargo deny check licenses bans advisories`.
+- **Clean-room permissive OSS only (`MIT OR Apache-2.0`):** Never copy source code, SQL migrations, or proto definitions from copyleft (`AGPL`/`GPL`/`LGPL`) or proprietary repositories. Every new crate dependency must pass `cargo deny check`.
 - **SOLID DB-agnostic persistence:** `crates/engine` MUST NEVER import `sqlx`, `rusqlite`, or SQL dialect types. All persistence flows exclusively through `crates/storage-core` traits verified by `crates/storage-conformance`.
 - **No `match provider` leaks:** Domain orchestration in `crates/engine` must never branch on provider identity; protocol differences belong inside the five coarse driver slices or declarative `ServerQuirkProfile` structs.
 - **No unsafe code:** Workspace crates enforce `#![forbid(unsafe_code)]`.
@@ -35,7 +35,7 @@ All local & CI commands must pass with zero warnings:
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo deny check licenses bans advisories
+cargo deny check
 ./scripts/check_file_lengths.sh --max-lines 999
 cargo nextest run --workspace --all-features
 ```

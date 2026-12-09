@@ -20,7 +20,7 @@ Before writing Rust crates across parallel wave branches, Corvus requires an una
 
 | Invariant | Enforcement Mechanism | Verification |
 | --- | --- | --- |
-| Dual permissive license (`MIT OR Apache-2.0`) with zero copyleft deps | `LICENSE-APACHE`, `LICENSE-MIT`, `deny.toml` (`cargo-deny` v2 allowlist) | `cargo deny check licenses bans advisories` in CI |
+| Dual permissive license (`MIT OR Apache-2.0`) with zero copyleft deps | `LICENSE-APACHE`, `LICENSE-MIT`, `deny.toml` (`cargo-deny` v2 allowlist) | `cargo deny check` in CI |
 | Every `.rs` source file under `crates/` and `tests/` is `< 1,000` lines | `scripts/check_file_lengths.sh --max-lines 999` | Runs cleanly pre-crates and fails CI on any violation |
 | Clean relative documentation links (zero machine-local `file://` links) | Repo-relative markdown links across `SPEC.md`, `RESEARCH.md`, `IMPLEMENTATION_PLAN.md`, `README.md` | Visual & link audit |
 | Stable Rust toolchain with `rustfmt` and `clippy` pinned | `rust-toolchain.toml` + `clippy.toml` | `cargo fmt --all -- --check` and `cargo clippy -- -D warnings` |

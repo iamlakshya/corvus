@@ -33,7 +33,8 @@ ignore = true
 
 [bans]
 multiple-versions = "warn"
-wildcards = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
 highlight = "all"
 deny = [
     { crate = "sequoia-openpgp", reason = "LGPL-2.0-or-later; Corvus uses pure-Rust permissive `pgp` (rPGP)" },

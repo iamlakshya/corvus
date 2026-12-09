@@ -26,7 +26,7 @@
 
 - [ ] `cargo fmt --all -- --check`
 - [ ] `cargo clippy --workspace --all-targets --all-features -- -D warnings`
-- [ ] `cargo deny check licenses bans advisories`
+- [ ] `cargo deny check`
 - [ ] `./scripts/check_file_lengths.sh --max-lines 999`
 - [ ] `cargo nextest run --workspace --all-features`
 - [ ] OpenAPI 3.1 zero-drift check (when `api-http` is present)

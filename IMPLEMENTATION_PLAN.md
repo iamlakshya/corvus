@@ -195,7 +195,7 @@ pub struct StorageBundle {
 # 1. Formatting, strict Clippy lints, license compliance, and <1,000 LOC ceiling
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo deny check licenses bans advisories
+cargo deny check
 ./scripts/check_file_lengths.sh --max-lines 999
 
 # 2. Full unit, wire-protocol, and SOLID storage-conformance suite (runs natively against storage-sqlite;

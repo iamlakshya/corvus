@@ -7,11 +7,11 @@ Corvus is a unified communications and context domain spanning mail, calendars, 
 ### Mail
 
 **ConnectedAccount**:
-A user-enrolled identity representing a mailbox and its optional companion **Calendar**s, **AddressBook**s, **FileSpace**s, and **ServerRule**s. A **ConnectedAccount** may bind a single unified provider or a composite of separate protocol servers.
+A user-enrolled identity representing a mailbox and its optional companion **Calendar**s, **AddressBook**s, **FileSpace**s, and **ServerRule**s. A **ConnectedAccount** may bind a single unified provider or a composite of separate upstream services.
 _Avoid_: Provider account, user, tenant, connection
 
 **EndpointBinding**:
-A configured network transport and credential reference linking a **ConnectedAccount** to one upstream protocol server for a specific **ResourceDomain**.
+A configured upstream service connection and credential linking a **ConnectedAccount** to one **ResourceDomain**.
 _Avoid_: Account type, driver config, socket
 
 **ResourceDomain**:
@@ -31,11 +31,11 @@ A mailbox folder, provider label, or virtual view within a **ConnectedAccount** 
 _Avoid_: Folder, label, tag, directory
 
 **Thread**:
-A chronological conversation of related **Message**s and **Draft**s within a **ConnectedAccount**, linked by authoritative provider conversation identity or RFC 5322 reference headers.
+A chronological conversation of related **Message**s and **Draft**s within a **ConnectedAccount**, linked by provider conversation identity or reply references.
 _Avoid_: Conversation, chain, topic
 
 **Message**:
-An immutable received or sent email record carrying normalized envelope metadata, **Container** memberships, positive **Keyword**s, context-sliced Markdown segments, machine **Signal**s, and **Attachment**s.
+An immutable received or sent email record carrying envelope details, **Container** memberships, positive **Keyword**s, readable body segments, structured **Signal**s, and **Attachment**s.
 _Avoid_: Email, mail item, letter
 
 **Draft**:
@@ -51,11 +51,11 @@ A structured machine fact extracted from a **Message**, such as authentication v
 _Avoid_: Metadata bag, badge, annotation
 
 **Attachment**:
-A binary or embedded media payload associated with a **Message** or **Draft**, disambiguated from inline display assets and indexed separately for search and transfer.
+A file or media item attached to a **Message** or **Draft**, distinct from inline display media embedded in the message body.
 _Avoid_: File part, MIME leaf, payload
 
 **Locator**:
-An internal-only mapping between a canonical entity (such as a **Message**, **Draft**, **CalendarEvent**, **SavedContact**, or **FileNode**) and its mutable upstream protocol coordinates.
+An internal reference pairing a canonical Corvus entity (such as a **Message**, **Draft**, **CalendarEvent**, **SavedContact**, or **FileNode**) with its mutable upstream provider address.
 _Avoid_: External ID, native ID, remote key
 
 **SavedSearch**:
@@ -73,7 +73,7 @@ A scheduled single or recurring time entry inside a **Calendar**, preserving rec
 _Avoid_: Meeting, appointment, ICS item
 
 **Invitation**:
-An iTIP/iMIP scheduling payload (request, reply, cancel, or counter) carried inside a **Message** that bridges email communication to a **CalendarEvent**.
+A scheduling proposal, response, cancellation, or counter-proposal carried inside a **Message** that links email communication to a **CalendarEvent**.
 _Avoid_: ICS attachment, meeting mail
 
 **AddressBook**:
@@ -81,11 +81,11 @@ A named collection of authoritative **SavedContact** entries belonging to a **Co
 _Avoid_: Contact list, directory, phonebook
 
 **SavedContact**:
-An authoritative contact record stored in an **AddressBook**, preserving full card properties and group memberships across edits.
+An authoritative person or organization record stored in an **AddressBook**, including contact details and group memberships.
 _Avoid_: Contact card, person, vCard entry
 
 **LearnedContact**:
-A prospective sender or recipient affinity record derived from mail traffic for autocomplete and ranking without mutating any **AddressBook**.
+A suggested correspondent derived from **Message** history that informs recipient suggestions without altering any **AddressBook**.
 _Avoid_: Auto-contact, shadow contact, suggestion
 
 **FileSpace**:
@@ -99,15 +99,15 @@ _Avoid_: Remote file, document, object
 ### Rules & Workflows
 
 **MailRule**:
-An ordered inbox automation pairing matching conditions with triage actions for a **ConnectedAccount**. Every **MailRule** executes as an **EngineRule** and may offload its longest semantics-preserving prefix to a **ServerRule**.
+An ordered automation pairing matching conditions with triage actions for a **ConnectedAccount**, evaluated as an **EngineRule** and optionally mirrored in part as a **ServerRule**.
 _Avoid_: Filter, client rule, workflow
 
 **ServerRule**:
-An upstream filter representation (such as ManageSieve, JMAP Sieve, Gmail Filter, or Outlook Rule) compiled from the offloadable prefix of one or more **MailRule**s.
+An upstream provider filter derived from the server-compatible portion of one or more **MailRule**s so triage can run before **Message**s reach Corvus.
 _Avoid_: Sieve filter, remote rule, provider filter
 
 **EngineRule**:
-The authoritative local execution of a **MailRule** during mailbox synchronization or retroactive runs, with full action undo support.
+The authoritative Corvus-side evaluation of a **MailRule** on incoming or existing **Message**s, with reversible actions.
 _Avoid_: Local filter, post-sync hook
 
 **AutoReply**:
@@ -141,9 +141,9 @@ The configurable outbound disposition policy for a **Principal**: disabled, gate
 _Avoid_: Read-only lock, GUI send prompt
 
 **SendApproval**:
-A durable headless review request holding a proposed outbound **Message** or scheduling response until an authorized human or administrator approves or rejects dispatch.
+A pending review request holding a proposed outbound **Message** or **Invitation** response until an authorized reviewer approves or rejects dispatch.
 _Avoid_: Pending send, confirmation modal, hold queue
 
 **Guardrail**:
-A mandatory pre-dispatch safety check enforced before external transmission, covering rate caps, recipient allow/block lists, auto-reply loop prevention, idempotency, and undo holds.
+A mandatory pre-dispatch safety check enforced before external transmission, covering rate caps, recipient allow/block lists, auto-reply loop prevention, duplicate-send prevention, and undo holds.
 _Avoid_: Validator, throttle, safety hook
