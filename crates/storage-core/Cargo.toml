@@ -1,0 +1,20 @@
+[package]
+name = "storage-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "Database-agnostic SOLID storage ports, RRF fusion, and coordination contracts for Corvus."
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+core-model.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
