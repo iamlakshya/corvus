@@ -142,8 +142,10 @@ pub fn parse_autoconfig_xml(
                 else {
                     continue;
                 };
-                let text = e
-                    .unescape()
+                let decoded = e.xml10_content().map_err(|err| {
+                    NetError::AutoconfigError(format!("XML text decode error: {err}"))
+                })?;
+                let text = quick_xml::escape::unescape(&decoded)
                     .map_err(|err| {
                         NetError::AutoconfigError(format!("XML text unescape error: {err}"))
                     })?

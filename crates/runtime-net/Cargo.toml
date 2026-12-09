@@ -9,10 +9,10 @@ description = "SSRF-safe networking, greeting-safe proxy tunnels, TLS, quota pac
 async-trait = "0.1"
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
-hickory-resolver = "0.25"
+hickory-resolver = "0.26"
 ipnet = { version = "2.10", features = ["serde"] }
 psl = "2"
-quick-xml = "0.37"
+quick-xml = "0.41"
 rand = "0.9"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "stream", "socks"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
@@ -29,3 +29,6 @@ webpki-roots = "0.26"
 
 [dev-dependencies]
 rcgen = "0.13"
+
+[lints]
+workspace = true

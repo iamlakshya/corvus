@@ -120,10 +120,15 @@ impl AutoconfigDnsLookup for HickoryAutoconfigDns {
                 })?;
 
         let mut records: Vec<MxRecord> = lookup
+            .answers()
             .iter()
+            .filter_map(|record| match &record.data {
+                hickory_resolver::proto::rr::RData::MX(mx) => Some(mx),
+                _ => None,
+            })
             .map(|mx| MxRecord {
-                preference: mx.preference(),
-                exchange: mx.exchange().to_utf8(),
+                preference: mx.preference,
+                exchange: mx.exchange.to_utf8(),
             })
             .collect();
         records.sort_by_key(|r| r.preference);
@@ -141,12 +146,17 @@ impl AutoconfigDnsLookup for HickoryAutoconfigDns {
                 })?;
 
         let mut records: Vec<SrvRecord> = lookup
+            .answers()
             .iter()
+            .filter_map(|record| match &record.data {
+                hickory_resolver::proto::rr::RData::SRV(srv) => Some(srv),
+                _ => None,
+            })
             .map(|srv| SrvRecord {
-                priority: srv.priority(),
-                weight: srv.weight(),
-                port: srv.port(),
-                target: srv.target().to_utf8(),
+                priority: srv.priority,
+                weight: srv.weight,
+                port: srv.port,
+                target: srv.target.to_utf8(),
             })
             .collect();
         records.sort_by(|a, b| {

@@ -409,7 +409,11 @@ impl SsrfSafeResolver {
                 host: "<system-conf>".to_string(),
                 reason: e.to_string(),
             })?
-            .build();
+            .build()
+            .map_err(|e| NetError::DnsResolutionFailed {
+                host: "<system-conf>".to_string(),
+                reason: e.to_string(),
+            })?;
         Ok(Self {
             policy,
             resolver: Arc::new(resolver),
