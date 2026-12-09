@@ -1,0 +1,29 @@
+[package]
+name = "storage-postgres"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "PostgreSQL 17 / Neon Serverless SOLID storage adapter with pgvector HNSW, tsvector+pg_trgm hybrid search, FOR UPDATE SKIP LOCKED, and LISTEN/NOTIFY."
+
+[dependencies]
+async-trait = { workspace = true }
+blob-cas = { path = "../blob-cas", version = "0.1.0" }
+bytes = { workspace = true }
+chrono = { workspace = true }
+core-model = { workspace = true }
+futures = "0.3"
+serde = { workspace = true }
+serde_json = { workspace = true }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "chrono", "uuid", "json", "macros", "migrate"] }
+storage-core = { path = "../storage-core", version = "0.1.0" }
+thiserror = { workspace = true }
+tokio = { version = "1", features = ["sync", "time", "rt"] }
+tracing = "0.1"
+uuid = { workspace = true }
+
+[dev-dependencies]
+object_store = "0.14"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+
+[lints]
+workspace = true
