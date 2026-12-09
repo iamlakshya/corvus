@@ -4,13 +4,15 @@ use async_trait::async_trait;
 use blob_cas::{CasBackend, CasError, KeyringVault, Sha256Digest, VaultError};
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use sqlx::{Row, SqlitePool};
+use sqlx::SqlitePool;
+use sqlx::sqlite::SqliteRow;
 use storage_core::{
     BlobCasStore, BlobMeta, SealedSecret, SecretAad, SecretPurpose, SecretVaultStore, StorageError,
     StorageResult,
 };
 
 use crate::codec::{fmt_ts, i64_to_u64, map_sqlx, parse_ts, u64_to_i64};
+use crate::db::row_get;
 
 /// Default per-blob size ceiling (256 MiB) enforced by [`SqliteBlobCasStore`].
 pub const DEFAULT_MAX_BLOB_BYTES: u64 = 256 * 1024 * 1024;
@@ -272,15 +274,13 @@ impl BlobCasStore for SqliteBlobCasStore {
     }
 }
 
-fn decode_blob_row(row: &sqlx::sqlite::SqliteRow) -> StorageResult<BlobMeta> {
-    let created_raw: String = row.try_get("created_at").map_err(map_sqlx)?;
-    let size_i64: i64 = row.try_get("size_bytes").map_err(map_sqlx)?;
-    let ref_i64: i64 = row.try_get("ref_count").map_err(map_sqlx)?;
-    let pinned_i32: i32 = row.try_get("pinned").map_err(map_sqlx)?;
+fn decode_blob_row(row: &SqliteRow) -> StorageResult<BlobMeta> {
+    let created_raw: String = row_get(row, "created_at")?;
+    let pinned_i32: i32 = row_get(row, "pinned")?;
     Ok(BlobMeta {
-        sha256: row.try_get("sha256").map_err(map_sqlx)?,
-        size_bytes: i64_to_u64(size_i64),
-        ref_count: i64_to_u64(ref_i64),
+        sha256: row_get(row, "sha256")?,
+        size_bytes: i64_to_u64(row_get(row, "size_bytes")?),
+        ref_count: i64_to_u64(row_get(row, "ref_count")?),
         pinned: pinned_i32 != 0,
         created_at: parse_ts(&created_raw)?,
     })

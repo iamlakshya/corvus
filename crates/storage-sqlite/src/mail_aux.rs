@@ -2,19 +2,19 @@ use core_model::{
     AccountId, AttachmentId, AttachmentMeta, Container, ContainerId, DraftId, EmailTemplate, Label,
     LabelId, MessageId, ReturnedReceipt, SenderIdentity, Signature, TransferId, TransferJob,
 };
-use sqlx::{Row, SqlitePool};
+use sqlx::SqlitePool;
+use sqlx::sqlite::SqliteRow;
 use storage_core::{LocatorKind, LocatorRecord, StorageResult};
 
-use crate::codec::{
-    enum_tag, fmt_ts, from_json, map_sqlx, parse_enum_tag, parse_id, parse_ts, to_json,
+use crate::codec::{enum_tag, fmt_ts, map_sqlx, parse_enum_tag, parse_id, parse_ts, to_json};
+use crate::db::{
+    begin_immediate, delete_by_key, fetch_json_all, fetch_json_by_key, fetch_json_opt, row_get,
 };
 
 pub(crate) async fn upsert_container(
     pool: &SqlitePool,
     container: &Container,
 ) -> StorageResult<()> {
-    let kind = enum_tag(&container.kind)?;
-    let payload_json = to_json(container)?;
     sqlx::query(
         "INSERT INTO containers (id, account_id, full_path, kind, payload_json)
          VALUES (?1, ?2, ?3, ?4, ?5)
@@ -27,8 +27,8 @@ pub(crate) async fn upsert_container(
     .bind(container.id.to_string())
     .bind(container.account_id.to_string())
     .bind(&container.full_path)
-    .bind(kind)
-    .bind(payload_json)
+    .bind(enum_tag(&container.kind)?)
+    .bind(to_json(container)?)
     .execute(pool)
     .await
     .map_err(map_sqlx)?;
@@ -39,40 +39,36 @@ pub(crate) async fn get_container(
     pool: &SqlitePool,
     id: ContainerId,
 ) -> StorageResult<Option<Container>> {
-    let row: Option<String> =
-        sqlx::query_scalar("SELECT payload_json FROM containers WHERE id = ?1")
-            .bind(id.to_string())
-            .fetch_optional(pool)
-            .await
-            .map_err(map_sqlx)?;
-    row.as_deref().map(from_json).transpose()
+    fetch_json_opt(
+        pool,
+        "SELECT payload_json FROM containers WHERE id = ?1",
+        &id.to_string(),
+    )
+    .await
 }
 
 pub(crate) async fn list_containers(
     pool: &SqlitePool,
     account_id: AccountId,
 ) -> StorageResult<Vec<Container>> {
-    let rows: Vec<String> = sqlx::query_scalar(
+    fetch_json_by_key(
+        pool,
         "SELECT payload_json FROM containers WHERE account_id = ?1 ORDER BY full_path ASC, id ASC",
+        &account_id.to_string(),
     )
-    .bind(account_id.to_string())
-    .fetch_all(pool)
     .await
-    .map_err(map_sqlx)?;
-    rows.iter().map(|r| from_json(r)).collect()
 }
 
 pub(crate) async fn delete_container(pool: &SqlitePool, id: ContainerId) -> StorageResult<bool> {
-    let res = sqlx::query("DELETE FROM containers WHERE id = ?1")
-        .bind(id.to_string())
-        .execute(pool)
-        .await
-        .map_err(map_sqlx)?;
-    Ok(res.rows_affected() > 0)
+    delete_by_key(
+        pool,
+        "DELETE FROM containers WHERE id = ?1",
+        &id.to_string(),
+    )
+    .await
 }
 
 pub(crate) async fn upsert_label(pool: &SqlitePool, label: &Label) -> StorageResult<()> {
-    let payload_json = to_json(label)?;
     sqlx::query(
         "INSERT INTO labels (id, account_id, name, payload_json)
          VALUES (?1, ?2, ?3, ?4)
@@ -84,7 +80,7 @@ pub(crate) async fn upsert_label(pool: &SqlitePool, label: &Label) -> StorageRes
     .bind(label.id.to_string())
     .bind(label.account_id.to_string())
     .bind(&label.name)
-    .bind(payload_json)
+    .bind(to_json(label)?)
     .execute(pool)
     .await
     .map_err(map_sqlx)?;
@@ -95,30 +91,22 @@ pub(crate) async fn list_labels(
     pool: &SqlitePool,
     account_id: AccountId,
 ) -> StorageResult<Vec<Label>> {
-    let rows: Vec<String> = sqlx::query_scalar(
+    fetch_json_by_key(
+        pool,
         "SELECT payload_json FROM labels WHERE account_id = ?1 ORDER BY name ASC, id ASC",
+        &account_id.to_string(),
     )
-    .bind(account_id.to_string())
-    .fetch_all(pool)
     .await
-    .map_err(map_sqlx)?;
-    rows.iter().map(|r| from_json(r)).collect()
 }
 
 pub(crate) async fn delete_label(pool: &SqlitePool, id: LabelId) -> StorageResult<bool> {
-    let res = sqlx::query("DELETE FROM labels WHERE id = ?1")
-        .bind(id.to_string())
-        .execute(pool)
-        .await
-        .map_err(map_sqlx)?;
-    Ok(res.rows_affected() > 0)
+    delete_by_key(pool, "DELETE FROM labels WHERE id = ?1", &id.to_string()).await
 }
 
 pub(crate) async fn upsert_sender_identity(
     pool: &SqlitePool,
     identity: &SenderIdentity,
 ) -> StorageResult<()> {
-    let payload_json = to_json(identity)?;
     sqlx::query(
         "INSERT INTO sender_identities (id, account_id, email, is_default, payload_json)
          VALUES (?1, ?2, ?3, ?4, ?5)
@@ -132,7 +120,7 @@ pub(crate) async fn upsert_sender_identity(
     .bind(identity.account_id.to_string())
     .bind(&identity.email)
     .bind(i32::from(identity.is_default))
-    .bind(payload_json)
+    .bind(to_json(identity)?)
     .execute(pool)
     .await
     .map_err(map_sqlx)?;
@@ -143,27 +131,19 @@ pub(crate) async fn list_sender_identities(
     pool: &SqlitePool,
     account_id: AccountId,
 ) -> StorageResult<Vec<SenderIdentity>> {
-    let rows: Vec<String> = sqlx::query_scalar(
+    fetch_json_by_key(
+        pool,
         "SELECT payload_json FROM sender_identities WHERE account_id = ?1 ORDER BY is_default DESC, email ASC, id ASC",
+        &account_id.to_string(),
     )
-    .bind(account_id.to_string())
-    .fetch_all(pool)
     .await
-    .map_err(map_sqlx)?;
-    rows.iter().map(|r| from_json(r)).collect()
 }
 
 pub(crate) async fn delete_sender_identity(pool: &SqlitePool, id: &str) -> StorageResult<bool> {
-    let res = sqlx::query("DELETE FROM sender_identities WHERE id = ?1")
-        .bind(id)
-        .execute(pool)
-        .await
-        .map_err(map_sqlx)?;
-    Ok(res.rows_affected() > 0)
+    delete_by_key(pool, "DELETE FROM sender_identities WHERE id = ?1", id).await
 }
 
 pub(crate) async fn upsert_signature(pool: &SqlitePool, sig: &Signature) -> StorageResult<()> {
-    let payload_json = to_json(sig)?;
     sqlx::query(
         "INSERT INTO signatures (id, account_id, name, payload_json)
          VALUES (?1, ?2, ?3, ?4)
@@ -175,7 +155,7 @@ pub(crate) async fn upsert_signature(pool: &SqlitePool, sig: &Signature) -> Stor
     .bind(&sig.id)
     .bind(sig.account_id.to_string())
     .bind(&sig.name)
-    .bind(payload_json)
+    .bind(to_json(sig)?)
     .execute(pool)
     .await
     .map_err(map_sqlx)?;
@@ -186,30 +166,22 @@ pub(crate) async fn list_signatures(
     pool: &SqlitePool,
     account_id: AccountId,
 ) -> StorageResult<Vec<Signature>> {
-    let rows: Vec<String> = sqlx::query_scalar(
+    fetch_json_by_key(
+        pool,
         "SELECT payload_json FROM signatures WHERE account_id = ?1 ORDER BY name ASC, id ASC",
+        &account_id.to_string(),
     )
-    .bind(account_id.to_string())
-    .fetch_all(pool)
     .await
-    .map_err(map_sqlx)?;
-    rows.iter().map(|r| from_json(r)).collect()
 }
 
 pub(crate) async fn delete_signature(pool: &SqlitePool, id: &str) -> StorageResult<bool> {
-    let res = sqlx::query("DELETE FROM signatures WHERE id = ?1")
-        .bind(id)
-        .execute(pool)
-        .await
-        .map_err(map_sqlx)?;
-    Ok(res.rows_affected() > 0)
+    delete_by_key(pool, "DELETE FROM signatures WHERE id = ?1", id).await
 }
 
 pub(crate) async fn upsert_template(
     pool: &SqlitePool,
     template: &EmailTemplate,
 ) -> StorageResult<()> {
-    let payload_json = to_json(template)?;
     sqlx::query(
         "INSERT INTO email_templates (id, account_id, name, payload_json)
          VALUES (?1, ?2, ?3, ?4)
@@ -221,7 +193,7 @@ pub(crate) async fn upsert_template(
     .bind(&template.id)
     .bind(template.account_id.map(|a| a.to_string()))
     .bind(&template.name)
-    .bind(payload_json)
+    .bind(to_json(template)?)
     .execute(pool)
     .await
     .map_err(map_sqlx)?;
@@ -232,30 +204,24 @@ pub(crate) async fn list_templates(
     pool: &SqlitePool,
     account_id: Option<AccountId>,
 ) -> StorageResult<Vec<EmailTemplate>> {
-    let rows: Vec<String> = if let Some(aid) = account_id {
-        sqlx::query_scalar(
+    if let Some(aid) = account_id {
+        fetch_json_by_key(
+            pool,
             "SELECT payload_json FROM email_templates WHERE account_id = ?1 ORDER BY name ASC, id ASC",
+            &aid.to_string(),
         )
-        .bind(aid.to_string())
-        .fetch_all(pool)
         .await
-        .map_err(map_sqlx)?
     } else {
-        sqlx::query_scalar("SELECT payload_json FROM email_templates ORDER BY name ASC, id ASC")
-            .fetch_all(pool)
-            .await
-            .map_err(map_sqlx)?
-    };
-    rows.iter().map(|r| from_json(r)).collect()
+        fetch_json_all(
+            pool,
+            "SELECT payload_json FROM email_templates ORDER BY name ASC, id ASC",
+        )
+        .await
+    }
 }
 
 pub(crate) async fn delete_template(pool: &SqlitePool, id: &str) -> StorageResult<bool> {
-    let res = sqlx::query("DELETE FROM email_templates WHERE id = ?1")
-        .bind(id)
-        .execute(pool)
-        .await
-        .map_err(map_sqlx)?;
-    Ok(res.rows_affected() > 0)
+    delete_by_key(pool, "DELETE FROM email_templates WHERE id = ?1", id).await
 }
 
 pub(crate) async fn add_blocked_sender(
@@ -263,10 +229,9 @@ pub(crate) async fn add_blocked_sender(
     account_id: AccountId,
     address: &str,
 ) -> StorageResult<()> {
-    let normalized = address.trim().to_ascii_lowercase();
     sqlx::query("INSERT OR IGNORE INTO blocked_senders (account_id, address) VALUES (?1, ?2)")
         .bind(account_id.to_string())
-        .bind(normalized)
+        .bind(address.trim().to_ascii_lowercase())
         .execute(pool)
         .await
         .map_err(map_sqlx)?;
@@ -278,10 +243,9 @@ pub(crate) async fn remove_blocked_sender(
     account_id: AccountId,
     address: &str,
 ) -> StorageResult<bool> {
-    let normalized = address.trim().to_ascii_lowercase();
     let res = sqlx::query("DELETE FROM blocked_senders WHERE account_id = ?1 AND address = ?2")
         .bind(account_id.to_string())
-        .bind(normalized)
+        .bind(address.trim().to_ascii_lowercase())
         .execute(pool)
         .await
         .map_err(map_sqlx)?;
@@ -305,9 +269,8 @@ pub(crate) async fn upsert_attachment_meta(
     pool: &SqlitePool,
     meta: &AttachmentMeta,
 ) -> StorageResult<()> {
-    let mut tx = pool.begin().await.map_err(map_sqlx)?;
+    let mut tx = begin_immediate(pool).await?;
     let att_id = meta.id.to_string();
-    let payload_json = to_json(meta)?;
     sqlx::query(
         "INSERT INTO attachments (id, message_id, draft_id, account_id, filename, payload_json)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -323,7 +286,7 @@ pub(crate) async fn upsert_attachment_meta(
     .bind(meta.draft_id.map(|d| d.to_string()))
     .bind(meta.account_id.to_string())
     .bind(&meta.filename)
-    .bind(payload_json)
+    .bind(to_json(meta)?)
     .execute(&mut *tx)
     .await
     .map_err(map_sqlx)?;
@@ -354,47 +317,39 @@ pub(crate) async fn get_attachment_meta(
     pool: &SqlitePool,
     id: AttachmentId,
 ) -> StorageResult<Option<AttachmentMeta>> {
-    let row: Option<String> =
-        sqlx::query_scalar("SELECT payload_json FROM attachments WHERE id = ?1")
-            .bind(id.to_string())
-            .fetch_optional(pool)
-            .await
-            .map_err(map_sqlx)?;
-    row.as_deref().map(from_json).transpose()
+    fetch_json_opt(
+        pool,
+        "SELECT payload_json FROM attachments WHERE id = ?1",
+        &id.to_string(),
+    )
+    .await
 }
 
 pub(crate) async fn list_attachments_for_message(
     pool: &SqlitePool,
     message_id: MessageId,
 ) -> StorageResult<Vec<AttachmentMeta>> {
-    let rows: Vec<String> = sqlx::query_scalar(
+    fetch_json_by_key(
+        pool,
         "SELECT payload_json FROM attachments WHERE message_id = ?1 ORDER BY id ASC",
+        &message_id.to_string(),
     )
-    .bind(message_id.to_string())
-    .fetch_all(pool)
     .await
-    .map_err(map_sqlx)?;
-    rows.iter().map(|r| from_json(r)).collect()
 }
 
 pub(crate) async fn list_attachments_for_draft(
     pool: &SqlitePool,
     draft_id: DraftId,
 ) -> StorageResult<Vec<AttachmentMeta>> {
-    let rows: Vec<String> = sqlx::query_scalar(
+    fetch_json_by_key(
+        pool,
         "SELECT payload_json FROM attachments WHERE draft_id = ?1 ORDER BY id ASC",
+        &draft_id.to_string(),
     )
-    .bind(draft_id.to_string())
-    .fetch_all(pool)
     .await
-    .map_err(map_sqlx)?;
-    rows.iter().map(|r| from_json(r)).collect()
 }
 
 pub(crate) async fn upsert_transfer_job(pool: &SqlitePool, job: &TransferJob) -> StorageResult<()> {
-    let stage = enum_tag(&job.stage)?;
-    let state = enum_tag(&job.state)?;
-    let payload_json = to_json(job)?;
     sqlx::query(
         "INSERT INTO transfer_jobs (id, source_account_id, target_account_id, stage, state, updated_at, payload_json)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -407,10 +362,10 @@ pub(crate) async fn upsert_transfer_job(pool: &SqlitePool, job: &TransferJob) ->
     .bind(job.id.to_string())
     .bind(job.source_account_id.to_string())
     .bind(job.target_account_id.to_string())
-    .bind(stage)
-    .bind(state)
+    .bind(enum_tag(&job.stage)?)
+    .bind(enum_tag(&job.state)?)
     .bind(fmt_ts(job.updated_at))
-    .bind(payload_json)
+    .bind(to_json(job)?)
     .execute(pool)
     .await
     .map_err(map_sqlx)?;
@@ -421,21 +376,18 @@ pub(crate) async fn get_transfer_job(
     pool: &SqlitePool,
     id: TransferId,
 ) -> StorageResult<Option<TransferJob>> {
-    let row: Option<String> =
-        sqlx::query_scalar("SELECT payload_json FROM transfer_jobs WHERE id = ?1")
-            .bind(id.to_string())
-            .fetch_optional(pool)
-            .await
-            .map_err(map_sqlx)?;
-    row.as_deref().map(from_json).transpose()
+    fetch_json_opt(
+        pool,
+        "SELECT payload_json FROM transfer_jobs WHERE id = ?1",
+        &id.to_string(),
+    )
+    .await
 }
 
 pub(crate) async fn upsert_returned_receipt(
     pool: &SqlitePool,
     receipt: &ReturnedReceipt,
 ) -> StorageResult<()> {
-    let status = enum_tag(&receipt.status)?;
-    let payload_json = to_json(receipt)?;
     sqlx::query(
         "INSERT INTO returned_receipts (message_id, account_id, status, payload_json)
          VALUES (?1, ?2, ?3, ?4)
@@ -446,8 +398,8 @@ pub(crate) async fn upsert_returned_receipt(
     )
     .bind(receipt.message_id.to_string())
     .bind(receipt.account_id.to_string())
-    .bind(status)
-    .bind(payload_json)
+    .bind(enum_tag(&receipt.status)?)
+    .bind(to_json(receipt)?)
     .execute(pool)
     .await
     .map_err(map_sqlx)?;
@@ -458,20 +410,18 @@ pub(crate) async fn get_returned_receipt(
     pool: &SqlitePool,
     message_id: MessageId,
 ) -> StorageResult<Option<ReturnedReceipt>> {
-    let row: Option<String> =
-        sqlx::query_scalar("SELECT payload_json FROM returned_receipts WHERE message_id = ?1")
-            .bind(message_id.to_string())
-            .fetch_optional(pool)
-            .await
-            .map_err(map_sqlx)?;
-    row.as_deref().map(from_json).transpose()
+    fetch_json_opt(
+        pool,
+        "SELECT payload_json FROM returned_receipts WHERE message_id = ?1",
+        &message_id.to_string(),
+    )
+    .await
 }
 
 pub(crate) async fn upsert_locator(
     pool: &SqlitePool,
     locator: &LocatorRecord,
 ) -> StorageResult<()> {
-    let kind = enum_tag(&locator.kind)?;
     sqlx::query(
         "INSERT INTO locators (account_id, kind, entity_id, remote_id, secondary_key, etag_or_modseq, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -482,7 +432,7 @@ pub(crate) async fn upsert_locator(
             updated_at = excluded.updated_at",
     )
     .bind(locator.account_id.to_string())
-    .bind(kind)
+    .bind(enum_tag(&locator.kind)?)
     .bind(&locator.entity_id)
     .bind(&locator.remote_id)
     .bind(&locator.secondary_key)
@@ -500,13 +450,12 @@ pub(crate) async fn get_locator_by_entity(
     kind: LocatorKind,
     entity_id: &str,
 ) -> StorageResult<Option<LocatorRecord>> {
-    let kind_tag = enum_tag(&kind)?;
     let row = sqlx::query(
         "SELECT account_id, kind, entity_id, remote_id, secondary_key, etag_or_modseq, updated_at
          FROM locators WHERE account_id = ?1 AND kind = ?2 AND entity_id = ?3",
     )
     .bind(account_id.to_string())
-    .bind(kind_tag)
+    .bind(enum_tag(&kind)?)
     .bind(entity_id)
     .fetch_optional(pool)
     .await
@@ -522,32 +471,18 @@ pub(crate) async fn resolve_entity_by_remote_locator(
     secondary_key: Option<&str>,
 ) -> StorageResult<Option<LocatorRecord>> {
     let kind_tag = enum_tag(&kind)?;
-    let row = if let Some(sec) = secondary_key {
-        sqlx::query(
-            "SELECT account_id, kind, entity_id, remote_id, secondary_key, etag_or_modseq, updated_at
-             FROM locators
-             WHERE account_id = ?1 AND kind = ?2 AND remote_id = ?3 AND secondary_key = ?4",
-        )
-        .bind(account_id.to_string())
-        .bind(kind_tag)
-        .bind(remote_id)
-        .bind(sec)
-        .fetch_optional(pool)
-        .await
-        .map_err(map_sqlx)?
-    } else {
-        sqlx::query(
-            "SELECT account_id, kind, entity_id, remote_id, secondary_key, etag_or_modseq, updated_at
-             FROM locators
-             WHERE account_id = ?1 AND kind = ?2 AND remote_id = ?3 AND secondary_key IS NULL",
-        )
-        .bind(account_id.to_string())
-        .bind(kind_tag)
-        .bind(remote_id)
-        .fetch_optional(pool)
-        .await
-        .map_err(map_sqlx)?
-    };
+    let row = sqlx::query(
+        "SELECT account_id, kind, entity_id, remote_id, secondary_key, etag_or_modseq, updated_at
+         FROM locators
+         WHERE account_id = ?1 AND kind = ?2 AND remote_id = ?3 AND secondary_key IS ?4",
+    )
+    .bind(account_id.to_string())
+    .bind(kind_tag)
+    .bind(remote_id)
+    .bind(secondary_key)
+    .fetch_optional(pool)
+    .await
+    .map_err(map_sqlx)?;
     row.as_ref().map(decode_locator_row).transpose()
 }
 
@@ -557,11 +492,10 @@ pub(crate) async fn delete_locator(
     kind: LocatorKind,
     entity_id: &str,
 ) -> StorageResult<bool> {
-    let kind_tag = enum_tag(&kind)?;
     let res =
         sqlx::query("DELETE FROM locators WHERE account_id = ?1 AND kind = ?2 AND entity_id = ?3")
             .bind(account_id.to_string())
-            .bind(kind_tag)
+            .bind(enum_tag(&kind)?)
             .bind(entity_id)
             .execute(pool)
             .await
@@ -569,17 +503,17 @@ pub(crate) async fn delete_locator(
     Ok(res.rows_affected() > 0)
 }
 
-fn decode_locator_row(row: &sqlx::sqlite::SqliteRow) -> StorageResult<LocatorRecord> {
-    let aid_str: String = row.try_get("account_id").map_err(map_sqlx)?;
-    let kind_str: String = row.try_get("kind").map_err(map_sqlx)?;
-    let updated_raw: String = row.try_get("updated_at").map_err(map_sqlx)?;
+fn decode_locator_row(row: &SqliteRow) -> StorageResult<LocatorRecord> {
+    let aid_str: String = row_get(row, "account_id")?;
+    let kind_str: String = row_get(row, "kind")?;
+    let updated_raw: String = row_get(row, "updated_at")?;
     Ok(LocatorRecord {
         account_id: parse_id(&aid_str)?,
         kind: parse_enum_tag(&kind_str)?,
-        entity_id: row.try_get("entity_id").map_err(map_sqlx)?,
-        remote_id: row.try_get("remote_id").map_err(map_sqlx)?,
-        secondary_key: row.try_get("secondary_key").map_err(map_sqlx)?,
-        etag_or_modseq: row.try_get("etag_or_modseq").map_err(map_sqlx)?,
+        entity_id: row_get(row, "entity_id")?,
+        remote_id: row_get(row, "remote_id")?,
+        secondary_key: row_get(row, "secondary_key")?,
+        etag_or_modseq: row_get(row, "etag_or_modseq")?,
         updated_at: parse_ts(&updated_raw)?,
     })
 }

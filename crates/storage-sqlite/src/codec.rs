@@ -129,3 +129,19 @@ pub(crate) fn u64_to_i64(val: u64) -> i64 {
 pub(crate) fn i64_to_u32(val: i64) -> u32 {
     u32::try_from(val).unwrap_or(0)
 }
+
+/// Builds a case-insensitive substring `LIKE` pattern with `\`, `%`, and `_` escaped
+/// for use with `LIKE ? ESCAPE '\'`.
+pub(crate) fn like_contains_pattern(query: &str) -> String {
+    let lower = query.trim().to_ascii_lowercase();
+    let mut escaped = String::with_capacity(lower.len() + 2);
+    escaped.push('%');
+    for ch in lower.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped.push('%');
+    escaped
+}

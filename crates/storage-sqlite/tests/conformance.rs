@@ -1,17 +1,23 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use blob_cas::{KeyringVault, LocalPosixCas, ObjectStoreCas};
-use chrono::Utc;
+use chrono::{Duration, TimeZone, Utc};
 use core_model::{
-    AccountId, EventSeqId, MessageId, ResourceDomain, SearchExpr, SearchMode, SearchQueryAst,
+    AccountId, AddressBook, AddressBookId, EventSeqId, FileNode, FileNodeId, FileNodeKind,
+    FileSpace, FileSpaceId, FileSpaceKind, Keyword, Message, MessageId, MessageSignals, Profile,
+    ProfileId, ResourceDomain, SavedContact, SearchExpr, SearchFilterField, SearchMode,
+    SearchQueryAst, ThreadId,
 };
 use object_store::memory::InMemory;
 use serde_json::json;
-use storage_core::{NewOutboxEvent, SecretAad, SecretPurpose, SecretVaultStore};
+use storage_core::{
+    AutomationKind, AutomationState, NewOutboxEvent, QueryEmbedding, RrfConfig,
+    ScheduledAutomation, SecretAad, SecretPurpose, SecretVaultStore,
+};
 use storage_sqlite::{SqliteStorage, VaultAdapter};
 use tempfile::tempdir;
 
@@ -194,4 +200,400 @@ async fn sqlite_emits_in_process_wakeup_and_outbox_notifications_and_handles_spe
         .expect("search special chars");
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].message_id, msg_id);
+}
+
+#[tokio::test]
+async fn search_enforces_empty_profile_isolation_nul_safety_and_negated_filters() {
+    let vault = make_test_vault();
+    let cas = Arc::new(ObjectStoreCas::new(Arc::new(InMemory::new())));
+    let bundle = SqliteStorage::open("sqlite::memory:", vault, cas)
+        .await
+        .expect("open sqlite");
+
+    let acc = AccountId::new_v7();
+    let empty_profile = ProfileId::new_v7();
+    let t0 = Utc.timestamp_opt(1_735_100_000, 0).single().expect("ts");
+    bundle
+        .accounts
+        .upsert_profile(&Profile {
+            id: empty_profile,
+            name: "Empty Profile".to_owned(),
+            color: None,
+            account_ids: Vec::new(),
+            is_default: false,
+            created_at: t0,
+            updated_at: t0,
+        })
+        .await
+        .expect("upsert empty profile");
+
+    let msg_starred_att = MessageId::new_v7();
+    let msg_plain = MessageId::new_v7();
+    let make_msg = |id: MessageId, received_at, has_att: bool, starred: bool| Message {
+        id,
+        account_id: acc,
+        thread_id: ThreadId::new_v7(),
+        version: 1,
+        container_ids: Vec::new(),
+        keywords: if starred {
+            vec![Keyword::Flagged]
+        } else {
+            Vec::new()
+        },
+        rfc_message_id: None,
+        in_reply_to: Vec::new(),
+        references: Vec::new(),
+        subject: Some("Alpha report".to_owned()),
+        normalized_subject: "alpha report".to_owned(),
+        from: Vec::new(),
+        sender: None,
+        to: Vec::new(),
+        cc: Vec::new(),
+        bcc: Vec::new(),
+        reply_to: Vec::new(),
+        sent_at: Some(received_at),
+        received_at,
+        size_bytes: 512,
+        snippet: None,
+        has_attachments: has_att,
+        signals: MessageSignals::default(),
+    };
+    let m1 = make_msg(
+        msg_starred_att,
+        t0 + Duration::milliseconds(500),
+        true,
+        true,
+    );
+    let m2 = make_msg(msg_plain, t0 - Duration::seconds(10), false, false);
+    bundle.mail.upsert_message(&m1).await.expect("upsert m1");
+    bundle.mail.upsert_message(&m2).await.expect("upsert m2");
+    for mid in [msg_starred_att, msg_plain] {
+        bundle
+            .search
+            .index_message_lexical(acc, mid, "Alpha report", "quarterly metrics", "ops@ex.com")
+            .await
+            .expect("index lexical");
+        bundle
+            .search
+            .upsert_message_embedding(acc, mid, "m1", &[1.0, 0.0])
+            .await
+            .expect("upsert embedding");
+    }
+
+    // Empty profile MUST return 0 lexical & 0 hybrid hits (never leak other accounts).
+    let empty_profile_query = SearchQueryAst {
+        raw_query: "alpha".to_owned(),
+        mode: SearchMode::Hybrid,
+        expr: Some(SearchExpr::Term {
+            value: "alpha".to_owned(),
+        }),
+        account_ids: Vec::new(),
+        profile_id: Some(empty_profile),
+        include_spam_trash: false,
+        limit: 10,
+        cursor: None,
+    };
+    assert!(
+        bundle
+            .search
+            .search_lexical(&empty_profile_query, 10)
+            .await
+            .expect("empty profile lexical")
+            .is_empty()
+    );
+    assert!(
+        bundle
+            .search
+            .search_hybrid(
+                &empty_profile_query,
+                Some(QueryEmbedding {
+                    model_id: "m1",
+                    vector: &[1.0, 0.0],
+                }),
+                &RrfConfig::default(),
+                10,
+            )
+            .await
+            .expect("empty profile hybrid")
+            .is_empty()
+    );
+
+    // Negated HasAttachment + IsStarred=false + RFC3339 Before without fractional nanos + NUL byte safety.
+    let filter_query = SearchQueryAst {
+        raw_query: "\0".to_owned(),
+        mode: SearchMode::Local,
+        expr: Some(SearchExpr::And {
+            children: vec![
+                SearchExpr::Term {
+                    value: "alpha\0".to_owned(),
+                },
+                SearchExpr::Not {
+                    child: Box::new(SearchExpr::Filter {
+                        field: SearchFilterField::HasAttachment,
+                        value: "true".to_owned(),
+                    }),
+                },
+                SearchExpr::Filter {
+                    field: SearchFilterField::IsStarred,
+                    value: "false".to_owned(),
+                },
+                SearchExpr::Filter {
+                    field: SearchFilterField::Before,
+                    value: t0.to_rfc3339(), // whole-second RFC3339 (no nanos)
+                },
+            ],
+        }),
+        account_ids: vec![acc],
+        profile_id: None,
+        include_spam_trash: false,
+        limit: 10,
+        cursor: None,
+    };
+    let filtered = bundle
+        .search
+        .search_lexical(&filter_query, 10)
+        .await
+        .expect("negated and timestamp-normalized lexical");
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].message_id, msg_plain);
+}
+
+#[tokio::test]
+async fn like_searches_escape_sql_wildcards_literally() {
+    let vault = make_test_vault();
+    let cas = Arc::new(ObjectStoreCas::new(Arc::new(InMemory::new())));
+    let bundle = SqliteStorage::open("sqlite::memory:", vault, cas)
+        .await
+        .expect("open sqlite");
+
+    let acc = AccountId::new_v7();
+    let t0 = Utc.timestamp_opt(1_735_100_000, 0).single().expect("ts");
+
+    let book_id = AddressBookId::new_v7();
+    bundle
+        .contacts
+        .upsert_address_book(&AddressBook {
+            id: book_id,
+            account_id: acc,
+            name: "Book".to_owned(),
+            description: None,
+            read_only: false,
+            is_primary: true,
+            sync_enabled: true,
+            created_at: t0,
+            updated_at: t0,
+        })
+        .await
+        .expect("upsert book");
+
+    let literal_contact = SavedContact {
+        id: core_model::ContactId::new_v7(),
+        address_book_id: book_id,
+        account_id: acc,
+        uid: "u1".to_owned(),
+        full_name: "100%_exact".to_owned(),
+        given_name: None,
+        family_name: None,
+        nickname: None,
+        organization: None,
+        title: None,
+        notes: None,
+        values: Vec::new(),
+        groups: Vec::new(),
+        photo_blob_sha256: None,
+        etag: None,
+        has_conflict: false,
+        created_at: t0,
+        updated_at: t0,
+    };
+    let decoy_contact = SavedContact {
+        id: core_model::ContactId::new_v7(),
+        uid: "u2".to_owned(),
+        full_name: "100Xexact".to_owned(),
+        ..literal_contact.clone()
+    };
+    bundle
+        .contacts
+        .upsert_contact(&literal_contact)
+        .await
+        .expect("upsert literal");
+    bundle
+        .contacts
+        .upsert_contact(&decoy_contact)
+        .await
+        .expect("upsert decoy");
+
+    let matched = bundle
+        .contacts
+        .search_contacts(&[acc], "100%_", 10)
+        .await
+        .expect("search literal wildcard");
+    assert_eq!(matched.len(), 1);
+    assert_eq!(matched[0].id, literal_contact.id);
+
+    let space_id = FileSpaceId::new_v7();
+    bundle
+        .files
+        .upsert_file_space(&FileSpace {
+            id: space_id,
+            account_id: acc,
+            name: "Drive".to_owned(),
+            kind: FileSpaceKind::WebDav,
+            root_path: "/".to_owned(),
+            quota_used_bytes: None,
+            quota_total_bytes: None,
+            read_only: false,
+            created_at: t0,
+            updated_at: t0,
+        })
+        .await
+        .expect("upsert space");
+
+    let literal_file = FileNode {
+        id: FileNodeId::new_v7(),
+        space_id,
+        account_id: acc,
+        parent_id: None,
+        name: "q4_50%.csv".to_owned(),
+        full_path: "/q4_50%.csv".to_owned(),
+        kind: FileNodeKind::File,
+        mime_type: None,
+        size_bytes: 10,
+        blob_sha256: None,
+        etag: None,
+        locked_by: None,
+        lock_expires_at: None,
+        modified_at: t0,
+        created_at: t0,
+    };
+    let decoy_file = FileNode {
+        id: FileNodeId::new_v7(),
+        name: "q4X5000.csv".to_owned(),
+        full_path: "/q4X5000.csv".to_owned(),
+        ..literal_file.clone()
+    };
+    bundle
+        .files
+        .upsert_file_node(&literal_file)
+        .await
+        .expect("upsert literal file");
+    bundle
+        .files
+        .upsert_file_node(&decoy_file)
+        .await
+        .expect("upsert decoy file");
+
+    let matched_files = bundle
+        .files
+        .search_file_nodes(&[acc], "q4_50%", 10)
+        .await
+        .expect("search literal file");
+    assert_eq!(matched_files.len(), 1);
+    assert_eq!(matched_files[0].id, literal_file.id);
+}
+
+#[tokio::test]
+async fn wal_concurrent_automation_claims_and_pre_lease_wakeups_are_race_free() {
+    let dir = tempdir().expect("tempdir");
+    let db_path = dir.path().join("concurrent.db");
+    let cas = Arc::new(ObjectStoreCas::new(Arc::new(InMemory::new())));
+    let bundle = Arc::new(
+        SqliteStorage::open(db_path.to_str().expect("utf8"), make_test_vault(), cas)
+            .await
+            .expect("open wal sqlite"),
+    );
+
+    let acc = AccountId::new_v7();
+    let t0 = Utc.timestamp_opt(1_735_200_000, 0).single().expect("ts");
+
+    // Wakeup bumped BEFORE first lease acquire is preserved and unheld ack is rejected.
+    assert_eq!(
+        bundle
+            .workflows
+            .bump_wakeup_seq(acc, ResourceDomain::Calendar)
+            .await
+            .expect("pre-lease wakeup"),
+        1
+    );
+    assert!(
+        !bundle
+            .workflows
+            .ack_wakeup_seq(acc, ResourceDomain::Calendar, 0, 1)
+            .await
+            .expect("ack epoch 0 rejected")
+    );
+    let lease = bundle
+        .workflows
+        .acquire_sync_lease(acc, ResourceDomain::Calendar, "w1", t0, 30)
+        .await
+        .expect("acquire after pre-lease wakeup")
+        .expect("lease granted");
+    assert_eq!(lease.lease_epoch, 1);
+    assert_eq!(lease.pending_wakeup_seq, 1);
+    assert!(
+        bundle
+            .workflows
+            .release_sync_lease(acc, ResourceDomain::Calendar, "w1", 1)
+            .await
+            .expect("release lease")
+    );
+    assert!(
+        !bundle
+            .workflows
+            .ack_wakeup_seq(acc, ResourceDomain::Calendar, 1, 1)
+            .await
+            .expect("ack after release rejected")
+    );
+
+    // Enqueue 24 due automations and race 8 concurrent workers on a multi-conn WAL pool.
+    for i in 0..24 {
+        bundle
+            .workflows
+            .enqueue_automation(&ScheduledAutomation {
+                id: format!("aut_race_{i:02}"),
+                account_id: acc,
+                kind: AutomationKind::UnsnoozeThread,
+                state: AutomationState::Pending,
+                run_at: t0,
+                payload_json: json!({"i": i}),
+                attempt: 0,
+                max_attempts: 3,
+                claim_token: None,
+                claim_expires_at: None,
+                last_error: None,
+                created_at: t0,
+                updated_at: t0,
+            })
+            .await
+            .expect("enqueue race job");
+    }
+
+    let mut handles = Vec::new();
+    for w in 0..8 {
+        let b = bundle.clone();
+        handles.push(tokio::spawn(async move {
+            let worker = format!("worker-{w}");
+            let mut ids = Vec::new();
+            loop {
+                let batch = b
+                    .workflows
+                    .claim_due_automations(&worker, t0 + Duration::seconds(1), 60, 3)
+                    .await
+                    .expect("claim_due_automations must not fail with SQLITE_BUSY");
+                if batch.is_empty() {
+                    break;
+                }
+                ids.extend(batch.into_iter().map(|j| j.id));
+            }
+            ids
+        }));
+    }
+
+    let mut seen = HashSet::new();
+    for h in handles {
+        for id in h.await.expect("join worker") {
+            assert!(seen.insert(id), "duplicate automation claim detected");
+        }
+    }
+    assert_eq!(seen.len(), 24);
 }

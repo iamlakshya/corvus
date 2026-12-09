@@ -4,7 +4,8 @@ use core_model::{
     Label, LabelId, Message, MessageBody, MessageId, Page, PrincipalId, ReturnedReceipt,
     SenderIdentity, Signature, Thread, ThreadId, TransferId, TransferJob,
 };
-use sqlx::{QueryBuilder, Row, Sqlite};
+use sqlx::sqlite::SqliteRow;
+use sqlx::{QueryBuilder, Sqlite};
 use storage_core::{
     LocatorKind, LocatorRecord, MailStore, MessageListFilter, StorageResult, ThreadListFilter,
 };
@@ -12,6 +13,10 @@ use storage_core::{
 use crate::SqliteStorage;
 use crate::codec::{
     KeysetCursor, enum_tag, fmt_ts, from_json, map_sqlx, parse_id, to_json, u64_to_i64,
+};
+use crate::db::{
+    KeysetOrder, begin_immediate, decode_payload_json, delete_by_key, fetch_json_opt,
+    finish_keyset_page, push_in_clause, push_keyset_pagination, row_get,
 };
 use crate::mail_aux;
 
@@ -91,9 +96,8 @@ impl MailStore for SqliteStorage {
     }
 
     async fn upsert_thread(&self, thread: &Thread) -> StorageResult<()> {
-        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        let mut tx = begin_immediate(&self.pool).await?;
         let thread_id = thread.id.to_string();
-        let payload_json = to_json(thread)?;
         sqlx::query(
             "INSERT INTO threads (id, account_id, unread_count, last_message_at, payload_json)
              VALUES (?1, ?2, ?3, ?4, ?5)
@@ -107,7 +111,7 @@ impl MailStore for SqliteStorage {
         .bind(thread.account_id.to_string())
         .bind(i64::from(thread.unread_count))
         .bind(fmt_ts(thread.last_message_at))
-        .bind(payload_json)
+        .bind(to_json(thread)?)
         .execute(&mut *tx)
         .await
         .map_err(map_sqlx)?;
@@ -132,13 +136,12 @@ impl MailStore for SqliteStorage {
     }
 
     async fn get_thread(&self, id: ThreadId) -> StorageResult<Option<Thread>> {
-        let row: Option<String> =
-            sqlx::query_scalar("SELECT payload_json FROM threads WHERE id = ?1")
-                .bind(id.to_string())
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(map_sqlx)?;
-        row.as_deref().map(from_json).transpose()
+        fetch_json_opt(
+            &self.pool,
+            "SELECT payload_json FROM threads WHERE id = ?1",
+            &id.to_string(),
+        )
+        .await
     }
 
     async fn list_threads(&self, filter: &ThreadListFilter) -> StorageResult<Page<Thread>> {
@@ -153,14 +156,7 @@ impl MailStore for SqliteStorage {
         let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
             "SELECT t.payload_json, t.last_message_at, t.id FROM threads t WHERE 1=1",
         );
-        if !filter.account_ids.is_empty() {
-            qb.push(" AND t.account_id IN (");
-            let mut sep = qb.separated(", ");
-            for aid in &filter.account_ids {
-                sep.push_bind(aid.to_string());
-            }
-            qb.push(")");
-        }
+        push_in_clause(&mut qb, "t.account_id", &filter.account_ids);
         if let Some(cid) = filter.container_id {
             qb.push(
                 " AND EXISTS (SELECT 1 FROM thread_containers tc WHERE tc.thread_id = t.id AND tc.container_id = ",
@@ -171,48 +167,32 @@ impl MailStore for SqliteStorage {
         if filter.unread_only {
             qb.push(" AND t.unread_count > 0");
         }
-        if let Some(cur) = decoded_cursor {
-            qb.push(" AND (t.last_message_at < ")
-                .push_bind(cur.k.clone())
-                .push(" OR (t.last_message_at = ")
-                .push_bind(cur.k)
-                .push(" AND t.id < ")
-                .push_bind(cur.id)
-                .push("))");
-        }
-        qb.push(" ORDER BY t.last_message_at DESC, t.id DESC LIMIT ")
-            .push_bind(i64::from(filter.limit) + 1);
+        push_keyset_pagination(
+            &mut qb,
+            "t.last_message_at",
+            "t.id",
+            KeysetOrder::Desc,
+            decoded_cursor,
+            filter.limit,
+        );
 
         let rows = qb.build().fetch_all(&self.pool).await.map_err(map_sqlx)?;
-        let has_more = rows.len() > filter.limit as usize;
-        let mut items = Vec::with_capacity(rows.len().min(filter.limit as usize));
-        let mut last_key = None;
-        for row in rows.into_iter().take(filter.limit as usize) {
-            let payload: String = row.try_get("payload_json").map_err(map_sqlx)?;
-            let sort_k: String = row.try_get("last_message_at").map_err(map_sqlx)?;
-            let id_str: String = row.try_get("id").map_err(map_sqlx)?;
-            items.push(from_json(&payload)?);
-            last_key = Some((sort_k, id_str));
-        }
-        let next_cursor = if has_more {
-            last_key
-                .map(|(k, id)| KeysetCursor::encode(k, id))
-                .transpose()?
-        } else {
-            None
-        };
-        Ok(Page::new(items, next_cursor, None))
+        finish_keyset_page(
+            rows,
+            filter.limit,
+            "last_message_at",
+            "id",
+            decode_payload_json,
+        )
     }
 
     async fn upsert_message(&self, message: &Message) -> StorageResult<()> {
-        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        let mut tx = begin_immediate(&self.pool).await?;
         let msg_id = message.id.to_string();
-        let category = enum_tag(&message.signals.category)?;
         let sender_email = message
             .from
             .first()
             .map(|addr| addr.address.trim().to_ascii_lowercase());
-        let payload_json = to_json(message)?;
 
         sqlx::query(
             "INSERT INTO messages
@@ -234,9 +214,9 @@ impl MailStore for SqliteStorage {
         .bind(fmt_ts(message.received_at))
         .bind(u64_to_i64(message.size_bytes))
         .bind(i32::from(message.has_attachments))
-        .bind(category)
+        .bind(enum_tag(&message.signals.category)?)
         .bind(sender_email)
-        .bind(payload_json)
+        .bind(to_json(message)?)
         .execute(&mut *tx)
         .await
         .map_err(map_sqlx)?;
@@ -278,13 +258,12 @@ impl MailStore for SqliteStorage {
     }
 
     async fn get_message(&self, id: MessageId) -> StorageResult<Option<Message>> {
-        let row: Option<String> =
-            sqlx::query_scalar("SELECT payload_json FROM messages WHERE id = ?1")
-                .bind(id.to_string())
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(map_sqlx)?;
-        row.as_deref().map(from_json).transpose()
+        fetch_json_opt(
+            &self.pool,
+            "SELECT payload_json FROM messages WHERE id = ?1",
+            &id.to_string(),
+        )
+        .await
     }
 
     async fn list_messages(&self, filter: &MessageListFilter) -> StorageResult<Page<Message>> {
@@ -299,14 +278,7 @@ impl MailStore for SqliteStorage {
         let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
             "SELECT m.payload_json, m.received_at, m.id FROM messages m WHERE 1=1",
         );
-        if !filter.account_ids.is_empty() {
-            qb.push(" AND m.account_id IN (");
-            let mut sep = qb.separated(", ");
-            for aid in &filter.account_ids {
-                sep.push_bind(aid.to_string());
-            }
-            qb.push(")");
-        }
+        push_in_clause(&mut qb, "m.account_id", &filter.account_ids);
         if let Some(cid) = filter.container_id {
             qb.push(
                 " AND EXISTS (SELECT 1 FROM message_containers mc WHERE mc.message_id = m.id AND mc.container_id = ",
@@ -319,7 +291,6 @@ impl MailStore for SqliteStorage {
                     .push(" AND c.kind = 'virtual')");
             }
         } else if !filter.include_virtual {
-            // Exclude messages whose ONLY containers are virtual views (e.g. All Mail only).
             qb.push(
                 " AND (NOT EXISTS (SELECT 1 FROM message_containers mc WHERE mc.message_id = m.id) \
                  OR EXISTS (SELECT 1 FROM message_containers mc LEFT JOIN containers c ON c.id = mc.container_id \
@@ -349,41 +320,21 @@ impl MailStore for SqliteStorage {
         if let Some(before) = filter.received_before {
             qb.push(" AND m.received_at < ").push_bind(fmt_ts(before));
         }
-        if let Some(cur) = decoded_cursor {
-            qb.push(" AND (m.received_at < ")
-                .push_bind(cur.k.clone())
-                .push(" OR (m.received_at = ")
-                .push_bind(cur.k)
-                .push(" AND m.id < ")
-                .push_bind(cur.id)
-                .push("))");
-        }
-        qb.push(" ORDER BY m.received_at DESC, m.id DESC LIMIT ")
-            .push_bind(i64::from(filter.limit) + 1);
+        push_keyset_pagination(
+            &mut qb,
+            "m.received_at",
+            "m.id",
+            KeysetOrder::Desc,
+            decoded_cursor,
+            filter.limit,
+        );
 
         let rows = qb.build().fetch_all(&self.pool).await.map_err(map_sqlx)?;
-        let has_more = rows.len() > filter.limit as usize;
-        let mut items = Vec::with_capacity(rows.len().min(filter.limit as usize));
-        let mut last_key = None;
-        for row in rows.into_iter().take(filter.limit as usize) {
-            let payload: String = row.try_get("payload_json").map_err(map_sqlx)?;
-            let sort_k: String = row.try_get("received_at").map_err(map_sqlx)?;
-            let id_str: String = row.try_get("id").map_err(map_sqlx)?;
-            items.push(from_json(&payload)?);
-            last_key = Some((sort_k, id_str));
-        }
-        let next_cursor = if has_more {
-            last_key
-                .map(|(k, id)| KeysetCursor::encode(k, id))
-                .transpose()?
-        } else {
-            None
-        };
-        Ok(Page::new(items, next_cursor, None))
+        finish_keyset_page(rows, filter.limit, "received_at", "id", decode_payload_json)
     }
 
     async fn delete_message(&self, id: MessageId) -> StorageResult<bool> {
-        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        let mut tx = begin_immediate(&self.pool).await?;
         let msg_id = id.to_string();
         sqlx::query("DELETE FROM messages_fts WHERE message_id = ?1")
             .bind(&msg_id)
@@ -405,14 +356,13 @@ impl MailStore for SqliteStorage {
     }
 
     async fn upsert_message_body(&self, body: &MessageBody) -> StorageResult<()> {
-        let payload_json = to_json(body)?;
         sqlx::query(
             "INSERT INTO message_bodies (message_id, payload_json)
              VALUES (?1, ?2)
              ON CONFLICT(message_id) DO UPDATE SET payload_json = excluded.payload_json",
         )
         .bind(body.message_id.to_string())
-        .bind(payload_json)
+        .bind(to_json(body)?)
         .execute(&self.pool)
         .await
         .map_err(map_sqlx)?;
@@ -420,17 +370,15 @@ impl MailStore for SqliteStorage {
     }
 
     async fn get_message_body(&self, message_id: MessageId) -> StorageResult<Option<MessageBody>> {
-        let row: Option<String> =
-            sqlx::query_scalar("SELECT payload_json FROM message_bodies WHERE message_id = ?1")
-                .bind(message_id.to_string())
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(map_sqlx)?;
-        row.as_deref().map(from_json).transpose()
+        fetch_json_opt(
+            &self.pool,
+            "SELECT payload_json FROM message_bodies WHERE message_id = ?1",
+            &message_id.to_string(),
+        )
+        .await
     }
 
     async fn upsert_draft(&self, draft: &Draft) -> StorageResult<()> {
-        let payload_json = to_json(draft)?;
         sqlx::query(
             "INSERT INTO drafts (id, account_id, owner_principal, updated_at, payload_json)
              VALUES (?1, ?2, ?3, ?4, ?5)
@@ -444,7 +392,7 @@ impl MailStore for SqliteStorage {
         .bind(draft.account_id.to_string())
         .bind(draft.owner_principal.map(|p| p.to_string()))
         .bind(fmt_ts(draft.updated_at))
-        .bind(payload_json)
+        .bind(to_json(draft)?)
         .execute(&self.pool)
         .await
         .map_err(map_sqlx)?;
@@ -472,12 +420,12 @@ impl MailStore for SqliteStorage {
     }
 
     async fn delete_draft(&self, id: DraftId) -> StorageResult<bool> {
-        let res = sqlx::query("DELETE FROM drafts WHERE id = ?1")
-            .bind(id.to_string())
-            .execute(&self.pool)
-            .await
-            .map_err(map_sqlx)?;
-        Ok(res.rows_affected() > 0)
+        delete_by_key(
+            &self.pool,
+            "DELETE FROM drafts WHERE id = ?1",
+            &id.to_string(),
+        )
+        .await
     }
 
     async fn compare_and_swap_draft_owner(
@@ -486,27 +434,15 @@ impl MailStore for SqliteStorage {
         expected_owner: Option<PrincipalId>,
         new_owner: Option<PrincipalId>,
     ) -> StorageResult<bool> {
-        let new_str = new_owner.map(|p| p.to_string());
-        let res = if let Some(exp) = expected_owner {
-            sqlx::query(
-                "UPDATE drafts SET owner_principal = ?2 WHERE id = ?1 AND owner_principal = ?3",
-            )
-            .bind(draft_id.to_string())
-            .bind(new_str)
-            .bind(exp.to_string())
-            .execute(&self.pool)
-            .await
-            .map_err(map_sqlx)?
-        } else {
-            sqlx::query(
-                "UPDATE drafts SET owner_principal = ?2 WHERE id = ?1 AND owner_principal IS NULL",
-            )
-            .bind(draft_id.to_string())
-            .bind(new_str)
-            .execute(&self.pool)
-            .await
-            .map_err(map_sqlx)?
-        };
+        let res = sqlx::query(
+            "UPDATE drafts SET owner_principal = ?2 WHERE id = ?1 AND owner_principal IS ?3",
+        )
+        .bind(draft_id.to_string())
+        .bind(new_owner.map(|p| p.to_string()))
+        .bind(expected_owner.map(|p| p.to_string()))
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
         Ok(res.rows_affected() > 0)
     }
 
@@ -583,9 +519,9 @@ impl MailStore for SqliteStorage {
     }
 }
 
-fn decode_draft_row(row: &sqlx::sqlite::SqliteRow) -> StorageResult<Draft> {
-    let payload: String = row.try_get("payload_json").map_err(map_sqlx)?;
-    let owner: Option<String> = row.try_get("owner_principal").map_err(map_sqlx)?;
+fn decode_draft_row(row: &SqliteRow) -> StorageResult<Draft> {
+    let payload: String = row_get(row, "payload_json")?;
+    let owner: Option<String> = row_get(row, "owner_principal")?;
     let mut draft: Draft = from_json(&payload)?;
     draft.owner_principal = owner.as_deref().map(parse_id).transpose()?;
     Ok(draft)

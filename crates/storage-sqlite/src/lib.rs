@@ -18,15 +18,19 @@ use storage_core::{BackendCapabilities, StorageBundle, StorageError, StorageResu
 use tokio::sync::broadcast;
 
 mod accounts;
+mod accounts_audit;
 mod calendar;
 mod cas_vault;
 mod codec;
 mod contacts;
+mod db;
 mod files;
+mod leases;
 mod mail;
 mod mail_aux;
 mod outbox;
 mod search;
+mod search_query;
 mod workflows;
 
 pub use cas_vault::{DEFAULT_MAX_BLOB_BYTES, SqliteBlobCasStore, VaultAdapter};

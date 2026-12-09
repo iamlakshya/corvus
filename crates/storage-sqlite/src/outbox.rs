@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use core_model::WebhookId;
-use sqlx::Row;
+use sqlx::sqlite::SqliteRow;
 use storage_core::{
     EventOutboxStore, NewOutboxEvent, OutboxEvent, StorageResult, WebhookDelivery,
     WebhookDeliveryOutcome, WebhookSubscription,
@@ -13,11 +13,11 @@ use crate::codec::{
     enum_tag, fmt_opt_ts, fmt_ts, from_json, i64_to_u32, i64_to_u64, map_sqlx, parse_enum_tag,
     parse_id, parse_opt_ts, parse_ts, to_json, u64_to_i64,
 };
+use crate::db::{begin_immediate, delete_by_key, fetch_json_all, fetch_json_opt, row_get};
 
 #[async_trait]
 impl EventOutboxStore for SqliteStorage {
     async fn append_event(&self, event: &NewOutboxEvent) -> StorageResult<OutboxEvent> {
-        let payload_json = to_json(&event.payload_json)?;
         let seq: i64 = sqlx::query_scalar(
             "INSERT INTO outbox_events
              (id, event_type, schema_version, account_id, resource_kind, resource_id, payload_json, occurred_at)
@@ -30,7 +30,7 @@ impl EventOutboxStore for SqliteStorage {
         .bind(event.account_id.map(|a| a.to_string()))
         .bind(&event.resource_kind)
         .bind(&event.resource_id)
-        .bind(payload_json)
+        .bind(to_json(&event.payload_json)?)
         .bind(fmt_ts(event.occurred_at))
         .fetch_one(&self.pool)
         .await
@@ -73,7 +73,6 @@ impl EventOutboxStore for SqliteStorage {
     }
 
     async fn upsert_webhook(&self, webhook: &WebhookSubscription) -> StorageResult<()> {
-        let payload_json = to_json(webhook)?;
         sqlx::query(
             "INSERT INTO webhook_subscriptions (id, enabled, payload_json, created_at)
              VALUES (?1, ?2, ?3, ?4)
@@ -83,7 +82,7 @@ impl EventOutboxStore for SqliteStorage {
         )
         .bind(webhook.id.to_string())
         .bind(i32::from(webhook.enabled))
-        .bind(payload_json)
+        .bind(to_json(webhook)?)
         .bind(fmt_ts(webhook.created_at))
         .execute(&self.pool)
         .await
@@ -92,32 +91,29 @@ impl EventOutboxStore for SqliteStorage {
     }
 
     async fn get_webhook(&self, id: WebhookId) -> StorageResult<Option<WebhookSubscription>> {
-        let row: Option<String> =
-            sqlx::query_scalar("SELECT payload_json FROM webhook_subscriptions WHERE id = ?1")
-                .bind(id.to_string())
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(map_sqlx)?;
-        row.as_deref().map(from_json).transpose()
+        fetch_json_opt(
+            &self.pool,
+            "SELECT payload_json FROM webhook_subscriptions WHERE id = ?1",
+            &id.to_string(),
+        )
+        .await
     }
 
     async fn list_webhooks(&self) -> StorageResult<Vec<WebhookSubscription>> {
-        let rows: Vec<String> = sqlx::query_scalar(
+        fetch_json_all(
+            &self.pool,
             "SELECT payload_json FROM webhook_subscriptions ORDER BY created_at ASC, id ASC",
         )
-        .fetch_all(&self.pool)
         .await
-        .map_err(map_sqlx)?;
-        rows.iter().map(|r| from_json(r)).collect()
     }
 
     async fn delete_webhook(&self, id: WebhookId) -> StorageResult<bool> {
-        let res = sqlx::query("DELETE FROM webhook_subscriptions WHERE id = ?1")
-            .bind(id.to_string())
-            .execute(&self.pool)
-            .await
-            .map_err(map_sqlx)?;
-        Ok(res.rows_affected() > 0)
+        delete_by_key(
+            &self.pool,
+            "DELETE FROM webhook_subscriptions WHERE id = ?1",
+            &id.to_string(),
+        )
+        .await
     }
 
     async fn enqueue_webhook_delivery(&self, delivery: &WebhookDelivery) -> StorageResult<()> {
@@ -163,7 +159,7 @@ impl EventOutboxStore for SqliteStorage {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        let mut tx = begin_immediate(&self.pool).await?;
         let now_s = fmt_ts(now);
         let exp_s = fmt_ts(now + Duration::seconds(u64_to_i64(lease_ttl_secs)));
 
@@ -266,45 +262,42 @@ impl EventOutboxStore for SqliteStorage {
     }
 }
 
-fn decode_outbox_row(row: &sqlx::sqlite::SqliteRow) -> StorageResult<OutboxEvent> {
-    let seq: i64 = row.try_get("seq").map_err(map_sqlx)?;
-    let id_str: String = row.try_get("id").map_err(map_sqlx)?;
-    let aid_str: Option<String> = row.try_get("account_id").map_err(map_sqlx)?;
-    let payload_s: String = row.try_get("payload_json").map_err(map_sqlx)?;
-    let occurred_s: String = row.try_get("occurred_at").map_err(map_sqlx)?;
+fn decode_outbox_row(row: &SqliteRow) -> StorageResult<OutboxEvent> {
+    let id_str: String = row_get(row, "id")?;
+    let aid_str: Option<String> = row_get(row, "account_id")?;
+    let payload_s: String = row_get(row, "payload_json")?;
+    let occurred_s: String = row_get(row, "occurred_at")?;
     Ok(OutboxEvent {
-        seq: i64_to_u64(seq),
+        seq: i64_to_u64(row_get(row, "seq")?),
         id: parse_id(&id_str)?,
-        event_type: row.try_get("event_type").map_err(map_sqlx)?,
-        schema_version: row.try_get("schema_version").map_err(map_sqlx)?,
+        event_type: row_get(row, "event_type")?,
+        schema_version: row_get(row, "schema_version")?,
         account_id: aid_str.as_deref().map(parse_id).transpose()?,
-        resource_kind: row.try_get("resource_kind").map_err(map_sqlx)?,
-        resource_id: row.try_get("resource_id").map_err(map_sqlx)?,
+        resource_kind: row_get(row, "resource_kind")?,
+        resource_id: row_get(row, "resource_id")?,
         payload_json: from_json(&payload_s)?,
         occurred_at: parse_ts(&occurred_s)?,
     })
 }
 
-fn decode_delivery_row(row: &sqlx::sqlite::SqliteRow) -> StorageResult<WebhookDelivery> {
-    let wh_id: String = row.try_get("webhook_id").map_err(map_sqlx)?;
-    let seq: i64 = row.try_get("event_seq").map_err(map_sqlx)?;
-    let attempt: i64 = row.try_get("attempt").map_err(map_sqlx)?;
-    let state_s: String = row.try_get("state").map_err(map_sqlx)?;
-    let claim_exp: Option<String> = row.try_get("claim_expires_at").map_err(map_sqlx)?;
-    let http_status: Option<i32> = row.try_get("http_status").map_err(map_sqlx)?;
-    let next_att: Option<String> = row.try_get("next_attempt_at").map_err(map_sqlx)?;
-    let created: String = row.try_get("created_at").map_err(map_sqlx)?;
-    let updated: String = row.try_get("updated_at").map_err(map_sqlx)?;
+fn decode_delivery_row(row: &SqliteRow) -> StorageResult<WebhookDelivery> {
+    let wh_id: String = row_get(row, "webhook_id")?;
+    let state_s: String = row_get(row, "state")?;
+    let claim_exp: Option<String> = row_get(row, "claim_expires_at")?;
+    let http_status: Option<i32> = row_get(row, "http_status")?;
+    let next_att: Option<String> = row_get(row, "next_attempt_at")?;
+    let created: String = row_get(row, "created_at")?;
+    let updated: String = row_get(row, "updated_at")?;
     Ok(WebhookDelivery {
-        id: row.try_get("id").map_err(map_sqlx)?,
+        id: row_get(row, "id")?,
         webhook_id: parse_id(&wh_id)?,
-        event_seq: i64_to_u64(seq),
-        attempt: i64_to_u32(attempt),
+        event_seq: i64_to_u64(row_get(row, "event_seq")?),
+        attempt: i64_to_u32(row_get(row, "attempt")?),
         state: parse_enum_tag(&state_s)?,
-        claim_token: row.try_get("claim_token").map_err(map_sqlx)?,
+        claim_token: row_get(row, "claim_token")?,
         claim_expires_at: parse_opt_ts(claim_exp)?,
         http_status: http_status.and_then(|s| u16::try_from(s).ok()),
-        error_message: row.try_get("error_message").map_err(map_sqlx)?,
+        error_message: row_get(row, "error_message")?,
         next_attempt_at: parse_opt_ts(next_att)?,
         created_at: parse_ts(&created)?,
         updated_at: parse_ts(&updated)?,

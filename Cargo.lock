@@ -3871,7 +3871,6 @@ dependencies = [
  "bytes",
  "chrono",
  "core-model",
- "futures",
  "object_store",
  "serde",
  "serde_json",
@@ -3879,9 +3878,7 @@ dependencies = [
  "storage-conformance",
  "storage-core",
  "tempfile",
- "thiserror",
  "tokio",
- "tracing",
  "uuid",
 ]
 

@@ -2,18 +2,22 @@ use std::collections::{HashMap, HashSet};
 
 use async_trait::async_trait;
 use chrono::Utc;
-use core_model::{
-    AccountId, Keyword, MessageId, ProfileId, SavedSearch, SearchExpr, SearchFilterField,
-    SearchQueryAst,
-};
-use sqlx::{QueryBuilder, Row, Sqlite};
+use core_model::{AccountId, MessageId, ProfileId, SavedSearch, SearchQueryAst};
+use sqlx::{QueryBuilder, Sqlite};
 use storage_core::{
     AffinityBoost, FusedSearchHit, LexicalHit, QueryEmbedding, RrfConfig, SearchAndVectorStore,
     StorageError, StorageResult, VectorHit, compute_rrf_fusion,
 };
 
 use crate::SqliteStorage;
-use crate::codec::{from_json, i64_to_u64, map_sqlx, parse_id, parse_ts, to_json};
+use crate::codec::{i64_to_u64, map_sqlx, parse_id, parse_ts, to_json};
+use crate::db::{
+    begin_immediate, delete_by_key, fetch_json_all, fetch_json_by_key, fetch_json_opt,
+    push_in_clause, row_get,
+};
+use crate::search_query::{
+    apply_structured_filters, compile_query, cosine_from_le_bytes, encode_embedding,
+};
 
 #[async_trait]
 impl SearchAndVectorStore for SqliteStorage {
@@ -25,7 +29,7 @@ impl SearchAndVectorStore for SqliteStorage {
         body_text: &str,
         participants_text: &str,
     ) -> StorageResult<()> {
-        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        let mut tx = begin_immediate(&self.pool).await?;
         let msg_str = message_id.to_string();
         sqlx::query("DELETE FROM messages_fts WHERE message_id = ?1")
             .bind(&msg_str)
@@ -49,7 +53,7 @@ impl SearchAndVectorStore for SqliteStorage {
     }
 
     async fn remove_message_index(&self, message_id: MessageId) -> StorageResult<()> {
-        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        let mut tx = begin_immediate(&self.pool).await?;
         let msg_str = message_id.to_string();
         sqlx::query("DELETE FROM messages_fts WHERE message_id = ?1")
             .bind(&msg_str)
@@ -105,76 +109,9 @@ impl SearchAndVectorStore for SqliteStorage {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let effective_accounts = self.resolve_query_accounts(query).await?;
-        let mut compiled = CompiledSearch::default();
-        if let Some(expr) = &query.expr {
-            compile_expr(expr, &mut compiled);
-        } else {
-            let fallback = tokenize_raw_to_fts(&query.raw_query);
-            if !fallback.is_empty() {
-                compiled.fts_match = Some(fallback);
-            }
-        }
-
-        let mut qb: QueryBuilder<Sqlite> = if compiled.fts_match.is_some() {
-            QueryBuilder::new(
-                "SELECT f.message_id, f.account_id, -bm25(messages_fts) AS score
-                 FROM messages_fts f
-                 LEFT JOIN messages m ON m.id = f.message_id
-                 WHERE messages_fts MATCH ",
-            )
-        } else {
-            QueryBuilder::new(
-                "SELECT f.message_id, f.account_id, 1.0 AS score
-                 FROM messages_fts f
-                 LEFT JOIN messages m ON m.id = f.message_id
-                 WHERE 1=1",
-            )
-        };
-        if let Some(ref fts_q) = compiled.fts_match {
-            qb.push_bind(fts_q.clone());
-        }
-
-        if !effective_accounts.is_empty() {
-            qb.push(" AND f.account_id IN (");
-            let mut sep = qb.separated(", ");
-            for aid in &effective_accounts {
-                sep.push_bind(aid.to_string());
-            }
-            qb.push(")");
-        }
-
-        for neg_term in &compiled.negated_fts {
-            qb.push(
-                " AND f.message_id NOT IN (SELECT message_id FROM messages_fts WHERE messages_fts MATCH ",
-            )
-            .push_bind(neg_term.clone())
-            .push(")");
-        }
-
-        apply_structured_filters(&mut qb, &compiled.filters);
-
-        if compiled.fts_match.is_some() {
-            qb.push(" ORDER BY bm25(messages_fts) ASC, f.message_id ASC LIMIT ");
-        } else {
-            qb.push(" ORDER BY f.message_id ASC LIMIT ");
-        }
-        qb.push_bind(i64::from(limit));
-
-        let rows = qb.build().fetch_all(&self.pool).await.map_err(map_sqlx)?;
-        let mut hits = Vec::with_capacity(rows.len());
-        for (idx, row) in rows.into_iter().enumerate() {
-            let msg_str: String = row.try_get("message_id").map_err(map_sqlx)?;
-            let acc_str: String = row.try_get("account_id").map_err(map_sqlx)?;
-            let score: f64 = row.try_get("score").map_err(map_sqlx)?;
-            hits.push(LexicalHit {
-                message_id: parse_id(&msg_str)?,
-                account_id: parse_id(&acc_str)?,
-                rank: idx + 1,
-                bm25_score: score as f32,
-            });
-        }
-        Ok(hits)
+        let account_scope = self.resolve_query_accounts(query).await?;
+        self.search_lexical_scoped(query, account_scope.as_deref(), limit)
+            .await
     }
 
     async fn search_vector(
@@ -200,22 +137,15 @@ impl SearchAndVectorStore for SqliteStorage {
         qb.push_bind(embedding.model_id)
             .push(" AND dims = ")
             .push_bind(dims);
-        if !account_ids.is_empty() {
-            qb.push(" AND account_id IN (");
-            let mut sep = qb.separated(", ");
-            for aid in account_ids {
-                sep.push_bind(aid.to_string());
-            }
-            qb.push(")");
-        }
+        push_in_clause(&mut qb, "account_id", account_ids);
 
         let rows = qb.build().fetch_all(&self.pool).await.map_err(map_sqlx)?;
         let mut scored: Vec<(MessageId, AccountId, f32)> = Vec::with_capacity(rows.len());
         for row in rows {
-            let msg_str: String = row.try_get("message_id").map_err(map_sqlx)?;
-            let acc_str: String = row.try_get("account_id").map_err(map_sqlx)?;
-            let row_norm: f64 = row.try_get("l2_norm").map_err(map_sqlx)?;
-            let blob: Vec<u8> = row.try_get("vector_blob").map_err(map_sqlx)?;
+            let msg_str: String = row_get(&row, "message_id")?;
+            let acc_str: String = row_get(&row, "account_id")?;
+            let row_norm: f64 = row_get(&row, "l2_norm")?;
+            let blob: Vec<u8> = row_get(&row, "vector_blob")?;
             if let Some(sim) = cosine_from_le_bytes(embedding.vector, query_norm, &blob, row_norm) {
                 scored.push((parse_id(&msg_str)?, parse_id(&acc_str)?, sim));
             }
@@ -224,7 +154,7 @@ impl SearchAndVectorStore for SqliteStorage {
         scored.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
         scored.truncate(limit as usize);
 
-        let hits = scored
+        Ok(scored
             .into_iter()
             .enumerate()
             .map(
@@ -235,8 +165,7 @@ impl SearchAndVectorStore for SqliteStorage {
                     cosine_similarity,
                 },
             )
-            .collect();
-        Ok(hits)
+            .collect())
     }
 
     async fn search_hybrid(
@@ -249,11 +178,18 @@ impl SearchAndVectorStore for SqliteStorage {
         if limit == 0 {
             return Ok(Vec::new());
         }
+        let account_scope = self.resolve_query_accounts(query).await?;
+        if matches!(account_scope, Some(ref ids) if ids.is_empty()) {
+            return Ok(Vec::new());
+        }
+
         let candidate_limit = limit.saturating_mul(4).max(100);
-        let lexical_hits = self.search_lexical(query, candidate_limit).await?;
+        let lexical_hits = self
+            .search_lexical_scoped(query, account_scope.as_deref(), candidate_limit)
+            .await?;
         let vector_hits = if let Some(q_emb) = embedding {
-            let effective_accounts = self.resolve_query_accounts(query).await?;
-            self.search_vector(&effective_accounts, q_emb, candidate_limit)
+            let scoped_slice = account_scope.as_deref().unwrap_or(&[]);
+            self.search_vector(scoped_slice, q_emb, candidate_limit)
                 .await?
         } else {
             Vec::new()
@@ -275,7 +211,6 @@ impl SearchAndVectorStore for SqliteStorage {
     }
 
     async fn upsert_saved_search(&self, saved: &SavedSearch) -> StorageResult<()> {
-        let payload_json = to_json(saved)?;
         sqlx::query(
             "INSERT INTO saved_searches (id, profile_id, name, payload_json)
              VALUES (?1, ?2, ?3, ?4)
@@ -287,7 +222,7 @@ impl SearchAndVectorStore for SqliteStorage {
         .bind(&saved.id)
         .bind(saved.profile_id.map(|p| p.to_string()))
         .bind(&saved.name)
-        .bind(payload_json)
+        .bind(to_json(saved)?)
         .execute(&self.pool)
         .await
         .map_err(map_sqlx)?;
@@ -295,56 +230,60 @@ impl SearchAndVectorStore for SqliteStorage {
     }
 
     async fn get_saved_search(&self, id: &str) -> StorageResult<Option<SavedSearch>> {
-        let row: Option<String> =
-            sqlx::query_scalar("SELECT payload_json FROM saved_searches WHERE id = ?1")
-                .bind(id)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(map_sqlx)?;
-        row.as_deref().map(from_json).transpose()
+        fetch_json_opt(
+            &self.pool,
+            "SELECT payload_json FROM saved_searches WHERE id = ?1",
+            id,
+        )
+        .await
     }
 
     async fn list_saved_searches(
         &self,
         profile_id: Option<ProfileId>,
     ) -> StorageResult<Vec<SavedSearch>> {
-        let rows: Vec<String> = if let Some(pid) = profile_id {
-            sqlx::query_scalar(
+        if let Some(pid) = profile_id {
+            fetch_json_by_key(
+                &self.pool,
                 "SELECT payload_json FROM saved_searches WHERE profile_id = ?1 ORDER BY name ASC, id ASC",
+                &pid.to_string(),
             )
-            .bind(pid.to_string())
-            .fetch_all(&self.pool)
             .await
-            .map_err(map_sqlx)?
         } else {
-            sqlx::query_scalar("SELECT payload_json FROM saved_searches ORDER BY name ASC, id ASC")
-                .fetch_all(&self.pool)
-                .await
-                .map_err(map_sqlx)?
-        };
-        rows.iter().map(|r| from_json(r)).collect()
+            fetch_json_all(
+                &self.pool,
+                "SELECT payload_json FROM saved_searches ORDER BY name ASC, id ASC",
+            )
+            .await
+        }
     }
 
     async fn delete_saved_search(&self, id: &str) -> StorageResult<bool> {
-        let res = sqlx::query("DELETE FROM saved_searches WHERE id = ?1")
-            .bind(id)
-            .execute(&self.pool)
-            .await
-            .map_err(map_sqlx)?;
-        Ok(res.rows_affected() > 0)
+        delete_by_key(&self.pool, "DELETE FROM saved_searches WHERE id = ?1", id).await
     }
 }
 
 impl SqliteStorage {
+    /// Resolves effective account scope for a search query.
+    ///
+    /// Returns `None` when unscoped (neither `account_ids` nor `profile_id` supplied),
+    /// or `Some(ids)` when explicitly scoped (an empty `Vec` MUST yield zero hits).
     async fn resolve_query_accounts(
         &self,
         query: &SearchQueryAst,
-    ) -> StorageResult<Vec<AccountId>> {
+    ) -> StorageResult<Option<Vec<AccountId>>> {
+        if query.account_ids.is_empty() && query.profile_id.is_none() {
+            return Ok(None);
+        }
         let mut set: HashSet<AccountId> = query.account_ids.iter().copied().collect();
         if let Some(pid) = query.profile_id {
             let rows: Vec<String> = sqlx::query_scalar(
                 "SELECT a.id FROM connected_accounts a
-                 WHERE EXISTS (SELECT 1 FROM json_each(a.profile_ids_json) WHERE value = ?1)",
+                 WHERE EXISTS (SELECT 1 FROM json_each(a.profile_ids_json) WHERE value = ?1)
+                    OR EXISTS (
+                        SELECT 1 FROM profiles p, json_each(p.account_ids_json)
+                        WHERE p.id = ?1 AND json_each.value = a.id
+                    )",
             )
             .bind(pid.to_string())
             .fetch_all(&self.pool)
@@ -356,7 +295,76 @@ impl SqliteStorage {
         }
         let mut out: Vec<AccountId> = set.into_iter().collect();
         out.sort_unstable();
-        Ok(out)
+        Ok(Some(out))
+    }
+
+    async fn search_lexical_scoped(
+        &self,
+        query: &SearchQueryAst,
+        account_scope: Option<&[AccountId]>,
+        limit: u32,
+    ) -> StorageResult<Vec<LexicalHit>> {
+        if let Some(accounts) = account_scope
+            && accounts.is_empty()
+        {
+            return Ok(Vec::new());
+        }
+
+        let compiled = compile_query(query);
+        let mut qb: QueryBuilder<Sqlite> = if compiled.fts_match.is_some() {
+            QueryBuilder::new(
+                "SELECT f.message_id, f.account_id, -bm25(messages_fts) AS score
+                 FROM messages_fts f
+                 LEFT JOIN messages m ON m.id = f.message_id
+                 WHERE messages_fts MATCH ",
+            )
+        } else {
+            QueryBuilder::new(
+                "SELECT f.message_id, f.account_id, 1.0 AS score
+                 FROM messages_fts f
+                 LEFT JOIN messages m ON m.id = f.message_id
+                 WHERE 1=1",
+            )
+        };
+        if let Some(ref fts_q) = compiled.fts_match {
+            qb.push_bind(fts_q.clone());
+        }
+
+        if let Some(accounts) = account_scope {
+            push_in_clause(&mut qb, "f.account_id", accounts);
+        }
+
+        for neg_term in &compiled.negated_fts {
+            qb.push(
+                " AND f.message_id NOT IN (SELECT message_id FROM messages_fts WHERE messages_fts MATCH ",
+            )
+            .push_bind(neg_term.clone())
+            .push(")");
+        }
+
+        apply_structured_filters(&mut qb, &compiled.filters);
+
+        if compiled.fts_match.is_some() {
+            qb.push(" ORDER BY bm25(messages_fts) ASC, f.message_id ASC LIMIT ");
+        } else {
+            qb.push(" ORDER BY f.message_id ASC LIMIT ");
+        }
+        qb.push_bind(i64::from(limit));
+
+        let rows = qb.build().fetch_all(&self.pool).await.map_err(map_sqlx)?;
+        let mut hits = Vec::with_capacity(rows.len());
+        for (idx, row) in rows.into_iter().enumerate() {
+            let msg_str: String = row_get(&row, "message_id")?;
+            let acc_str: String = row_get(&row, "account_id")?;
+            let score: f64 = row_get(&row, "score")?;
+            hits.push(LexicalHit {
+                message_id: parse_id(&msg_str)?,
+                account_id: parse_id(&acc_str)?,
+                rank: idx + 1,
+                bm25_score: score as f32,
+            });
+        }
+        Ok(hits)
     }
 
     async fn load_affinity_boosts(
@@ -395,11 +403,11 @@ impl SqliteStorage {
         let rows = qb.build().fetch_all(&self.pool).await.map_err(map_sqlx)?;
         let mut boosts = HashMap::with_capacity(rows.len());
         for row in rows {
-            let id_str: String = row.try_get("id").map_err(map_sqlx)?;
-            let received_raw: String = row.try_get("received_at").map_err(map_sqlx)?;
-            let is_seen: i32 = row.try_get("is_seen").map_err(map_sqlx)?;
-            let sends: i64 = row.try_get("send_count").map_err(map_sqlx)?;
-            let recvs: i64 = row.try_get("recv_count").map_err(map_sqlx)?;
+            let id_str: String = row_get(&row, "id")?;
+            let received_raw: String = row_get(&row, "received_at")?;
+            let is_seen: i32 = row_get(&row, "is_seen")?;
+            let sends: i64 = row_get(&row, "send_count")?;
+            let recvs: i64 = row_get(&row, "recv_count")?;
             let msg_id: MessageId = parse_id(&id_str)?;
             let received_at = parse_ts(&received_raw)?;
             let age_secs = (now - received_at).num_seconds().max(0) as f32;
@@ -418,218 +426,4 @@ impl SqliteStorage {
         }
         Ok(boosts)
     }
-}
-
-#[derive(Default)]
-struct CompiledSearch {
-    fts_match: Option<String>,
-    negated_fts: Vec<String>,
-    filters: Vec<(SearchFilterField, String)>,
-}
-
-fn quote_fts(raw: &str) -> String {
-    let escaped = raw.replace('"', "\"\"");
-    format!("\"{escaped}\"")
-}
-
-fn tokenize_raw_to_fts(raw: &str) -> String {
-    let tokens: Vec<String> = raw
-        .split_whitespace()
-        .filter(|t| !t.is_empty())
-        .map(quote_fts)
-        .collect();
-    tokens.join(" AND ")
-}
-
-fn compile_expr(expr: &SearchExpr, out: &mut CompiledSearch) {
-    if let Some(clause) = build_fts_clause(expr, out) {
-        out.fts_match = Some(match out.fts_match.take() {
-            Some(prev) => format!("({prev}) AND ({clause})"),
-            None => clause,
-        });
-    }
-}
-
-fn build_fts_clause(expr: &SearchExpr, out: &mut CompiledSearch) -> Option<String> {
-    match expr {
-        SearchExpr::Term { value } | SearchExpr::Phrase { value } => {
-            let trimmed = value.trim();
-            (!trimmed.is_empty()).then(|| quote_fts(trimmed))
-        }
-        SearchExpr::Filter { field, value } => {
-            let trimmed = value.trim();
-            if trimmed.is_empty() {
-                return None;
-            }
-            match field {
-                SearchFilterField::From | SearchFilterField::To | SearchFilterField::Cc => {
-                    Some(format!("participants_text : {}", quote_fts(trimmed)))
-                }
-                SearchFilterField::Subject => Some(format!("subject : {}", quote_fts(trimmed))),
-                other => {
-                    out.filters.push((*other, trimmed.to_owned()));
-                    None
-                }
-            }
-        }
-        SearchExpr::And { children } => {
-            let parts: Vec<String> = children
-                .iter()
-                .filter_map(|c| build_fts_clause(c, out))
-                .collect();
-            if parts.is_empty() {
-                None
-            } else if parts.len() == 1 {
-                parts.into_iter().next()
-            } else {
-                Some(format!("({})", parts.join(" AND ")))
-            }
-        }
-        SearchExpr::Or { children } => {
-            let parts: Vec<String> = children
-                .iter()
-                .filter_map(|c| build_fts_clause(c, out))
-                .collect();
-            if parts.is_empty() {
-                None
-            } else if parts.len() == 1 {
-                parts.into_iter().next()
-            } else {
-                Some(format!("({})", parts.join(" OR ")))
-            }
-        }
-        SearchExpr::Not { child } => {
-            let mut inner = CompiledSearch::default();
-            if let Some(neg) = build_fts_clause(child, &mut inner) {
-                out.negated_fts.push(neg);
-            }
-            None
-        }
-    }
-}
-
-fn apply_structured_filters(
-    qb: &mut QueryBuilder<Sqlite>,
-    filters: &[(SearchFilterField, String)],
-) {
-    for (field, val) in filters {
-        match field {
-            SearchFilterField::HasAttachment => {
-                let want = matches!(val.to_ascii_lowercase().as_str(), "true" | "1" | "yes");
-                qb.push(" AND m.has_attachments = ")
-                    .push_bind(i32::from(want));
-            }
-            SearchFilterField::IsUnread => {
-                let want_unread = matches!(val.to_ascii_lowercase().as_str(), "true" | "1" | "yes");
-                if want_unread {
-                    qb.push(" AND NOT EXISTS (SELECT 1 FROM message_keywords mk WHERE mk.message_id = f.message_id AND mk.keyword = ")
-                        .push_bind(Keyword::Seen.as_str().to_owned())
-                        .push(")");
-                } else {
-                    qb.push(" AND EXISTS (SELECT 1 FROM message_keywords mk WHERE mk.message_id = f.message_id AND mk.keyword = ")
-                        .push_bind(Keyword::Seen.as_str().to_owned())
-                        .push(")");
-                }
-            }
-            SearchFilterField::IsStarred => {
-                let want = matches!(val.to_ascii_lowercase().as_str(), "true" | "1" | "yes");
-                if want {
-                    qb.push(" AND EXISTS (SELECT 1 FROM message_keywords mk WHERE mk.message_id = f.message_id AND mk.keyword = ")
-                        .push_bind(Keyword::Flagged.as_str().to_owned())
-                        .push(")");
-                }
-            }
-            SearchFilterField::Before => {
-                qb.push(" AND m.received_at < ").push_bind(val.clone());
-            }
-            SearchFilterField::After => {
-                qb.push(" AND m.received_at >= ").push_bind(val.clone());
-            }
-            SearchFilterField::LargerThan => {
-                if let Ok(bytes) = val.parse::<i64>() {
-                    qb.push(" AND m.size_bytes > ").push_bind(bytes);
-                }
-            }
-            SearchFilterField::SmallerThan => {
-                if let Ok(bytes) = val.parse::<i64>() {
-                    qb.push(" AND m.size_bytes < ").push_bind(bytes);
-                }
-            }
-            SearchFilterField::Category => {
-                qb.push(" AND m.category = ")
-                    .push_bind(val.to_ascii_lowercase());
-            }
-            SearchFilterField::Container => {
-                qb.push(" AND EXISTS (SELECT 1 FROM message_containers mc WHERE mc.message_id = f.message_id AND mc.container_id = ")
-                    .push_bind(val.clone())
-                    .push(")");
-            }
-            SearchFilterField::Filename => {
-                qb.push(" AND EXISTS (SELECT 1 FROM attachments_fts af WHERE af.message_id = f.message_id AND attachments_fts MATCH ")
-                    .push_bind(quote_fts(val))
-                    .push(")");
-            }
-            SearchFilterField::Account => {
-                qb.push(" AND f.account_id = ").push_bind(val.clone());
-            }
-            SearchFilterField::Label
-            | SearchFilterField::Profile
-            | SearchFilterField::From
-            | SearchFilterField::To
-            | SearchFilterField::Cc
-            | SearchFilterField::Subject => {}
-        }
-    }
-}
-
-fn encode_embedding(embedding: &[f32]) -> StorageResult<(Vec<u8>, f64)> {
-    if embedding.is_empty() {
-        return Err(StorageError::InvalidInput {
-            detail: "embedding vector must not be empty".to_owned(),
-        });
-    }
-    let mut sum_sq = 0.0_f64;
-    let mut bytes = Vec::with_capacity(embedding.len().saturating_mul(4));
-    for &v in embedding {
-        if !v.is_finite() {
-            return Err(StorageError::InvalidInput {
-                detail: "embedding vector contains non-finite value".to_owned(),
-            });
-        }
-        sum_sq += f64::from(v) * f64::from(v);
-        bytes.extend_from_slice(&v.to_le_bytes());
-    }
-    Ok((bytes, sum_sq.sqrt()))
-}
-
-fn cosine_from_le_bytes(query: &[f32], query_norm: f64, blob: &[u8], row_norm: f64) -> Option<f32> {
-    if query_norm <= 0.0 || row_norm <= 0.0 || blob.len() != query.len().saturating_mul(4) {
-        return None;
-    }
-    let mut acc0 = 0.0_f64;
-    let mut acc1 = 0.0_f64;
-    let mut acc2 = 0.0_f64;
-    let mut acc3 = 0.0_f64;
-
-    let (q_chunks, q_rem) = query.as_chunks::<4>();
-    let (b_chunks, b_rem) = blob.as_chunks::<16>();
-    for (qc, bc) in q_chunks.iter().zip(b_chunks.iter()) {
-        let v0 = f32::from_le_bytes([bc[0], bc[1], bc[2], bc[3]]);
-        let v1 = f32::from_le_bytes([bc[4], bc[5], bc[6], bc[7]]);
-        let v2 = f32::from_le_bytes([bc[8], bc[9], bc[10], bc[11]]);
-        let v3 = f32::from_le_bytes([bc[12], bc[13], bc[14], bc[15]]);
-        acc0 += f64::from(qc[0]) * f64::from(v0);
-        acc1 += f64::from(qc[1]) * f64::from(v1);
-        acc2 += f64::from(qc[2]) * f64::from(v2);
-        acc3 += f64::from(qc[3]) * f64::from(v3);
-    }
-
-    let mut dot = acc0 + acc1 + acc2 + acc3;
-    let (b_tail, _) = b_rem.as_chunks::<4>();
-    for (&q, &b) in q_rem.iter().zip(b_tail.iter()) {
-        let v = f32::from_le_bytes(b);
-        dot += f64::from(q) * f64::from(v);
-    }
-    let sim = (dot / (query_norm * row_norm)) as f32;
-    sim.is_finite().then_some(sim)
 }
