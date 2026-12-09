@@ -24,8 +24,5 @@ thiserror = "2"
 unicode-width = "0.2"
 url = "2"
 
-[lints.rust]
-unsafe_code = "forbid"
-
-[lints.clippy]
-unwrap_used = "deny"
+[lints]
+workspace = true

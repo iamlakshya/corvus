@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used, clippy::unwrap_used)]
 #![forbid(unsafe_code)]
 
 use mime_context::dom_slicer::{CidRewriter, sanitize_email_html};
