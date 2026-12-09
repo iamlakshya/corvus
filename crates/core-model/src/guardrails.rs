@@ -288,15 +288,15 @@ pub fn evaluate_outbound_guardrails(
 
 fn extract_normalized_domain(address: &str) -> Option<String> {
     let trimmed = address.trim();
-    let addr_spec = match (trimmed.strip_prefix('<'), trimmed.strip_suffix('>')) {
-        (Some(rest), Some(_)) => rest.strip_suffix('>')?.trim(),
-        (None, None) => trimmed,
-        // Reject unbalanced angle brackets.
-        _ => return None,
+    let addr_spec = if let Some(inner) = trimmed.strip_prefix('<') {
+        inner.strip_suffix('>')?.trim()
+    } else if trimmed.ends_with('>') {
+        return None;
+    } else {
+        trimmed
     };
 
     let (local, raw_domain) = addr_spec.split_once('@')?;
-    // Reject missing local part, multiple unquoted '@', whitespace, brackets, or control chars.
     if local.is_empty()
         || raw_domain.contains('@')
         || local.chars().any(is_invalid_addr_char)
@@ -305,7 +305,6 @@ fn extract_normalized_domain(address: &str) -> Option<String> {
         return None;
     }
 
-    // Permit at most one optional trailing FQDN dot.
     let domain = raw_domain
         .strip_suffix('.')
         .unwrap_or(raw_domain)
@@ -491,7 +490,6 @@ mod tests {
         });
         input.override_auto_reply_block = true;
 
-        // Config disallows override -> still blocked.
         let err = evaluate_outbound_guardrails(&cfg, &input).unwrap_err();
         assert!(matches!(err, GuardrailViolation::AutoReplyBlocked { .. }));
         let problem = CorvusError::from(err).to_problem_detail();
@@ -499,7 +497,6 @@ mod tests {
         assert_eq!(problem.code, "policy.guardrail_auto_reply_blocked");
         assert_eq!(problem.violated_layer, Some(PolicyLayerKind::Guardrail));
 
-        // Config allows override + request sets override -> passes.
         cfg.allow_auto_reply_override = true;
         assert!(evaluate_outbound_guardrails(&cfg, &input).is_ok());
     }

@@ -105,10 +105,7 @@ fn upsert_hit(
 
 fn update_best_rank(slot: &mut Option<usize>, candidate: usize) {
     let normalized = candidate.max(1);
-    *slot = Some(match *slot {
-        Some(prev) => prev.min(normalized),
-        None => normalized,
-    });
+    *slot = Some(slot.map_or(normalized, |prev| prev.min(normalized)));
 }
 
 /// Pure backend-agnostic Reciprocal Rank Fusion (`K = 60` default) combining

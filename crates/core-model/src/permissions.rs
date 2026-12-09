@@ -321,13 +321,11 @@ impl ResourceScope {
     /// Returns `true` if `account_id` is within this principal's scope.
     #[must_use]
     pub fn is_account_visible(&self, account_id: AccountId) -> bool {
-        if self.denied_accounts.contains(&account_id) {
-            return false;
-        }
-        match &self.allowed_accounts {
-            Some(allowed) => allowed.contains(&account_id),
-            None => true,
-        }
+        !self.denied_accounts.contains(&account_id)
+            && self
+                .allowed_accounts
+                .as_ref()
+                .is_none_or(|allowed| allowed.contains(&account_id))
     }
 
     /// Returns `true` if `container_id` is within this principal's container scope.
@@ -335,13 +333,11 @@ impl ResourceScope {
     /// Explicit `denied_containers` always overrides `allowed_containers`.
     #[must_use]
     pub fn is_container_visible(&self, container_id: ContainerId) -> bool {
-        if self.denied_containers.contains(&container_id) {
-            return false;
-        }
-        match &self.allowed_containers {
-            Some(allowed) => allowed.contains(&container_id),
-            None => true,
-        }
+        !self.denied_containers.contains(&container_id)
+            && self
+                .allowed_containers
+                .as_ref()
+                .is_none_or(|allowed| allowed.contains(&container_id))
     }
 
     /// Evaluates strict container intersection visibility for a message.
@@ -642,19 +638,11 @@ mod tests {
             ..ResourceScope::default()
         };
 
-        // Visible: all non-virtual containers are allowed; virtual container ignored.
         assert!(scope.is_message_visible(&[all_mail, inbox, work], &virtual_set));
-
-        // Hidden: message also sits in Spam (not in allowed + explicitly denied).
         assert!(!scope.is_message_visible(&[all_mail, inbox, spam], &virtual_set));
-
-        // Hidden: message only belongs to a virtual container.
         assert!(!scope.is_message_visible(&[all_mail], &virtual_set));
-
-        // Hidden: empty container list fails closed.
         assert!(!scope.is_message_visible(&[], &virtual_set));
 
-        // Hidden: denied overrides allowed even if present in both.
         let conflicting_scope = ResourceScope {
             allowed_containers: Some(BTreeSet::from([inbox])),
             denied_containers: BTreeSet::from([inbox]),
