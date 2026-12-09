@@ -115,8 +115,6 @@ impl ExtractedKey {
     }
 }
 
-/// Parsed structure of an `enc:v1:<key_id>:<base64url_nonce>:<base64url_ciphertext>` envelope.
-#[derive(Debug, Clone, PartialEq, Eq)]
 struct ParsedEnvelope<'a> {
     key_id: &'a str,
     nonce: [u8; AES_GCM_NONCE_LEN],
@@ -179,20 +177,10 @@ impl KeyringVault {
         mut active_master_secret: [u8; MASTER_KEY_LEN],
         retired_keys: HashMap<String, [u8; MASTER_KEY_LEN]>,
     ) -> Result<Self, VaultError> {
-        let active_box = SecretBox::init_with_mut(|dst: &mut [u8; MASTER_KEY_LEN]| {
-            dst.copy_from_slice(&active_master_secret);
-        });
-        active_master_secret.zeroize();
-
+        let active_box = box_and_zeroize(&mut active_master_secret);
         let retired_boxes = retired_keys
             .into_iter()
-            .map(|(id, mut raw)| {
-                let boxed = SecretBox::init_with_mut(|dst: &mut [u8; MASTER_KEY_LEN]| {
-                    dst.copy_from_slice(&raw);
-                });
-                raw.zeroize();
-                (id, boxed)
-            })
+            .map(|(id, mut raw)| (id, box_and_zeroize(&mut raw)))
             .collect();
 
         Self::new(active_key_id, active_box, retired_boxes)
@@ -295,12 +283,11 @@ impl KeyringVault {
 
     fn key_for_id(&self, key_id: &str) -> Result<&ExtractedKey, VaultError> {
         if key_id == self.active_key_id {
-            Ok(&self.active_key)
-        } else {
-            self.retired_keys
-                .get(key_id)
-                .ok_or_else(|| VaultError::UnknownKeyId(key_id.to_owned()))
+            return Ok(&self.active_key);
         }
+        self.retired_keys
+            .get(key_id)
+            .ok_or_else(|| VaultError::UnknownKeyId(key_id.to_owned()))
     }
 
     fn open_parsed(
@@ -370,6 +357,14 @@ pub fn parse_master_key_base64(
             dst.copy_from_slice(decoded.as_slice());
         },
     ))
+}
+
+fn box_and_zeroize(raw: &mut [u8; MASTER_KEY_LEN]) -> SecretBox<[u8; MASTER_KEY_LEN]> {
+    let boxed = SecretBox::init_with_mut(|dst: &mut [u8; MASTER_KEY_LEN]| {
+        dst.copy_from_slice(raw);
+    });
+    raw.zeroize();
+    boxed
 }
 
 fn validate_key_id(key_id: &str) -> Result<(), VaultError> {

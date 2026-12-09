@@ -213,14 +213,15 @@ impl ObjectStoreCas {
                 continue;
             }
 
-            if meta.last_modified <= cutoff {
-                match self.store.delete(&meta.location).await {
-                    Ok(()) => report.record_removed(meta.size),
-                    Err(object_store::Error::NotFound { .. }) => {}
-                    Err(err) => return Err(CasError::ObjectStore(err)),
-                }
-            } else {
+            if meta.last_modified > cutoff {
                 report.record_retained();
+                continue;
+            }
+
+            match self.store.delete(&meta.location).await {
+                Ok(()) => report.record_removed(meta.size),
+                Err(object_store::Error::NotFound { .. }) => {}
+                Err(err) => return Err(CasError::ObjectStore(err)),
             }
         }
 
@@ -263,11 +264,10 @@ impl ObjectStoreCas {
             Err(object_store::Error::AlreadyExists { .. }) => Ok(true),
             Err(object_store::Error::NotImplemented) => {
                 if self.exists(digest).await? {
-                    Ok(true)
-                } else {
-                    self.store.copy(staging_path, final_path).await?;
-                    Ok(false)
+                    return Ok(true);
                 }
+                self.store.copy(staging_path, final_path).await?;
+                Ok(false)
             }
             Err(err) => Err(CasError::ObjectStore(err)),
         }
@@ -304,18 +304,20 @@ impl<'a> MultipartStaging<'a> {
 
     async fn push_chunk(&mut self, chunk: &[u8]) -> Result<(), CasError> {
         self.part_buf.extend_from_slice(chunk);
-        if self.part_buf.len() >= self.cas.multipart_chunk_size {
-            let upload = match self.active.as_mut() {
-                Some((_, upload)) => upload,
-                None => {
-                    let staging_path = self.cas.next_staging_path();
-                    let upload = self.cas.store.put_multipart(&staging_path).await?;
-                    &mut self.active.insert((staging_path, upload)).1
-                }
-            };
-            let payload = PutPayload::from(Bytes::from(std::mem::take(&mut self.part_buf)));
-            upload.put_part(payload).await?;
+        if self.part_buf.len() < self.cas.multipart_chunk_size {
+            return Ok(());
         }
+
+        let upload = match self.active.as_mut() {
+            Some((_, upload)) => upload,
+            None => {
+                let staging_path = self.cas.next_staging_path();
+                let upload = self.cas.store.put_multipart(&staging_path).await?;
+                &mut self.active.insert((staging_path, upload)).1
+            }
+        };
+        let payload = PutPayload::from(std::mem::take(&mut self.part_buf));
+        upload.put_part(payload).await?;
         Ok(())
     }
 
@@ -332,17 +334,16 @@ impl<'a> MultipartStaging<'a> {
     ) -> Result<StoredBlobMeta, CasError> {
         let final_path = self.cas.object_path(&digest);
         let Some((staging_path, mut upload)) = self.active.take() else {
-            // Single-part payload (<= multipart_chunk_size): check dedup before sending payload.
             if self.cas.exists(&digest).await? {
                 return Ok(StoredBlobMeta::new(digest, size_bytes, true));
             }
-            let payload = PutPayload::from(Bytes::from(self.part_buf));
+            let payload = PutPayload::from(self.part_buf);
             self.cas.store.put(&final_path, payload).await?;
             return Ok(StoredBlobMeta::new(digest, size_bytes, false));
         };
 
         if !self.part_buf.is_empty() {
-            let payload = PutPayload::from(Bytes::from(self.part_buf));
+            let payload = PutPayload::from(self.part_buf);
             if let Err(err) = upload.put_part(payload).await {
                 let _ = upload.abort().await;
                 return Err(CasError::ObjectStore(err));

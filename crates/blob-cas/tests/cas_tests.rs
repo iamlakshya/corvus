@@ -108,7 +108,6 @@ async fn posix_cas_multi_mb_streaming_and_deduplication() {
     assert_eq!(first.size_bytes, payload.len() as u64);
     assert!(!first.deduplicated);
 
-    // Verify 2-level fanout path <root>/ab/cd/<sha256> and clean staging dir.
     let blob_path = cas.blob_path(&expected_digest);
     assert!(blob_path.exists());
     assert!(
@@ -118,7 +117,6 @@ async fn posix_cas_multi_mb_streaming_and_deduplication() {
     );
     assert_eq!(count_dir_entries(cas.staging_dir()).await, 0);
 
-    // Second upload of the same content must deduplicate cleanly.
     let second = cas
         .put_reader(payload.as_slice(), 10 * 1024 * 1024)
         .await
@@ -128,7 +126,6 @@ async fn posix_cas_multi_mb_streaming_and_deduplication() {
     assert!(second.deduplicated);
     assert_eq!(count_dir_entries(cas.staging_dir()).await, 0);
 
-    // Stream back via get_reader and verify byte-exact equality.
     let mut reader = cas.get_reader(&expected_digest).await.expect("get_reader");
     let mut streamed = Vec::with_capacity(payload.len());
     reader
@@ -240,7 +237,6 @@ async fn posix_cas_verify_blob_detects_bitrot_corruption() {
         payload.len() as u64
     );
 
-    // Corrupt a single byte on disk.
     let path = cas.blob_path(&meta.digest);
     let mut on_disk = fs::read(&path).await.expect("read blob");
     on_disk[0] ^= 0xFF;
@@ -390,7 +386,6 @@ async fn object_store_cas_in_memory_parity_with_posix() {
         assert!(backend.delete(&small.digest).await.expect("delete small"));
     }
 
-    // Verify canonical key prefix format `blobs/ab/cd/<sha256>`.
     let obj_path = mem_cas.object_path(&expected_digest);
     assert_eq!(
         obj_path.as_ref(),
@@ -416,7 +411,6 @@ async fn object_store_cas_multipart_streaming_upload_dedup_and_cleanup() {
     assert_eq!(first.size_bytes, payload.len() as u64);
     assert!(!first.deduplicated);
 
-    // Ensure no staging objects remain in object_store.
     let staging_prefix = ObjectPath::from("blobs/.staging");
     let remaining_staging: Vec<_> = cas
         .inner_store()
@@ -426,7 +420,6 @@ async fn object_store_cas_multipart_streaming_upload_dedup_and_cleanup() {
         .expect("list staging");
     assert!(remaining_staging.is_empty());
 
-    // Second multipart upload of identical content deduplicates and leaves zero staging files.
     let second = cas
         .put_reader(payload.as_slice(), 1024 * 1024)
         .await
@@ -545,7 +538,7 @@ async fn object_store_cas_sweep_orphaned_staging_reclaims_stale_objects() {
     let orphan_path = ObjectPath::from("blobs/.staging/tmp-abandoned-upload");
     let unrelated_path = ObjectPath::from("blobs/.staging/keep-me.note");
     cas.inner_store()
-        .put(&orphan_path, PutPayload::from(Bytes::from(vec![9u8; 512])))
+        .put(&orphan_path, PutPayload::from(vec![9u8; 512]))
         .await
         .expect("seed orphan");
     cas.inner_store()

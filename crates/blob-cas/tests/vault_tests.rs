@@ -28,7 +28,6 @@ fn vault_seal_open_roundtrip_and_envelope_format() {
         .seal(secret, "acc_01J0001", "oauth.refresh_token")
         .expect("seal b");
 
-    // Envelope must follow enc:v1:<key_id>:<base64url_nonce>:<base64url_ciphertext>.
     let parts: Vec<&str> = env_a.split(':').collect();
     assert_eq!(parts.len(), 5);
     assert_eq!(parts[0], "enc");
@@ -39,7 +38,6 @@ fn vault_seal_open_roundtrip_and_envelope_format() {
         12
     );
 
-    // Fresh random 96-bit nonces ensure distinct envelopes for identical plaintexts.
     assert_ne!(env_a, env_b);
 
     let opened_a = vault
@@ -51,7 +49,6 @@ fn vault_seal_open_roundtrip_and_envelope_format() {
     assert_eq!(opened_a.as_slice(), secret);
     assert_eq!(opened_b.as_slice(), secret);
 
-    // Empty plaintext must also roundtrip cleanly.
     let empty_env = vault
         .seal(b"", "acc_01J0001", "empty.secret")
         .expect("seal empty");
@@ -205,21 +202,18 @@ fn vault_zero_downtime_key_rotation_k1_to_k2() {
     assert_eq!(vault_v2.active_key_id(), "k2");
     assert_eq!(vault_v2.retired_key_ids(), vec!["k1"]);
 
-    // Existing k1 envelope decrypts seamlessly and flags needs_reencrypt = true.
     assert!(vault_v2.needs_reencrypt(&env_k1));
     let opened_old = vault_v2
         .open(&env_k1, "acc_prod_1", "oauth.refresh_token")
         .expect("open k1 on v2");
     assert_eq!(opened_old.as_slice(), secret);
 
-    // Rotate k1 -> k2.
     let env_k2 = vault_v2
         .rotate_envelope(&env_k1, "acc_prod_1", "oauth.refresh_token")
         .expect("rotate k1 -> k2");
     assert!(env_k2.starts_with("enc:v1:k2:"));
     assert!(!vault_v2.needs_reencrypt(&env_k2));
 
-    // Rotating an already-active envelope verifies authenticity and is idempotent.
     let env_k2_again = vault_v2
         .rotate_envelope(&env_k2, "acc_prod_1", "oauth.refresh_token")
         .expect("idempotent rotate");

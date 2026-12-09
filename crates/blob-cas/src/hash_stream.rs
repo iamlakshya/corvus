@@ -40,17 +40,12 @@ pub enum CasError {
 
     /// Incoming stream exceeded the caller-specified `max_bytes` limit.
     #[error("blob size exceeds maximum limit of {limit_bytes} bytes")]
-    MaxSizeExceeded {
-        /// Maximum allowed payload size in bytes.
-        limit_bytes: u64,
-    },
+    MaxSizeExceeded { limit_bytes: u64 },
 
     /// Stored or staged content did not match its expected SHA-256 digest or byte count.
     #[error("blob integrity mismatch: expected {expected}, got {actual}")]
     IntegrityMismatch {
-        /// Expected SHA-256 digest.
         expected: Sha256Digest,
-        /// Actual SHA-256 digest observed.
         actual: Sha256Digest,
     },
 
@@ -184,7 +179,6 @@ pub struct StoredBlobMeta {
 }
 
 impl StoredBlobMeta {
-    /// Creates a `StoredBlobMeta` stamped with the current UTC time.
     #[must_use]
     pub(crate) fn new(digest: Sha256Digest, size_bytes: u64, deduplicated: bool) -> Self {
         Self {
@@ -261,23 +255,16 @@ impl<R: AsyncRead + Unpin> BoundedChunkReader<R> {
             return Ok(None);
         }
 
-        let next_total = match self.max_bytes {
-            Some(limit_bytes) => {
-                let next = self
-                    .total
-                    .checked_add(read_len as u64)
-                    .ok_or(CasError::MaxSizeExceeded { limit_bytes })?;
-                if next > limit_bytes {
-                    return Err(CasError::MaxSizeExceeded { limit_bytes });
-                }
-                next
-            }
-            None => self.total.saturating_add(read_len as u64),
-        };
+        let read_u64 = read_len as u64;
+        if let Some(limit_bytes) = self.max_bytes
+            && read_u64 > limit_bytes.saturating_sub(self.total)
+        {
+            return Err(CasError::MaxSizeExceeded { limit_bytes });
+        }
 
         let chunk = &self.buf[..read_len];
         self.hasher.update(chunk);
-        self.total = next_total;
+        self.total = self.total.saturating_add(read_u64);
         Ok(Some(chunk))
     }
 

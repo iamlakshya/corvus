@@ -108,14 +108,15 @@ impl LocalPosixCas {
             let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
             let age = now.duration_since(modified).unwrap_or(Duration::ZERO);
 
-            if age >= older_than {
-                match fs::remove_file(entry.path()).await {
-                    Ok(()) => report.record_removed(meta.len()),
-                    Err(err) if err.kind() == ErrorKind::NotFound => {}
-                    Err(err) => return Err(CasError::Io(err)),
-                }
-            } else {
+            if age < older_than {
                 report.record_retained();
+                continue;
+            }
+
+            match fs::remove_file(entry.path()).await {
+                Ok(()) => report.record_removed(meta.len()),
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) => return Err(CasError::Io(err)),
             }
         }
 
@@ -137,7 +138,6 @@ impl LocalPosixCas {
         let stream_result = stream_hash_to_writer(reader, &mut staging_file, max_bytes).await?;
         staging_file.sync_data().await?;
         let staged_len = staging_file.metadata().await?.len();
-        // Close fd prior to verifying metadata and renaming.
         drop(staging_file);
 
         if staged_len != stream_result.size_bytes {
@@ -226,8 +226,6 @@ impl CasBackend for LocalPosixCas {
         let mut guard = StagingFileGuard::new(self.staging_dir.join(next_staging_filename()));
 
         let result = self.stage_and_commit(&mut guard, reader, max_bytes).await;
-        // No-op if `stage_and_commit` disarmed the guard after atomic rename; removes staging
-        // file asynchronously on deduplication or any intermediate error.
         guard.cleanup().await;
         result
     }
