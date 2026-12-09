@@ -206,7 +206,7 @@ async fn autoconfig_discoverer_marks_mx_and_cross_domain_srv_untrusted_and_skips
     let discoverer =
         AutoconfigDiscoverer::new(Arc::new(MockHttpFetcher { responses }), Arc::clone(&dns));
 
-    // With proxy configured, DNS MX/SRV MUST NOT be called (zero DNS leak!)
+    // Proxy configured: skip local DNS MX/SRV lookups.
     let proxied = discoverer.discover("bob@acme.org", true).await;
     assert!(proxied.is_err());
     assert_eq!(dns.calls.load(Ordering::SeqCst), 0);

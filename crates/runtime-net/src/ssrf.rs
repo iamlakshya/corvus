@@ -228,16 +228,13 @@ impl IpPolicy {
         {
             return true;
         }
-        if let Some(norm) = normalized_host
-            && !norm.is_empty()
-            && self
-                .allowed_hosts
-                .iter()
-                .any(|allowed| normalize_host(allowed) == norm)
-        {
-            return true;
-        }
-        false
+        normalized_host.is_some_and(|norm| {
+            !norm.is_empty()
+                && self
+                    .allowed_hosts
+                    .iter()
+                    .any(|allowed| normalize_host(allowed) == norm)
+        })
     }
 }
 

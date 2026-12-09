@@ -101,6 +101,7 @@ pub fn parse_autoconfig_xml(
     let mut servers = Vec::new();
 
     loop {
+        buf.clear();
         match reader.read_event_into(&mut buf) {
             Ok(Event::DocType(_)) => {
                 return Err(NetError::XmlSecurityViolation(
@@ -117,10 +118,9 @@ pub fn parse_autoconfig_xml(
 
                 let tag_name = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
                 if tag_name == "incomingserver" || tag_name == "outgoingserver" {
-                    let proto = parse_server_protocol_attr(e)?;
-                    if proto.is_some() {
+                    if let Some(proto) = parse_server_protocol_attr(e)? {
                         current_server = Some(ServerBuilder {
-                            protocol: proto,
+                            protocol: Some(proto),
                             ..ServerBuilder::default()
                         });
                     }
@@ -137,27 +137,21 @@ pub fn parse_autoconfig_xml(
                 }
             }
             Ok(Event::Text(ref e)) => {
-                if let (Some(builder), Some(field)) =
+                let (Some(builder), Some(field)) =
                     (current_server.as_mut(), current_field.as_deref())
-                {
-                    let text = e
-                        .unescape()
-                        .map_err(|err| {
-                            NetError::AutoconfigError(format!("XML text unescape error: {err}"))
-                        })?
-                        .trim()
-                        .to_string();
+                else {
+                    continue;
+                };
+                let text = e
+                    .unescape()
+                    .map_err(|err| {
+                        NetError::AutoconfigError(format!("XML text unescape error: {err}"))
+                    })?
+                    .trim()
+                    .to_string();
 
-                    if !text.is_empty() {
-                        apply_server_field(
-                            builder,
-                            field,
-                            &text,
-                            &full_email,
-                            &local_part,
-                            &domain,
-                        );
-                    }
+                if !text.is_empty() {
+                    apply_server_field(builder, field, &text, &full_email, &local_part, &domain);
                 }
             }
             Ok(Event::End(ref e)) => {
@@ -178,7 +172,6 @@ pub fn parse_autoconfig_xml(
             }
             _ => {}
         }
-        buf.clear();
     }
 
     sort_servers_rfc8314(&mut servers);
@@ -192,16 +185,17 @@ fn parse_server_protocol_attr(
     for attr_res in e.attributes() {
         let attr = attr_res
             .map_err(|err| NetError::AutoconfigError(format!("invalid XML attribute: {err}")))?;
-        if attr.key.as_ref().eq_ignore_ascii_case(b"type") {
-            let val = String::from_utf8_lossy(&attr.value).to_ascii_lowercase();
-            proto = match val.as_str() {
-                "imap" => Some(MailProtocol::Imap),
-                "pop3" => Some(MailProtocol::Pop3),
-                "smtp" => Some(MailProtocol::Smtp),
-                "jmap" => Some(MailProtocol::Jmap),
-                _ => None,
-            };
+        if !attr.key.as_ref().eq_ignore_ascii_case(b"type") {
+            continue;
         }
+        let val = String::from_utf8_lossy(&attr.value).to_ascii_lowercase();
+        proto = match val.as_str() {
+            "imap" => Some(MailProtocol::Imap),
+            "pop3" => Some(MailProtocol::Pop3),
+            "smtp" => Some(MailProtocol::Smtp),
+            "jmap" => Some(MailProtocol::Jmap),
+            _ => None,
+        };
     }
     Ok(proto)
 }

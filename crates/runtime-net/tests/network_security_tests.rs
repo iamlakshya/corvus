@@ -199,7 +199,7 @@ fn ssrf_lan_cidr_and_host_allowlist_never_override_unconditional_blocks() {
             .is_err()
     );
 
-    // Unconditional blocks remain blocked even when CIDR/host allowlisted!
+    // Unconditional blocks cannot be overridden by CIDR/host allowlists.
     assert!(policy.verify_ip(IpAddr::V4(Ipv4Addr::LOCALHOST)).is_err());
     assert!(
         policy
@@ -300,7 +300,7 @@ async fn http_connect_tunnel_preserves_coalesced_imap_greeting_bytes() {
         assert!(req_str.starts_with("CONNECT imap.example.com:993 HTTP/1.1\r\n"));
         assert!(req_str.contains("Proxy-Authorization: Basic "));
 
-        // Coalesce proxy 200 OK AND server-speaks-first IMAP banner into ONE single TCP write!
+        // Coalesce proxy 200 OK and IMAP greeting into a single TCP write.
         let mut coalesced = Vec::new();
         coalesced.extend_from_slice(b"HTTP/1.1 200 OK\r\n\r\n");
         coalesced.extend_from_slice(expected_greeting);
@@ -324,7 +324,6 @@ async fn http_connect_tunnel_preserves_coalesced_imap_greeting_bytes() {
     .await
     .expect("CONNECT succeeds");
 
-    // Verify NOT A SINGLE BYTE of the coalesced IMAP banner was swallowed!
     let mut greeting_buf = vec![0u8; expected_greeting.len()];
     client
         .read_exact(&mut greeting_buf)
@@ -480,7 +479,6 @@ async fn tls_custom_ca_pem_and_pinned_sha256_handshake_verification() {
         .expect("server config");
     let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
 
-    // Helper to test a client TlsOptions against the local TLS server
     async fn try_handshake(
         acceptor: TlsAcceptor,
         options: &TlsOptions,

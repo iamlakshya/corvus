@@ -56,15 +56,14 @@ impl AutoconfigHttpFetcher for SsrfAutoconfigFetcher {
             )));
         }
 
-        let initial_cap = if let Some(len) = resp.content_length() {
-            if len > MAX_AUTOCONFIG_XML_BYTES as u64 {
+        let initial_cap = match resp.content_length() {
+            Some(len) if len > MAX_AUTOCONFIG_XML_BYTES as u64 => {
                 return Err(NetError::XmlSecurityViolation(format!(
                     "autoconfig response Content-Length {len} exceeds {MAX_AUTOCONFIG_XML_BYTES} bytes"
                 )));
             }
-            len as usize
-        } else {
-            0
+            Some(len) => len as usize,
+            None => 0,
         };
 
         let mut out = Vec::with_capacity(initial_cap);
@@ -285,15 +284,11 @@ impl<F: AutoconfigHttpFetcher, D: AutoconfigDnsLookup> AutoconfigDiscoverer<F, D
             http_fallback_res,
         ];
 
-        for candidate in candidates.into_iter().flatten() {
-            if !candidate.servers.is_empty() {
-                return Ok(candidate);
-            }
-        }
-
-        Err(NetError::AutoconfigError(format!(
-            "no valid encrypted mail server configuration discovered for '{domain}'"
-        )))
+        candidates.into_iter().flatten().next().ok_or_else(|| {
+            NetError::AutoconfigError(format!(
+                "no valid encrypted mail server configuration discovered for '{domain}'"
+            ))
+        })
     }
 
     async fn fetch_and_parse(
@@ -328,7 +323,6 @@ impl<F: AutoconfigHttpFetcher, D: AutoconfigDnsLookup> AutoconfigDiscoverer<F, D
         }
 
         let url = Url::parse(&format!("{}/{mx_reg_domain}", self.ispdb_base_url)).ok()?;
-        // MX-derived ISPDB results are always marked `trusted: false`.
         self.fetch_and_parse(&url, email, AutoconfigSource::MxDerivedIspdb, false)
             .await
     }

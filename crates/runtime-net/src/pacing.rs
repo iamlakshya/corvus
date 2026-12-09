@@ -384,12 +384,8 @@ impl CircuitBreaker {
     pub fn state_at(&self, now: Instant) -> CircuitState {
         let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         match guard.state {
-            CircuitState::Open => {
-                if guard.open_until.is_some_and(|until| now >= until) {
-                    CircuitState::HalfOpen
-                } else {
-                    CircuitState::Open
-                }
+            CircuitState::Open if guard.open_until.is_some_and(|until| now >= until) => {
+                CircuitState::HalfOpen
             }
             other => other,
         }

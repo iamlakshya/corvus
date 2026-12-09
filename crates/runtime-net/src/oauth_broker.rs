@@ -245,7 +245,6 @@ pub fn parse_callback_url(
 pub fn parse_granted_scopes(scope_str: &str) -> BTreeSet<String> {
     scope_str
         .split_ascii_whitespace()
-        .filter(|s| !s.is_empty())
         .map(ToString::to_string)
         .collect()
 }
@@ -552,7 +551,7 @@ impl<B: TokenRefreshBackend> TokenBroker<B> {
 
     /// Invalidate and immediately refresh in a single serialized step when a caller receives
     /// `401 Unauthorized` for `rejected_token`. Concurrent callers passing the same
-    /// `rejected_token` will coalesce onto a single refresh!
+    /// `rejected_token` coalesce onto a single refresh.
     pub async fn refresh_after_rejection(
         &self,
         account_key: &str,

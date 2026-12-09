@@ -168,7 +168,6 @@ pub async fn happy_eyeballs_connect_with_stagger(
             join_set.spawn(async move { TcpStream::connect(addr).await.map_err(|e| (addr, e)) });
         };
 
-        // Launch the first address immediately.
         spawn_next(&mut join_set, &mut next_idx);
         let mut next_launch = Instant::now() + stagger;
 
@@ -269,7 +268,6 @@ where
         stream.write_all(request.as_bytes()).await?;
         stream.flush().await?;
 
-        // Read strictly 1 byte at a time until `\r\n\r\n`.
         let mut header_buf = Vec::with_capacity(128);
         let mut byte = [0u8; 1];
 

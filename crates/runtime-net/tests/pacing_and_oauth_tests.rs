@@ -93,7 +93,6 @@ fn retry_after_parses_delta_seconds_http_date_clamps_24h_and_applies_jitter() {
     let huge = parse_retry_after_with_jitter_unit("9999999", now, 0.0).expect("parsed");
     assert_eq!(huge.base_delay, Duration::from_secs(86_400));
 
-    // Invalid header returns None
     assert!(parse_retry_after_with_jitter_unit("not-a-date", now, 0.0).is_none());
 }
 
@@ -154,7 +153,6 @@ fn circuit_breaker_transitions_closed_open_half_open_and_auth_lockout() {
         Err(NetError::CircuitOpen { .. })
     ));
 
-    // Success closes circuit
     breaker.record_success();
     assert_eq!(breaker.state_at(t_probe), CircuitState::Closed);
 
@@ -377,7 +375,7 @@ async fn token_broker_isolates_entra_audiences_and_coalesces_401_invalidation() 
     assert_eq!(still_cached.access_token, imap_tok.access_token);
     assert_eq!(backend.calls.load(Ordering::SeqCst), 2);
 
-    // 10 concurrent callers hitting 401 on `imap_tok.access_token` trigger exactly ONE refresh
+    // 10 concurrent callers hitting 401 trigger a single refresh.
     let rejected = imap_tok.access_token.clone();
     let mut handles = Vec::new();
     for _ in 0..10 {

@@ -296,15 +296,11 @@ impl SyncStalenessTracker {
             .iter()
             .filter_map(|(id, progress)| {
                 let elapsed = now.saturating_duration_since(progress.last_progress);
-                if elapsed >= threshold {
-                    Some(StaleAccountReport {
-                        account_id: id.clone(),
-                        stale_for: elapsed,
-                        progress_ticks: progress.ticks,
-                    })
-                } else {
-                    None
-                }
+                (elapsed >= threshold).then(|| StaleAccountReport {
+                    account_id: id.clone(),
+                    stale_for: elapsed,
+                    progress_ticks: progress.ticks,
+                })
             })
             .collect();
         reports.sort_by(|a, b| a.account_id.cmp(&b.account_id));
@@ -463,7 +459,6 @@ fn run_watchdog_loop(
     let (lock, cvar) = &*shared;
 
     loop {
-        // Check stop flag and allocate the next probe sequence number.
         let seq = {
             let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
             if state.stopped {
@@ -473,7 +468,6 @@ fn run_watchdog_loop(
             state.probe_seq
         };
 
-        // Probe the Tokio runtime from outside the executor.
         let started = Instant::now();
         let ack_shared = Arc::clone(&shared);
         handle.spawn(async move {
@@ -520,7 +514,6 @@ fn run_watchdog_loop(
             }
         }
 
-        // Sleep until next probe or immediate stop signal.
         let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
         let (guard, _) = cvar
             .wait_timeout_while(guard, config.probe_interval, |st| !st.stopped)
