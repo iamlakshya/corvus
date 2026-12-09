@@ -1,0 +1,121 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  governance:
+    name: Governance & File-Length Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Enforce <1,000 LOC Rust file ceiling
+        run: ./scripts/check_file_lengths.sh --max-lines 999
+
+      - name: Verify required governance artifacts
+        run: |
+          test -f SPEC.md
+          test -f GLOSSARY.md
+          test -f LICENSE-APACHE
+          test -f LICENSE-MIT
+          test -f deny.toml
+
+  rust-checks:
+    name: Format, Clippy & Cargo Deny
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check if Rust workspace is initialized
+        id: workspace
+        run: |
+          if [ -f Cargo.toml ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Rust toolchain
+        if: steps.workspace.outputs.exists == 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry & target
+        if: steps.workspace.outputs.exists == 'true'
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-deny
+        if: steps.workspace.outputs.exists == 'true'
+        uses: taiki-e/install-action@cargo-deny
+
+      - name: cargo fmt
+        if: steps.workspace.outputs.exists == 'true'
+        run: cargo fmt --all -- --check
+
+      - name: cargo clippy
+        if: steps.workspace.outputs.exists == 'true'
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+      - name: cargo deny
+        if: steps.workspace.outputs.exists == 'true'
+        run: cargo deny check licenses bans advisories
+
+  test-suite:
+    name: Test Suite (SQLite + PostgreSQL 17 pgvector)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_USER: corvus
+          POSTGRES_PASSWORD: corvus_ci_password
+          POSTGRES_DB: corvus_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U corvus -d corvus_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check if Rust workspace is initialized
+        id: workspace
+        run: |
+          if [ -f Cargo.toml ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Rust toolchain
+        if: steps.workspace.outputs.exists == 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & target
+        if: steps.workspace.outputs.exists == 'true'
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-nextest
+        if: steps.workspace.outputs.exists == 'true'
+        uses: taiki-e/install-action@nextest
+
+      - name: Run workspace test suite
+        if: steps.workspace.outputs.exists == 'true'
+        env:
+          TEST_POSTGRES_URL: postgres://corvus:corvus_ci_password@127.0.0.1:5432/corvus_test
+        run: cargo nextest run --workspace --all-features --no-tests=pass

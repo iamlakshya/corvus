@@ -1,97 +1,211 @@
-# Unified Mail & Context API — Phased Implementation Plan
+# Corvus (`iamlakshya/corvus`) — SOLID Rust Headless Mail, PIM & Context Engine Implementation Plan
 
-**Normative Contract:** [SPEC.md](SPEC.md) · **First-Principles Research:** [RESEARCH.md](RESEARCH.md)
-
----
-
-## 1. Engineering Stack & Pinning Strategy
-
-| Package / Layer | Selected Libraries | Purpose & Architectural Role |
-| --- | --- | --- |
-| **Workspace & Build** | `pnpm` Workspaces + TypeScript 5.7+ (`tsc -b`, `composite`, `isolatedDeclarations`, `NodeNext`) + `biome` | Compiler-enforced acyclic DAG (`@mail-api/domain` has zero runtime npm deps); single multi-stage Docker image (`ROLE=all \| server \| worker`). |
-| **`@mail-api/domain`** | Pure TypeScript (`dependencies: {}`) | Prefixed TypeIDs (`acc_`, `msg_`, `thd_`, `dft_`), JMAP-inspired entities, 8 segregated capability ports, and the **5-Layer Policy Engine**. |
-| **`@mail-api/contracts`** | `@sinclair/typebox` | Shared `$id` JSON Schema Draft 2020-12 definitions + RFC 9457 Problem Details schemas (`violatedLayer`, `requiredCapability`, `remediation`). |
-| **`@mail-api/parser`** | `postal-mime`, `iconv-lite`, `linkedom`, `turndown`, `@truto/turndown-plugin-gfm`, `email-reply-parser`, `ical.js`, `mailauth`, `nodemailer` (`MailComposer`) | Pre-sanitization charset shim, DOM-first quote/MSO/preheader slicing preserving inline replies, `.eml` sub-message isolation, `.ics` & DSN extraction, RFC 3834 loop safety, and 4-rule RFC 5322 reply composition. |
-| **`@mail-api/application`** | Pure TypeScript (`@mail-api/domain` only) | Use cases, cross-folder `ThreadResolverService` (union-find on `Message-ID`/`References`), and the **7-Stage Port Interceptor Pipeline**. |
-| **`@mail-api/storage-postgres`** | `pg`, `kysely`, `kysely-codegen`, `pg-boss` v12, `node:crypto` | Explicit SQL migrations, `COMPRESSION lz4` on `message_bodies`, weighted `tsvector` + `pg_trgm` GIN search, HKDF + AES-256-GCM AAD vault, `account_sync_state` coalescing leases, and transactional `events` outbox. |
-| **`@mail-api/blob-store`** | `node:fs/promises`, `@aws-sdk/client-s3` (optional) | Streaming $O(1)$-memory SHA-256 CAS (`LocalFilesystemCAS` default with atomic staging + `datasync` + `/ab/cd/<sha256>` fanout; `S3CompatibleCAS` for Garage, SeaweedFS, or R2). |
-| **`@mail-api/provider-gmail`** | `googleapis` (`http2: true`) / `google-auth-library`, `jose`, `@google-cloud/pubsub` (optional) | `Web application` PKCE + incremental OAuth (`include_granted_scopes`), May 2026 quota cost weights, `history.list` draft-churn coalescing, optional `StreamingPull`, triage, draft rotation, and send. |
-| **`@mail-api/webhook-dispatcher`** | `undici`, `ipaddr.js`, `node:crypto` | Standard Webhooks v1 (`whsec_` HMAC-SHA256 + dual-secret rotation) + socket-level `connect.lookup` DNS-rebinding-safe homelab SSRF filter. |
-| **`apps/server` & `@mail-api/sdk`** | `fastify` v5, `@fastify/type-provider-typebox`, `@fastify/swagger`, `@hey-api/openapi-ts`, `pino`, `prom-client` | REST + `/v1/events/stream` SSE server, build-time `openapi/openapi.v1.json` emitter, and zero-drift generated fetch SDK. |
-| **`apps/cli` (`mailctl`)** | `commander`, `@commander-js/extra-typings`, `@bomb.sh/tab` | `<20 ms` startup CLI consuming `@mail-api/sdk`, 3-path headless/SSH OAuth relay & paste-back, shell completions, and strict pipe/token hygiene. |
+**Companion Reference Artifacts:**
+- Clean-Room Research Synthesis (`flectar/mail` + `rustmailer` + "Design It Twice"): [RESEARCH.md](RESEARCH.md)
+- Locked Rust v1 Specification & Glossary: [SPEC.md](SPEC.md) · [GLOSSARY.md](GLOSSARY.md)
+- Architecture Decision Records & PRDs: [docs/adr/](docs/adr/) · [docs/prds/](docs/prds/)
 
 ---
 
-## 2. Seven Verification-Gated Phases
+## Goal Description
 
-### Phase 1 — Monorepo DAG, Open-Source Governance & Pure Domain Core
-1. Scaffold `pnpm-workspace.yaml`, `tsconfig.base.json` (`strict`, `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`, `isolatedDeclarations`, `composite`), `biome.json`, `.editorconfig`, `.gitignore`, OSS files (`LICENSE` [Apache-2.0], `CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`), and `docs/adr/` (ADRs for JMAP canonical model, 5-layer policy gate, CAS blob store, and `Web application` OAuth client).
-2. Implement `@mail-api/domain`:
-   - Branded prefixed IDs (`acc_`, `mbx_`, `thd_`, `msg_`, `dft_`, `att_`, `evt_`, `whk_`, `tok_`).
-   - Canonical entities (`Account`, `Container`, `Keyword`, `Thread`, `Message`, `Draft`, `SyncCheckpoint`, `ProviderMessageLocator`, `ProviderDraftLocator`).
-   - 8 segregated provider ports (`AccountAuthPort`, `ContainerCatalogPort`, `MailboxSyncPort`, `AttachmentStreamPort`, `PushWatchPort`, `TriageMutationPort`, `DraftPort`, `MessageSendPort`) + `BlobStorePort`.
-   - **5-Layer Policy Engine (`L1`..`L5`)** enforcing `read_only` defaults, Gmail `gmail.modify` *"Triage Allowed / Send Blocked"* separation, recipient allow/blocklists, sliding-window rate caps, and RFC 3834 / bounce / mailing-list auto-reply blocks.
-3. Implement `@mail-api/application` core pipeline:
-   - 7-stage functional `composeInterceptors` chain (`WithPolicyGate` $\rightarrow$ `WithIdempotency` $\rightarrow$ `WithTelemetry` $\rightarrow$ `WithCircuitBreaker` $\rightarrow$ `WithQuotaBudget` $\rightarrow$ `WithRetryBackoff` $\rightarrow$ `WithGrantRefresh`).
-   - Cross-folder `ThreadResolverService` (native `threadId` passthrough + incremental `Message-ID`/`In-Reply-To`/`References` union-find graph with phantom ancestors and zero subject-only smearing).
-4. **Gate 1:** `tsc -b` boundary check (verifying `domain` has zero npm deps), 100% unit branch coverage on the 5-Layer Policy Engine & interceptor ordering, and contract tests against `FakeImapFolderAdapter` + `FakeGraphDeltaAdapter`.
+Build **Corvus** (`iamlakshya/corvus`, dual-licensed `MIT OR Apache-2.0`, daemon **`corvusd`**, CLI **`mailctl`**)—a **clean-room, provider-agnostic, database-agnostic SOLID Rust headless communications & context engine** combining the multi-protocol Mail/PIM/Files/Rules feature set of `flectar/mail` with the headless middleware ergonomics of `rustmailer`:
 
----
-
-### Phase 2 — PostgreSQL 17 Storage, Encryption Vault & SHA-256 CAS Blob Store
-1. Implement `@mail-api/storage-postgres`:
-   - Forward-only SQL migrations (`0001_core_schema.sql`): `accounts`, `account_policies`, `account_credentials` (HKDF + AES-256-GCM `enc:k1:...` with AAD `(account_id, purpose)`), `oauth_sessions`, `account_sync_state` (`pending_wakeup_seq`, `processed_wakeup_seq`, fenced lease), `containers`, `threads`, `messages`, `message_locators`, `message_bodies` (`COMPRESSION lz4`), `drafts`, `draft_locators`, `attachments`, `blobs`, `api_keys`, `idempotency_records`, `policy_audit_events`, `events` (`BIGSERIAL seq`), `webhook_subscriptions`, and `webhook_deliveries`.
-   - Weighted `tsvector` + `pg_trgm` GIN indexes and Kysely repositories with row-value keyset pagination `(received_at, id) < ($1, $2)` and strict `account_id IN (...)` visibility filtering.
-   - Hybrid `pg-boss` v12 setup + `events` `FOR UPDATE SKIP LOCKED` + `LISTEN/NOTIFY` outbox claimer.
-2. Implement `@mail-api/blob-store`:
-   - `LocalFilesystemCAS` (temp staging write + SHA-256 hash stream + `datasync` + atomic `rename` into `/ab/cd/<sha256>`) and `S3CompatibleCAS`, plus 24h-grace mark-and-sweep GC.
-3. **Gate 2:** `@testcontainers/postgresql` suite testing concurrent worker lease fencing, zero-lost-wakeup `pending_wakeup_seq` loop, `kysely-codegen` zero-drift check, CAS deduplication/streaming memory cap, and key-rotation vault decryption.
+- **Locked Architectural Choices:**
+  1. **Private Repo & Identity:** `iamlakshya/corvus` (`corvusd` daemon + `mailctl` CLI; messenger raven constellation).
+  2. **Default Permission Preset = `standard`:** Zero hardcoded read-only lock! Fresh instances and accounts default to `standard` (full read, triage, drafts, autonomous send, calendar/contacts/files/rules/AI enabled; irreversible `mail:purge` and `sieve:raw` opt-in), dynamically reconfigurable across `full`, `standard`, `triage_and_draft`, `triage_only`, `read_only`, and `custom` (`(Preset | AllowExtra) & !Forbid` `u128` bitmask + `Disabled | ApprovalQueue | Autonomous` send modes).
+  3. **Strict SOLID Database-Agnostic Persistence (`DIP` + `ISP` + `OCP` + `LSP`):** `crates/engine` depends **exclusively** on segregated traits in `crates/storage-core`—zero SQL dialect or DB-driver crate imports in business logic! Ships **two interchangeable production storage adapters** verified by a shared **`crates/storage-conformance`** Liskov test suite:
+     - **`crates/storage-sqlite`:** Zero-daemon embedded WAL + `FTS5` + SIMD cosine vector RRF + atomic `UPDATE ... RETURNING` leases (runs all local CI tests natively in milliseconds with zero Docker dependency!).
+     - **`crates/storage-postgres`:** Horizontally scalable PostgreSQL 17 / Neon serverless adapter (`pgvector` `halfvec` HNSW + `COMPRESSION lz4` + `FOR UPDATE SKIP LOCKED` + `LISTEN/NOTIFY`), switchable via a single `DATABASE_URL` env var!
+  4. **Target Surfaces:** OpenAPI 3.1 REST (`/v1/*`) + embedded **Scalar** UI (`/docs`) + **SSE** (`/v1/events/stream`) + **WebSocket** (`/v1/ws`) + **Standard Webhooks v1** (with programmable filter/transform & optional NATS sink) + **MCP** (`rmcp` stdio + Streamable HTTP `/mcp`) + **`mailctl` CLI** (no gRPC duplication).
+  5. **Dual M365 Support:** Ships both `ImapMailDriver` (with `ExchangeOnline` quirk profile + Delegated Shared Mailboxes) **and** native `GraphMailDriver` (`Prefer: IdType="ImmutableId"`).
+  6. **Wave-Parallelized Subagent Execution:** Independent crates/PRs within each DAG wave are built in parallel in isolated worktrees/branches, while every PR passes **PRDs + Mermaid Data Flows + Endpoint Docs**, **`thermo-nuclear-code-quality-review`** (`< 1,000` LOC file ceiling), and **`deslop`** before merge.
 
 ---
 
-### Phase 3 — DOM-First Context Parser, Machine Signals & RFC 5322 Composer
-1. Implement `@mail-api/parser`:
-   - **Inbound:** `Uint8Array` size guards + `iconv-lite` rare-charset shim (`UTF-7`, `ISO-2022-KR/CN`, `HZ-GB-2312`) $\rightarrow$ `postal-mime` (`maxNestingDepth: 64`, `maxPartCount: 500`, `forceRfc822Attachments: true` isolating `.eml` into `attachedMessages[]`, S/MIME `.p7m` unwrap & PGP/S/MIME encryption detection, `cid:` asset rewriting).
-   - **DOM Context Slicer:** MSO/VML & `&zwnj;` preheader scrubber $\rightarrow$ single-pass `linkedom` hidden/pixel pruning + client quote tree slicer (`.gmail_quote`, `#divRplyFwdMsg`, `div.OutlookMessageHeader`, `blockquote[type="cite"]`, `.yahoo_quoted`, `.protonmail_quote`, `.moz-cite-prefix`, Fastmail, Superhuman, HEY) **preserving interleaved inline replies** + bottom-up layout-vs-data table classifier $\rightarrow$ `turndown` GFM + plain-text `email-reply-parser` fallback.
-   - **Signals:** `ical.js` `.ics` `calendarEvents[]`, `multipart/report` `bounceReport`, `List-Unsubscribe` RFC 8058 parser, CFWS-safe `Authentication-Results` parser, and 8-layer `signals.autoReplySafety` evaluator.
-   - **Outbound:** `nodemailer/lib/mail-composer` enforcing 4-rule reply threading (`In-Reply-To`, folded middle-truncated `References`, normalized RFC 2047 `Subject: Re: <base>`), dual `text/plain` + `text/html` alternatives, and automatic `Auto-Submitted` stamping for non-human actors.
-2. **Gate 3:** Golden fixture corpus covering real-world Gmail/Outlook/Apple Mail/Thunderbird reply chains (including inline point-by-point replies), 200-char preheader spam, layout vs financial data tables, `.ics` invites, DSN bounces, UTF-7 XSS attempts, and MIME bombs.
+## Architecture Overview
+
+> [!IMPORTANT]
+> **SOLID Database-Agnostic Seam (`storage-core` + `storage-sqlite` + `storage-postgres`):**
+> Because `crates/engine` only sees `Arc<StorageBundle>` traits (`AccountAndPrincipalStore`, `MailStore`, `SearchAndVectorStore`, `CalendarStore`, `ContactsStore`, `FilesStore`, `WorkflowAndLeaseStore`, `EventOutboxStore`, `SecretVaultStore`, `BlobCasStore`), adding or swapping a database (SQLite/Turso/LibSQL $\leftrightarrow$ Postgres/Neon/CockroachDB) touches **zero** lines of `engine`, `drivers-*`, `api-http`, `api-mcp`, or `mailctl`.
+
+```mermaid
+flowchart TB
+    subgraph Callers["Headless Surfaces"]
+        HTTP["api-http (Axum + Utoipa OpenAPI 3.1 + Scalar + SSE + WS + Webhooks)"]
+        MCP["api-mcp (rmcp Stdio + Streamable HTTP /mcp)"]
+        CLI["mailctl (Clap + Dynamic Completions + jaq)"]
+    end
+
+    subgraph Core["Pure Domain & Engine (ZERO SQL / Provider Imports)"]
+        CM["core-model (Prefixed UUIDv7s, Entities, PermissionSet, Guardrails)"]
+        ENG["engine (ScopedWorkspace, VerifiedOutbound, Mail/Cal/Card/Files/Rules/AI)"]
+        SC["storage-core (Segregated SOLID Traits: MailStore, SearchStore, LeaseStore...)"]
+    end
+
+    subgraph StorageAdapters["Interchangeable Storage Adapters (Verified by storage-conformance)"]
+        SQLITE["storage-sqlite (Embedded WAL + FTS5 + SIMD Vector RRF)"]
+        PG["storage-postgres (Postgres 17 / Neon + pgvector HNSW + SKIP LOCKED + NOTIFY)"]
+        CAS["blob-cas (Streaming SHA-256 POSIX / S3 object_store + AES-256-GCM Vault)"]
+    end
+
+    subgraph DriverAdapters["5 Coarse Domain-Slice Driver Families (Backed by runtime-net)"]
+        DM["drivers-mail (IMAP4rev2 + M365 Shared, JMAP, Gmail, Graph Mail, POP3, SMTP/MTA)"]
+        DP["drivers-pim-files (CalDAV, Google, Graph, CardDAV, WebDAV, JMAP, ManageSieve, Links)"]
+    end
+
+    HTTP & MCP --> ENG
+    CLI --> HTTP
+    ENG --> CM & SC & DM & DP
+    SQLITE & PG & CAS -. "implements" .-> SC
+```
 
 ---
 
-### Phase 4 — Gmail Provider Adapter (`@mail-api/provider-gmail`) & Sync Engine
-1. Implement `GmailAuthAdapter`:
-   - `Web application` OAuth PKCE `S256` + OIDC `jose` verification (`iss`, `aud`, `sub`, `email`), capability-to-scope mapping (`gmail.readonly` default; `gmail.readonly + gmail.send` for send-only; `gmail.modify` for triage/drafts/full), actual `tokens.scope` checkbox parsing, `include_granted_scopes=true` + `prompt=consent` + `login_hint` upgrades, `/revoke` + `include_granted_scopes=false` downgrades, and single-flight refresh mutex.
-2. Implement `GmailSyncAdapter` & `GmailAttachmentAdapter`:
-   - HTTP/2 client (`concurrency ≤ 10`) + May 2026 quota cost table (`90 units/sec` refill, `600` burst).
-   - `labels.list` + `labels.get` role/count sync (`UNREAD` $\leftrightarrow$ `$seen` polarity inversion; `[Gmail]/All Mail` marked `virtual`).
-   - Pre-scan `getProfile().historyId` capture, newest-first 90-day windowed backfill, `BigInt(historyId)` comparison, full-page `history.list(maxResults=500)` drain with in-memory `messagesDeleted` vs `messagesAdded` draft-churn coalescing, and 2,000× cheaper `messages.list(labelIds=[...])` `404` cursor reconciliation.
-   - Default `15–30s` adaptive polling + optional outbound GCP Pub/Sub `StreamingPull` (`users.watch` renewed every 24h + 5-min fallback poll).
-3. Implement gated `GmailTriageAdapter`, `GmailDraftAdapter` (handling `drafts.update` message ID rotation + `batchModify` break-even at $N \ge 10$), and `GmailSendAdapter` (enforcing outer `threadId` + Base64URL upload).
-4. **Gate 4:** Simulated crash mid-sync, draft auto-save burst coalescing (0 wasted 60-unit calls), `404` expired `historyId` reconciliation, `invalid_grant` password-change halt (`reauthorization_required`), and live homelab OAuth verification.
+## Wave-Parallelized Orchestration & PR Gates
+
+Every PR (`PR-01` through `PR-18`) follows the strict 6-step pipeline enforced via [.agents/rules/pr-standards.md](.agents/rules/pr-standards.md) and [.github/pull_request_template.md](.github/pull_request_template.md):
+1. **`domain-modeling`:** Update [GLOSSARY.md](GLOSSARY.md) (and [docs/adr/](docs/adr/) only when the 3-part ADR bar holds).
+2. **PRD + Data Flows + Endpoint Docs:** Write `docs/prds/PR-XX-<slug>.md` (with Mermaid sequence/state diagrams) + `docs/endpoints/<domain>.md` + `openapi/openapi.v1.json`.
+3. **Parallel Wave Implementation:** Fan out independent crate slices within each wave on isolated branches following `codebase-design` deep-module seams.
+4. **Gate 1 — `thermo-nuclear-code-quality-review`:** Audit diff for `< 1,000` LOC file ceiling, zero `match provider` or SQL dialect leaks, atomic state updates, and "code-judo" simplifications.
+5. **Gate 2 — `deslop`:** Strip redundant comments, unnecessary defensive wrappers on internal invariants, cast churn, and deep nesting.
+6. **CI & GitHub PR (`gh pr create`):** Pass `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo deny check`, `./scripts/check_file_lengths.sh`, and `cargo nextest run`.
+
+```mermaid
+flowchart TD
+    W0["Wave 0 (Foundation): PR-01 Governance & Docs + PR-02 core-model & storage-core Traits"]
+    W0 --> P3A["Wave 1A: PR-03a storage-sqlite + storage-conformance + blob-cas"]
+    W0 --> P3B["Wave 1B: PR-03b storage-postgres (Postgres 17 / Neon + pgvector)"]
+    W0 --> P4["Wave 1C: PR-04 runtime-net (EndpointRuntime, OAuth, SSRF, Proxies, Autoconfig)"]
+    W0 --> P5["Wave 1D: PR-05 mime-context (MIME, DOM Slicer, rPGP/cms, OTP, Signals, Composer)"]
+
+    P3A & P3B & P4 & P5 --> W2["Wave 2 (Integration Seam): PR-06 engine Core (ScopedWorkspace, VerifiedOutbound, 5 Driver Traits)"]
+
+    W2 --> P7["Wave 3A: PR-07 IMAP4rev2, SMTP/MTA, POP3, M365 Shared & Local Archive"]
+    W2 --> P8["Wave 3B: PR-08 JMAP Mail Driver (Sync, SSE, HOLDFOR Held Sends)"]
+    W2 --> P9["Wave 3C: PR-09 Gmail REST + MS Graph Mail (ImmutableId) Drivers"]
+    W2 --> P10["Wave 3D: PR-10 api-http + corvusd + PR-11 mailctl CLI"]
+    W2 --> P12["Wave 3E: PR-12 Hybrid BM25+Vector Search & Monotonic Server Search"]
+
+    P7 & P8 & P9 & P10 & P12 --> P13["Wave 4A: PR-13 Rules, ManageSieve/Server-Rules, 5-Backend OOO & Cloud Links"]
+    P7 & P8 & P9 & P10 & P12 --> P14["Wave 4B: PR-14 Calendars (CalDAV/Google/Graph/JMAP) & iMIP Invitations"]
+    P7 & P8 & P9 & P10 & P12 --> P15["Wave 4C: PR-15 Contacts (CardDAV/People/Graph/JMAP) & vCard 2.1-4.0"]
+    P7 & P8 & P9 & P10 & P12 --> P16["Wave 4D: PR-16 Files (WebDAV + JMAP FileNode) & Attachment FTS Drive"]
+    P7 & P8 & P9 & P10 & P12 --> P17["Wave 4E: PR-17 Translation, AI & rmcp MCP + PR-18 Imports, Snapshots & Deploy"]
+```
 
 ---
 
-### Phase 5 — Fastify v5 OpenAPI 3.1 Server, Unified Event Feed & Generated SDK
-1. Build `@mail-api/contracts` & `apps/server`:
-   - Bearer `umail_...` auth, `Cache-Control: no-store`, RFC 9457 error handler, `/health/live`, `/health/ready`, and internal `:9090/metrics`.
-   - All read, `GET /v1/threads/:id/context`, streaming attachment download (`nosniff`, `attachment`), OAuth start/exchange, policy admin, gated triage/draft/send, token CRUD, and webhook management routes.
-   - **Unified Event Feed:** `GET /v1/events?after_seq=` (`410 Gone` if compacted) and `GET /v1/events/stream` SSE (`Last-Event-ID`, `X-Accel-Buffering: no`, 15s `: ping`).
-2. Emit `openapi/openapi.v1.json` (including top-level `webhooks:` with `thin` | `context` discriminator) and generate `@mail-api/sdk` via `@hey-api/openapi-ts` with CI drift enforcement.
-3. **Gate 5:** Two-account Testcontainers integration suite verifying cross-account unified search, strict `404` cross-token isolation, deduplicated thread context, SSE resume, and every 5-layer policy/idempotency/loop-guard rejection path.
+## Phased Delivery Breakdown
+
+### Wave 0: Private Repo Initialization, Governance & Pure Core Contracts (`PR-01` & `PR-02`)
+
+- **`PR-01` — Governance, Specification, Domain Glossary, ADRs & CI Gates:**
+  - Sync [SPEC.md](SPEC.md), [RESEARCH.md](RESEARCH.md), [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md), and [README.md](README.md).
+  - Establish [GLOSSARY.md](GLOSSARY.md), initial ADRs under [docs/adr/](docs/adr/), [docs/prds/PR-01-workspace-governance.md](docs/prds/PR-01-workspace-governance.md), and [docs/endpoints/README.md](docs/endpoints/README.md).
+  - Add `LICENSE-APACHE`, `LICENSE-MIT`, `rust-toolchain.toml`, `clippy.toml`, `deny.toml`, `scripts/check_file_lengths.sh`, `.agents/rules/pr-standards.md`, `.github/pull_request_template.md`, and `.github/workflows/ci.yml`.
+- **`PR-02` — Workspace `Cargo.toml`, `crates/core-model` & `crates/storage-core`:**
+  - Rust 2024 workspace (`resolver = "3"`), `#![forbid(unsafe_code)]`, pinned workspace dependencies.
+  - `crates/core-model/src/{lib.rs, ids.rs, mail.rs, calendar.rs, contacts.rs, files.rs, rules.rs, search_ast.rs, permissions.rs, guardrails.rs, errors.rs}` — prefixed UUIDv7 identifiers (`acc_`, `prf_`, `mbx_`, `thd_`, `msg_`, `dft_`, `mta_`, `cal_`, `cev_`, `inv_`, `abk_`, `ctc_`, `spc_`, `fil_`, `rul_`, `tok_`, `apr_`, `whk_`, `evt_`), canonical entities across all 5 domains, `PermissionPreset::Standard` default, `(Preset | AllowExtra) & !Forbid` `u128` `PermissionSet`, and `SendMode::{Disabled, ApprovalQueue, Autonomous}`.
+  - `crates/storage-core/src/{lib.rs, tx.rs, accounts.rs, mail.rs, search.rs, calendar.rs, contacts.rs, files.rs, workflows.rs, outbox.rs, cas_vault.rs}` — pure SOLID `#[async_trait]` repository & coordination seams (`StorageBundle`):
+
+```rust
+pub struct StorageBundle {
+    pub accounts: Arc<dyn AccountAndPrincipalStore>,
+    pub mail: Arc<dyn MailStore>,
+    pub search: Arc<dyn SearchAndVectorStore>,
+    pub calendar: Arc<dyn CalendarStore>,
+    pub contacts: Arc<dyn ContactsStore>,
+    pub files: Arc<dyn FilesStore>,
+    pub workflows: Arc<dyn WorkflowAndLeaseStore>,
+    pub outbox: Arc<dyn EventOutboxStore>,
+    pub vault: Arc<dyn SecretVaultStore>,
+    pub blobs: Arc<dyn BlobCasStore>,
+}
+```
 
 ---
 
-### Phase 6 — Standard Webhooks v1 Dispatcher & `mailctl` Headless CLI
-1. Implement `@mail-api/webhook-dispatcher` & `apps/worker`:
-   - `whsec_` HMAC-SHA256 Standard Webhooks v1 signing, 24h dual-secret rotation (`v1,sig1 v1,sig2`), `thin` (`<500 B`) vs policy-gated `context` (`<20 KiB`), 8-attempt jittered backoff, 50-failure circuit breaker, DLQ redrive, `/ping`, and the custom `undici.Agent` `connect.lookup` + `ipaddr.js` DNS-rebinding SSRF filter (`WEBHOOK_ALLOWED_INTERNAL_CIDRS`).
-2. Implement `apps/cli` (`mailctl`):
-   - Bootstrap admin token command, multi-instance XDG `0600` profiles, 3-path OAuth login (`Promise.race([loopbackListener, stderrPasteUrlPrompt])`), `--json`/`--ndjson`/`--jq`/`--plain` output, shell completions, deterministic exit codes (`0..5, 130`), and strict `--token-stdin`/`--token-file`/`MAILCTL_TOKEN` handling.
-3. **Gate 6:** Byte-level Standard Webhooks signature verification, simulated `TTL=0` DNS-rebinding SSRF block + LAN CIDR allowlist pass, DLQ redrive, and CLI pipe/exit-code/SSH-paste-back integration tests.
+### Wave 1 (4 Parallel Slices): Dual DB Adapters, Network Runtime & MIME/Context (`PR-03a`, `PR-03b`, `PR-04`, `PR-05`)
+
+- **`PR-03a` — `crates/blob-cas`, `crates/storage-conformance` & `crates/storage-sqlite`:**
+  - `crates/blob-cas/src/{lib.rs, posix.rs, s3.rs, vault.rs}` — Streaming SHA-256 CAS (`LocalPosixCas` + `S3CompatibleCas` via `object_store`) + HKDF-SHA256 / AES-256-GCM AAD `SecretVault`.
+  - `crates/storage-conformance/src/{lib.rs, accounts_suite.rs, mail_suite.rs, search_rrf_suite.rs, lease_outbox_suite.rs, pim_files_suite.rs}` — Shared Liskov substitution test harness (`run_full_conformance_suite(&StorageBundle)`).
+  - `crates/storage-sqlite/src/{lib.rs, migrations/*.sql, accounts.rs, mail.rs, search_fts_vec.rs, calendar.rs, contacts.rs, files.rs, workflows.rs, outbox.rs}` — Bundled SQLite WAL + contentless `FTS5` + `f16` SIMD vector RRF + atomic `UPDATE ... RETURNING` leases/outbox passing 100% of `storage-conformance` with zero external services.
+- **`PR-03b` — `crates/storage-postgres` (PostgreSQL 17 / Neon Serverless + `pgvector`):**
+  - `crates/storage-postgres/src/{lib.rs, migrations/*.sql, accounts.rs, mail.rs, search_pgvector.rs, calendar.rs, contacts.rs, files.rs, workflows.rs, outbox.rs}` — `sqlx::PgPool` + `sea-query` + `pgvector` `halfvec` HNSW iterative scan + `COMPRESSION lz4` + `FOR UPDATE SKIP LOCKED` + `LISTEN/NOTIFY`, compiled against identical `storage-core` traits & wired to `storage-conformance`.
+- **`PR-04` — `crates/runtime-net` (`EndpointRuntime`, Token Broker, SSRF, Proxies, Autoconfig & Watchdogs):**
+  - `crates/runtime-net/src/{lib.rs, runtime.rs, oauth_broker.rs, ssrf.rs, proxy_tunnel.rs, tls.rs, autoconfig.rs, pacing.rs, watchdogs.rs}` — Per-`(AccountId, Audience)` single-flight OAuth refresh (Entra dual-audience aware), token-bucket quota pacing, `Retry-After` backoff, Happy Eyeballs v2, SOCKS5 & 1-byte greeting-safe HTTP `CONNECT`, pre-STARTTLS buffer guard (CVE-2021-3618), Proton Bridge PEM pinning, 4-vector SSRF DNS resolver, concurrent `.well-known`/ISPDB/MX+`psl`/SRV autoconfig, and sync-staleness + OS-thread runtime watchdogs.
+- **`PR-05` — `crates/mime-context` (MIME, 4-Stage DOM Slicer, `rPGP`/`cms` Crypto, OTP, Signals & Composer):**
+  - `crates/mime-context/src/{lib.rs, inbound.rs, mime_plan.rs, flowed.rs, dom_slicer.rs, signals.rs, otp.rs, crypto_pgp.rs, crypto_smime.rs, outbound.rs, preflight.rs, photo_shrink.rs}` — Selective `BODYSTRUCTURE` `MimePlan` v5, Gmail double-UTF-8 & lenient QP decoders, `<=256` HTML nesting guard, `lol_html` + `ammonia` + `kuchikiki` 0DIN hidden-CSS pruning & inline-reply-preserving quote slicer + `htmd` GFM Markdown, `mail-auth` statistical server vouching, DKIM RFC 8058 unsubscribe check, DSN/ARF/MDN parsers, zero-regex OTP trie, pure-Rust OpenPGP/MIME (`pgp`) & S/MIME (`cms`), 4-invariant reply composer, forgotten-attachment preflight, and EXIF-stripping `<=1600px` JPEG shrinker.
 
 ---
 
-### Phase 7 — Hardened Homelab Docker Compose, Backup/Restore & Multi-Arch CI Release
-1. Author `deploy/Dockerfile` (non-root `1000:1000`, `read_only` rootfs compatible, single image supporting `ROLE=all|server|worker`), `deploy/compose.yaml`, `deploy/.env.example` (all write/send/context-webhook policies `false` by default), encrypted `pg_dump` + CAS archive backup/restore scripts, and `docs/` (`quickstart.md`, `google-oauth-setup.md`, `security-model.md`, `backup-restore.md`).
-2. Configure `.github/workflows/ci.yml` and `release.yml` (`@changesets/cli`, native `ubuntu-24.04` `amd64` + `ubuntu-24.04-arm` `arm64` GHCR builds with SLSA provenance).
-3. **Gate 7:** Clean `docker compose up` smoke test (`<150 MB` idle RAM in `ROLE=all`), graceful `SIGTERM` drain rehearsal, backup + restore with webhook dispatch paused, and `mailctl doctor` validation.
+### Wave 2: `crates/engine` Core Seam — `ScopedWorkspace`, `VerifiedOutbound<T>` & 5 Coarse Driver Traits (`PR-06`)
+
+- `crates/engine/src/{lib.rs, drivers.rs, workspace.rs, guardrails.rs, threading.rs, sync_supervisor.rs, mail/{mod.rs, triage.rs, compose.rs, transfers.rs}, workflows/{snooze.rs, reminders.rs, approvals.rs}}`
+- Connects `storage-core` (`StorageBundle`), `mime-context`, and the 5 coarse driver traits (`MailDriver`, `CalendarDriver`, `ContactsDriver`, `FilesDriver`, `ServerRulesDriver`) behind `ScopedWorkspace` (15ns permission bitmask evaluation + container intersection + 7-day reversible action undo + `VerifiedOutbound<T>` compile-time witness).
+
+---
+
+### Wave 3 (5 Parallel Slices): Mail Drivers, HTTP/SSE/WS/Webhook Server, `mailctl` CLI & Hybrid Search (`PR-07`–`PR-12`)
+
+- **`PR-07` — IMAP4rev2 (`imap-next`), SMTP (`mail-send`), MTA Relays, POP3, M365 Shared Mailboxes & Local Archive:**
+  - `crates/drivers-mail/src/{lib.rs, quirks.rs, imap/{mod.rs, sync.rs, idle.rs, search.rs}, smtp.rs, mta_relay.rs, pop3.rs, local_archive.rs}`
+- **`PR-08` — JMAP Mail Driver (`jmap-client`):**
+  - `crates/drivers-mail/src/jmap/{mod.rs, sync.rs, push.rs, held_send.rs, identities.rs}`
+- **`PR-09` — Gmail REST Driver & Native Microsoft Graph Mail Driver:**
+  - `crates/drivers-mail/src/{gmail/{mod.rs, oauth.rs, sync.rs, watch.rs}, graph_mail/{mod.rs, sync.rs}}`
+- **`PR-10` & `PR-11` — `crates/api-http`, `crates/corvusd` & `crates/mailctl` CLI:**
+  - `crates/api-http/src/{lib.rs, openapi.rs, problem.rs, auth_extractor.rs, sse_ws.rs, webhook_dispatcher.rs, routes/*.rs}`
+  - `crates/corvusd/src/main.rs` (Runtime `DATABASE_URL` factory wiring `SqliteStorage` or `PostgresStorage` into `StorageBundle`)
+  - `crates/mailctl/src/{main.rs, config.rs, oauth_flow.rs, output.rs, commands/*.rs}`
+- **`PR-12` — Hybrid Search Engine (`SearchQueryAst`, RRF, 3-Valued Server Search & Saved Searches):**
+  - `crates/engine/src/search/{mod.rs, parser.rs, server_algebra.rs, embeddings.rs}` + `/v1/search` & `/v1/saved-searches` routes.
+
+---
+
+### Wave 4 (5 Parallel Slices): Rules/Sieve/OOO/Links, Calendars/iMIP, Contacts, Files, AI/MCP & Import/Deploy (`PR-13`–`PR-18`)
+
+- **`PR-13` — Canonical Rules, ManageSieve/JMAP/Gmail/Graph Server-Rule Offload, 5-Backend OOO & Cloud Share Links:**
+  - `crates/engine/src/rules/{mod.rs, compiler.rs, ooo.rs}`
+  - `crates/drivers-pim-files/src/{sieve_managesieve.rs, sieve_jmap.rs, rules_gmail.rs, rules_graph.rs, cloud_links/{gdrive.rs, onedrive.rs, nextcloud.rs}}`
+- **`PR-14` — Calendar Engine (`calcard`), CalDAV/Google-Hybrid/Graph/JMAP Drivers & `AnswerRoute` iMIP Invitations:**
+  - `crates/engine/src/calendar/{mod.rs, edit_ics.rs, invitations.rs, reminders.rs}`
+  - `crates/drivers-pim-files/src/calendar/{caldav.rs, google_hybrid.rs, graph_cal.rs, jmap_cal.rs}`
+- **`PR-15` — Contacts Engine, CardDAV/Google-People/Graph/JMAP Drivers, Learned Directory & vCard 2.1–4.0 Import/Merge:**
+  - `crates/engine/src/contacts/{mod.rs, vcard_patch.rs, import_merge.rs, learned.rs}`
+  - `crates/drivers-pim-files/src/contacts/{carddav.rs, google_people.rs, graph_contacts.rs, jmap_contacts.rs}`
+- **`PR-16` — Unified Files (`WebDAV` + `JMAP FileNode`) & Mail Attachment Full-Text Virtual Drive:**
+  - `crates/engine/src/files/{mod.rs, attachment_drive.rs}`
+  - `crates/drivers-pim-files/src/files/{webdav.rs, jmap_files.rs}`
+- **`PR-17` & `PR-18` — Privacy-First Translation, Streaming AI Assistant, `rmcp` MCP Server, Foreign Mail/Account Imports, Snapshots & Deploy:**
+  - `crates/engine/src/{translate/{mod.rs, dom_tags.rs, providers.rs}, ai/{mod.rs, hallucination.rs, categorize.rs}, import/{mod.rs, scan.rs, mbox.rs, thunderbird.rs, k9.rs}, snapshot.rs}`
+  - `crates/api-mcp/src/{lib.rs, tools.rs, spotlighting.rs}`
+  - `deploy/{Dockerfile, compose.yaml, .env.example}`, `.github/workflows/release.yml`, `docs/{quickstart.md, oauth-setup.md, operations.md}`
+
+---
+
+## Verification Plan
+
+### Automated Tests (Executed Natively on Every PR)
+
+```bash
+# 1. Formatting, strict Clippy lints, license compliance, and <1,000 LOC ceiling
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo deny check licenses bans advisories
+./scripts/check_file_lengths.sh --max-lines 999
+
+# 2. Full unit, wire-protocol, and SOLID storage-conformance suite (runs natively against storage-sqlite;
+#    also runs against storage-postgres in GitHub Actions or when TEST_POSTGRES_URL is set)
+cargo nextest run --workspace --all-features
+
+# 3. OpenAPI 3.1 contract zero-drift check
+cargo test -p api-http openapi_spec_is_up_to_date
+```
+
+### Manual Verification
+1. Launch `corvusd` locally in zero-daemon mode (`DATABASE_URL=sqlite://./data/corvus.db cargo run -p corvusd`) and verify Scalar API docs at `http://127.0.0.1:8080/docs`, `/health/ready`, and `<35 MB` RSS—then point `DATABASE_URL=postgres://...` (local Postgres or Neon) and verify identical API behavior with zero code changes.
+2. Enroll test accounts via `mailctl accounts connect`, verify configurable `standard` $\leftrightarrow$ `triage_and_draft` $\leftrightarrow$ `read_only` $\leftrightarrow$ `full` policy transitions, SSE `/v1/events/stream`, and `mailctl mcp stdio`.
