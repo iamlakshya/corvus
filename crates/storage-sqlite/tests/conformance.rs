@@ -101,7 +101,6 @@ async fn vault_adapter_rotates_retired_k1_envelope_to_active_k2() {
         .expect("unseal k1 with v2 vault");
     assert_eq!(pt, b"oauth-refresh-token-xyz");
 
-    // Rotating re-seals under k2
     let rotated = adapter_v2
         .rotate(&aad, &sealed_k1)
         .await
@@ -156,7 +155,7 @@ async fn sqlite_emits_in_process_wakeup_and_outbox_notifications_and_handles_spe
         .expect("append_event");
     assert_eq!(outbox_rx.try_recv().expect("outbox seq broadcast"), evt.seq);
 
-    // Special FTS5 punctuation characters in query MUST NOT cause FTS5 syntax errors.
+    // Punctuation in FTS5 queries must be escaped rather than causing syntax errors.
     let msg_id = MessageId::new_v7();
     bundle
         .search
@@ -280,7 +279,7 @@ async fn search_enforces_empty_profile_isolation_nul_safety_and_negated_filters(
             .expect("upsert embedding");
     }
 
-    // Empty profile MUST return 0 lexical & 0 hybrid hits (never leak other accounts).
+    // Empty profile must return zero lexical and hybrid hits.
     let empty_profile_query = SearchQueryAst {
         raw_query: "alpha".to_owned(),
         mode: SearchMode::Hybrid,
@@ -506,7 +505,7 @@ async fn wal_concurrent_automation_claims_and_pre_lease_wakeups_are_race_free() 
     let acc = AccountId::new_v7();
     let t0 = Utc.timestamp_opt(1_735_200_000, 0).single().expect("ts");
 
-    // Wakeup bumped BEFORE first lease acquire is preserved and unheld ack is rejected.
+    // Wakeup bumped before first lease acquire is preserved; unheld ack is rejected.
     assert_eq!(
         bundle
             .workflows

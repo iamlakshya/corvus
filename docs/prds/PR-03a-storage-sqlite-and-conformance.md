@@ -38,7 +38,7 @@ Corvus isolates all domain orchestration in `crates/engine` behind 10 segregated
 
 ### 2.3 Atomic CAS, Fenced Leases, and Wake-Up Coalescing
 - **Idempotency (`reserve_idempotency`):** Transactional expiry cleanup (`expires_at <= now`) + `INSERT OR IGNORE`, returning `Acquired` vs `Existing(record)` race-free.
-- **Draft Ownership (`compare_and_swap_draft_owner`):** Single-statement atomic `UPDATE drafts SET owner_principal = ? WHERE id = ? AND owner_principal [IS NULL | = ?]`.
+- **Draft Ownership (`compare_and_swap_draft_owner`):** Single-statement atomic `UPDATE drafts SET owner_principal = ?2 WHERE id = ?1 AND owner_principal IS ?3`.
 - **Auto-Reply CAS (`compare_and_swap_auto_reply`):** Enforces `saved_at` compare-and-swap (`INSERT OR IGNORE` for `None`, `WHERE saved_at = ?` for `Some`) to reject stale overwrites.
 - **Fenced `SyncLease`:** `release_sync_lease` expires the lease (`expires_at = 1970-01-01T00:00:00.000000000Z`, `holder_id = ''`) instead of deleting the row, preserving `pending_wakeup_seq` and `processed_wakeup_seq` so concurrent push wake-ups are never lost across worker handoffs. `bump_wakeup_seq` also broadcasts `(AccountId, ResourceDomain)` on an in-process `tokio::sync::broadcast` channel.
 - **Scheduled Automations & Webhook Deliveries:** Transactional `UPDATE ... RETURNING` claims due `Pending` rows or expired `Claimed`/`InFlight` leases with unique `claim_token` fencing. `AutomationState::MaybeSent` is terminal to automatic reclaim, preventing duplicate outbound emails after ambiguous transport timeouts.
@@ -104,3 +104,6 @@ flowchart TB
 | Full Liskov conformance against file-backed WAL SQLite + `LocalPosixCas` | `full_conformance_suite_passes_against_tempdir_wal_sqlite` (asserts `journal_mode=wal`, `foreign_keys=1`). |
 | Zero-downtime vault rotation (`k1 -> k2`) | `vault_adapter_rotates_retired_k1_envelope_to_active_k2`. |
 | In-process wakeup/outbox broadcasts & FTS5 punctuation safety | `sqlite_emits_in_process_wakeup_and_outbox_notifications_and_handles_special_fts_chars`. |
+| Empty-profile tenant isolation, NUL safety & negated filters | `search_enforces_empty_profile_isolation_nul_safety_and_negated_filters`. |
+| SQL `LIKE` wildcard escaping (`\`, `%`, `_`) | `like_searches_escape_sql_wildcards_literally`. |
+| WAL concurrent automation claims & pre-lease wakeups | `wal_concurrent_automation_claims_and_pre_lease_wakeups_are_race_free`. |

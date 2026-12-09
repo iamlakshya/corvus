@@ -393,7 +393,7 @@ async fn test_fenced_sync_leases_and_wakeups(bundle: &StorageBundle, account_id:
         "ack seq1"
     ));
 
-    // CRITICAL INVARIANT: release_sync_lease MUST preserve pending_wakeup_seq & processed_wakeup_seq!
+    // release_sync_lease must preserve wakeup sequence counters across handoffs.
     assert!(must(
         bundle
             .workflows
@@ -539,7 +539,7 @@ async fn test_scheduled_automations(bundle: &StorageBundle, account_id: AccountI
         "complete valid token"
     ));
 
-    // Mark maybe_sent — MUST NEVER be re-claimed automatically
+    // MaybeSent must not be automatically reclaimed.
     assert!(must(
         bundle
             .workflows
@@ -566,7 +566,7 @@ async fn test_scheduled_automations(bundle: &StorageBundle, account_id: AccountI
         "fail_automation retry"
     ));
 
-    // At retry_time, only job_retry is reclaimed (NOT job_maybe!)
+    // Only job_retry is reclaimed at retry_time; job_maybe remains untouched.
     let reclaimed = must(
         bundle
             .workflows
@@ -711,7 +711,6 @@ async fn test_outbox_and_webhook_deliveries(bundle: &StorageBundle, account_id: 
     let token2 = must_some(claimed2[0].claim_token.clone(), "token2");
     assert_ne!(token1, token2);
 
-    // Stale token1 MUST be rejected
     let ok_outcome = WebhookDeliveryOutcome {
         state: WebhookDeliveryState::Succeeded,
         http_status: Some(200),
@@ -726,7 +725,6 @@ async fn test_outbox_and_webhook_deliveries(bundle: &StorageBundle, account_id: 
             .await,
         "record delivery stale token"
     ));
-    // Active token2 succeeds
     assert!(must(
         bundle
             .outbox

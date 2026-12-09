@@ -470,14 +470,13 @@ pub(crate) async fn resolve_entity_by_remote_locator(
     remote_id: &str,
     secondary_key: Option<&str>,
 ) -> StorageResult<Option<LocatorRecord>> {
-    let kind_tag = enum_tag(&kind)?;
     let row = sqlx::query(
         "SELECT account_id, kind, entity_id, remote_id, secondary_key, etag_or_modseq, updated_at
          FROM locators
          WHERE account_id = ?1 AND kind = ?2 AND remote_id = ?3 AND secondary_key IS ?4",
     )
     .bind(account_id.to_string())
-    .bind(kind_tag)
+    .bind(enum_tag(&kind)?)
     .bind(remote_id)
     .bind(secondary_key)
     .fetch_optional(pool)

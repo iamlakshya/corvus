@@ -15,9 +15,7 @@ pub(crate) struct CompiledSearch {
 pub(crate) fn compile_query(query: &SearchQueryAst) -> CompiledSearch {
     let mut compiled = CompiledSearch::default();
     if let Some(expr) = &query.expr {
-        if let Some(clause) = build_fts_clause(expr, &mut compiled) {
-            compiled.fts_match = Some(clause);
-        }
+        compiled.fts_match = build_fts_clause(expr, &mut compiled);
     } else {
         let fallback = tokenize_raw_to_fts(&query.raw_query);
         if !fallback.is_empty() {
@@ -124,8 +122,7 @@ pub(crate) fn apply_structured_filters(
     qb: &mut QueryBuilder<Sqlite>,
     filters: &[(SearchFilterField, String, bool)],
 ) {
-    for (field, val, negated) in filters {
-        let neg = *negated;
+    for &(field, ref val, neg) in filters {
         match field {
             SearchFilterField::HasAttachment => {
                 let want = parse_bool_flag(val) ^ neg;

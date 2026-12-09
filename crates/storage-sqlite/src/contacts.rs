@@ -200,11 +200,6 @@ impl ContactsStore for SqliteStorage {
         is_outbound_send: bool,
         seen_at: DateTime<Utc>,
     ) -> StorageResult<LearnedContact> {
-        let normalized_email = email.trim().to_ascii_lowercase();
-        let id = LearnedContactId::new_v7();
-        let send_inc: i64 = i64::from(is_outbound_send);
-        let recv_inc: i64 = i64::from(!is_outbound_send);
-
         let row = sqlx::query(
             "INSERT INTO learned_contacts (id, account_id, email, display_name, send_count, recv_count, last_seen_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -215,12 +210,12 @@ impl ContactsStore for SqliteStorage {
                 last_seen_at = MAX(learned_contacts.last_seen_at, excluded.last_seen_at)
              RETURNING id, account_id, email, display_name, send_count, recv_count, last_seen_at",
         )
-        .bind(id.to_string())
+        .bind(LearnedContactId::new_v7().to_string())
         .bind(account_id.to_string())
-        .bind(&normalized_email)
+        .bind(email.trim().to_ascii_lowercase())
         .bind(display_name)
-        .bind(send_inc)
-        .bind(recv_inc)
+        .bind(i64::from(is_outbound_send))
+        .bind(i64::from(!is_outbound_send))
         .bind(fmt_ts(seen_at))
         .fetch_one(&self.pool)
         .await

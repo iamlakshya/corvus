@@ -142,7 +142,6 @@ async fn test_blob_cas(bundle: &StorageBundle) {
         ),
         0
     );
-    // Saturating at 0
     assert_eq!(
         must(
             bundle.blobs.decrement_ref(&meta1.sha256).await,
@@ -166,7 +165,6 @@ async fn test_blob_cas(bundle: &StorageBundle) {
         "pinned blob must survive sweep_unreferenced"
     );
 
-    // Unpin and sweep reclaims the blob
     must(
         bundle.blobs.set_pinned(&meta1.sha256, false).await,
         "set_pinned false",

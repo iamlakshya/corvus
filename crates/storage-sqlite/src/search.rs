@@ -6,7 +6,7 @@ use core_model::{AccountId, MessageId, ProfileId, SavedSearch, SearchQueryAst};
 use sqlx::{QueryBuilder, Sqlite};
 use storage_core::{
     AffinityBoost, FusedSearchHit, LexicalHit, QueryEmbedding, RrfConfig, SearchAndVectorStore,
-    StorageError, StorageResult, VectorHit, compute_rrf_fusion,
+    StorageResult, VectorHit, compute_rrf_fusion,
 };
 
 use crate::SqliteStorage;
@@ -77,9 +77,7 @@ impl SearchAndVectorStore for SqliteStorage {
         embedding: &[f32],
     ) -> StorageResult<()> {
         let (blob, norm) = encode_embedding(embedding)?;
-        let dims = i64::try_from(embedding.len()).map_err(|_| StorageError::InvalidInput {
-            detail: "embedding length exceeds i64".to_owned(),
-        })?;
+        let dims = i64::try_from(embedding.len()).unwrap_or(i64::MAX);
         sqlx::query(
             "INSERT INTO message_embeddings (message_id, model_id, account_id, dims, l2_norm, vector_blob)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -124,10 +122,7 @@ impl SearchAndVectorStore for SqliteStorage {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let dims =
-            i64::try_from(embedding.vector.len()).map_err(|_| StorageError::InvalidInput {
-                detail: "query embedding length exceeds i64".to_owned(),
-            })?;
+        let dims = i64::try_from(embedding.vector.len()).unwrap_or(i64::MAX);
 
         let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
             "SELECT message_id, account_id, l2_norm, vector_blob
@@ -179,7 +174,7 @@ impl SearchAndVectorStore for SqliteStorage {
             return Ok(Vec::new());
         }
         let account_scope = self.resolve_query_accounts(query).await?;
-        if matches!(account_scope, Some(ref ids) if ids.is_empty()) {
+        if account_scope.as_ref().is_some_and(Vec::is_empty) {
             return Ok(Vec::new());
         }
 
@@ -304,20 +299,20 @@ impl SqliteStorage {
         account_scope: Option<&[AccountId]>,
         limit: u32,
     ) -> StorageResult<Vec<LexicalHit>> {
-        if let Some(accounts) = account_scope
-            && accounts.is_empty()
-        {
+        if account_scope.is_some_and(<[AccountId]>::is_empty) {
             return Ok(Vec::new());
         }
 
         let compiled = compile_query(query);
-        let mut qb: QueryBuilder<Sqlite> = if compiled.fts_match.is_some() {
-            QueryBuilder::new(
+        let mut qb: QueryBuilder<Sqlite> = if let Some(ref fts_q) = compiled.fts_match {
+            let mut q = QueryBuilder::new(
                 "SELECT f.message_id, f.account_id, -bm25(messages_fts) AS score
                  FROM messages_fts f
                  LEFT JOIN messages m ON m.id = f.message_id
                  WHERE messages_fts MATCH ",
-            )
+            );
+            q.push_bind(fts_q.clone());
+            q
         } else {
             QueryBuilder::new(
                 "SELECT f.message_id, f.account_id, 1.0 AS score
@@ -326,9 +321,6 @@ impl SqliteStorage {
                  WHERE 1=1",
             )
         };
-        if let Some(ref fts_q) = compiled.fts_match {
-            qb.push_bind(fts_q.clone());
-        }
 
         if let Some(accounts) = account_scope {
             push_in_clause(&mut qb, "f.account_id", accounts);
@@ -372,13 +364,11 @@ impl SqliteStorage {
         lexical: &[LexicalHit],
         vector: &[VectorHit],
     ) -> StorageResult<HashMap<MessageId, AffinityBoost>> {
-        let mut ids: HashSet<MessageId> = HashSet::new();
-        for h in lexical {
-            ids.insert(h.message_id);
-        }
-        for h in vector {
-            ids.insert(h.message_id);
-        }
+        let ids: HashSet<MessageId> = lexical
+            .iter()
+            .map(|h| h.message_id)
+            .chain(vector.iter().map(|h| h.message_id))
+            .collect();
         if ids.is_empty() {
             return Ok(HashMap::new());
         }

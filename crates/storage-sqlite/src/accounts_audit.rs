@@ -6,8 +6,7 @@ use core_model::{
 use sqlx::sqlite::SqliteRow;
 use sqlx::{QueryBuilder, Sqlite, SqlitePool};
 use storage_core::{
-    AuditUndoOp, IdempotencyRecord, IdempotencyReservation, IdempotencyState, StorageError,
-    StorageResult,
+    AuditUndoOp, IdempotencyRecord, IdempotencyReservation, StorageError, StorageResult,
 };
 
 use crate::codec::{
@@ -402,7 +401,7 @@ fn decode_idempotency_row(row: &SqliteRow) -> StorageResult<IdempotencyRecord> {
         operation: row_get(row, "operation")?,
         idempotency_key: row_get(row, "idempotency_key")?,
         request_payload_sha256: row_get(row, "request_payload_sha256")?,
-        state: parse_enum_tag::<IdempotencyState>(&state_str)?,
+        state: parse_enum_tag(&state_str)?,
         response_json: resp_raw.as_deref().map(from_json).transpose()?,
         created_at: parse_ts(&created_raw)?,
         expires_at: parse_ts(&expires_raw)?,

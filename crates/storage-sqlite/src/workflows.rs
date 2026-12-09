@@ -20,7 +20,6 @@ use crate::leases;
 #[async_trait]
 impl WorkflowAndLeaseStore for SqliteStorage {
     async fn upsert_rule(&self, rule: &MailRule) -> StorageResult<()> {
-        let payload_json = to_json(rule)?;
         sqlx::query(
             "INSERT INTO mail_rules (id, account_id, priority, payload_json)
              VALUES (?1, ?2, ?3, ?4)
@@ -32,7 +31,7 @@ impl WorkflowAndLeaseStore for SqliteStorage {
         .bind(rule.id.to_string())
         .bind(rule.account_id.to_string())
         .bind(rule.priority)
-        .bind(payload_json)
+        .bind(to_json(rule)?)
         .execute(&self.pool)
         .await
         .map_err(map_sqlx)?;
@@ -196,8 +195,6 @@ impl WorkflowAndLeaseStore for SqliteStorage {
     }
 
     async fn upsert_snooze(&self, snooze: &SnoozeRecord) -> StorageResult<()> {
-        let state = enum_tag(&snooze.state)?;
-        let payload_json = to_json(snooze)?;
         sqlx::query(
             "INSERT INTO snoozes (id, account_id, snooze_until, state, updated_at, payload_json)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -211,9 +208,9 @@ impl WorkflowAndLeaseStore for SqliteStorage {
         .bind(&snooze.id)
         .bind(snooze.account_id.to_string())
         .bind(fmt_ts(snooze.snooze_until))
-        .bind(state)
+        .bind(enum_tag(&snooze.state)?)
         .bind(fmt_ts(snooze.updated_at))
-        .bind(payload_json)
+        .bind(to_json(snooze)?)
         .execute(&self.pool)
         .await
         .map_err(map_sqlx)?;
@@ -268,8 +265,6 @@ impl WorkflowAndLeaseStore for SqliteStorage {
     }
 
     async fn upsert_reply_reminder(&self, reminder: &ReplyReminder) -> StorageResult<()> {
-        let state = enum_tag(&reminder.state)?;
-        let payload_json = to_json(reminder)?;
         sqlx::query(
             "INSERT INTO reply_reminders (id, account_id, remind_at, state, updated_at, payload_json)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -283,9 +278,9 @@ impl WorkflowAndLeaseStore for SqliteStorage {
         .bind(&reminder.id)
         .bind(reminder.account_id.to_string())
         .bind(fmt_ts(reminder.remind_at))
-        .bind(state)
+        .bind(enum_tag(&reminder.state)?)
         .bind(fmt_ts(reminder.updated_at))
-        .bind(payload_json)
+        .bind(to_json(reminder)?)
         .execute(&self.pool)
         .await
         .map_err(map_sqlx)?;

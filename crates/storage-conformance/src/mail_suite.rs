@@ -492,7 +492,6 @@ async fn test_drafts_and_cas_handoff(bundle: &StorageBundle, account_id: Account
         1
     );
 
-    // CAS None -> Some(p1) succeeds
     assert!(must(
         bundle
             .mail
@@ -500,7 +499,6 @@ async fn test_drafts_and_cas_handoff(bundle: &StorageBundle, account_id: Account
             .await,
         "cas None -> p1"
     ));
-    // Stale CAS None -> Some(p2) rejected
     assert!(!must(
         bundle
             .mail
@@ -508,7 +506,6 @@ async fn test_drafts_and_cas_handoff(bundle: &StorageBundle, account_id: Account
             .await,
         "cas stale None -> p2"
     ));
-    // Valid handoff p1 -> p2 succeeds
     assert!(must(
         bundle
             .mail
@@ -522,7 +519,6 @@ async fn test_drafts_and_cas_handoff(bundle: &StorageBundle, account_id: Account
     );
     assert_eq!(owned.owner_principal, Some(p2));
 
-    // Release p2 -> None succeeds
     assert!(must(
         bundle
             .mail
@@ -531,7 +527,6 @@ async fn test_drafts_and_cas_handoff(bundle: &StorageBundle, account_id: Account
         "cas p2 -> None"
     ));
 
-    // Verify delete_draft works on a second throwaway draft
     let temp = Draft {
         id: DraftId::new_v7(),
         ..draft

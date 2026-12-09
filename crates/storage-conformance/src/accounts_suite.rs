@@ -577,7 +577,6 @@ async fn test_audit_undo_and_send_approvals(
     );
     assert!(pending_page.items.iter().any(|a| a.id == approval.id));
 
-    // Stale CAS fails
     assert!(!must(
         bundle
             .accounts
@@ -592,7 +591,6 @@ async fn test_audit_undo_and_send_approvals(
             .await,
         "update_approval_status stale"
     ));
-    // Valid CAS succeeds
     let reviewed_at = base + Duration::seconds(60);
     assert!(must(
         bundle
