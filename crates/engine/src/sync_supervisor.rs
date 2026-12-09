@@ -1,0 +1,271 @@
+//! Fenced [`SyncSupervisor`] with coalesced wakeup sequencing.
+//!
+//! Coordinates multi-worker account synchronization via `WorkflowAndLeaseStore`:
+//! mid-sync push notifications bump `pending_wakeup_seq` atomically, and the
+//! lease holder loops immediately whenever `pending_wakeup_seq > processed_wakeup_seq`
+//! so zero push wakeups are ever dropped.
+
+use std::future::Future;
+use std::sync::Arc;
+
+use chrono::Utc;
+use core_model::{AccountId, CorvusError, ResourceDomain};
+use runtime_net::EndpointRuntime;
+use storage_core::{StorageBundle, SyncCheckpoint};
+use tracing::{debug, warn};
+
+use crate::drivers::{DriverCtx, DriverRegistry, SyncBatch};
+
+/// Default lease duration in seconds for fenced sync loops.
+pub const DEFAULT_SYNC_LEASE_TTL_SECS: u64 = 60;
+
+/// Default maximum coalesced passes executed within a single lease acquisition
+/// to prevent starvation across accounts under continuous push storms.
+pub const DEFAULT_MAX_PASSES_PER_LEASE: u32 = 16;
+
+/// Summary returned after [`SyncSupervisor`] completes a coalesced sync run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncPassOutcome {
+    pub account_id: AccountId,
+    pub domain: ResourceDomain,
+    pub lease_epoch: u64,
+    pub passes_executed: u32,
+    pub final_checkpoint: Option<String>,
+    pub processed_wakeup_seq: u64,
+    pub pending_wakeup_seq: u64,
+}
+
+/// Fenced multi-worker sync coordinator guaranteeing zero dropped mid-sync wakeups.
+#[derive(Clone)]
+pub struct SyncSupervisor {
+    storage: StorageBundle,
+    drivers: Arc<DriverRegistry>,
+    runtime: Arc<EndpointRuntime>,
+    holder_id: String,
+    lease_ttl_secs: u64,
+    max_passes_per_lease: u32,
+}
+
+impl SyncSupervisor {
+    #[must_use]
+    pub fn new(
+        storage: StorageBundle,
+        drivers: Arc<DriverRegistry>,
+        runtime: Arc<EndpointRuntime>,
+        holder_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            storage,
+            drivers,
+            runtime,
+            holder_id: holder_id.into(),
+            lease_ttl_secs: DEFAULT_SYNC_LEASE_TTL_SECS,
+            max_passes_per_lease: DEFAULT_MAX_PASSES_PER_LEASE,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_lease_ttl_secs(mut self, ttl_secs: u64) -> Self {
+        self.lease_ttl_secs = ttl_secs;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_max_passes_per_lease(mut self, max_passes: u32) -> Self {
+        self.max_passes_per_lease = max_passes;
+        self
+    }
+
+    /// Atomically records an incoming push / manual wakeup for `(account_id, domain)`.
+    ///
+    /// If a worker currently holds the sync lease, its post-pass check observes
+    /// `pending_wakeup_seq > processed_wakeup_seq` and immediately executes another pass.
+    pub async fn notify_wakeup(
+        &self,
+        account_id: AccountId,
+        domain: ResourceDomain,
+    ) -> Result<u64, CorvusError> {
+        let seq = self
+            .storage
+            .workflows
+            .bump_wakeup_seq(account_id, domain)
+            .await?;
+        Ok(seq)
+    }
+
+    /// Runs a fenced, coalesced mail delta sync using the registered [`crate::drivers::MailDriver`].
+    pub async fn sync_mail_account(
+        &self,
+        account_id: AccountId,
+    ) -> Result<Option<SyncPassOutcome>, CorvusError> {
+        let driver = self
+            .drivers
+            .mail_driver(account_id)
+            .ok_or_else(|| CorvusError::NotFound {
+                resource: "mail_driver",
+                id: account_id.to_string(),
+            })?;
+
+        let runtime = Arc::clone(&self.runtime);
+        self.run_coalesced_sync(
+            account_id,
+            ResourceDomain::Mail,
+            move |_epoch, checkpoint| {
+                let driver = Arc::clone(&driver);
+                let ctx = DriverCtx::new(account_id, Arc::clone(&runtime));
+                async move {
+                    driver
+                        .sync_delta(&ctx, checkpoint.as_deref())
+                        .await
+                        .map_err(CorvusError::from)
+                }
+            },
+        )
+        .await
+    }
+
+    /// Acquires a two-tier concurrency permit and fenced [`storage_core::SyncLease`],
+    /// then executes `sync_pass` in a loop until `processed_wakeup_seq == pending_wakeup_seq`
+    /// (and `batch.has_more == false`) or `max_passes_per_lease` is reached.
+    ///
+    /// Returns `Ok(None)` if another worker currently holds an unexpired lease.
+    pub async fn run_coalesced_sync<F, Fut>(
+        &self,
+        account_id: AccountId,
+        domain: ResourceDomain,
+        mut sync_pass: F,
+    ) -> Result<Option<SyncPassOutcome>, CorvusError>
+    where
+        F: FnMut(u64, Option<String>) -> Fut,
+        Fut: Future<Output = Result<SyncBatch, CorvusError>>,
+    {
+        let _permit = self
+            .runtime
+            .acquire_sync_permit(&account_id.to_string())
+            .await
+            .map_err(|err| CorvusError::Internal {
+                detail: format!("failed to acquire sync concurrency permit: {err}"),
+            })?;
+
+        let now = Utc::now();
+        let Some(mut lease) = self
+            .storage
+            .workflows
+            .acquire_sync_lease(
+                account_id,
+                domain,
+                &self.holder_id,
+                now,
+                self.lease_ttl_secs,
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+
+        let lease_epoch = lease.lease_epoch;
+        let mut passes_executed = 0u32;
+        let mut final_checkpoint = self
+            .storage
+            .workflows
+            .get_sync_checkpoint(account_id, domain, "delta")
+            .await?
+            .map(|cp| cp.cursor);
+
+        let loop_result: Result<(), CorvusError> = async {
+            loop {
+                let target_seq = lease.pending_wakeup_seq;
+                let batch = sync_pass(lease_epoch, final_checkpoint.clone()).await?;
+                passes_executed = passes_executed.saturating_add(1);
+
+                if let Some(next_cursor) = batch.next_checkpoint {
+                    self.storage
+                        .workflows
+                        .upsert_sync_checkpoint(&SyncCheckpoint {
+                            account_id,
+                            domain,
+                            scope_key: "delta".to_owned(),
+                            cursor: next_cursor.clone(),
+                            updated_at: Utc::now(),
+                        })
+                        .await?;
+                    final_checkpoint = Some(next_cursor);
+                }
+
+                let acked = self
+                    .storage
+                    .workflows
+                    .ack_wakeup_seq(account_id, domain, lease_epoch, target_seq)
+                    .await?;
+                if !acked {
+                    warn!(
+                        %account_id,
+                        ?domain,
+                        lease_epoch,
+                        "sync lease epoch fenced out during wakeup ack"
+                    );
+                    break;
+                }
+
+                let Some(renewed) = self
+                    .storage
+                    .workflows
+                    .renew_sync_lease(
+                        account_id,
+                        domain,
+                        &self.holder_id,
+                        lease_epoch,
+                        Utc::now(),
+                        self.lease_ttl_secs,
+                    )
+                    .await?
+                else {
+                    warn!(
+                        %account_id,
+                        ?domain,
+                        lease_epoch,
+                        "sync lease lost during renewal"
+                    );
+                    break;
+                };
+                lease = renewed;
+
+                let needs_more = lease.has_pending_wakeup() || batch.has_more;
+                if !needs_more || passes_executed >= self.max_passes_per_lease {
+                    debug!(
+                        %account_id,
+                        ?domain,
+                        passes_executed,
+                        pending = lease.pending_wakeup_seq,
+                        processed = lease.processed_wakeup_seq,
+                        "coalesced sync loop completed"
+                    );
+                    break;
+                }
+            }
+            Ok(())
+        }
+        .await;
+
+        let _ = self
+            .storage
+            .workflows
+            .release_sync_lease(account_id, domain, &self.holder_id, lease_epoch)
+            .await;
+
+        loop_result?;
+        self.runtime
+            .staleness()
+            .record_progress(&account_id.to_string());
+
+        Ok(Some(SyncPassOutcome {
+            account_id,
+            domain,
+            lease_epoch,
+            passes_executed,
+            final_checkpoint,
+            processed_wakeup_seq: lease.processed_wakeup_seq,
+            pending_wakeup_seq: lease.pending_wakeup_seq,
+        }))
+    }
+}

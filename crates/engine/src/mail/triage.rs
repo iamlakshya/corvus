@@ -1,0 +1,655 @@
+//! Reversible 7-day mail triage operations (`mark_read`, `star`, `set_importance`,
+//! `archive`, `trash`, `mark_spam`, `modify_containers`, `add_label`, `remove_label`,
+//! `mark_all_read` Whole vs Part, and irreversible `purge_message`).
+
+use std::collections::HashSet;
+
+use chrono::{Duration, Utc};
+use core_model::{
+    AuditId, ContainerId, CorvusError, Keyword, LabelId, Message, MessageId, PermissionSet,
+    StandardContainerRole,
+};
+use serde::{Deserialize, Serialize};
+use storage_core::{AuditUndoOp, LocatorKind, MessageListFilter};
+
+use crate::drivers::MessageMutation;
+use crate::mail::ScopedMail;
+pub(crate) use crate::mail::undo::{UNDO_TTL_DAYS, UndoPayload, execute_undo_op};
+
+/// Custom keyword storing operator-toggled message importance.
+const KEYWORD_IMPORTANT: &str = "$important";
+
+/// Scope selector for [`ScopedMail::mark_all_read`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum MarkAllReadScope {
+    /// Marks every visible unread message inside the container as read.
+    Whole,
+    /// Marks only the specified subset of visible messages inside the container as read.
+    Part { message_ids: Vec<MessageId> },
+}
+
+/// Result returned by a single-message triage mutation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TriageReceipt {
+    pub audit_id: AuditId,
+    pub message: Message,
+    pub undoable: bool,
+}
+
+/// Result returned by [`ScopedMail::mark_all_read`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarkAllReadReceipt {
+    pub audit_id: AuditId,
+    pub container_id: ContainerId,
+    pub updated_count: usize,
+    pub updated_message_ids: Vec<MessageId>,
+}
+
+impl ScopedMail {
+    /// Marks a message read (`true`) or unread (`false`) with 7-day reversible undo.
+    pub async fn mark_read(
+        &self,
+        message_id: MessageId,
+        read: bool,
+    ) -> Result<TriageReceipt, CorvusError> {
+        let op = if read {
+            "mail.triage.mark_read"
+        } else {
+            "mail.triage.mark_unread"
+        };
+        self.require(
+            PermissionSet::MAIL_MARK,
+            op,
+            "message",
+            Some(&message_id.to_string()),
+        )
+        .await?;
+
+        let (add_kw, rem_kw) = if read {
+            (vec![Keyword::Seen], Vec::new())
+        } else {
+            (Vec::new(), vec![Keyword::Seen])
+        };
+        self.apply_message_delta(message_id, op, "mail:mark", &[], &[], &add_kw, &rem_kw)
+            .await
+    }
+
+    /// Stars (`true`) or unstars (`false`) a message (`$flagged`) with 7-day undo.
+    pub async fn star(
+        &self,
+        message_id: MessageId,
+        starred: bool,
+    ) -> Result<TriageReceipt, CorvusError> {
+        self.require(
+            PermissionSet::MAIL_MARK,
+            "mail.triage.star",
+            "message",
+            Some(&message_id.to_string()),
+        )
+        .await?;
+
+        let (add_kw, rem_kw) = if starred {
+            (vec![Keyword::Flagged], Vec::new())
+        } else {
+            (Vec::new(), vec![Keyword::Flagged])
+        };
+        self.apply_message_delta(
+            message_id,
+            "mail.triage.star",
+            "mail:mark",
+            &[],
+            &[],
+            &add_kw,
+            &rem_kw,
+        )
+        .await
+    }
+
+    /// Toggles `$important` keyword on a message with 7-day undo.
+    pub async fn set_importance(
+        &self,
+        message_id: MessageId,
+        important: bool,
+    ) -> Result<TriageReceipt, CorvusError> {
+        self.require(
+            PermissionSet::MAIL_MARK,
+            "mail.triage.set_importance",
+            "message",
+            Some(&message_id.to_string()),
+        )
+        .await?;
+
+        let kw = Keyword::Custom(KEYWORD_IMPORTANT.to_owned());
+        let (add_kw, rem_kw) = if important {
+            (vec![kw], Vec::new())
+        } else {
+            (Vec::new(), vec![kw])
+        };
+        self.apply_message_delta(
+            message_id,
+            "mail.triage.set_importance",
+            "mail:mark",
+            &[],
+            &[],
+            &add_kw,
+            &rem_kw,
+        )
+        .await
+    }
+
+    /// Archives a message (removes `Inbox`, adds `Archive` container when present) with 7-day undo.
+    pub async fn archive(&self, message_id: MessageId) -> Result<TriageReceipt, CorvusError> {
+        self.require(
+            PermissionSet::MAIL_MOVE,
+            "mail.triage.archive",
+            "message",
+            Some(&message_id.to_string()),
+        )
+        .await?;
+
+        let containers = self
+            .engine
+            .storage()
+            .mail
+            .list_containers(self.account.id)
+            .await?;
+        let inbox_ids: Vec<ContainerId> = containers
+            .iter()
+            .filter(|c| c.effective_role() == Some(StandardContainerRole::Inbox))
+            .map(|c| c.id)
+            .collect();
+        let archive_ids: Vec<ContainerId> = containers
+            .iter()
+            .filter(|c| c.effective_role() == Some(StandardContainerRole::Archive))
+            .map(|c| c.id)
+            .take(1)
+            .collect();
+
+        self.apply_message_delta(
+            message_id,
+            "mail.triage.archive",
+            "mail:move",
+            &archive_ids,
+            &inbox_ids,
+            &[],
+            &[],
+        )
+        .await
+    }
+
+    /// Moves a message into the account's `Trash` container with 7-day reversible undo.
+    pub async fn trash(&self, message_id: MessageId) -> Result<TriageReceipt, CorvusError> {
+        self.require(
+            PermissionSet::MAIL_TRASH,
+            "mail.triage.trash",
+            "message",
+            Some(&message_id.to_string()),
+        )
+        .await?;
+
+        let containers = self
+            .engine
+            .storage()
+            .mail
+            .list_containers(self.account.id)
+            .await?;
+        let trash_id = containers
+            .iter()
+            .find(|c| c.effective_role() == Some(StandardContainerRole::Trash))
+            .map(|c| c.id)
+            .ok_or_else(|| CorvusError::NotFound {
+                resource: "trash_container",
+                id: self.account.id.to_string(),
+            })?;
+
+        let virtual_ids = self.virtual_container_ids().await?;
+        let msg = self.get_message(message_id).await?;
+        let remove: Vec<ContainerId> = msg
+            .container_ids
+            .iter()
+            .copied()
+            .filter(|cid| *cid != trash_id && !virtual_ids.contains(cid))
+            .collect();
+
+        self.apply_message_delta(
+            message_id,
+            "mail.triage.trash",
+            "mail:trash",
+            &[trash_id],
+            &remove,
+            &[],
+            &[],
+        )
+        .await
+    }
+
+    /// Marks a message as spam/junk (`$junk` + moves to `Junk` container if present) with 7-day undo.
+    pub async fn mark_spam(&self, message_id: MessageId) -> Result<TriageReceipt, CorvusError> {
+        self.require(
+            PermissionSet::MAIL_MOVE,
+            "mail.triage.mark_spam",
+            "message",
+            Some(&message_id.to_string()),
+        )
+        .await?;
+
+        let containers = self
+            .engine
+            .storage()
+            .mail
+            .list_containers(self.account.id)
+            .await?;
+        let junk_id = containers
+            .iter()
+            .find(|c| c.effective_role() == Some(StandardContainerRole::Junk))
+            .map(|c| c.id);
+        let inbox_ids: Vec<ContainerId> = containers
+            .iter()
+            .filter(|c| c.effective_role() == Some(StandardContainerRole::Inbox))
+            .map(|c| c.id)
+            .collect();
+
+        let add: Vec<ContainerId> = junk_id.into_iter().collect();
+        self.apply_message_delta(
+            message_id,
+            "mail.triage.mark_spam",
+            "mail:move",
+            &add,
+            &inbox_ids,
+            &[Keyword::Junk],
+            &[],
+        )
+        .await
+    }
+
+    /// Permanently deletes a message (requires opt-in `MAIL_PURGE`, NOT undoable).
+    pub async fn purge_message(&self, message_id: MessageId) -> Result<AuditId, CorvusError> {
+        self.require(
+            PermissionSet::MAIL_PURGE,
+            "mail.triage.purge",
+            "message",
+            Some(&message_id.to_string()),
+        )
+        .await?;
+
+        let _msg = self.get_message(message_id).await?;
+        let storage = self.engine.storage();
+
+        if let Some(driver) = self.mail_driver()
+            && let Some(loc) = storage
+                .mail
+                .get_locator_by_entity(
+                    self.account.id,
+                    LocatorKind::Message,
+                    &message_id.to_string(),
+                )
+                .await?
+        {
+            driver
+                .purge_message(&self.driver_ctx(), &loc.remote_id)
+                .await?;
+        }
+
+        let _ = storage.mail.delete_message(message_id).await?;
+        let _ = storage.search.remove_message_index(message_id).await;
+
+        let audit_id = self
+            .record_allowed_audit(
+                "mail.triage.purge",
+                "message",
+                Some(&message_id.to_string()),
+                Some("mail:purge"),
+                None,
+            )
+            .await?;
+        self.emit_event(
+            "message.purged",
+            "message",
+            &message_id.to_string(),
+            serde_json::json!({ "message_id": message_id, "audit_id": audit_id }),
+        )
+        .await?;
+        Ok(audit_id)
+    }
+
+    /// Adds and/or removes explicit containers on a message with 7-day reversible undo.
+    pub async fn modify_containers(
+        &self,
+        message_id: MessageId,
+        add: &[ContainerId],
+        remove: &[ContainerId],
+    ) -> Result<TriageReceipt, CorvusError> {
+        self.require(
+            PermissionSet::MAIL_MOVE,
+            "mail.triage.modify_containers",
+            "message",
+            Some(&message_id.to_string()),
+        )
+        .await?;
+
+        for &cid in add.iter().chain(remove) {
+            if !self.principal.scope.is_container_visible(cid) {
+                return Err(CorvusError::NotFound {
+                    resource: "container",
+                    id: cid.to_string(),
+                });
+            }
+        }
+
+        self.apply_message_delta(
+            message_id,
+            "mail.triage.modify_containers",
+            "mail:move",
+            add,
+            remove,
+            &[],
+            &[],
+        )
+        .await
+    }
+
+    /// Attaches a user label with 7-day reversible undo.
+    pub async fn add_label(
+        &self,
+        message_id: MessageId,
+        label_id: LabelId,
+    ) -> Result<TriageReceipt, CorvusError> {
+        self.require(
+            PermissionSet::MAIL_LABEL,
+            "mail.triage.add_label",
+            "message",
+            Some(&message_id.to_string()),
+        )
+        .await?;
+
+        let (add_c, add_k) = self.resolve_label_target(label_id).await?;
+        self.apply_message_delta(
+            message_id,
+            "mail.triage.add_label",
+            "mail:label",
+            &add_c,
+            &[],
+            &add_k,
+            &[],
+        )
+        .await
+    }
+
+    /// Removes a user label from a message with 7-day reversible undo.
+    pub async fn remove_label(
+        &self,
+        message_id: MessageId,
+        label_id: LabelId,
+    ) -> Result<TriageReceipt, CorvusError> {
+        self.require(
+            PermissionSet::MAIL_LABEL,
+            "mail.triage.remove_label",
+            "message",
+            Some(&message_id.to_string()),
+        )
+        .await?;
+
+        let (rem_c, rem_k) = self.resolve_label_target(label_id).await?;
+        self.apply_message_delta(
+            message_id,
+            "mail.triage.remove_label",
+            "mail:label",
+            &[],
+            &rem_c,
+            &[],
+            &rem_k,
+        )
+        .await
+    }
+
+    /// Marks messages in `container_id` as read (`Whole` container or explicit `Part` subset),
+    /// recording a 7-day reversible undo entry for only the messages whose `$seen` bit changed.
+    pub async fn mark_all_read(
+        &self,
+        container_id: ContainerId,
+        scope: MarkAllReadScope,
+    ) -> Result<MarkAllReadReceipt, CorvusError> {
+        self.require(
+            PermissionSet::MAIL_MARK,
+            "mail.containers.mark_all_read",
+            "container",
+            Some(&container_id.to_string()),
+        )
+        .await?;
+
+        if !self.principal.scope.is_container_visible(container_id) {
+            return Err(CorvusError::NotFound {
+                resource: "container",
+                id: container_id.to_string(),
+            });
+        }
+
+        let virtual_ids = self.virtual_container_ids().await?;
+        let part_filter: Option<HashSet<MessageId>> = match &scope {
+            MarkAllReadScope::Whole => None,
+            MarkAllReadScope::Part { message_ids } => Some(message_ids.iter().copied().collect()),
+        };
+
+        let mail_store = &self.engine.storage().mail;
+        let page = mail_store
+            .list_messages(&MessageListFilter {
+                account_ids: vec![self.account.id],
+                container_id: Some(container_id),
+                excluded_keywords: vec![Keyword::Seen],
+                limit: 1_000,
+                ..MessageListFilter::default()
+            })
+            .await?;
+
+        let mut updated_ids = Vec::new();
+        for mut msg in page.items {
+            if !self
+                .principal
+                .scope
+                .is_message_visible(&msg.container_ids, &virtual_ids)
+                || part_filter
+                    .as_ref()
+                    .is_some_and(|allowed| !allowed.contains(&msg.id))
+                || msg.keywords.contains(&Keyword::Seen)
+            {
+                continue;
+            }
+            msg.keywords.push(Keyword::Seen);
+            msg.version = msg.version.saturating_add(1);
+            mail_store.upsert_message(&msg).await?;
+            self.push_driver_mutation(
+                msg.id,
+                &MessageMutation {
+                    add_keywords: vec![Keyword::Seen],
+                    ..MessageMutation::default()
+                },
+            )
+            .await?;
+            updated_ids.push(msg.id);
+        }
+
+        let audit_id = AuditId::new_v7();
+        let undo_op = (!updated_ids.is_empty()).then(|| AuditUndoOp {
+            audit_id,
+            op_kind: "mail.containers.mark_all_read".to_owned(),
+            inverse_payload_json: serde_json::to_value(UndoPayload::RevertMarkAllRead {
+                account_id: self.account.id,
+                message_ids: updated_ids.clone(),
+            })
+            .unwrap_or_default(),
+            expires_at: Utc::now() + Duration::days(UNDO_TTL_DAYS),
+        });
+
+        let recorded_id = self
+            .record_allowed_audit(
+                "mail.containers.mark_all_read",
+                "container",
+                Some(&container_id.to_string()),
+                Some("mail:mark"),
+                undo_op,
+            )
+            .await?;
+
+        Ok(MarkAllReadReceipt {
+            audit_id: recorded_id,
+            container_id,
+            updated_count: updated_ids.len(),
+            updated_message_ids: updated_ids,
+        })
+    }
+
+    async fn resolve_label_target(
+        &self,
+        label_id: LabelId,
+    ) -> Result<(Vec<ContainerId>, Vec<Keyword>), CorvusError> {
+        let label = self
+            .engine
+            .storage()
+            .mail
+            .list_labels(self.account.id)
+            .await?
+            .into_iter()
+            .find(|l| l.id == label_id)
+            .ok_or_else(|| CorvusError::NotFound {
+                resource: "label",
+                id: label_id.to_string(),
+            })?;
+        Ok(match label.container_id {
+            Some(cid) => (vec![cid], Vec::new()),
+            None => (
+                Vec::new(),
+                vec![Keyword::Custom(format!("$label:{label_id}"))],
+            ),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn apply_message_delta(
+        &self,
+        message_id: MessageId,
+        operation: &str,
+        required_capability: &str,
+        add_containers: &[ContainerId],
+        remove_containers: &[ContainerId],
+        add_keywords: &[Keyword],
+        remove_keywords: &[Keyword],
+    ) -> Result<TriageReceipt, CorvusError> {
+        let mut msg = self.get_message(message_id).await?;
+        let previous_container_ids = msg.container_ids.clone();
+        let previous_keywords = msg.keywords.clone();
+
+        for cid in remove_containers {
+            msg.container_ids.retain(|c| c != cid);
+        }
+        for &cid in add_containers {
+            if !msg.container_ids.contains(&cid) {
+                msg.container_ids.push(cid);
+            }
+        }
+        for kw in remove_keywords {
+            msg.keywords.retain(|k| k != kw);
+        }
+        for kw in add_keywords {
+            if !msg.keywords.contains(kw) {
+                msg.keywords.push(kw.clone());
+            }
+        }
+
+        msg.version = msg.version.saturating_add(1);
+        self.engine.storage().mail.upsert_message(&msg).await?;
+
+        let mutation = MessageMutation {
+            add_remote_containers: self.resolve_remote_container_ids(add_containers).await?,
+            remove_remote_containers: self.resolve_remote_container_ids(remove_containers).await?,
+            add_keywords: add_keywords.to_vec(),
+            remove_keywords: remove_keywords.to_vec(),
+        };
+        self.push_driver_mutation(message_id, &mutation).await?;
+
+        let audit_id = AuditId::new_v7();
+        let undo_op = AuditUndoOp {
+            audit_id,
+            op_kind: operation.to_owned(),
+            inverse_payload_json: serde_json::to_value(UndoPayload::RestoreMessageState {
+                account_id: self.account.id,
+                message_id,
+                previous_container_ids,
+                previous_keywords,
+            })
+            .map_err(|err| CorvusError::Internal {
+                detail: format!("failed to serialize undo payload: {err}"),
+            })?,
+            expires_at: Utc::now() + Duration::days(UNDO_TTL_DAYS),
+        };
+
+        let recorded_id = self
+            .record_allowed_audit(
+                operation,
+                "message",
+                Some(&message_id.to_string()),
+                Some(required_capability),
+                Some(undo_op),
+            )
+            .await?;
+
+        self.emit_event(
+            "message.updated",
+            "message",
+            &message_id.to_string(),
+            serde_json::json!({
+                "message_id": message_id,
+                "operation": operation,
+                "audit_id": recorded_id,
+            }),
+        )
+        .await?;
+
+        Ok(TriageReceipt {
+            audit_id: recorded_id,
+            message: msg,
+            undoable: true,
+        })
+    }
+
+    async fn resolve_remote_container_ids(
+        &self,
+        ids: &[ContainerId],
+    ) -> Result<Vec<String>, CorvusError> {
+        let mail_store = &self.engine.storage().mail;
+        let mut out = Vec::with_capacity(ids.len());
+        for &cid in ids {
+            if let Some(loc) = mail_store
+                .get_locator_by_entity(self.account.id, LocatorKind::Container, &cid.to_string())
+                .await?
+            {
+                out.push(loc.remote_id);
+            }
+        }
+        Ok(out)
+    }
+
+    async fn push_driver_mutation(
+        &self,
+        message_id: MessageId,
+        mutation: &MessageMutation,
+    ) -> Result<(), CorvusError> {
+        if let Some(driver) = self.mail_driver()
+            && let Some(loc) = self
+                .engine
+                .storage()
+                .mail
+                .get_locator_by_entity(
+                    self.account.id,
+                    LocatorKind::Message,
+                    &message_id.to_string(),
+                )
+                .await?
+        {
+            driver
+                .mutate_message(&self.driver_ctx(), &loc.remote_id, mutation)
+                .await?;
+        }
+        Ok(())
+    }
+}
