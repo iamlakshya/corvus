@@ -180,12 +180,10 @@ pub fn parse_topmost_auth_results(
         match method.as_str() {
             "spf" => {
                 spf = status;
-                for tok in &tokens[1..] {
-                    if let Some((k, v)) = tok.split_once('=') {
-                        let kl = k.to_ascii_lowercase();
-                        if kl == "smtp.mailfrom" || kl == "smtp.helo" {
-                            spf_domain = extract_domain(v);
-                        }
+                for (k, v) in tokens[1..].iter().filter_map(|t| t.split_once('=')) {
+                    let kl = k.to_ascii_lowercase();
+                    if kl == "smtp.mailfrom" || kl == "smtp.helo" {
+                        spf_domain = extract_domain(v);
                     }
                 }
             }
@@ -194,15 +192,13 @@ pub fn parse_topmost_auth_results(
                     dkim = status;
                 }
                 if status == AuthResultStatus::Pass {
-                    for tok in &tokens[1..] {
-                        if let Some((k, v)) = tok.split_once('=') {
-                            let kl = k.to_ascii_lowercase();
-                            if (kl == "header.d" || kl == "header.i")
-                                && let Some(dom) = extract_domain(v)
-                                && !dkim_passing_domains.contains(&dom)
-                            {
-                                dkim_passing_domains.push(dom);
-                            }
+                    for (k, v) in tokens[1..].iter().filter_map(|t| t.split_once('=')) {
+                        let kl = k.to_ascii_lowercase();
+                        if (kl == "header.d" || kl == "header.i")
+                            && let Some(dom) = extract_domain(v)
+                            && !dkim_passing_domains.contains(&dom)
+                        {
+                            dkim_passing_domains.push(dom);
                         }
                     }
                 }
@@ -522,17 +518,18 @@ fn dkim_signature_covers_headers(
     let mut signed_headers: HashSet<String> = HashSet::new();
 
     for part in cleaned.split(';') {
-        if let Some((k, v)) = part.split_once('=') {
-            let key = k.trim().to_ascii_lowercase();
-            let val = v.trim();
-            if key == "d" {
-                sig_domain = Some(val.to_ascii_lowercase());
-            } else if key == "h" {
-                for h in val.split(':') {
-                    let hn = h.trim().to_ascii_lowercase();
-                    if !hn.is_empty() {
-                        signed_headers.insert(hn);
-                    }
+        let Some((k, v)) = part.split_once('=') else {
+            continue;
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim();
+        if key == "d" {
+            sig_domain = Some(val.to_ascii_lowercase());
+        } else if key == "h" {
+            for h in val.split(':') {
+                let hn = h.trim().to_ascii_lowercase();
+                if !hn.is_empty() {
+                    signed_headers.insert(hn);
                 }
             }
         }
@@ -557,26 +554,21 @@ fn extract_angle_bracket_uris(header: &str) -> Vec<String> {
     let mut rest = header;
     while let Some(start) = rest.find('<') {
         let after = &rest[start + 1..];
-        if let Some(end) = after.find('>') {
-            let uri = after[..end].trim();
-            if !uri.is_empty() {
-                uris.push(uri.to_string());
-            }
-            rest = &after[end + 1..];
-        } else {
+        let Some(end) = after.find('>') else {
             break;
+        };
+        let uri = after[..end].trim();
+        if !uri.is_empty() {
+            uris.push(uri.to_string());
         }
+        rest = &after[end + 1..];
     }
     uris
 }
 
 fn extract_domain(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_matches(['<', '>', '"', '\'']);
-    let domain = if let Some((_, rhs)) = trimmed.rsplit_once('@') {
-        rhs
-    } else {
-        trimmed
-    };
+    let domain = trimmed.rsplit_once('@').map_or(trimmed, |(_, rhs)| rhs);
     let clean = domain.trim().trim_end_matches('.').to_ascii_lowercase();
     if clean.contains('.') {
         Some(clean)

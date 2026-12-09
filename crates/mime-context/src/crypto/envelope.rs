@@ -162,7 +162,6 @@ pub fn inspect_crypto_envelope(raw_mime: &[u8]) -> CryptoEnvelopeInfo {
             );
         }
 
-        // Check filename fallback for `.p7m` / `.p7s`
         if let Some(name) = part.attachment_name() {
             let lower = name.to_ascii_lowercase();
             if lower.ends_with(".p7m") {
@@ -320,34 +319,32 @@ fn find_boundary_line(raw: &[u8], from: usize, delim: &[u8], closing: bool) -> O
     let mut idx = from;
     while idx + delim.len() <= raw.len() {
         let at_line_start = idx == from || raw[idx - 1] == b'\n';
-        if at_line_start && &raw[idx..idx + delim.len()] == delim {
-            let mut after = idx + delim.len();
-            let suffix_ok = if closing {
-                if raw.get(after..after + 2) == Some(b"--") {
-                    after += 2;
-                    true
-                } else {
-                    false
-                }
-            } else {
-                true
-            };
-            if suffix_ok {
-                while matches!(raw.get(after), Some(b' ' | b'\t')) {
-                    after += 1;
-                }
-                if after == raw.len()
-                    || raw.get(after) == Some(&b'\n')
-                    || raw.get(after..after + 2) == Some(b"\r\n")
-                {
-                    return Some(idx);
-                }
-            }
+        if at_line_start && matches_boundary_at(raw, idx, delim, closing) {
+            return Some(idx);
         }
-        match raw[idx..].iter().position(|&b| b == b'\n') {
-            Some(rel) => idx += rel + 1,
-            None => break,
-        }
+        let Some(rel) = raw[idx..].iter().position(|&b| b == b'\n') else {
+            break;
+        };
+        idx += rel + 1;
     }
     None
+}
+
+fn matches_boundary_at(raw: &[u8], idx: usize, delim: &[u8], closing: bool) -> bool {
+    if &raw[idx..idx + delim.len()] != delim {
+        return false;
+    }
+    let mut after = idx + delim.len();
+    if closing {
+        if raw.get(after..after + 2) != Some(b"--") {
+            return false;
+        }
+        after += 2;
+    }
+    while matches!(raw.get(after), Some(b' ' | b'\t')) {
+        after += 1;
+    }
+    after == raw.len()
+        || raw.get(after) == Some(&b'\n')
+        || raw.get(after..after + 2) == Some(b"\r\n")
 }

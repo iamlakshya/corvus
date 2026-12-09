@@ -105,13 +105,8 @@ pub struct BuiltOutboundMime {
 pub fn normalize_reply_subject(subject: &str) -> String {
     let collapsed = subject.replace(['\r', '\n', '\0'], " ");
     let mut s = collapsed.trim();
-    loop {
-        let lower = s.to_ascii_lowercase();
-        let next = if let Some(rest) = strip_reply_prefix(s, &lower) {
-            rest.trim_start()
-        } else {
-            break;
-        };
+    while let Some(rest) = strip_reply_prefix(s, &s.to_ascii_lowercase()) {
+        let next = rest.trim_start();
         if next.len() == s.len() {
             break;
         }
@@ -238,7 +233,6 @@ pub fn build_outbound_mime(
         builder = builder.reply_to(to_builder_address_list(&req.reply_to));
     }
 
-    // Message-ID and Date
     let domain = req
         .from
         .address
@@ -280,12 +274,10 @@ pub fn build_outbound_mime(
 
     builder = builder.subject(final_subject.clone());
 
-    // X-Corvus-Submission-Id
     if let Some(sub_id) = &req.submission_id {
         builder = builder.header("X-Corvus-Submission-Id", Text::new(sub_id.clone()));
     }
 
-    // Automatic `Auto-Submitted` + `X-Auto-Response-Suppress` for non-human actors.
     if req.actor_type != ActorType::Human {
         let auto_val = if req.reply_context.is_some() {
             "auto-replied"
@@ -296,7 +288,6 @@ pub fn build_outbound_mime(
         builder = builder.header("X-Auto-Response-Suppress", Text::new("All"));
     }
 
-    // Importance + X-Priority headers.
     match req.importance {
         Importance::High => {
             builder = builder.header("Importance", Text::new("high"));
@@ -309,7 +300,6 @@ pub fn build_outbound_mime(
         Importance::Normal => {}
     }
 
-    // Extract inline `data:image/*;base64,...` images from HTML into `multipart/related` `cid:`.
     let (rewritten_html, inline_images) = match &req.html_body {
         Some(html) => {
             let (new_html, imgs) = extract_data_uri_images(html);
@@ -319,7 +309,6 @@ pub fn build_outbound_mime(
     };
     let extracted_inline_cids: Vec<String> = inline_images.iter().map(|i| i.cid.clone()).collect();
 
-    // Assemble MIME body structure (`multipart/mixed` -> `multipart/alternative` -> `multipart/related`).
     let root_body = assemble_body_tree(
         req.text_body.as_deref(),
         rewritten_html.as_deref(),
@@ -458,50 +447,50 @@ fn extract_data_uri_images(html: &str) -> (String, Vec<ExtractedInlineImage>) {
         out.push_str(&rest[..pos]);
         let after = &rest[pos..];
 
-        // Find end of attribute value (quote, whitespace, or `>`).
         let end = after
             .find(['"', '\'', ' ', '\t', '\r', '\n', '>'])
             .unwrap_or(after.len());
         let uri = &after[..end];
 
-        if let Some((meta, b64_data)) = uri.split_once(',') {
-            let meta_lower = meta.to_ascii_lowercase();
-            let raw_mime = meta_lower
-                .trim_start_matches("data:")
-                .split(';')
-                .next()
-                .unwrap_or("");
-            if meta_lower.ends_with(";base64") && is_safe_mime_type(raw_mime) {
-                let mime_type = raw_mime.to_string();
-                let compact_b64: String = b64_data
-                    .chars()
-                    .filter(|c| !c.is_ascii_whitespace())
-                    .collect();
-                if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(&compact_b64)
-                {
-                    counter += 1;
-                    let hash = short_sha256_hex(&decoded);
-                    let cid = format!("inline-img-{counter}-{hash}@corvus.local");
-                    out.push_str("cid:");
-                    out.push_str(&cid);
-                    images.push(ExtractedInlineImage {
-                        cid,
-                        mime_type,
-                        bytes: decoded,
-                    });
-                    rest = &after[end..];
-                    continue;
-                }
-            }
+        if let Some((mime_type, decoded)) = decode_data_uri_image(uri) {
+            counter += 1;
+            let hash = short_sha256_hex(&decoded);
+            let cid = format!("inline-img-{counter}-{hash}@corvus.local");
+            out.push_str("cid:");
+            out.push_str(&cid);
+            images.push(ExtractedInlineImage {
+                cid,
+                mime_type,
+                bytes: decoded,
+            });
+        } else {
+            out.push_str(uri);
         }
-
-        // Not a valid base64 data URI; copy verbatim.
-        out.push_str(uri);
         rest = &after[end..];
     }
 
     out.push_str(rest);
     (out, images)
+}
+
+fn decode_data_uri_image(uri: &str) -> Option<(String, Vec<u8>)> {
+    let (meta, b64_data) = uri.split_once(',')?;
+    let meta_lower = meta.to_ascii_lowercase();
+    if !meta_lower.ends_with(";base64") {
+        return None;
+    }
+    let raw_mime = meta_lower.trim_start_matches("data:").split(';').next()?;
+    if !is_safe_mime_type(raw_mime) {
+        return None;
+    }
+    let compact_b64: String = b64_data
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(&compact_b64)
+        .ok()?;
+    Some((raw_mime.to_string(), decoded))
 }
 
 fn to_builder_address(addr: &EmailAddress) -> Address<'static> {

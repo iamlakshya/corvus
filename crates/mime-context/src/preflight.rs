@@ -227,23 +227,22 @@ fn is_effectively_empty_subject(subject: &str) -> bool {
 }
 
 fn parse_placeholder_expr(expr: &str) -> (&str, Option<String>) {
-    if let Some((lhs, rhs)) = expr.split_once('|') {
-        let key = lhs.trim();
-        let raw_default = rhs.trim();
-        let unquoted = raw_default
-            .strip_prefix('\'')
-            .and_then(|s| s.strip_suffix('\''))
-            .or_else(|| {
-                raw_default
-                    .strip_prefix('"')
-                    .and_then(|s| s.strip_suffix('"'))
-            })
-            .unwrap_or(raw_default)
-            .to_string();
-        (key, Some(unquoted))
-    } else {
-        (expr, None)
-    }
+    let Some((lhs, rhs)) = expr.split_once('|') else {
+        return (expr, None);
+    };
+    let key = lhs.trim();
+    let raw_default = rhs.trim();
+    let unquoted = raw_default
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+        .or_else(|| {
+            raw_default
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+        })
+        .unwrap_or(raw_default)
+        .to_string();
+    (key, Some(unquoted))
 }
 
 fn strip_quotes_signatures_and_urls(body: &str) -> String {
@@ -252,12 +251,10 @@ fn strip_quotes_signatures_and_urls(body: &str) -> String {
     for line in body.replace("\r\n", "\n").lines() {
         let trimmed = line.trim();
 
-        // Stop at standard signature separator.
         if line == "-- " || trimmed == "--" {
             break;
         }
 
-        // Stop at trailing reply attribution headers.
         let lower = trimmed.to_ascii_lowercase();
         if (lower.starts_with("on ") && lower.ends_with("wrote:"))
             || lower.starts_with("-----original message-----")
@@ -266,7 +263,6 @@ fn strip_quotes_signatures_and_urls(body: &str) -> String {
             break;
         }
 
-        // Skip quoted lines (`>`).
         if trimmed.starts_with('>') {
             continue;
         }

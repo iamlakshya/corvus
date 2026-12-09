@@ -96,20 +96,17 @@ pub fn extract_otp(subject: Option<&str>, body: &str) -> Option<ExtractedOtp> {
 
     let lower_all = combined.to_ascii_lowercase();
 
-    // Reject backup / recovery code list emails outright.
     if BACKUP_LIST_KEYWORDS.iter().any(|kw| lower_all.contains(kw)) {
         return None;
     }
 
-    // Must contain at least one verification/OTP keyword somewhere in subject/body.
-    let has_global_keyword = VERIFICATION_KEYWORDS
+    if !VERIFICATION_KEYWORDS
         .iter()
-        .any(|kw| lower_all.contains(kw));
-    if !has_global_keyword {
+        .any(|kw| lower_all.contains(kw))
+    {
         return None;
     }
 
-    // Collect URL byte spans so any token inside a URL path or query string is ignored.
     let url_spans = find_url_spans(&combined);
     let tokens = tokenize_with_spans(&combined);
 
@@ -119,13 +116,11 @@ pub fn extract_otp(subject: Option<&str>, body: &str) -> Option<ExtractedOtp> {
     while idx < tokens.len() {
         let tok = &tokens[idx];
 
-        // Skip anything inside a URL or query string (`?code=123456`, `&token=998877`).
         if is_inside_spans(tok.start, tok.end, &url_spans) || is_query_param(&combined, tok.start) {
             idx += 1;
             continue;
         }
 
-        // Check for space-separated 2x3 or 2x4 numeric OTP like `123 456`.
         let (candidate_str, span_start, span_end, consumed) =
             if let Some((joined, end_pos)) = try_join_spaced_numeric(&combined, &tokens, idx) {
                 (joined, tok.start, end_pos, 2usize)
@@ -141,7 +136,7 @@ pub fn extract_otp(subject: Option<&str>, body: &str) -> Option<ExtractedOtp> {
         }
     }
 
-    // If `>= 4` distinct OTP-like codes appear in the same message, treat as a backup-code dump.
+    // Treat >= 4 distinct OTP-like codes in one message as a backup-code dump.
     let mut unique_codes: Vec<&str> = Vec::new();
     for (_, c) in &candidates {
         if !unique_codes.contains(&c.normalized.as_str()) {
@@ -152,7 +147,6 @@ pub fn extract_otp(subject: Option<&str>, body: &str) -> Option<ExtractedOtp> {
         return None;
     }
 
-    // Return highest-confidence candidate (breaking ties by earliest occurrence).
     candidates
         .into_iter()
         .max_by(|(pos_a, a), (pos_b, b)| a.confidence.cmp(&b.confidence).then(pos_b.cmp(pos_a)))
@@ -255,25 +249,19 @@ fn evaluate_candidate(
     start: usize,
     end: usize,
 ) -> Option<ExtractedOtp> {
-    // Reject tokens prefixed with currency symbols or masking chars (`$1234`, `****1234`).
     if has_rejected_prefix_or_suffix(full_text, start, end, raw_token) {
         return None;
     }
 
-    // Validate shape: 4..=10 meaningful characters.
     let shape = classify_code_shape(raw_token)?;
-
-    // Reject standalone years (`1900..=2099`) and year ranges (`2025-2026`).
     if is_year_or_year_range(raw_token, &shape.normalized) {
         return None;
     }
 
-    // Inspect local window (~140 bytes before and ~80 bytes after) for context signals.
     let win_start = floor_char_boundary(full_text, start.saturating_sub(140));
     let win_end = ceil_char_boundary(full_text, (end + 80).min(full_text.len()));
     let window_lower = full_text[win_start..win_end].to_ascii_lowercase();
 
-    // Reject Zoom / Google Meet / Teams meeting passcodes & conference IDs.
     if MEETING_CONTEXT_KEYWORDS
         .iter()
         .any(|kw| window_lower.contains(kw))
@@ -281,7 +269,6 @@ fn evaluate_candidate(
         return None;
     }
 
-    // Reject masked card suffixes (`ending in 1234`, `card ending 4242`).
     let pre_start = floor_char_boundary(full_text, start.saturating_sub(40));
     let pre_lower = full_text[pre_start..start].to_ascii_lowercase();
     if CARD_CONTEXT_KEYWORDS
@@ -291,7 +278,6 @@ fn evaluate_candidate(
         return None;
     }
 
-    // Require a verification keyword in the surrounding window (or high-signal prefix `G-123456`).
     let near_keyword = VERIFICATION_KEYWORDS
         .iter()
         .any(|kw| window_lower.contains(kw));
@@ -324,7 +310,6 @@ fn classify_code_shape(token: &str) -> Option<CodeShape> {
         return None;
     }
 
-    // Pattern 1: Prefixed OTP like `G-123456` or `FB-829104`.
     if let Some((prefix, digits)) = token.split_once('-')
         && (1..=2).contains(&prefix.len())
         && prefix.bytes().all(|b| b.is_ascii_uppercase())
@@ -337,7 +322,6 @@ fn classify_code_shape(token: &str) -> Option<CodeShape> {
         });
     }
 
-    // Pattern 2: Plain digits (`123456`, 4..=10 digits).
     if (4..=10).contains(&token.len()) && token.bytes().all(|b| b.is_ascii_digit()) {
         return Some(CodeShape {
             normalized: token.to_string(),
@@ -345,30 +329,29 @@ fn classify_code_shape(token: &str) -> Option<CodeShape> {
         });
     }
 
-    // Pattern 3: Hyphenated/spaced digits (`123-456`, `123 456`, `1234-5678`).
-    if token.contains('-') || token.contains(' ') {
-        let sep = if token.contains('-') { '-' } else { ' ' };
-        let parts: Vec<&str> = token.split(sep).collect();
-        if parts.len() == 2 && parts.iter().all(|p| (3..=5).contains(&p.len())) {
-            let joined: String = parts.concat();
-            if (6..=10).contains(&joined.len()) {
-                let all_digits = joined.bytes().all(|b| b.is_ascii_digit());
-                let mixed_upper_alnum = joined
-                    .bytes()
-                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-                    && joined.bytes().any(|b| b.is_ascii_digit())
-                    && joined.bytes().any(|b| b.is_ascii_uppercase());
-                if all_digits || mixed_upper_alnum {
-                    return Some(CodeShape {
-                        normalized: joined,
-                        is_prefixed_otp: false,
-                    });
-                }
-            }
+    if let Some(sep) = token
+        .contains('-')
+        .then_some('-')
+        .or_else(|| token.contains(' ').then_some(' '))
+        && let Some((a, b)) = token.split_once(sep)
+        && (3..=5).contains(&a.len())
+        && (3..=5).contains(&b.len())
+    {
+        let joined = format!("{a}{b}");
+        let all_digits = joined.bytes().all(|c| c.is_ascii_digit());
+        let mixed_upper_alnum = joined
+            .bytes()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+            && joined.bytes().any(|c| c.is_ascii_digit())
+            && joined.bytes().any(|c| c.is_ascii_uppercase());
+        if all_digits || mixed_upper_alnum {
+            return Some(CodeShape {
+                normalized: joined,
+                is_prefixed_otp: false,
+            });
         }
     }
 
-    // Pattern 4: Uppercase alphanumeric OTP (6..=8 chars, must contain BOTH letters and digits).
     if (6..=8).contains(&token.len())
         && token
             .bytes()
@@ -386,13 +369,11 @@ fn classify_code_shape(token: &str) -> Option<CodeShape> {
 }
 
 fn has_rejected_prefix_or_suffix(full_text: &str, start: usize, end: usize, token: &str) -> bool {
-    // Reject currency prefixes right before token (`$1234`, `€1234`, `£1234`, `¥1234`).
     let before = &full_text[..start];
     if let Some(prev_ch) = before.chars().next_back() {
         if matches!(prev_ch, '$' | '€' | '£' | '¥' | '₹' | '#' | '•' | '·') {
             return true;
         }
-        // Reject masked cards `****1234` or `xxxx1234`.
         if prev_ch == '*' && before.ends_with("**") {
             return true;
         }
@@ -411,7 +392,6 @@ fn has_rejected_prefix_or_suffix(full_text: &str, start: usize, end: usize, toke
         return true;
     }
 
-    // Reject decimal price amounts like `1234.56` or `1234.00`.
     let after = &full_text[end..];
     if let Some(rest) = after.strip_prefix('.')
         && rest.bytes().next().is_some_and(|b| b.is_ascii_digit())
@@ -425,7 +405,6 @@ fn has_rejected_prefix_or_suffix(full_text: &str, start: usize, end: usize, toke
         return true;
     }
 
-    // Reject hex-like tokens with leading `0x` or masking inside token.
     token.starts_with("0x") || token.starts_with("0X") || token.contains('*')
 }
 
@@ -484,27 +463,22 @@ fn is_inside_spans(start: usize, end: usize, spans: &[(usize, usize)]) -> bool {
 }
 
 fn is_query_param(text: &str, start: usize) -> bool {
-    let before = &text[..start];
-    if let Some(eq_pos) = before.rfind('=') {
-        let between = &before[eq_pos + 1..];
-        if between.is_empty() {
-            // Look back for `?` or `&` before the key name (`?code=123456` or `&token=123456`).
-            let key_prefix = &before[..eq_pos];
-            let key_len = key_prefix
-                .bytes()
-                .rev()
-                .take_while(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-                .count();
-            if key_len > 0
-                && let Some(delim_idx) = key_prefix.len().checked_sub(key_len + 1)
-                && let Some(&delim) = key_prefix.as_bytes().get(delim_idx)
-                && (delim == b'?' || delim == b'&')
-            {
-                return true;
-            }
-        }
+    let Some(key_prefix) = text[..start].strip_suffix('=') else {
+        return false;
+    };
+    let key_len = key_prefix
+        .bytes()
+        .rev()
+        .take_while(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        .count();
+    if key_len == 0 {
+        return false;
     }
-    false
+    key_prefix
+        .len()
+        .checked_sub(key_len + 1)
+        .and_then(|idx| key_prefix.as_bytes().get(idx))
+        .is_some_and(|&delim| delim == b'?' || delim == b'&')
 }
 
 fn floor_char_boundary(s: &str, mut idx: usize) -> usize {

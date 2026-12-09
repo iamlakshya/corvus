@@ -95,7 +95,6 @@ pub fn jpeg_contains_app_metadata(bytes: &[u8]) -> bool {
         if bytes[i] != 0xFF {
             break;
         }
-        // Skip fill `0xFF` bytes.
         while i < bytes.len() && bytes[i] == 0xFF {
             i += 1;
         }
@@ -120,7 +119,7 @@ pub fn jpeg_contains_app_metadata(bytes: &[u8]) -> bool {
         if seg_len < 2 || i + seg_len > bytes.len() {
             break;
         }
-        // APP1 (`0xE1` = EXIF/XMP), APP2 (`0xE2`), APP13 (`0xED` = IPTC)
+        // APP1 (`0xE1` = EXIF/XMP) and APP13 (`0xED` = IPTC)
         if marker == 0xE1 || marker == 0xED {
             return true;
         }

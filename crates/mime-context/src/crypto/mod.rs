@@ -290,27 +290,26 @@ pub fn sign_multipart_mime(
         sign_detached_sha256(canonical.as_bytes(), secret_key_armored, passphrase)?;
     let boundary = random_boundary("corvus-pgp-signed");
 
-    let mut raw = String::new();
-    raw.push_str(&format!(
+    let sig_crlf = normalize_to_crlf(&signature_armored);
+    let sig_sep = if sig_crlf.ends_with("\r\n") {
+        ""
+    } else {
+        "\r\n"
+    };
+    let raw = format!(
         "MIME-Version: 1.0\r\n\
          Content-Type: multipart/signed; micalg=\"pgp-sha256\"; \
          protocol=\"application/pgp-signature\"; boundary=\"{boundary}\"\r\n\
          \r\n\
-         --{boundary}\r\n"
-    ));
-    raw.push_str(&canonical);
-    raw.push_str(&format!(
-        "\r\n--{boundary}\r\n\
+         --{boundary}\r\n\
+         {canonical}\r\n\
+         --{boundary}\r\n\
          Content-Type: application/pgp-signature; name=\"signature.asc\"\r\n\
          Content-Description: OpenPGP digital signature\r\n\
          Content-Disposition: attachment; filename=\"signature.asc\"\r\n\
-         \r\n"
-    ));
-    raw.push_str(&normalize_to_crlf(&signature_armored));
-    if !raw.ends_with("\r\n") {
-        raw.push_str("\r\n");
-    }
-    raw.push_str(&format!("--{boundary}--\r\n"));
+         \r\n\
+         {sig_crlf}{sig_sep}--{boundary}--\r\n"
+    );
 
     Ok(SignedMimeEnvelope {
         boundary,
@@ -459,23 +458,16 @@ pub fn decrypt_multipart_mime(
     let secret_key = import_secret_key(secret_key_armored)?;
     let pw = password_from_opt(passphrase);
 
-    let armored_payload = if let Some(parsed) = MessageParser::new().parse(raw_mime) {
-        let mut found = None;
-        for part in parsed.parts() {
-            let decoded = part.decoded();
-            if let Some(block) = extract_pgp_armor_block(&decoded)
-                && block.contains("BEGIN PGP MESSAGE")
-            {
-                found = Some(block);
-                break;
-            }
-        }
-        found
-    } else {
-        None
-    }
-    .or_else(|| extract_pgp_armor_block(raw_mime))
-    .ok_or_else(|| MimeContextError::Crypto("no OpenPGP encrypted payload found".into()))?;
+    let armored_payload = MessageParser::new()
+        .parse(raw_mime)
+        .and_then(|parsed| {
+            parsed.parts().find_map(|part| {
+                extract_pgp_armor_block(&part.decoded())
+                    .filter(|block| block.contains("BEGIN PGP MESSAGE"))
+            })
+        })
+        .or_else(|| extract_pgp_armor_block(raw_mime))
+        .ok_or_else(|| MimeContextError::Crypto("no OpenPGP encrypted payload found".into()))?;
 
     let (msg, _headers) = PgpMessage::from_string(&armored_payload)
         .map_err(|e| MimeContextError::Crypto(format!("failed to parse PGP message: {e}")))?;

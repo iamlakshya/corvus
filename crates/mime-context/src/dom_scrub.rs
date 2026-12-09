@@ -41,12 +41,7 @@ impl CidRewriter {
 /// Build a reusable `ammonia` HTML sanitizer configured for untrusted email HTML.
 pub(crate) fn build_html_sanitizer(cid_rewriter: &CidRewriter) -> AmmoniaBuilder<'static> {
     let rewriter = cid_rewriter.clone();
-    let mut schemes = HashSet::new();
-    schemes.insert("http");
-    schemes.insert("https");
-    schemes.insert("mailto");
-    schemes.insert("cid");
-    schemes.insert("data");
+    let schemes = HashSet::from(["http", "https", "mailto", "cid", "data"]);
 
     let mut builder = AmmoniaBuilder::default();
     builder
@@ -73,16 +68,16 @@ pub(crate) fn build_html_sanitizer(cid_rewriter: &CidRewriter) -> AmmoniaBuilder
                     return Some(Cow::Owned(rewriter.rewrite(clean_cid)));
                 }
                 if lower.starts_with("data:") {
-                    let allowed = lower.starts_with("data:image/png;")
-                        || lower.starts_with("data:image/jpeg;")
-                        || lower.starts_with("data:image/jpg;")
-                        || lower.starts_with("data:image/gif;")
-                        || lower.starts_with("data:image/webp;");
-                    return if allowed {
-                        Some(Cow::Borrowed(value))
-                    } else {
-                        None
-                    };
+                    let allowed = [
+                        "data:image/png;",
+                        "data:image/jpeg;",
+                        "data:image/jpg;",
+                        "data:image/gif;",
+                        "data:image/webp;",
+                    ]
+                    .iter()
+                    .any(|p| lower.starts_with(p));
+                    return allowed.then_some(Cow::Borrowed(value));
                 }
                 if lower.starts_with("http://") || lower.starts_with("https://") {
                     return Some(Cow::Borrowed(value));
@@ -292,13 +287,14 @@ fn style_is_hidden(style: &str) -> bool {
 fn parse_inline_css(style: &str) -> Vec<(String, &str)> {
     let mut out = Vec::new();
     for decl in style.split(';') {
-        if let Some((k, v)) = decl.split_once(':') {
-            let key = k.trim().to_ascii_lowercase();
-            let without_important = find_ascii_ci(v, "!important").map_or(v, |pos| &v[..pos]);
-            let val = without_important.trim();
-            if !key.is_empty() && !val.is_empty() {
-                out.push((key, val));
-            }
+        let Some((k, v)) = decl.split_once(':') else {
+            continue;
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let without_important = find_ascii_ci(v, "!important").map_or(v, |pos| &v[..pos]);
+        let val = without_important.trim();
+        if !key.is_empty() && !val.is_empty() {
+            out.push((key, val));
         }
     }
     out
@@ -373,12 +369,11 @@ fn strip_namespaced_vml_tags(input: &str) -> String {
             i += end + 1;
             continue;
         }
-        if let Some(ch) = input[i..].chars().next() {
-            out.push(ch);
-            i += ch.len_utf8();
-        } else {
+        let Some(ch) = input[i..].chars().next() else {
             break;
-        }
+        };
+        out.push(ch);
+        i += ch.len_utf8();
     }
     out
 }

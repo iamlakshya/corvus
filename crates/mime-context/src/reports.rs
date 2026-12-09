@@ -199,11 +199,10 @@ fn parse_rfc_field_map(content: &str) -> HashMap<String, String> {
 }
 
 fn strip_addr_type_prefix(v: &str) -> String {
-    if let Some((_, rhs)) = v.split_once(';') {
-        rhs.trim().to_string()
-    } else {
-        v.trim().to_string()
-    }
+    v.split_once(';')
+        .map_or(v, |(_, rhs)| rhs)
+        .trim()
+        .to_string()
 }
 
 fn extract_bare_email(raw: &str) -> Option<String> {

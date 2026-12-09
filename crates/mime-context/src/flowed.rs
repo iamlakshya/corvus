@@ -114,7 +114,6 @@ pub fn encode_flowed_with_width(text: &str, max_width: usize) -> String {
             continue;
         }
 
-        // Empty line at this quote depth.
         if content.is_empty() {
             output_lines.push(quote_prefix);
             continue;
@@ -141,7 +140,6 @@ pub fn encode_flowed_with_width(text: &str, max_width: usize) -> String {
             if is_last {
                 output_lines.push(format!("{quote_prefix}{stuffed}"));
             } else {
-                // Soft-wrapped flowed line ends with a single trailing space.
                 let mut flowed = format!("{quote_prefix}{stuffed}");
                 if !flowed.ends_with(' ') {
                     flowed.push(' ');
@@ -194,13 +192,11 @@ fn parse_and_normalize_quote_prefix(line: &str) -> (usize, &str) {
 }
 
 fn space_stuff_segment(quote_depth: usize, segment: &str) -> String {
-    let needs_stuffing =
-        segment.starts_with(' ') || segment.starts_with('>') || segment.starts_with("From ");
-
-    if quote_depth > 0 {
-        // Always include the RFC 3676 space after `>` for readability & unstuffing safety.
-        format!(" {segment}")
-    } else if needs_stuffing {
+    let needs_stuffing = quote_depth > 0
+        || segment.starts_with(' ')
+        || segment.starts_with('>')
+        || segment.starts_with("From ");
+    if needs_stuffing {
         format!(" {segment}")
     } else {
         segment.to_string()
@@ -214,44 +210,30 @@ fn wrap_paragraph_cjk(text: &str, max_cols: usize) -> Vec<String> {
     let mut current = String::new();
     let mut current_width = 0usize;
 
-    // Tokenize preserving spaces so leading spaces on the first line are kept intact.
     let mut tokens: Vec<String> = Vec::new();
     let mut chars = text.chars().peekable();
     while let Some(&ch) = chars.peek() {
         if ch == ' ' {
             let mut sp = String::new();
-            while let Some(&c) = chars.peek() {
-                if c == ' ' {
-                    sp.push(c);
-                    chars.next();
-                } else {
-                    break;
-                }
+            while let Some(c) = chars.next_if_eq(&' ') {
+                sp.push(c);
             }
             tokens.push(sp);
-        } else {
-            let mut word = String::new();
-            while let Some(&c) = chars.peek() {
-                if c == ' ' {
-                    break;
-                }
-                let w = UnicodeWidthChar::width(c).unwrap_or(0);
-                // Allow break opportunities after CJK wide characters (width == 2).
-                if w == 2 {
-                    if !word.is_empty() {
-                        tokens.push(std::mem::take(&mut word));
-                    }
-                    word.push(c);
-                    chars.next();
+            continue;
+        }
+        let mut word = String::new();
+        while let Some(c) = chars.next_if(|&c| c != ' ') {
+            if UnicodeWidthChar::width(c) == Some(2) {
+                if !word.is_empty() {
                     tokens.push(std::mem::take(&mut word));
-                } else {
-                    word.push(c);
-                    chars.next();
                 }
+                tokens.push(c.to_string());
+            } else {
+                word.push(c);
             }
-            if !word.is_empty() {
-                tokens.push(word);
-            }
+        }
+        if !word.is_empty() {
+            tokens.push(word);
         }
     }
 

@@ -219,9 +219,7 @@ fn classify_role(
     content_id: Option<&str>,
 ) -> SectionRole {
     let lower = mime_type.to_ascii_lowercase();
-    let is_explicit_attachment = disposition
-        .map(|d| d.eq_ignore_ascii_case("attachment"))
-        .unwrap_or(false);
+    let is_explicit_attachment = disposition.is_some_and(|d| d.eq_ignore_ascii_case("attachment"));
 
     if is_explicit_attachment {
         if lower == "message/rfc822" || lower == "message/global" {
@@ -249,9 +247,7 @@ fn classify_role(
         }
         "message/rfc822" | "message/global" => SectionRole::EmbeddedMessage,
         _ if content_id.is_some()
-            || disposition
-                .map(|d| d.eq_ignore_ascii_case("inline"))
-                .unwrap_or(false) =>
+            || disposition.is_some_and(|d| d.eq_ignore_ascii_case("inline")) =>
         {
             SectionRole::InlineAsset
         }

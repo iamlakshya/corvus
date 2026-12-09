@@ -291,7 +291,6 @@ pub fn lenient_qp_decode(input: &str) -> String {
                 i += 2;
                 continue;
             }
-            // Hex pair `=XX`.
             if i + 2 < bytes.len()
                 && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
             {
@@ -486,7 +485,6 @@ impl PartCollector {
             .map(strip_bidi_controls)
             .filter(|s| !s.is_empty());
 
-        // Machine-readable report parts (`message/delivery-status`, `feedback-report`, MDN).
         if matches!(
             ctype.as_str(),
             "message/delivery-status"
@@ -502,7 +500,6 @@ impl PartCollector {
             return Ok(());
         }
 
-        // Calendar parts (`text/calendar`, `application/ics`).
         if ctype == "text/calendar" || ctype == "application/ics" {
             let method = part
                 .content_type()
@@ -519,7 +516,6 @@ impl PartCollector {
             }
         }
 
-        // Main body parts: `text/plain` or `text/html` when NOT marked as explicit attachment.
         if !is_explicit_attachment && filename.is_none() && ctype == "text/plain" {
             let mut text = self.decode_part_text(part);
             if let Some(ct) = part.content_type()
@@ -579,19 +575,16 @@ impl PartCollector {
             .and_then(|ct| ct.attribute("charset"))
             .map(str::trim);
 
-        let initial = if let Some(cs) = declared_charset {
-            if cs.eq_ignore_ascii_case("utf-7") || cs.eq_ignore_ascii_case("unicode-1-1-utf-7") {
-                self.record_repair("predecoded_utf7");
-                decode_utf7(&part.decoded())
-            } else if let Some(text) = part.text() {
-                text.into_owned()
-            } else {
-                decode_raw_charset_part(&part.decoded(), Some(cs))
-            }
+        let is_utf7 = declared_charset.is_some_and(|cs| {
+            cs.eq_ignore_ascii_case("utf-7") || cs.eq_ignore_ascii_case("unicode-1-1-utf-7")
+        });
+        let initial = if is_utf7 {
+            self.record_repair("predecoded_utf7");
+            decode_utf7(&part.decoded())
         } else if let Some(text) = part.text() {
             text.into_owned()
         } else {
-            decode_raw_charset_part(&part.decoded(), None)
+            decode_raw_charset_part(&part.decoded(), declared_charset)
         };
 
         let (repaired, did_repair) = maybe_repair_lenient_qp(&initial);
@@ -607,24 +600,20 @@ fn extract_addresses(list: Option<mail_parser::AddressList<'_>>) -> Vec<EmailAdd
         return Vec::new();
     };
     let mut out = Vec::new();
+    let mut push_mailbox = |mb: mail_parser::Mailbox<'_>| {
+        if let Some(addr) = mb.address() {
+            out.push(EmailAddress {
+                name: mb.name().map(strip_bidi_controls),
+                address: addr.to_string(),
+            });
+        }
+    };
     for item in list.iter() {
         match item {
-            Address::Mailbox(mb) => {
-                if let Some(addr) = mb.address() {
-                    out.push(EmailAddress {
-                        name: mb.name().map(strip_bidi_controls),
-                        address: addr.to_string(),
-                    });
-                }
-            }
+            Address::Mailbox(mb) => push_mailbox(mb),
             Address::Group(grp) => {
                 for mb in grp.mailboxes() {
-                    if let Some(addr) = mb.address() {
-                        out.push(EmailAddress {
-                            name: mb.name().map(strip_bidi_controls),
-                            address: addr.to_string(),
-                        });
-                    }
+                    push_mailbox(mb);
                 }
             }
         }

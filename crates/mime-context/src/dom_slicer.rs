@@ -188,14 +188,12 @@ impl WalkState {
 fn collect_blocks_from_element(el: ElementRef<'_>, state: &mut WalkState, in_quote_context: bool) {
     for child in el.children() {
         match child.value() {
-            Node::Text(text) => {
-                let s = text.text.as_ref();
-                if !s.trim().is_empty() {
-                    if state.saw_outlook_divider || in_quote_context {
-                        state.push_block(RawBlockKind::Quote, escape_html(s));
-                    } else {
-                        state.reply_buf.push_str(&escape_html(s));
-                    }
+            Node::Text(text) if !text.text.trim().is_empty() => {
+                let escaped = escape_html(text.text.as_ref());
+                if state.saw_outlook_divider || in_quote_context {
+                    state.push_block(RawBlockKind::Quote, escaped);
+                } else {
+                    state.reply_buf.push_str(&escaped);
                 }
             }
             Node::Element(elem) => {
@@ -425,7 +423,9 @@ fn render_clean_subtree(el: ElementRef<'_>, hidden_dropped: &mut usize) -> Strin
     let mut out = String::with_capacity(inner.len() + tag.len() * 2 + 16);
     write_opening_tag(&mut out, &tag, elem);
     out.push_str(&inner);
-    out.push_str(&format!("</{tag}>"));
+    out.push_str("</");
+    out.push_str(&tag);
+    out.push('>');
     out
 }
 
@@ -638,23 +638,23 @@ fn split_reply_signatures_and_disclaimers(segments: Vec<ContentSegment>) -> Vec<
             (None, None) => None,
         };
 
-        if let Some((idx, tail_kind)) = split_at {
-            let head = lines[..idx].join("\n").trim().to_string();
-            let tail = lines[idx..].join("\n").trim().to_string();
-            if !head.is_empty() {
-                out.push(ContentSegment {
-                    kind: SegmentKind::Reply,
-                    markdown: head,
-                });
-            }
-            if !tail.is_empty() {
-                out.push(ContentSegment {
-                    kind: tail_kind,
-                    markdown: tail,
-                });
-            }
-        } else {
+        let Some((idx, tail_kind)) = split_at else {
             out.push(seg);
+            continue;
+        };
+        let head = lines[..idx].join("\n").trim().to_string();
+        let tail = lines[idx..].join("\n").trim().to_string();
+        if !head.is_empty() {
+            out.push(ContentSegment {
+                kind: SegmentKind::Reply,
+                markdown: head,
+            });
+        }
+        if !tail.is_empty() {
+            out.push(ContentSegment {
+                kind: tail_kind,
+                markdown: tail,
+            });
         }
     }
     out
