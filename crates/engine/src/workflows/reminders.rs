@@ -3,12 +3,13 @@
 
 use chrono::{DateTime, Duration, Utc};
 use core_model::{
-    CorvusError, EventSeqId, Message, MessageCategory, MessageId, PermissionSet, ReplyReminder,
+    CorvusError, Message, MessageCategory, MessageId, PermissionSet, ReplyReminder,
     ReplyReminderState,
 };
-use storage_core::{AutomationKind, AutomationState, NewOutboxEvent, ScheduledAutomation};
+use storage_core::{AutomationKind, AutomationState, ScheduledAutomation};
 use uuid::Uuid;
 
+use crate::audit::emit_outbox_event;
 use crate::workflows::ScopedWorkflows;
 use crate::workspace::CorvusEngine;
 
@@ -62,17 +63,7 @@ impl ScopedWorkflows {
             });
         }
 
-        let msg = self
-            .engine
-            .storage()
-            .mail
-            .get_message(message_id)
-            .await?
-            .filter(|m| m.account_id == self.account.id)
-            .ok_or_else(|| CorvusError::NotFound {
-                resource: "message",
-                id: message_id.to_string(),
-            })?;
+        let msg = self.load_visible_message(message_id).await?;
 
         let reminder_id = format!("rem_{}", Uuid::now_v7());
         let reminder = ReplyReminder {
@@ -142,23 +133,41 @@ impl ScopedWorkflows {
         )
         .await?;
 
-        let Some(reminder) = self
+        let reminder = self
             .engine
             .storage()
             .workflows
             .get_reply_reminder(reminder_id)
             .await?
-        else {
-            return Err(CorvusError::NotFound {
+            .filter(|r| r.account_id == self.account.id)
+            .ok_or_else(|| CorvusError::NotFound {
                 resource: "reply_reminder",
                 id: reminder_id.to_owned(),
-            });
-        };
-        if reminder.account_id != self.account.id {
-            return Err(CorvusError::NotFound {
-                resource: "reply_reminder",
-                id: reminder_id.to_owned(),
-            });
+            })?;
+
+        if let Some(msg) = self
+            .engine
+            .storage()
+            .mail
+            .get_message(reminder.message_id)
+            .await?
+        {
+            let virtual_ids = self.virtual_container_ids().await?;
+            if msg.account_id != self.account.id
+                || !self
+                    .principal
+                    .scope
+                    .is_message_visible(&msg.container_ids, &virtual_ids)
+            {
+                return Err(CorvusError::NotFound {
+                    resource: "reply_reminder",
+                    id: reminder_id.to_owned(),
+                });
+            }
+        }
+
+        if reminder.state != ReplyReminderState::Armed {
+            return Ok(false);
         }
 
         let updated = self
@@ -172,14 +181,32 @@ impl ScopedWorkflows {
 }
 
 /// Disarms any `Armed` reply reminders on `(incoming.account_id, incoming.thread_id)`
-/// when a **human** reply arrives. Automated / out-of-office / bounce messages are
-/// ignored so the reminder stays armed until a real person responds.
+/// when a **human** reply from another party arrives. Automated / out-of-office /
+/// bounce messages and self-sent follow-ups are ignored so the reminder stays armed
+/// until a real recipient responds.
 pub async fn disarm_on_human_reply(
     engine: &CorvusEngine,
     incoming: &Message,
 ) -> Result<Vec<ReplyReminder>, CorvusError> {
     if !is_human_reply(incoming) {
         return Ok(Vec::new());
+    }
+
+    if let Some(account) = engine
+        .storage()
+        .accounts
+        .get_account(incoming.account_id)
+        .await?
+    {
+        let self_email = account.primary_email.trim().to_ascii_lowercase();
+        let is_self_sent = !incoming.from.is_empty()
+            && incoming
+                .from
+                .iter()
+                .all(|addr| addr.address.trim().to_ascii_lowercase() == self_email);
+        if is_self_sent {
+            return Ok(Vec::new());
+        }
     }
 
     let now = Utc::now();
@@ -200,32 +227,31 @@ pub async fn disarm_on_human_reply(
             continue;
         }
 
-        let _ = engine
+        let updated = engine
             .storage()
             .workflows
             .update_reply_reminder_state(&reminder.id, ReplyReminderState::Replied, now)
             .await?;
+        if !updated {
+            continue;
+        }
         reminder.state = ReplyReminderState::Replied;
         reminder.updated_at = now;
 
-        let _ = engine
-            .storage()
-            .outbox
-            .append_event(&NewOutboxEvent {
-                id: EventSeqId::new_v7(),
-                event_type: "reply_reminder.disarmed".to_owned(),
-                schema_version: "1".to_owned(),
-                account_id: Some(reminder.account_id),
-                resource_kind: "reply_reminder".to_owned(),
-                resource_id: reminder.id.clone(),
-                payload_json: serde_json::json!({
-                    "reminder_id": reminder.id,
-                    "thread_id": reminder.thread_id,
-                    "reply_message_id": incoming.id,
-                }),
-                occurred_at: now,
-            })
-            .await?;
+        emit_outbox_event(
+            engine.storage(),
+            Some(reminder.account_id),
+            "reply_reminder.disarmed",
+            "reply_reminder",
+            &reminder.id,
+            serde_json::json!({
+                "reminder_id": reminder.id,
+                "thread_id": reminder.thread_id,
+                "reply_message_id": incoming.id,
+            }),
+            now,
+        )
+        .await?;
         disarmed.push(reminder);
     }
 
@@ -251,32 +277,31 @@ pub async fn check_due_reminders(
             continue;
         }
 
-        let _ = engine
+        let updated = engine
             .storage()
             .workflows
             .update_reply_reminder_state(&reminder.id, ReplyReminderState::Triggered, as_of)
             .await?;
+        if !updated {
+            continue;
+        }
         reminder.state = ReplyReminderState::Triggered;
         reminder.updated_at = as_of;
 
-        let _ = engine
-            .storage()
-            .outbox
-            .append_event(&NewOutboxEvent {
-                id: EventSeqId::new_v7(),
-                event_type: "reply_reminder.triggered".to_owned(),
-                schema_version: "1".to_owned(),
-                account_id: Some(reminder.account_id),
-                resource_kind: "reply_reminder".to_owned(),
-                resource_id: reminder.id.clone(),
-                payload_json: serde_json::json!({
-                    "reminder_id": reminder.id,
-                    "message_id": reminder.message_id,
-                    "thread_id": reminder.thread_id,
-                }),
-                occurred_at: as_of,
-            })
-            .await?;
+        emit_outbox_event(
+            engine.storage(),
+            Some(reminder.account_id),
+            "reply_reminder.triggered",
+            "reply_reminder",
+            &reminder.id,
+            serde_json::json!({
+                "reminder_id": reminder.id,
+                "message_id": reminder.message_id,
+                "thread_id": reminder.thread_id,
+            }),
+            as_of,
+        )
+        .await?;
         triggered.push(reminder);
     }
 

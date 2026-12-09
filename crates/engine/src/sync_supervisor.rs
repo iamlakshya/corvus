@@ -2,7 +2,8 @@
 //!
 //! Coordinates multi-worker account synchronization via `WorkflowAndLeaseStore`:
 //! mid-sync push notifications bump `pending_wakeup_seq` atomically, and the
-//! lease holder loops immediately whenever `pending_wakeup_seq > processed_wakeup_seq`
+//! lease holder verifies its fencing token (`lease_epoch`) before persisting
+//! checkpoints and loops immediately whenever `pending_wakeup_seq > processed_wakeup_seq`
 //! so zero push wakeups are ever dropped.
 
 use std::future::Future;
@@ -66,13 +67,13 @@ impl SyncSupervisor {
 
     #[must_use]
     pub const fn with_lease_ttl_secs(mut self, ttl_secs: u64) -> Self {
-        self.lease_ttl_secs = ttl_secs;
+        self.lease_ttl_secs = if ttl_secs == 0 { 1 } else { ttl_secs };
         self
     }
 
     #[must_use]
     pub const fn with_max_passes_per_lease(mut self, max_passes: u32) -> Self {
-        self.max_passes_per_lease = max_passes;
+        self.max_passes_per_lease = if max_passes == 0 { 1 } else { max_passes };
         self
     }
 
@@ -128,7 +129,9 @@ impl SyncSupervisor {
     /// then executes `sync_pass` in a loop until `processed_wakeup_seq == pending_wakeup_seq`
     /// (and `batch.has_more == false`) or `max_passes_per_lease` is reached.
     ///
-    /// Returns `Ok(None)` if another worker currently holds an unexpired lease.
+    /// Returns `Ok(None)` if another worker currently holds an unexpired lease, or
+    /// `Err(CorvusError::Conflict)` with code `"sync.lease_fenced"` if this worker's
+    /// lease epoch is superseded mid-sync (never writing stale checkpoints).
     pub async fn run_coalesced_sync<F, Fut>(
         &self,
         account_id: AccountId,
@@ -165,6 +168,7 @@ impl SyncSupervisor {
 
         let lease_epoch = lease.lease_epoch;
         let mut passes_executed = 0u32;
+        let mut fenced_out = false;
         let mut final_checkpoint = self
             .storage
             .workflows
@@ -178,7 +182,33 @@ impl SyncSupervisor {
                 let batch = sync_pass(lease_epoch, final_checkpoint.clone()).await?;
                 passes_executed = passes_executed.saturating_add(1);
 
+                // Verify fencing token BEFORE persisting any checkpoint so a stalled
+                // worker whose lease expired can never overwrite a newer worker's cursor.
                 if let Some(next_cursor) = batch.next_checkpoint {
+                    let Some(pre_commit) = self
+                        .storage
+                        .workflows
+                        .renew_sync_lease(
+                            account_id,
+                            domain,
+                            &self.holder_id,
+                            lease_epoch,
+                            Utc::now(),
+                            self.lease_ttl_secs,
+                        )
+                        .await?
+                    else {
+                        warn!(
+                            %account_id,
+                            ?domain,
+                            lease_epoch,
+                            "sync lease epoch fenced out before checkpoint commit"
+                        );
+                        fenced_out = true;
+                        break;
+                    };
+                    lease = pre_commit;
+
                     self.storage
                         .workflows
                         .upsert_sync_checkpoint(&SyncCheckpoint {
@@ -204,6 +234,7 @@ impl SyncSupervisor {
                         lease_epoch,
                         "sync lease epoch fenced out during wakeup ack"
                     );
+                    fenced_out = true;
                     break;
                 }
 
@@ -226,6 +257,7 @@ impl SyncSupervisor {
                         lease_epoch,
                         "sync lease lost during renewal"
                     );
+                    fenced_out = true;
                     break;
                 };
                 lease = renewed;
@@ -254,6 +286,15 @@ impl SyncSupervisor {
             .await;
 
         loop_result?;
+        if fenced_out {
+            return Err(CorvusError::Conflict {
+                code: "sync.lease_fenced".to_owned(),
+                detail: format!(
+                    "sync lease epoch {lease_epoch} for account '{account_id}' was superseded"
+                ),
+            });
+        }
+
         self.runtime
             .staleness()
             .record_progress(&account_id.to_string());

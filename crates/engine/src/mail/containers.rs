@@ -26,7 +26,10 @@ impl ScopedMail {
             .await?;
         Ok(containers
             .into_iter()
-            .filter(|c| c.is_virtual() || self.principal.scope.is_container_visible(c.id))
+            .filter(|c| {
+                !self.principal.scope.denied_containers.contains(&c.id)
+                    && (c.is_virtual() || self.principal.scope.is_container_visible(c.id))
+            })
             .collect())
     }
 
@@ -237,12 +240,19 @@ impl ScopedMail {
     pub async fn list_labels(&self) -> Result<Vec<Label>, CorvusError> {
         self.require(PermissionSet::MAIL_READ, "mail.labels.list", "label", None)
             .await?;
-        Ok(self
+        let labels = self
             .engine
             .storage()
             .mail
             .list_labels(self.account.id)
-            .await?)
+            .await?;
+        Ok(labels
+            .into_iter()
+            .filter(|l| {
+                l.container_id
+                    .is_none_or(|cid| self.principal.scope.is_container_visible(cid))
+            })
+            .collect())
     }
 
     pub async fn create_label(
@@ -258,6 +268,36 @@ impl ScopedMail {
             None,
         )
         .await?;
+
+        if name.trim().is_empty() {
+            return Err(CorvusError::Validation {
+                code: "label.empty_name".to_owned(),
+                detail: "label name must not be empty".to_owned(),
+            });
+        }
+
+        if let Some(cid) = container_id {
+            if !self.principal.scope.is_container_visible(cid) {
+                return Err(CorvusError::NotFound {
+                    resource: "container",
+                    id: cid.to_string(),
+                });
+            }
+            let exists = self
+                .engine
+                .storage()
+                .mail
+                .get_container(cid)
+                .await?
+                .is_some_and(|c| c.account_id == self.account.id);
+            if !exists {
+                return Err(CorvusError::NotFound {
+                    resource: "container",
+                    id: cid.to_string(),
+                });
+            }
+        }
+
         let label = Label {
             id: LabelId::new_v7(),
             account_id: self.account.id,
@@ -277,6 +317,27 @@ impl ScopedMail {
             Some(&label_id.to_string()),
         )
         .await?;
-        Ok(self.engine.storage().mail.delete_label(label_id).await?)
+
+        let mail_store = &self.engine.storage().mail;
+        let label = mail_store
+            .list_labels(self.account.id)
+            .await?
+            .into_iter()
+            .find(|l| l.id == label_id)
+            .ok_or_else(|| CorvusError::NotFound {
+                resource: "label",
+                id: label_id.to_string(),
+            })?;
+
+        if let Some(cid) = label.container_id
+            && !self.principal.scope.is_container_visible(cid)
+        {
+            return Err(CorvusError::NotFound {
+                resource: "label",
+                id: label_id.to_string(),
+            });
+        }
+
+        Ok(mail_store.delete_label(label_id).await?)
     }
 }

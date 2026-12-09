@@ -33,18 +33,54 @@ pub(crate) enum UndoPayload {
     },
 }
 
-/// Executes a persisted [`AuditUndoOp`] on behalf of `ScopedAudit::undo_audit`.
-pub(crate) async fn execute_undo_op(
+impl UndoPayload {
+    pub(crate) fn parse(undo_op: &AuditUndoOp) -> Result<Self, CorvusError> {
+        serde_json::from_value(undo_op.inverse_payload_json.clone()).map_err(|err| {
+            CorvusError::Internal {
+                detail: format!("invalid undo payload: {err}"),
+            }
+        })
+    }
+
+    #[must_use]
+    pub(crate) const fn account_id(&self) -> AccountId {
+        match *self {
+            Self::RestoreMessageState { account_id, .. }
+            | Self::RevertMarkAllRead { account_id, .. }
+            | Self::UnblockSender { account_id, .. } => account_id,
+        }
+    }
+}
+
+/// Resolves canonical [`ContainerId`]s into upstream remote container IDs for driver mutations.
+pub(crate) async fn resolve_remote_container_ids(
+    storage: &StorageBundle,
+    account_id: AccountId,
+    ids: &[ContainerId],
+) -> Result<Vec<String>, CorvusError> {
+    let mut out = Vec::with_capacity(ids.len());
+    for &cid in ids {
+        if let Some(loc) = storage
+            .mail
+            .get_locator_by_entity(account_id, LocatorKind::Container, &cid.to_string())
+            .await?
+        {
+            out.push(loc.remote_id);
+        }
+    }
+    Ok(out)
+}
+
+/// Executes a parsed [`UndoPayload`] on behalf of `ScopedAudit::undo_audit`.
+///
+/// Upstream driver mutations execute before local storage writes so upstream
+/// failures cannot leave local state diverged.
+pub(crate) async fn execute_undo_payload(
     storage: &StorageBundle,
     drivers: &DriverRegistry,
     runtime: &Arc<EndpointRuntime>,
-    undo_op: &AuditUndoOp,
+    payload: UndoPayload,
 ) -> Result<(), CorvusError> {
-    let payload: UndoPayload = serde_json::from_value(undo_op.inverse_payload_json.clone())
-        .map_err(|err| CorvusError::Internal {
-            detail: format!("invalid undo payload: {err}"),
-        })?;
-
     match payload {
         UndoPayload::RestoreMessageState {
             account_id,
@@ -52,12 +88,15 @@ pub(crate) async fn execute_undo_op(
             previous_container_ids,
             previous_keywords,
         } => {
-            let mut msg = storage.mail.get_message(message_id).await?.ok_or_else(|| {
-                CorvusError::NotFound {
+            let mut msg = storage
+                .mail
+                .get_message(message_id)
+                .await?
+                .filter(|m| m.account_id == account_id)
+                .ok_or_else(|| CorvusError::NotFound {
                     resource: "message",
                     id: message_id.to_string(),
-                }
-            })?;
+                })?;
 
             let old_containers: HashSet<ContainerId> = msg.container_ids.iter().copied().collect();
             let target_containers: HashSet<ContainerId> =
@@ -76,11 +115,6 @@ pub(crate) async fn execute_undo_op(
             let add_kw: Vec<Keyword> = target_kw.difference(&old_kw).cloned().collect();
             let rem_kw: Vec<Keyword> = old_kw.difference(&target_kw).cloned().collect();
 
-            msg.container_ids = previous_container_ids;
-            msg.keywords = previous_keywords;
-            msg.version = msg.version.saturating_add(1);
-            storage.mail.upsert_message(&msg).await?;
-
             if let Some(driver) = drivers.mail_driver(account_id)
                 && let Some(msg_loc) = storage
                     .mail
@@ -91,8 +125,8 @@ pub(crate) async fn execute_undo_op(
                     )
                     .await?
             {
-                let add_remote = resolve_remotes(storage, account_id, &add_c).await?;
-                let rem_remote = resolve_remotes(storage, account_id, &rem_c).await?;
+                let add_remote = resolve_remote_container_ids(storage, account_id, &add_c).await?;
+                let rem_remote = resolve_remote_container_ids(storage, account_id, &rem_c).await?;
                 let ctx = DriverCtx::new(account_id, Arc::clone(runtime));
                 driver
                     .mutate_message(
@@ -107,17 +141,23 @@ pub(crate) async fn execute_undo_op(
                     )
                     .await?;
             }
+
+            msg.container_ids = previous_container_ids;
+            msg.keywords = previous_keywords;
+            msg.version = msg.version.saturating_add(1);
+            storage.mail.upsert_message(&msg).await?;
         }
         UndoPayload::RevertMarkAllRead {
             account_id,
             message_ids,
         } => {
             for message_id in message_ids {
-                if let Some(mut msg) = storage.mail.get_message(message_id).await? {
-                    msg.keywords.retain(|k| *k != Keyword::Seen);
-                    msg.version = msg.version.saturating_add(1);
-                    storage.mail.upsert_message(&msg).await?;
-
+                if let Some(mut msg) = storage
+                    .mail
+                    .get_message(message_id)
+                    .await?
+                    .filter(|m| m.account_id == account_id)
+                {
                     if let Some(driver) = drivers.mail_driver(account_id)
                         && let Some(loc) = storage
                             .mail
@@ -140,6 +180,10 @@ pub(crate) async fn execute_undo_op(
                             )
                             .await?;
                     }
+
+                    msg.keywords.retain(|k| *k != Keyword::Seen);
+                    msg.version = msg.version.saturating_add(1);
+                    storage.mail.upsert_message(&msg).await?;
                 }
             }
         }
@@ -155,22 +199,4 @@ pub(crate) async fn execute_undo_op(
     }
 
     Ok(())
-}
-
-async fn resolve_remotes(
-    storage: &StorageBundle,
-    account_id: AccountId,
-    ids: &[ContainerId],
-) -> Result<Vec<String>, CorvusError> {
-    let mut out = Vec::with_capacity(ids.len());
-    for &cid in ids {
-        if let Some(loc) = storage
-            .mail
-            .get_locator_by_entity(account_id, LocatorKind::Container, &cid.to_string())
-            .await?
-        {
-            out.push(loc.remote_id);
-        }
-    }
-    Ok(out)
 }

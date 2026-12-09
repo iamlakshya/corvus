@@ -4,10 +4,11 @@
 //!   `server_threading == true`.
 //! - Otherwise links across Inbox, Sent, Archive, and custom containers using
 //!   `Message-ID`, `In-Reply-To`, and `References` (handling out-of-order parent
-//!   and sibling arrivals, including bridging/merging split sibling threads).
+//!   and sibling arrivals, self-references, cycles, and split-thread merging).
 //! - Falls back to normalized subject matching within a 14-day window **only** when
-//!   explicit reply/forward markers (`Re:`, `Aw:`, `Sv:`, `Fwd:`, etc.) are present,
-//!   refusing subject-only smearing of unrelated messages like `"Invoice"`.
+//!   explicit reply/forward markers (`Re:`, `Aw:`, `Sv:`, `Fwd:`, etc.) are present
+//!   and no external threading headers were supplied, refusing subject-only smearing
+//!   of unrelated messages like `"Invoice"`.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -113,11 +114,16 @@ fn strip_single_prefix<'a>(orig: &'a str, lower: &str) -> Option<&'a str> {
             return Some(&orig[prefix.len()..]);
         }
     }
-    if (lower.starts_with("re[") || lower.starts_with("re("))
-        && let Some(colon) = orig.find(':')
-        && colon <= 8
-    {
-        return Some(&orig[colon + 1..]);
+    for (open, close) in [("re[", "]:"), ("re(", "):")] {
+        if let Some(after_open) = lower.strip_prefix(open)
+            && let Some(end_idx) = after_open.find(close)
+            && end_idx > 0
+            && end_idx <= 4
+            && after_open[..end_idx].bytes().all(|b| b.is_ascii_digit())
+        {
+            let prefix_len = open.len() + end_idx + close.len();
+            return Some(&orig[prefix_len..]);
+        }
     }
     None
 }
@@ -156,7 +162,7 @@ impl ThreadResolver {
             };
         }
 
-        let incoming_ids = collect_input_message_ids(input);
+        let (incoming_ids, has_external_refs) = collect_input_message_ids(input);
         if !incoming_ids.is_empty() {
             let mut matched_threads: HashMap<ThreadId, DateTime<Utc>> = HashMap::new();
             for msg in existing_messages {
@@ -190,20 +196,29 @@ impl ThreadResolver {
             }
         }
 
-        // Strict 14-day subject fallback: ONLY when explicit reply/forward markers exist.
-        if has_reply_marker && !normalized_subject.is_empty() {
+        // Strict 14-day subject fallback: ONLY when explicit reply/forward markers exist
+        // AND the message carries no external threading headers (e.g. broken client).
+        if has_reply_marker && !normalized_subject.is_empty() && !has_external_refs {
             let window = Duration::days(SUBJECT_FALLBACK_WINDOW_DAYS);
             let mut best: Option<(ThreadId, i64)> = None;
 
             for msg in existing_messages {
-                if msg.normalized_subject != normalized_subject {
+                let msg_norm = if msg.normalized_subject.is_empty() {
+                    normalize_thread_subject(msg.subject.as_deref()).0
+                } else {
+                    msg.normalized_subject.clone()
+                };
+                if msg_norm != normalized_subject {
                     continue;
                 }
                 let msg_ts = msg.sent_at.unwrap_or(msg.received_at);
                 let delta = (input.timestamp - msg_ts).abs();
                 if delta <= window {
                     let secs = delta.num_seconds();
-                    if best.is_none_or(|(_, best_secs)| secs < best_secs) {
+                    let is_better = best.is_none_or(|(best_tid, best_secs)| {
+                        secs < best_secs || (secs == best_secs && msg.thread_id < best_tid)
+                    });
+                    if is_better {
                         best = Some((msg.thread_id, secs));
                     }
                 }
@@ -292,23 +307,27 @@ impl ThreadResolver {
 
         let resolution = Self::resolve_in_memory(input, &page.items, &HashMap::new());
 
-        if !resolution.merged_thread_ids.is_empty() {
-            let merge_set: HashSet<ThreadId> =
-                resolution.merged_thread_ids.iter().copied().collect();
-            for mut msg in page.items {
-                if merge_set.contains(&msg.thread_id) {
-                    msg.thread_id = resolution.thread_id;
-                    msg.version = msg.version.saturating_add(1);
-                    mail_store.upsert_message(&msg).await?;
-                }
+        for &old_tid in &resolution.merged_thread_ids {
+            let merged_page = mail_store
+                .list_messages(&MessageListFilter {
+                    account_ids: vec![input.account_id],
+                    thread_id: Some(old_tid),
+                    include_virtual: true,
+                    limit: THREAD_SCAN_LIMIT,
+                    ..MessageListFilter::default()
+                })
+                .await?;
+            for mut msg in merged_page.items {
+                msg.thread_id = resolution.thread_id;
+                msg.version = msg.version.saturating_add(1);
+                mail_store.upsert_message(&msg).await?;
             }
         }
 
         Ok(resolution)
     }
 
-    /// Rebuilds and persists a canonical [`Thread`] aggregate from its constituent
-    /// messages and drafts.
+    /// Rebuilds a canonical [`Thread`] aggregate from its constituent messages and drafts.
     #[must_use]
     pub fn build_thread_summary(
         thread_id: ThreadId,
@@ -399,19 +418,27 @@ impl ThreadResolver {
     }
 }
 
-fn collect_input_message_ids(input: &ThreadResolutionInput) -> HashSet<String> {
+fn collect_input_message_ids(input: &ThreadResolutionInput) -> (HashSet<String>, bool) {
     let mut ids = HashSet::new();
-    if let Some(mid) = input.rfc_message_id.as_deref()
-        && let Some(norm) = normalize_rfc_message_id(mid)
-    {
-        ids.insert(norm);
+    let self_id = input
+        .rfc_message_id
+        .as_deref()
+        .and_then(normalize_rfc_message_id);
+    if let Some(ref norm) = self_id {
+        ids.insert(norm.clone());
     }
+    let mut has_external_refs = false;
     for raw in input.in_reply_to.iter().chain(&input.references) {
-        if let Some(norm) = normalize_rfc_message_id(raw) {
-            ids.insert(norm);
+        for token in raw.split_whitespace() {
+            if let Some(norm) = normalize_rfc_message_id(token) {
+                if self_id.as_deref() != Some(norm.as_str()) {
+                    has_external_refs = true;
+                }
+                ids.insert(norm);
+            }
         }
     }
-    ids
+    (ids, has_external_refs)
 }
 
 fn message_intersects_ids(msg: &Message, target_ids: &HashSet<String>) -> bool {
@@ -424,6 +451,7 @@ fn message_intersects_ids(msg: &Message, target_ids: &HashSet<String>) -> bool {
     msg.in_reply_to
         .iter()
         .chain(&msg.references)
-        .filter_map(|raw| normalize_rfc_message_id(raw))
+        .flat_map(|raw| raw.split_whitespace())
+        .filter_map(normalize_rfc_message_id)
         .any(|norm| target_ids.contains(&norm))
 }

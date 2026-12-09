@@ -6,6 +6,7 @@
 //! `mime_context`, and the five coarse domain-slice driver traits behind
 //! [`ScopedWorkspace`] and the unforgeable [`VerifiedOutbound<T>`] witness.
 
+mod audit;
 pub mod drivers;
 pub mod guardrails;
 pub mod mail;

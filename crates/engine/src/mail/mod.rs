@@ -16,15 +16,16 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use core_model::{
-    AccountId, AttachmentMeta, AuditEntry, AuditId, ConnectedAccount, Container, ContainerId,
-    CorvusError, EffectivePermissions, EmailAddress, EventSeqId, Keyword, Message, MessageId,
-    MessageSignals, Page, PermissionSet, Principal, Thread, ThreadId, VerificationCode,
+    AccountId, AttachmentMeta, AuditId, ConnectedAccount, Container, ContainerId, CorvusError,
+    EffectivePermissions, EmailAddress, Keyword, Message, MessageId, MessageSignals, Page,
+    PermissionSet, Principal, Thread, ThreadId, VerificationCode,
 };
 use serde::{Deserialize, Serialize};
-use storage_core::{AuditUndoOp, MessageListFilter, NewOutboxEvent, ThreadListFilter};
+use storage_core::{AuditUndoOp, MessageListFilter, ThreadListFilter};
 
+use crate::audit::{AuditRecord, append_audit, emit_outbox_event, require_capability};
 use crate::drivers::{DriverCtx, MailDriver};
-use crate::guardrails::policy_denied_error;
+use crate::threading::ThreadResolver;
 use crate::workspace::CorvusEngine;
 
 pub use compose::{
@@ -123,35 +124,17 @@ impl ScopedMail {
         resource_kind: &str,
         resource_id: Option<&str>,
     ) -> Result<(), CorvusError> {
-        if let Err(layer) = self.effective.require(required) {
-            let cap_name = required.single_capability_name();
-            let entry = AuditEntry {
-                id: AuditId::new_v7(),
-                principal_id: self.principal.id,
-                actor_kind: self.principal.actor_kind,
-                account_id: Some(self.account.id),
-                operation: operation.to_owned(),
-                resource_kind: resource_kind.to_owned(),
-                resource_id: resource_id.map(ToOwned::to_owned),
-                allowed: false,
-                violated_layer: Some(layer),
-                required_capability: cap_name.map(ToOwned::to_owned),
-                undoable: false,
-                undone_at: None,
-                occurred_at: Utc::now(),
-            };
-            self.engine
-                .storage()
-                .accounts
-                .append_audit(&entry, None)
-                .await?;
-            return Err(policy_denied_error(
-                layer,
-                required,
-                format!("operation '{operation}' requires capability"),
-            ));
-        }
-        Ok(())
+        require_capability(
+            self.engine.storage(),
+            &self.principal,
+            self.account.id,
+            &self.effective,
+            required,
+            operation,
+            resource_kind,
+            resource_id,
+        )
+        .await
     }
 
     pub(crate) async fn record_allowed_audit(
@@ -162,30 +145,22 @@ impl ScopedMail {
         required_capability: Option<&str>,
         undo_op: Option<AuditUndoOp>,
     ) -> Result<AuditId, CorvusError> {
-        let audit_id = undo_op
-            .as_ref()
-            .map_or_else(AuditId::new_v7, |u| u.audit_id);
-        let entry = AuditEntry {
-            id: audit_id,
-            principal_id: self.principal.id,
-            actor_kind: self.principal.actor_kind,
-            account_id: Some(self.account.id),
-            operation: operation.to_owned(),
-            resource_kind: resource_kind.to_owned(),
-            resource_id: resource_id.map(ToOwned::to_owned),
-            allowed: true,
-            violated_layer: None,
-            required_capability: required_capability.map(ToOwned::to_owned),
-            undoable: undo_op.is_some(),
-            undone_at: None,
-            occurred_at: Utc::now(),
-        };
-        self.engine
-            .storage()
-            .accounts
-            .append_audit(&entry, undo_op.as_ref())
-            .await?;
-        Ok(audit_id)
+        append_audit(
+            self.engine.storage(),
+            AuditRecord {
+                principal: &self.principal,
+                account_id: Some(self.account.id),
+                operation,
+                resource_kind,
+                resource_id,
+                allowed: true,
+                violated_layer: None,
+                required_capability,
+                undo_op: undo_op.as_ref(),
+                occurred_at: Utc::now(),
+            },
+        )
+        .await
     }
 
     pub(crate) async fn emit_event(
@@ -195,21 +170,16 @@ impl ScopedMail {
         resource_id: &str,
         payload_json: serde_json::Value,
     ) -> Result<(), CorvusError> {
-        self.engine
-            .storage()
-            .outbox
-            .append_event(&NewOutboxEvent {
-                id: EventSeqId::new_v7(),
-                event_type: event_type.to_owned(),
-                schema_version: "1".to_owned(),
-                account_id: Some(self.account.id),
-                resource_kind: resource_kind.to_owned(),
-                resource_id: resource_id.to_owned(),
-                payload_json,
-                occurred_at: Utc::now(),
-            })
-            .await?;
-        Ok(())
+        emit_outbox_event(
+            self.engine.storage(),
+            Some(self.account.id),
+            event_type,
+            resource_kind,
+            resource_id,
+            payload_json,
+            Utc::now(),
+        )
+        .await
     }
 
     pub(crate) async fn virtual_container_ids(&self) -> Result<BTreeSet<ContainerId>, CorvusError> {
@@ -245,6 +215,51 @@ impl ScopedMail {
         Ok(())
     }
 
+    fn is_filter_container_allowed(
+        &self,
+        container_id: ContainerId,
+        virtual_ids: &BTreeSet<ContainerId>,
+    ) -> bool {
+        if self
+            .principal
+            .scope
+            .denied_containers
+            .contains(&container_id)
+        {
+            return false;
+        }
+        virtual_ids.contains(&container_id)
+            || self.principal.scope.is_container_visible(container_id)
+    }
+
+    async fn load_visible_thread_messages(
+        &self,
+        thread_id: ThreadId,
+        virtual_ids: &BTreeSet<ContainerId>,
+    ) -> Result<Vec<Message>, CorvusError> {
+        let page = self
+            .engine
+            .storage()
+            .mail
+            .list_messages(&MessageListFilter {
+                account_ids: vec![self.account.id],
+                thread_id: Some(thread_id),
+                include_virtual: true,
+                limit: 500,
+                ..MessageListFilter::default()
+            })
+            .await?;
+        Ok(page
+            .items
+            .into_iter()
+            .filter(|m| {
+                self.principal
+                    .scope
+                    .is_message_visible(&m.container_ids, virtual_ids)
+            })
+            .collect())
+    }
+
     // ── Messages, Threads & Deduplicated ThreadContext ───────────────────
 
     pub async fn list_messages(
@@ -259,14 +274,14 @@ impl ScopedMail {
         )
         .await?;
 
+        let virtual_ids = self.virtual_container_ids().await?;
         if let Some(cid) = filter.container_id
-            && !self.principal.scope.is_container_visible(cid)
+            && !self.is_filter_container_allowed(cid, &virtual_ids)
         {
             return Ok(Page::empty());
         }
 
         filter.account_ids = vec![self.account.id];
-        let virtual_ids = self.virtual_container_ids().await?;
         let page = self.engine.storage().mail.list_messages(&filter).await?;
 
         let visible: Vec<Message> = page
@@ -278,7 +293,7 @@ impl ScopedMail {
                     .is_message_visible(&m.container_ids, &virtual_ids)
             })
             .collect();
-        let total = Some(visible.len() as u64);
+        let total = page.next_cursor.is_none().then_some(visible.len() as u64);
         Ok(Page::new(visible, page.next_cursor, total))
     }
 
@@ -319,53 +334,35 @@ impl ScopedMail {
         )
         .await?;
 
+        let virtual_ids = self.virtual_container_ids().await?;
         if let Some(cid) = filter.container_id
-            && !self.principal.scope.is_container_visible(cid)
+            && !self.is_filter_container_allowed(cid, &virtual_ids)
         {
             return Ok(Page::empty());
         }
 
         filter.account_ids = vec![self.account.id];
-        let virtual_ids = self.virtual_container_ids().await?;
-        let mail_store = &self.engine.storage().mail;
-        let page = mail_store.list_threads(&filter).await?;
+        let page = self.engine.storage().mail.list_threads(&filter).await?;
 
         let mut visible_threads = Vec::with_capacity(page.items.len());
-        for mut thread in page.items {
-            let msgs = mail_store
-                .list_messages(&MessageListFilter {
-                    account_ids: vec![self.account.id],
-                    thread_id: Some(thread.id),
-                    include_virtual: true,
-                    limit: 500,
-                    ..MessageListFilter::default()
-                })
+        for thread in page.items {
+            let visible_msgs = self
+                .load_visible_thread_messages(thread.id, &virtual_ids)
                 .await?;
-            let visible_msgs: Vec<Message> = msgs
-                .items
-                .into_iter()
-                .filter(|m| {
-                    self.principal
-                        .scope
-                        .is_message_visible(&m.container_ids, &virtual_ids)
-                })
-                .collect();
-            if visible_msgs.is_empty() {
-                continue;
+            if let Some(rebuilt) =
+                ThreadResolver::build_thread_summary(thread.id, self.account.id, &visible_msgs, &[])
+            {
+                if filter.unread_only && rebuilt.unread_count == 0 {
+                    continue;
+                }
+                visible_threads.push(rebuilt);
             }
-            thread.message_ids = visible_msgs.iter().map(|m| m.id).collect();
-            thread.message_count = u32::try_from(visible_msgs.len()).unwrap_or(u32::MAX);
-            thread.unread_count = u32::try_from(
-                visible_msgs
-                    .iter()
-                    .filter(|m| !m.keywords.contains(&Keyword::Seen))
-                    .count(),
-            )
-            .unwrap_or(u32::MAX);
-            visible_threads.push(thread);
         }
 
-        let total = Some(visible_threads.len() as u64);
+        let total = page
+            .next_cursor
+            .is_none()
+            .then_some(visible_threads.len() as u64);
         Ok(Page::new(visible_threads, page.next_cursor, total))
     }
 
@@ -379,7 +376,7 @@ impl ScopedMail {
         .await?;
 
         let mail_store = &self.engine.storage().mail;
-        let mut thread = mail_store
+        let _thread = mail_store
             .get_thread(thread_id)
             .await?
             .filter(|t| t.account_id == self.account.id)
@@ -389,36 +386,15 @@ impl ScopedMail {
             })?;
 
         let virtual_ids = self.virtual_container_ids().await?;
-        let msgs = mail_store
-            .list_messages(&MessageListFilter {
-                account_ids: vec![self.account.id],
-                thread_id: Some(thread_id),
-                include_virtual: true,
-                limit: 500,
-                ..MessageListFilter::default()
-            })
+        let visible_msgs = self
+            .load_visible_thread_messages(thread_id, &virtual_ids)
             .await?;
 
-        let visible_msgs: Vec<Message> = msgs
-            .items
-            .into_iter()
-            .filter(|m| {
-                self.principal
-                    .scope
-                    .is_message_visible(&m.container_ids, &virtual_ids)
-            })
-            .collect();
-
-        if visible_msgs.is_empty() {
-            return Err(CorvusError::NotFound {
+        ThreadResolver::build_thread_summary(thread_id, self.account.id, &visible_msgs, &[])
+            .ok_or_else(|| CorvusError::NotFound {
                 resource: "thread",
                 id: thread_id.to_string(),
-            });
-        }
-
-        thread.message_ids = visible_msgs.iter().map(|m| m.id).collect();
-        thread.message_count = u32::try_from(visible_msgs.len()).unwrap_or(u32::MAX);
-        Ok(thread)
+            })
     }
 
     /// Builds a deduplicated, context-engineered [`ThreadContext`] using each message's
@@ -437,26 +413,9 @@ impl ScopedMail {
         .await?;
 
         let virtual_ids = self.virtual_container_ids().await?;
-        let mail_store = &self.engine.storage().mail;
-        let msgs_page = mail_store
-            .list_messages(&MessageListFilter {
-                account_ids: vec![self.account.id],
-                thread_id: Some(thread_id),
-                include_virtual: true,
-                limit: 500,
-                ..MessageListFilter::default()
-            })
+        let mut visible = self
+            .load_visible_thread_messages(thread_id, &virtual_ids)
             .await?;
-
-        let mut visible: Vec<Message> = msgs_page
-            .items
-            .into_iter()
-            .filter(|m| {
-                self.principal
-                    .scope
-                    .is_message_visible(&m.container_ids, &virtual_ids)
-            })
-            .collect();
 
         if visible.is_empty() {
             return Err(CorvusError::NotFound {
@@ -472,6 +431,7 @@ impl ScopedMail {
                 .then_with(|| a.id.cmp(&b.id))
         });
 
+        let mail_store = &self.engine.storage().mail;
         let mut participants = Vec::new();
         let mut seen_addrs = HashSet::new();
         let mut turns = Vec::with_capacity(visible.len());

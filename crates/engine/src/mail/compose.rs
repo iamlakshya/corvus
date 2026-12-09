@@ -6,8 +6,8 @@ use std::collections::HashSet;
 use bytes::Bytes;
 use chrono::{DateTime, Duration, Utc};
 use core_model::{
-    ActorKind, ApprovalRequest, AuditId, AutoReplySafety, CorvusError, DraftId, EmailAddress,
-    MessageId, PermissionSet, SenderIdentity,
+    AccountId, ActorKind, ApprovalRequest, AuditId, AutoReplySafety, CorvusError, DraftId,
+    EmailAddress, MessageId, PermissionSet, SenderIdentity,
 };
 use mime_context::inbound::EmailAddress as MimeEmailAddress;
 use mime_context::outbound::{
@@ -16,12 +16,13 @@ use mime_context::outbound::{
 use mime_context::preflight::{PreflightReport, run_preflight_checks};
 use mime_context::signals::Importance;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use storage_core::{AutomationKind, AutomationState, ScheduledAutomation};
 use uuid::Uuid;
 
 use crate::drivers::{RawMimePayload, SentCopyPolicy};
 use crate::guardrails::{
-    GuardrailGate, MailOutboundVerifyInput, OutboundDecision, OutboundSubmission, sha256_hex,
+    GuardrailGate, MailOutboundVerifyInput, OutboundDecision, OutboundSubmission,
 };
 use crate::mail::ScopedMail;
 use crate::mail::dispatch::ScheduledSendPayload;
@@ -190,6 +191,32 @@ impl ScopedMail {
         merge_unique_addresses(&mut cc, &req.to, &auto_copies.auto_cc);
         merge_unique_addresses(&mut bcc, &req.to, &auto_copies.auto_bcc);
 
+        let now = Utc::now();
+        let requested_undo_secs = req
+            .options
+            .undo_send_secs
+            .unwrap_or(self.principal.guardrails.undo_send_secs);
+
+        // Compute deterministic request digest BEFORE minting random Message-ID / Date so
+        // exact retries with the same `Idempotency-Key` replay cleanly while changed
+        // payloads are rejected with `idempotency.payload_mismatch`.
+        let payload_sha256 = canonical_send_payload_sha256(
+            self.account.id,
+            &from,
+            &req.to,
+            &cc,
+            &bcc,
+            &req.reply_to,
+            &req.subject,
+            &req.body_markdown,
+            req.body_html.as_deref(),
+            &req.attachments,
+            req.reply_context.as_ref(),
+            req.draft_id,
+            requested_undo_secs,
+            req.options.send_at,
+        );
+
         let envelope_recipients: Vec<String> = req
             .to
             .iter()
@@ -230,11 +257,6 @@ impl ScopedMail {
             _ => SentCopyPolicy::AppendToSent,
         };
 
-        let now = Utc::now();
-        let requested_undo_secs = req
-            .options
-            .undo_send_secs
-            .unwrap_or(self.principal.guardrails.undo_send_secs);
         let send_later_secs = req
             .options
             .send_at
@@ -265,7 +287,6 @@ impl ScopedMail {
             hold_for_secs: use_server_hold.then_some(delay_secs),
             sent_copy_policy,
         };
-        let payload_sha256 = sha256_hex(&raw_payload.raw_mime);
         let idempotency_key = req.options.idempotency_key.clone();
 
         let submission = OutboundSubmission {
@@ -310,22 +331,27 @@ impl ScopedMail {
                 let draft_id = verified.payload().draft_id;
 
                 if delay_secs > 0 && !use_server_hold {
-                    return self
+                    let result = self
                         .enqueue_local_scheduled_send(
                             verified.payload().raw_mime.clone(),
                             built.message_id,
                             audit_id,
                             stamp_auto_submitted,
                             draft_id,
-                            idempotency_key,
+                            idempotency_key.clone(),
                             req.options.send_at,
                             delay_secs,
                         )
                         .await;
+                    if result.is_err() {
+                        self.fail_idempotency_if_present(idempotency_key.as_deref())
+                            .await;
+                    }
+                    return result;
                 }
 
                 let raw_witness = GuardrailGate::into_raw_mime_witness(verified);
-                self.dispatch_verified_raw(raw_witness, draft_id, idempotency_key.as_deref())
+                self.dispatch_verified_raw(raw_witness, draft_id, idempotency_key.as_deref(), None)
                     .await
             }
         }
@@ -489,8 +515,10 @@ impl ScopedMail {
         let mut reply_context = None;
         let mut reply_target_safety = None;
         if let Some(parent_id) = draft.in_reply_to_message_id
-            && let Ok(parent) = self.get_message(parent_id).await
+            && let Some(parent) = self.engine.storage().mail.get_message(parent_id).await?
         {
+            let virtual_ids = self.virtual_container_ids().await?;
+            self.assert_message_visible(&parent, &virtual_ids)?;
             reply_context = Some(ReplyContext {
                 parent_message_id: parent
                     .rfc_message_id
@@ -520,6 +548,87 @@ impl ScopedMail {
         })
         .await
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn canonical_send_payload_sha256(
+    account_id: AccountId,
+    from: &EmailAddress,
+    to: &[EmailAddress],
+    cc: &[EmailAddress],
+    bcc: &[EmailAddress],
+    reply_to: &[EmailAddress],
+    subject: &str,
+    body_markdown: &str,
+    body_html: Option<&str>,
+    attachments: &[OutboundAttachment],
+    reply_context: Option<&ReplyContext>,
+    draft_id: Option<DraftId>,
+    undo_send_secs: u32,
+    send_at: Option<DateTime<Utc>>,
+) -> String {
+    let mut hasher = Sha256::new();
+    let hash_field = |h: &mut Sha256, tag: &[u8], bytes: &[u8]| {
+        h.update(tag);
+        h.update((bytes.len() as u64).to_be_bytes());
+        h.update(bytes);
+    };
+    let hash_addrs = |h: &mut Sha256, tag: &[u8], addrs: &[EmailAddress]| {
+        h.update(tag);
+        h.update((addrs.len() as u64).to_be_bytes());
+        for a in addrs {
+            hash_field(h, b"n", a.name.as_deref().unwrap_or("").as_bytes());
+            hash_field(h, b"a", a.address.trim().to_ascii_lowercase().as_bytes());
+        }
+    };
+
+    hash_field(&mut hasher, b"acc", account_id.to_string().as_bytes());
+    hash_addrs(&mut hasher, b"from", std::slice::from_ref(from));
+    hash_addrs(&mut hasher, b"to", to);
+    hash_addrs(&mut hasher, b"cc", cc);
+    hash_addrs(&mut hasher, b"bcc", bcc);
+    hash_addrs(&mut hasher, b"rto", reply_to);
+    hash_field(&mut hasher, b"subj", subject.as_bytes());
+    hash_field(&mut hasher, b"md", body_markdown.as_bytes());
+    hash_field(&mut hasher, b"html", body_html.unwrap_or("").as_bytes());
+
+    hasher.update(b"atts");
+    hasher.update((attachments.len() as u64).to_be_bytes());
+    for att in attachments {
+        hash_field(&mut hasher, b"fn", att.filename.as_bytes());
+        hash_field(&mut hasher, b"ct", att.mime_type.as_bytes());
+        hash_field(&mut hasher, b"data", &att.bytes);
+    }
+
+    if let Some(rc) = reply_context {
+        hash_field(&mut hasher, b"rc_p", rc.parent_message_id.as_bytes());
+        hash_field(&mut hasher, b"rc_s", rc.parent_subject.as_bytes());
+        hash_field(
+            &mut hasher,
+            b"rc_t",
+            rc.thread_id.as_deref().unwrap_or("").as_bytes(),
+        );
+        hasher.update((rc.parent_references.len() as u64).to_be_bytes());
+        for r in &rc.parent_references {
+            hash_field(&mut hasher, b"rc_r", r.as_bytes());
+        }
+    }
+    if let Some(did) = draft_id {
+        hash_field(&mut hasher, b"draft", did.to_string().as_bytes());
+    }
+    hasher.update(b"undo");
+    hasher.update(undo_send_secs.to_be_bytes());
+    if let Some(at) = send_at {
+        hash_field(&mut hasher, b"at", at.to_rfc3339().as_bytes());
+    }
+
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
 fn match_sender_identity<'a>(

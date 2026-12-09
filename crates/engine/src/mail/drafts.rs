@@ -1,12 +1,15 @@
 //! Draft CRUD with atomic CAS principal ownership handoff (`compare_and_swap_draft_owner`).
 
+use std::collections::BTreeSet;
+
 use bytes::Bytes;
 use chrono::Utc;
 use core_model::{
-    AttachmentId, CorvusError, Draft, DraftId, EmailAddress, MessageId, PermissionSet, ThreadId,
+    AttachmentId, ContainerId, CorvusError, Draft, DraftId, EmailAddress, MessageId, PermissionSet,
+    ThreadId,
 };
 use serde::{Deserialize, Serialize};
-use storage_core::{LocatorKind, LocatorRecord};
+use storage_core::{LocatorKind, LocatorRecord, MessageListFilter};
 
 use crate::mail::ScopedMail;
 
@@ -48,6 +51,25 @@ impl ScopedMail {
         self.require(required, "mail.drafts.create", "draft", None)
             .await?;
 
+        let virtual_ids = self.virtual_container_ids().await?;
+        if let Some(parent_id) = input.in_reply_to_message_id {
+            let parent = self
+                .engine
+                .storage()
+                .mail
+                .get_message(parent_id)
+                .await?
+                .ok_or_else(|| CorvusError::NotFound {
+                    resource: "message",
+                    id: parent_id.to_string(),
+                })?;
+            self.assert_message_visible(&parent, &virtual_ids)?;
+        }
+        if let Some(thread_id) = input.thread_id {
+            self.assert_thread_visible_if_exists(thread_id, &virtual_ids)
+                .await?;
+        }
+
         let now = Utc::now();
         let draft = Draft {
             id: DraftId::new_v7(),
@@ -80,7 +102,7 @@ impl ScopedMail {
             "mail.drafts.create",
             "draft",
             Some(&draft.id.to_string()),
-            Some("mail:draft:own"),
+            required.single_capability_name(),
             None,
         )
         .await?;
@@ -96,7 +118,9 @@ impl ScopedMail {
         )
         .await?;
 
-        self.engine
+        let virtual_ids = self.virtual_container_ids().await?;
+        let draft = self
+            .engine
             .storage()
             .mail
             .get_draft(draft_id)
@@ -105,18 +129,34 @@ impl ScopedMail {
             .ok_or_else(|| CorvusError::NotFound {
                 resource: "draft",
                 id: draft_id.to_string(),
-            })
+            })?;
+
+        if !self.is_draft_visible(&draft, &virtual_ids).await? {
+            return Err(CorvusError::NotFound {
+                resource: "draft",
+                id: draft_id.to_string(),
+            });
+        }
+        Ok(draft)
     }
 
     pub async fn list_drafts(&self) -> Result<Vec<Draft>, CorvusError> {
         self.require(PermissionSet::MAIL_READ, "mail.drafts.list", "draft", None)
             .await?;
-        Ok(self
+        let virtual_ids = self.virtual_container_ids().await?;
+        let all = self
             .engine
             .storage()
             .mail
             .list_drafts(self.account.id)
-            .await?)
+            .await?;
+        let mut visible = Vec::with_capacity(all.len());
+        for draft in all {
+            if self.is_draft_visible(&draft, &virtual_ids).await? {
+                visible.push(draft);
+            }
+        }
+        Ok(visible)
     }
 
     /// Updates an existing draft, enforcing `MAIL_DRAFT_OWN` vs `MAIL_DRAFT_ANY` and
@@ -127,6 +167,7 @@ impl ScopedMail {
         draft_id: DraftId,
         patch: DraftPatch,
     ) -> Result<Draft, CorvusError> {
+        let virtual_ids = self.virtual_container_ids().await?;
         let mail_store = &self.engine.storage().mail;
         let mut draft = mail_store
             .get_draft(draft_id)
@@ -136,6 +177,13 @@ impl ScopedMail {
                 resource: "draft",
                 id: draft_id.to_string(),
             })?;
+
+        if !self.is_draft_visible(&draft, &virtual_ids).await? {
+            return Err(CorvusError::NotFound {
+                resource: "draft",
+                id: draft_id.to_string(),
+            });
+        }
 
         let is_owner = draft.is_owned_by(self.principal.id);
         let required = if is_owner {
@@ -156,25 +204,21 @@ impl ScopedMail {
         )
         .await?;
 
-        if !is_owner {
-            let swapped = mail_store
-                .compare_and_swap_draft_owner(
-                    draft.id,
-                    draft.owner_principal,
-                    Some(self.principal.id),
-                )
-                .await?;
-            if !swapped {
-                return Err(CorvusError::Conflict {
-                    code: "draft.owner_cas_conflict".to_owned(),
-                    detail: format!(
-                        "draft '{}' ownership changed concurrently; reload and retry",
-                        draft.id
-                    ),
-                });
-            }
-            draft.owner_principal = Some(self.principal.id);
+        // Always fence on `compare_and_swap_draft_owner` (both for cross-principal handoff
+        // and as a self-CAS guard against concurrent takeover by another principal).
+        let swapped = mail_store
+            .compare_and_swap_draft_owner(draft.id, draft.owner_principal, Some(self.principal.id))
+            .await?;
+        if !swapped {
+            return Err(CorvusError::Conflict {
+                code: "draft.owner_cas_conflict".to_owned(),
+                detail: format!(
+                    "draft '{}' ownership changed concurrently; reload and retry",
+                    draft.id
+                ),
+            });
         }
+        draft.owner_principal = Some(self.principal.id);
 
         if let Some(from) = patch.from {
             draft.from = from;
@@ -218,6 +262,7 @@ impl ScopedMail {
     }
 
     pub async fn delete_draft(&self, draft_id: DraftId) -> Result<bool, CorvusError> {
+        let virtual_ids = self.virtual_container_ids().await?;
         let mail_store = &self.engine.storage().mail;
         let draft = mail_store
             .get_draft(draft_id)
@@ -227,6 +272,13 @@ impl ScopedMail {
                 resource: "draft",
                 id: draft_id.to_string(),
             })?;
+
+        if !self.is_draft_visible(&draft, &virtual_ids).await? {
+            return Err(CorvusError::NotFound {
+                resource: "draft",
+                id: draft_id.to_string(),
+            });
+        }
 
         let required = if draft.is_owned_by(self.principal.id)
             && self.effective.allows(PermissionSet::MAIL_DRAFT_OWN)
@@ -269,6 +321,86 @@ impl ScopedMail {
         Ok(deleted)
     }
 
+    async fn is_draft_visible(
+        &self,
+        draft: &Draft,
+        virtual_ids: &BTreeSet<ContainerId>,
+    ) -> Result<bool, CorvusError> {
+        if draft.account_id != self.account.id {
+            return Ok(false);
+        }
+        let mail_store = &self.engine.storage().mail;
+        if let Some(parent_id) = draft.in_reply_to_message_id
+            && let Some(parent) = mail_store.get_message(parent_id).await?
+            && (parent.account_id != self.account.id
+                || !self
+                    .principal
+                    .scope
+                    .is_message_visible(&parent.container_ids, virtual_ids))
+        {
+            return Ok(false);
+        }
+        if let Some(thread_id) = draft.thread_id {
+            let page = mail_store
+                .list_messages(&MessageListFilter {
+                    account_ids: vec![self.account.id],
+                    thread_id: Some(thread_id),
+                    include_virtual: true,
+                    limit: 500,
+                    ..MessageListFilter::default()
+                })
+                .await?;
+            if !page.items.is_empty()
+                && !page.items.iter().any(|m| {
+                    self.principal
+                        .scope
+                        .is_message_visible(&m.container_ids, virtual_ids)
+                })
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    async fn assert_thread_visible_if_exists(
+        &self,
+        thread_id: ThreadId,
+        virtual_ids: &BTreeSet<ContainerId>,
+    ) -> Result<(), CorvusError> {
+        let mail_store = &self.engine.storage().mail;
+        if let Some(thread) = mail_store.get_thread(thread_id).await? {
+            if thread.account_id != self.account.id {
+                return Err(CorvusError::NotFound {
+                    resource: "thread",
+                    id: thread_id.to_string(),
+                });
+            }
+            let page = mail_store
+                .list_messages(&MessageListFilter {
+                    account_ids: vec![self.account.id],
+                    thread_id: Some(thread_id),
+                    include_virtual: true,
+                    limit: 500,
+                    ..MessageListFilter::default()
+                })
+                .await?;
+            if !page.items.is_empty()
+                && !page.items.iter().any(|m| {
+                    self.principal
+                        .scope
+                        .is_message_visible(&m.container_ids, virtual_ids)
+                })
+            {
+                return Err(CorvusError::NotFound {
+                    resource: "thread",
+                    id: thread_id.to_string(),
+                });
+            }
+        }
+        Ok(())
+    }
+
     async fn sync_draft_to_driver(&self, draft: &Draft) -> Result<(), CorvusError> {
         let Some(driver) = self.mail_driver() else {
             return Ok(());
@@ -289,9 +421,11 @@ impl ScopedMail {
                 self.account.primary_email.clone(),
             )
         });
+        let safe_from = sanitize_header_value(&from.address);
+        let safe_subject = sanitize_header_value(&draft.subject);
         let raw_draft = format!(
-            "From: {}\r\nSubject: {}\r\n\r\n{}",
-            from.address, draft.subject, draft.body_markdown
+            "From: {safe_from}\r\nSubject: {safe_subject}\r\n\r\n{}",
+            draft.body_markdown
         );
 
         let uploaded = driver
@@ -315,4 +449,16 @@ impl ScopedMail {
             .await?;
         Ok(())
     }
+}
+
+fn sanitize_header_value(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            if matches!(c, '\r' | '\n' | '\0') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect()
 }

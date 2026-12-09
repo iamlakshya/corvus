@@ -28,47 +28,14 @@ pub struct TransferRequest {
 impl ScopedMail {
     /// Initiates and executes a 3-stage cross-account [`TransferJob`] (`Fetch -> Upload -> Remove`).
     pub async fn transfer_message(&self, req: TransferRequest) -> Result<TransferJob, CorvusError> {
-        // 1. Validate source permissions & message visibility.
-        self.require(
-            PermissionSet::MAIL_READ,
-            "mail.transfer.start",
-            "message",
-            Some(&req.source_message_id.to_string()),
+        self.validate_transfer_access(
+            req.source_message_id,
+            req.target_account_id,
+            req.target_container_id,
+            req.delete_source,
+            true,
         )
         .await?;
-        if req.delete_source {
-            self.require(
-                PermissionSet::MAIL_TRASH,
-                "mail.transfer.delete_source",
-                "message",
-                Some(&req.source_message_id.to_string()),
-            )
-            .await?;
-        }
-        let _source_msg = self.get_message(req.source_message_id).await?;
-
-        // 2. Validate target account scope, container visibility, and MAIL_MOVE permission.
-        let ws = self.engine.scope(&self.principal);
-        let (_, target_effective) = ws
-            .resolve_account_permissions(req.target_account_id)
-            .await?;
-        if let Err(layer) = target_effective.require(PermissionSet::MAIL_MOVE) {
-            return Err(crate::guardrails::policy_denied_error(
-                layer,
-                PermissionSet::MAIL_MOVE,
-                "mail:move is required on target account for cross-account transfer",
-            ));
-        }
-        if !self
-            .principal
-            .scope
-            .is_container_visible(req.target_container_id)
-        {
-            return Err(CorvusError::NotFound {
-                resource: "container",
-                id: req.target_container_id.to_string(),
-            });
-        }
 
         let now = Utc::now();
         let job = TransferJob {
@@ -91,7 +58,8 @@ impl ScopedMail {
         self.execute_transfer_stages(job).await
     }
 
-    /// Resumes a previously interrupted [`TransferJob`] from its persisted [`TransferStage`].
+    /// Resumes a previously interrupted [`TransferJob`] from its persisted [`TransferStage`],
+    /// re-validating source & target permissions and container scopes first.
     pub async fn resume_transfer(
         &self,
         transfer_id: TransferId,
@@ -108,6 +76,15 @@ impl ScopedMail {
                 id: transfer_id.to_string(),
             })?;
 
+        self.validate_transfer_access(
+            job.source_message_id,
+            job.target_account_id,
+            job.target_container_id,
+            job.delete_source,
+            job.stage != TransferStage::Remove,
+        )
+        .await?;
+
         if matches!(
             job.state,
             TransferState::Completed | TransferState::Cancelled
@@ -116,6 +93,79 @@ impl ScopedMail {
         }
 
         self.execute_transfer_stages(job).await
+    }
+
+    async fn validate_transfer_access(
+        &self,
+        source_message_id: MessageId,
+        target_account_id: AccountId,
+        target_container_id: ContainerId,
+        delete_source: bool,
+        require_source_message_visible: bool,
+    ) -> Result<(), CorvusError> {
+        self.require(
+            PermissionSet::MAIL_READ,
+            "mail.transfer.start",
+            "message",
+            Some(&source_message_id.to_string()),
+        )
+        .await?;
+        if delete_source {
+            self.require(
+                PermissionSet::MAIL_TRASH,
+                "mail.transfer.delete_source",
+                "message",
+                Some(&source_message_id.to_string()),
+            )
+            .await?;
+        }
+        if require_source_message_visible {
+            let _ = self.get_message(source_message_id).await?;
+        } else if let Some(src_msg) = self
+            .engine
+            .storage()
+            .mail
+            .get_message(source_message_id)
+            .await?
+        {
+            let virtual_ids = self.virtual_container_ids().await?;
+            self.assert_message_visible(&src_msg, &virtual_ids)?;
+        }
+
+        let ws = self.engine.scope(&self.principal);
+        let (_, target_effective) = ws.resolve_account_permissions(target_account_id).await?;
+        if let Err(layer) = target_effective.require(PermissionSet::MAIL_MOVE) {
+            return Err(crate::guardrails::policy_denied_error(
+                layer,
+                PermissionSet::MAIL_MOVE,
+                "mail:move is required on target account for cross-account transfer",
+            ));
+        }
+        if !self
+            .principal
+            .scope
+            .is_container_visible(target_container_id)
+        {
+            return Err(CorvusError::NotFound {
+                resource: "container",
+                id: target_container_id.to_string(),
+            });
+        }
+
+        let target_container_exists = self
+            .engine
+            .storage()
+            .mail
+            .get_container(target_container_id)
+            .await?
+            .is_some_and(|c| c.account_id == target_account_id);
+        if !target_container_exists {
+            return Err(CorvusError::NotFound {
+                resource: "container",
+                id: target_container_id.to_string(),
+            });
+        }
+        Ok(())
     }
 
     async fn execute_transfer_stages(
@@ -286,6 +336,12 @@ impl ScopedMail {
                 .mail
                 .delete_message(job.source_message_id)
                 .await?;
+            let _ = self
+                .engine
+                .storage()
+                .search
+                .remove_message_index(job.source_message_id)
+                .await;
             job.state = TransferState::Completed;
             job.updated_at = Utc::now();
             self.engine.storage().mail.upsert_transfer_job(&job).await?;

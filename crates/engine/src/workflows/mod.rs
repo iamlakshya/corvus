@@ -5,15 +5,19 @@ pub mod approvals;
 pub mod reminders;
 pub mod snooze;
 
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
 use chrono::{Duration, Utc};
 use core_model::{
-    AuditEntry, AuditId, ConnectedAccount, CorvusError, EffectivePermissions, EventSeqId, Keyword,
-    MessageId, PermissionSet, Principal, StandardContainerRole,
+    AuditId, ConnectedAccount, Container, ContainerId, CorvusError, EffectivePermissions, Keyword,
+    Message, MessageId, PermissionSet, Principal, StandardContainerRole,
 };
-use storage_core::{AuditUndoOp, NewOutboxEvent};
+use storage_core::{AuditUndoOp, LocatorKind};
 
-use crate::guardrails::policy_denied_error;
-use crate::mail::triage::{UNDO_TTL_DAYS, UndoPayload};
+use crate::audit::{AuditRecord, append_audit, emit_outbox_event, require_capability};
+use crate::drivers::{DriverCtx, MessageMutation};
+use crate::mail::undo::{UNDO_TTL_DAYS, UndoPayload, resolve_remote_container_ids};
 use crate::workspace::CorvusEngine;
 
 pub use approvals::{ApprovedSendOutcome, ScopedApprovals};
@@ -53,34 +57,17 @@ impl ScopedWorkflows {
         resource_kind: &str,
         resource_id: Option<&str>,
     ) -> Result<(), CorvusError> {
-        if let Err(layer) = self.effective.require(required) {
-            let entry = AuditEntry {
-                id: AuditId::new_v7(),
-                principal_id: self.principal.id,
-                actor_kind: self.principal.actor_kind,
-                account_id: Some(self.account.id),
-                operation: operation.to_owned(),
-                resource_kind: resource_kind.to_owned(),
-                resource_id: resource_id.map(ToOwned::to_owned),
-                allowed: false,
-                violated_layer: Some(layer),
-                required_capability: required.single_capability_name().map(ToOwned::to_owned),
-                undoable: false,
-                undone_at: None,
-                occurred_at: Utc::now(),
-            };
-            self.engine
-                .storage()
-                .accounts
-                .append_audit(&entry, None)
-                .await?;
-            return Err(policy_denied_error(
-                layer,
-                required,
-                format!("workflow operation '{operation}' requires capability"),
-            ));
-        }
-        Ok(())
+        require_capability(
+            self.engine.storage(),
+            &self.principal,
+            self.account.id,
+            &self.effective,
+            required,
+            operation,
+            resource_kind,
+            resource_id,
+        )
+        .await
     }
 
     pub(crate) async fn emit_event(
@@ -90,21 +77,59 @@ impl ScopedWorkflows {
         resource_id: &str,
         payload_json: serde_json::Value,
     ) -> Result<(), CorvusError> {
-        self.engine
+        emit_outbox_event(
+            self.engine.storage(),
+            Some(self.account.id),
+            event_type,
+            resource_kind,
+            resource_id,
+            payload_json,
+            Utc::now(),
+        )
+        .await
+    }
+
+    pub(crate) async fn virtual_container_ids(&self) -> Result<BTreeSet<ContainerId>, CorvusError> {
+        let containers = self
+            .engine
             .storage()
-            .outbox
-            .append_event(&NewOutboxEvent {
-                id: EventSeqId::new_v7(),
-                event_type: event_type.to_owned(),
-                schema_version: "1".to_owned(),
-                account_id: Some(self.account.id),
-                resource_kind: resource_kind.to_owned(),
-                resource_id: resource_id.to_owned(),
-                payload_json,
-                occurred_at: Utc::now(),
-            })
+            .mail
+            .list_containers(self.account.id)
             .await?;
-        Ok(())
+        Ok(containers
+            .into_iter()
+            .filter(Container::is_virtual)
+            .map(|c| c.id)
+            .collect())
+    }
+
+    pub(crate) async fn load_visible_message(
+        &self,
+        message_id: MessageId,
+    ) -> Result<Message, CorvusError> {
+        let msg = self
+            .engine
+            .storage()
+            .mail
+            .get_message(message_id)
+            .await?
+            .filter(|m| m.account_id == self.account.id)
+            .ok_or_else(|| CorvusError::NotFound {
+                resource: "message",
+                id: message_id.to_string(),
+            })?;
+        let virtual_ids = self.virtual_container_ids().await?;
+        if !self
+            .principal
+            .scope
+            .is_message_visible(&msg.container_ids, &virtual_ids)
+        {
+            return Err(CorvusError::NotFound {
+                resource: "message",
+                id: message_id.to_string(),
+            });
+        }
+        Ok(msg)
     }
 
     // ── Blocked Senders ──────────────────────────────────────────────────
@@ -120,7 +145,16 @@ impl ScopedWorkflows {
         .await?;
 
         let normalized = address.trim().to_ascii_lowercase();
-        if normalized.is_empty() || !normalized.contains('@') {
+        let valid_email = normalized.split_once('@').is_some_and(|(local, domain)| {
+            !local.is_empty()
+                && !domain.is_empty()
+                && !domain.contains('@')
+                && !local
+                    .chars()
+                    .chain(domain.chars())
+                    .any(|c| c.is_whitespace() || c.is_ascii_control())
+        });
+        if !valid_email {
             return Err(CorvusError::Validation {
                 code: "blocked_sender.invalid_address".to_owned(),
                 detail: format!("invalid sender address '{address}'"),
@@ -147,26 +181,22 @@ impl ScopedWorkflows {
             expires_at: Utc::now() + Duration::days(UNDO_TTL_DAYS),
         };
 
-        let entry = AuditEntry {
-            id: audit_id,
-            principal_id: self.principal.id,
-            actor_kind: self.principal.actor_kind,
-            account_id: Some(self.account.id),
-            operation: "workflows.blocked_senders.add".to_owned(),
-            resource_kind: "blocked_sender".to_owned(),
-            resource_id: Some(normalized.clone()),
-            allowed: true,
-            violated_layer: None,
-            required_capability: Some("workflows:write".to_owned()),
-            undoable: true,
-            undone_at: None,
-            occurred_at: Utc::now(),
-        };
-        self.engine
-            .storage()
-            .accounts
-            .append_audit(&entry, Some(&undo_op))
-            .await?;
+        let _ = append_audit(
+            self.engine.storage(),
+            AuditRecord {
+                principal: &self.principal,
+                account_id: Some(self.account.id),
+                operation: "workflows.blocked_senders.add",
+                resource_kind: "blocked_sender",
+                resource_id: Some(&normalized),
+                allowed: true,
+                violated_layer: None,
+                required_capability: Some("workflows:write"),
+                undo_op: Some(&undo_op),
+                occurred_at: Utc::now(),
+            },
+        )
+        .await?;
 
         self.emit_event(
             "sender.blocked",
@@ -214,7 +244,7 @@ impl ScopedWorkflows {
             .await?)
     }
 
-    /// Evaluates whether an incoming message's sender is blocked; if so, automatically
+    /// Evaluates whether an incoming visible message's sender is blocked; if so,
     /// moves the message out of Inbox into `Trash` (or `Junk`) and marks it `$seen`.
     /// Returns `true` if the message was turned away.
     pub async fn turn_away_if_blocked(&self, message_id: MessageId) -> Result<bool, CorvusError> {
@@ -226,18 +256,7 @@ impl ScopedWorkflows {
         )
         .await?;
 
-        let Some(mut msg) = self.engine.storage().mail.get_message(message_id).await? else {
-            return Err(CorvusError::NotFound {
-                resource: "message",
-                id: message_id.to_string(),
-            });
-        };
-        if msg.account_id != self.account.id {
-            return Err(CorvusError::NotFound {
-                resource: "message",
-                id: message_id.to_string(),
-            });
-        }
+        let mut msg = self.load_visible_message(message_id).await?;
 
         let blocked = self
             .engine
@@ -269,11 +288,60 @@ impl ScopedWorkflows {
                     .find(|c| c.effective_role() == Some(StandardContainerRole::Junk))
             })
             .map(|c| c.id);
-        let virtual_ids: std::collections::BTreeSet<_> = containers
+        let virtual_ids: BTreeSet<ContainerId> = containers
             .iter()
             .filter(|c| c.is_virtual())
             .map(|c| c.id)
             .collect();
+
+        let removed_cids: Vec<ContainerId> = msg
+            .container_ids
+            .iter()
+            .copied()
+            .filter(|cid| !virtual_ids.contains(cid) && Some(*cid) != sink_id)
+            .collect();
+        let added_cids: Vec<ContainerId> = sink_id
+            .into_iter()
+            .filter(|cid| !msg.container_ids.contains(cid))
+            .collect();
+        let add_keywords = if msg.keywords.contains(&Keyword::Seen) {
+            Vec::new()
+        } else {
+            vec![Keyword::Seen]
+        };
+
+        let storage = self.engine.storage();
+        if let Some(driver) = self.engine.drivers().mail_driver(self.account.id)
+            && let Some(loc) = storage
+                .mail
+                .get_locator_by_entity(
+                    self.account.id,
+                    LocatorKind::Message,
+                    &message_id.to_string(),
+                )
+                .await?
+        {
+            let ctx = DriverCtx::new(self.account.id, Arc::clone(self.engine.runtime()));
+            let mutation = MessageMutation {
+                add_remote_containers: resolve_remote_container_ids(
+                    storage,
+                    self.account.id,
+                    &added_cids,
+                )
+                .await?,
+                remove_remote_containers: resolve_remote_container_ids(
+                    storage,
+                    self.account.id,
+                    &removed_cids,
+                )
+                .await?,
+                add_keywords,
+                remove_keywords: Vec::new(),
+            };
+            driver
+                .mutate_message(&ctx, &loc.remote_id, &mutation)
+                .await?;
+        }
 
         msg.container_ids.retain(|cid| virtual_ids.contains(cid));
         if let Some(sink) = sink_id {
@@ -283,7 +351,7 @@ impl ScopedWorkflows {
             msg.keywords.push(Keyword::Seen);
         }
         msg.version = msg.version.saturating_add(1);
-        self.engine.storage().mail.upsert_message(&msg).await?;
+        storage.mail.upsert_message(&msg).await?;
 
         self.emit_event(
             "message.turned_away_blocked_sender",

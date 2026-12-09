@@ -5,14 +5,13 @@ use std::collections::BTreeSet;
 
 use chrono::{DateTime, Duration, Utc};
 use core_model::{
-    ContainerId, CorvusError, EventSeqId, Keyword, Message, PermissionSet, SnoozeRecord,
-    SnoozeState, StandardContainerRole, ThreadId,
+    ContainerId, CorvusError, Keyword, Message, PermissionSet, SnoozeRecord, SnoozeState,
+    StandardContainerRole, ThreadId,
 };
-use storage_core::{
-    AutomationKind, AutomationState, MessageListFilter, NewOutboxEvent, ScheduledAutomation,
-};
+use storage_core::{AutomationKind, AutomationState, MessageListFilter, ScheduledAutomation};
 use uuid::Uuid;
 
+use crate::audit::emit_outbox_event;
 use crate::workflows::ScopedWorkflows;
 use crate::workspace::CorvusEngine;
 
@@ -62,7 +61,10 @@ impl ScopedWorkflows {
             .collect();
         let archive_id = containers
             .iter()
-            .find(|c| c.effective_role() == Some(StandardContainerRole::Archive))
+            .find(|c| {
+                c.effective_role() == Some(StandardContainerRole::Archive)
+                    && self.principal.scope.is_container_visible(c.id)
+            })
             .map(|c| c.id);
 
         let msgs_page = self
@@ -191,31 +193,45 @@ impl ScopedWorkflows {
                 id: snooze_id.to_owned(),
             })?;
 
+        let virtual_ids = self.virtual_container_ids().await?;
+        if !record.original_container_ids.is_empty()
+            && !self
+                .principal
+                .scope
+                .is_message_visible(&record.original_container_ids, &virtual_ids)
+        {
+            return Err(CorvusError::NotFound {
+                resource: "snooze",
+                id: snooze_id.to_owned(),
+            });
+        }
+
         if record.state != SnoozeState::Active {
             return Ok(record);
         }
 
         restore_snoozed_thread(self.engine.storage(), &record, false).await?;
         let now = Utc::now();
-        let _ = self
+        let updated = self
             .engine
             .storage()
             .workflows
             .update_snooze_state(&record.id, SnoozeState::UnsnoozedManual, now)
             .await?;
-        record.state = SnoozeState::UnsnoozedManual;
-        record.updated_at = now;
-
-        self.emit_event(
-            "thread.unsnoozed",
-            "thread",
-            &record.thread_id.to_string(),
-            serde_json::json!({
-                "snooze_id": record.id,
-                "reason": "manual",
-            }),
-        )
-        .await?;
+        if updated {
+            record.state = SnoozeState::UnsnoozedManual;
+            record.updated_at = now;
+            self.emit_event(
+                "thread.unsnoozed",
+                "thread",
+                &record.thread_id.to_string(),
+                serde_json::json!({
+                    "snooze_id": record.id,
+                    "reason": "manual",
+                }),
+            )
+            .await?;
+        }
 
         Ok(record)
     }
@@ -239,32 +255,31 @@ pub async fn wake_due_snoozes(
         if record.state != SnoozeState::Active {
             continue;
         }
-        restore_snoozed_thread(engine.storage(), &record, true).await?;
-        let _ = engine
+        let updated = engine
             .storage()
             .workflows
             .update_snooze_state(&record.id, SnoozeState::UnsnoozedDue, as_of)
             .await?;
+        if !updated {
+            continue;
+        }
+        restore_snoozed_thread(engine.storage(), &record, true).await?;
         record.state = SnoozeState::UnsnoozedDue;
         record.updated_at = as_of;
 
-        let _ = engine
-            .storage()
-            .outbox
-            .append_event(&NewOutboxEvent {
-                id: EventSeqId::new_v7(),
-                event_type: "thread.unsnoozed".to_owned(),
-                schema_version: "1".to_owned(),
-                account_id: Some(record.account_id),
-                resource_kind: "thread".to_owned(),
-                resource_id: record.thread_id.to_string(),
-                payload_json: serde_json::json!({
-                    "snooze_id": record.id,
-                    "reason": "due",
-                }),
-                occurred_at: as_of,
-            })
-            .await?;
+        emit_outbox_event(
+            engine.storage(),
+            Some(record.account_id),
+            "thread.unsnoozed",
+            "thread",
+            &record.thread_id.to_string(),
+            serde_json::json!({
+                "snooze_id": record.id,
+                "reason": "due",
+            }),
+            as_of,
+        )
+        .await?;
         woken.push(record);
     }
 
@@ -295,33 +310,32 @@ pub async fn auto_unsnooze_on_incoming_reply(
             continue;
         }
 
-        restore_snoozed_thread(engine.storage(), &record, false).await?;
-        let _ = engine
+        let updated = engine
             .storage()
             .workflows
             .update_snooze_state(&record.id, SnoozeState::UnsnoozedReply, now)
             .await?;
+        if !updated {
+            continue;
+        }
+        restore_snoozed_thread(engine.storage(), &record, false).await?;
         record.state = SnoozeState::UnsnoozedReply;
         record.updated_at = now;
 
-        let _ = engine
-            .storage()
-            .outbox
-            .append_event(&NewOutboxEvent {
-                id: EventSeqId::new_v7(),
-                event_type: "thread.unsnoozed".to_owned(),
-                schema_version: "1".to_owned(),
-                account_id: Some(record.account_id),
-                resource_kind: "thread".to_owned(),
-                resource_id: record.thread_id.to_string(),
-                payload_json: serde_json::json!({
-                    "snooze_id": record.id,
-                    "reason": "incoming_reply",
-                    "incoming_message_id": incoming_message.id,
-                }),
-                occurred_at: now,
-            })
-            .await?;
+        emit_outbox_event(
+            engine.storage(),
+            Some(record.account_id),
+            "thread.unsnoozed",
+            "thread",
+            &record.thread_id.to_string(),
+            serde_json::json!({
+                "snooze_id": record.id,
+                "reason": "incoming_reply",
+                "incoming_message_id": incoming_message.id,
+            }),
+            now,
+        )
+        .await?;
         woken.push(record);
     }
 
@@ -333,6 +347,16 @@ async fn restore_snoozed_thread(
     record: &SnoozeRecord,
     mark_latest_unread: bool,
 ) -> Result<(), CorvusError> {
+    let containers = storage.mail.list_containers(record.account_id).await?;
+    let archive_ids: BTreeSet<ContainerId> = containers
+        .iter()
+        .filter(|c| {
+            c.effective_role() == Some(StandardContainerRole::Archive)
+                && !record.original_container_ids.contains(&c.id)
+        })
+        .map(|c| c.id)
+        .collect();
+
     let page = storage
         .mail
         .list_messages(&MessageListFilter {
@@ -354,6 +378,9 @@ async fn restore_snoozed_thread(
 
     let last_idx = msgs.len().saturating_sub(1);
     for (idx, mut msg) in msgs.into_iter().enumerate() {
+        if !archive_ids.is_empty() && !record.original_container_ids.is_empty() {
+            msg.container_ids.retain(|cid| !archive_ids.contains(cid));
+        }
         for &cid in &record.original_container_ids {
             if !msg.container_ids.contains(&cid) {
                 msg.container_ids.push(cid);

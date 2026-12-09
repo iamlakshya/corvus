@@ -1,24 +1,25 @@
 //! Unforgeable compile-time [`VerifiedOutbound<T>`] witness and [`GuardrailGate`].
 //!
-//! Because [`VerifiedOutbound`] has private fields and a private constructor,
-//! **no module outside `crate::guardrails`** can construct an instance. Every
-//! driver send method (`MailDriver::send_raw`, `MtaRelayDriver::send_raw`,
-//! `CalendarDriver::send_scheduling`, `FilesDriver::create_share_link`) accepts
-//! `VerifiedOutbound<T>`, making guardrail bypass a compile error.
+//! Because [`VerifiedOutbound`] has private fields, a private constructor, and
+//! intentionally does NOT implement `Clone`, `Default`, `From`, or `Deserialize`,
+//! **no module outside `crate::guardrails`** can construct or duplicate an instance.
+//! Every driver send method (`MailDriver::send_raw`, `MtaRelayDriver::send_raw`,
+//! `CalendarDriver::send_scheduling`, `FilesDriver::create_share_link`) consumes
+//! `VerifiedOutbound<T>` by value, making guardrail bypass or witness replay a
+//! compile-time error.
 
 use bytes::Bytes;
 use chrono::{DateTime, Duration, Utc};
 use core_model::{
-    AccountId, ApprovalId, ApprovalRequest, ApprovalStatus, AuditEntry, AuditId, AutoReplySafety,
-    CorvusError, DraftId, EffectivePermissions, EventSeqId, GuardrailOutcome, OutboundCheckInput,
-    PermissionSet, PolicyLayerKind, Principal, evaluate_outbound_guardrails,
+    AccountId, ApprovalId, ApprovalRequest, ApprovalStatus, AuditId, AutoReplySafety, CorvusError,
+    DraftId, EffectivePermissions, GuardrailOutcome, OutboundCheckInput, PermissionSet,
+    PolicyLayerKind, Principal, evaluate_outbound_guardrails,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use storage_core::{
-    IdempotencyRecord, IdempotencyReservation, IdempotencyState, NewOutboxEvent, StorageBundle,
-};
+use storage_core::{IdempotencyRecord, IdempotencyReservation, IdempotencyState, StorageBundle};
 
+use crate::audit::{AuditRecord, append_audit, emit_outbox_event, ensure_active_principal};
 use crate::drivers::{RawMimePayload, SchedulingPayload, ShareLinkRequest};
 
 /// Default TTL for idempotency reservations (24 hours).
@@ -27,9 +28,12 @@ pub const IDEMPOTENCY_TTL_HOURS: i64 = 24;
 /// Default expiry window for queued headless send approvals (7 days).
 pub const APPROVAL_TTL_DAYS: i64 = 7;
 
-/// Unforgeable compile-time witness proving an outbound payload passed all 5 policy
-/// and guardrail layers and was recorded in the append-only audit log.
-#[derive(Debug, Clone)]
+/// Unforgeable, single-use compile-time witness proving an outbound payload passed
+/// all 5 policy and guardrail layers and was recorded in the append-only audit log.
+///
+/// Intentionally NOT `Clone`, `Copy`, `Default`, or `Deserialize` so a witness
+/// cannot be fabricated or duplicated to bypass rate limits or audit logging.
+#[derive(Debug)]
 pub struct VerifiedOutbound<T> {
     payload: T,
     audit_id: AuditId,
@@ -97,9 +101,9 @@ pub(crate) struct PendingApprovalPayload {
 }
 
 /// Outcome of passing an outbound mail submission through [`GuardrailGate`].
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum OutboundDecision<T> {
-    /// All policy and guardrail checks passed; caller holds an unforgeable witness.
+    /// All policy and guardrail checks passed; caller holds a single-use witness.
     Verified(VerifiedOutbound<T>),
     /// `SendMode::ApprovalQueue` intercepted the send and persisted a durable review request.
     ApprovalRequired(ApprovalRequest),
@@ -121,28 +125,34 @@ pub struct MailOutboundVerifyInput {
 pub struct GuardrailGate;
 
 impl GuardrailGate {
-    /// Evaluates L1–L4 `MAIL_SEND` capability, idempotency reservation, sliding-window
-    /// rate limits, domain allow/blocklists, RFC 3834 auto-reply loop safety, and `SendMode`.
+    /// Evaluates active-principal + account scope, L1–L4 `MAIL_SEND` capability,
+    /// idempotency reservation, sliding-window rate limits, domain allow/blocklists,
+    /// RFC 3834 auto-reply loop safety, `SendMode`, and `Auto-Submitted` stamping.
     pub async fn verify_mail_outbound(
         storage: &StorageBundle,
         principal: &Principal,
         effective: &EffectivePermissions,
         mut input: MailOutboundVerifyInput,
     ) -> Result<OutboundDecision<OutboundSubmission>, CorvusError> {
-        let now = Utc::now();
+        ensure_active_principal(principal)?;
+        ensure_account_in_scope(principal, input.account_id)?;
 
+        let now = Utc::now();
         if let Err(layer) = effective.require(PermissionSet::MAIL_SEND) {
-            record_audit(
+            let _ = append_audit(
                 storage,
-                principal,
-                Some(input.account_id),
-                "mail.send",
-                "message",
-                None,
-                false,
-                Some(layer),
-                Some("mail:send"),
-                now,
+                AuditRecord {
+                    principal,
+                    account_id: Some(input.account_id),
+                    operation: "mail.send",
+                    resource_kind: "message",
+                    resource_id: None,
+                    allowed: false,
+                    violated_layer: Some(layer),
+                    required_capability: Some("mail:send"),
+                    undo_op: None,
+                    occurred_at: now,
+                },
             )
             .await?;
             return Err(policy_denied_error(
@@ -180,47 +190,35 @@ impl GuardrailGate {
                 expires_at: now + Duration::hours(IDEMPOTENCY_TTL_HOURS),
             };
             match storage.accounts.reserve_idempotency(&record, now).await? {
-                IdempotencyReservation::Acquired => {
-                    reserved_key = Some(key.clone());
-                }
+                IdempotencyReservation::Acquired => reserved_key = Some(key.clone()),
                 IdempotencyReservation::Existing(existing) => {
-                    if existing.request_payload_sha256 != payload_sha256 {
-                        return Err(CorvusError::Conflict {
-                            code: "idempotency.payload_mismatch".to_owned(),
-                            detail: format!(
-                                "Idempotency-Key '{key}' was already used with a different payload"
-                            ),
-                        });
-                    }
-                    match existing.state {
-                        IdempotencyState::Completed => {
-                            if let Some(cached) = existing.response_json {
-                                return Ok(OutboundDecision::IdempotentReplay(cached));
-                            }
-                            return Err(CorvusError::Conflict {
-                                code: "idempotency.already_completed".to_owned(),
-                                detail: format!("Idempotency-Key '{key}' already completed"),
-                            });
-                        }
-                        IdempotencyState::InProgress => {
-                            return Err(CorvusError::Conflict {
-                                code: "idempotency.in_progress".to_owned(),
-                                detail: format!("Idempotency-Key '{key}' is currently in progress"),
-                            });
-                        }
-                        IdempotencyState::Failed => {
-                            return Err(CorvusError::Conflict {
-                                code: "idempotency.previously_failed".to_owned(),
-                                detail: format!(
-                                    "Idempotency-Key '{key}' previously failed; use a new key"
-                                ),
-                            });
-                        }
-                    }
+                    return handle_existing_idempotency(key, &payload_sha256, existing);
                 }
             }
         }
 
+        let result =
+            Self::evaluate_and_mint_mail(storage, principal, input, idempotency_key.is_some(), now)
+                .await;
+
+        if result.is_err()
+            && let Some(key) = &reserved_key
+        {
+            let _ = storage
+                .accounts
+                .fail_idempotency(principal.id, "mail.send", key)
+                .await;
+        }
+        result
+    }
+
+    async fn evaluate_and_mint_mail(
+        storage: &StorageBundle,
+        principal: &Principal,
+        mut input: MailOutboundVerifyInput,
+        idempotency_key_present: bool,
+        now: DateTime<Utc>,
+    ) -> Result<OutboundDecision<OutboundSubmission>, CorvusError> {
         let sends_last_hour = storage
             .accounts
             .count_recent_sends(principal.id, now - Duration::hours(1))
@@ -236,7 +234,7 @@ impl GuardrailGate {
             recipients: input.submission.raw_mime.envelope_recipients.clone(),
             sends_last_hour,
             sends_last_day,
-            idempotency_key_present: idempotency_key.is_some(),
+            idempotency_key_present,
             reply_target_safety: input.reply_target_safety,
             override_auto_reply_block: input.override_auto_reply_block,
         };
@@ -244,28 +242,29 @@ impl GuardrailGate {
         let outcome = match evaluate_outbound_guardrails(&principal.guardrails, &check_input) {
             Ok(outcome) => outcome,
             Err(violation) => {
-                if let Some(key) = &reserved_key {
-                    let _ = storage
-                        .accounts
-                        .fail_idempotency(principal.id, "mail.send", key)
-                        .await;
-                }
-                record_audit(
+                let _ = append_audit(
                     storage,
-                    principal,
-                    Some(input.account_id),
-                    "mail.send",
-                    "message",
-                    None,
-                    false,
-                    Some(PolicyLayerKind::Guardrail),
-                    Some("mail:send"),
-                    now,
+                    AuditRecord {
+                        principal,
+                        account_id: Some(input.account_id),
+                        operation: "mail.send",
+                        resource_kind: "message",
+                        resource_id: None,
+                        allowed: false,
+                        violated_layer: Some(PolicyLayerKind::Guardrail),
+                        required_capability: Some("mail:send"),
+                        undo_op: None,
+                        occurred_at: now,
+                    },
                 )
                 .await?;
                 return Err(CorvusError::GuardrailDenied(violation));
             }
         };
+
+        if outcome.stamp_auto_submitted() {
+            ensure_auto_submitted_header(&mut input.submission.raw_mime);
+        }
 
         match outcome {
             GuardrailOutcome::RequireApproval {
@@ -300,54 +299,57 @@ impl GuardrailGate {
                 };
 
                 storage.accounts.create_approval(&approval).await?;
-                record_audit(
+                let _ = append_audit(
                     storage,
-                    principal,
+                    AuditRecord {
+                        principal,
+                        account_id: Some(input.account_id),
+                        operation: "mail.send.approval_requested",
+                        resource_kind: "approval",
+                        resource_id: Some(&approval.id.to_string()),
+                        allowed: true,
+                        violated_layer: None,
+                        required_capability: Some("mail:send"),
+                        undo_op: None,
+                        occurred_at: now,
+                    },
+                )
+                .await?;
+                emit_outbox_event(
+                    storage,
                     Some(input.account_id),
-                    "mail.send.approval_requested",
+                    "approval.requested",
                     "approval",
-                    Some(&approval.id.to_string()),
-                    true,
-                    None,
-                    Some("mail:send"),
+                    &approval.id.to_string(),
+                    serde_json::json!({
+                        "approval_id": approval.id,
+                        "requested_by": principal.id,
+                        "subject": approval.subject,
+                        "recipients": approval.recipients,
+                    }),
                     now,
                 )
                 .await?;
-                let _ = storage
-                    .outbox
-                    .append_event(&NewOutboxEvent {
-                        id: EventSeqId::new_v7(),
-                        event_type: "approval.requested".to_owned(),
-                        schema_version: "1".to_owned(),
-                        account_id: Some(input.account_id),
-                        resource_kind: "approval".to_owned(),
-                        resource_id: approval.id.to_string(),
-                        payload_json: serde_json::json!({
-                            "approval_id": approval.id,
-                            "requested_by": principal.id,
-                            "subject": approval.subject,
-                            "recipients": approval.recipients,
-                        }),
-                        occurred_at: now,
-                    })
-                    .await?;
 
                 Ok(OutboundDecision::ApprovalRequired(approval))
             }
             GuardrailOutcome::Allowed {
                 stamp_auto_submitted,
             } => {
-                let audit_id = record_audit(
+                let audit_id = append_audit(
                     storage,
-                    principal,
-                    Some(input.account_id),
-                    "mail.send",
-                    "message",
-                    Some(&input.submission.raw_mime.message_id),
-                    true,
-                    None,
-                    Some("mail:send"),
-                    now,
+                    AuditRecord {
+                        principal,
+                        account_id: Some(input.account_id),
+                        operation: "mail.send",
+                        resource_kind: "message",
+                        resource_id: Some(&input.submission.raw_mime.message_id),
+                        allowed: true,
+                        violated_layer: None,
+                        required_capability: Some("mail:send"),
+                        undo_op: None,
+                        occurred_at: now,
+                    },
                 )
                 .await?;
                 Ok(OutboundDecision::Verified(VerifiedOutbound::new(
@@ -377,21 +379,26 @@ impl GuardrailGate {
         storage: &StorageBundle,
         reviewer: &Principal,
         approval: &ApprovalRequest,
-        raw_mime: RawMimePayload,
+        mut raw_mime: RawMimePayload,
         stamp_auto_submitted: bool,
     ) -> Result<VerifiedOutbound<RawMimePayload>, CorvusError> {
-        let now = Utc::now();
-        let audit_id = record_audit(
+        if stamp_auto_submitted {
+            ensure_auto_submitted_header(&mut raw_mime);
+        }
+        let audit_id = append_audit(
             storage,
-            reviewer,
-            Some(approval.account_id),
-            "mail.send.approved",
-            "approval",
-            Some(&approval.id.to_string()),
-            true,
-            None,
-            Some("mail:send"),
-            now,
+            AuditRecord {
+                principal: reviewer,
+                account_id: Some(approval.account_id),
+                operation: "mail.send.approved",
+                resource_kind: "approval",
+                resource_id: Some(&approval.id.to_string()),
+                allowed: true,
+                violated_layer: None,
+                required_capability: Some("mail:send"),
+                undo_op: None,
+                occurred_at: Utc::now(),
+            },
         )
         .await?;
         Ok(VerifiedOutbound::new(
@@ -405,8 +412,9 @@ impl GuardrailGate {
     /// originating [`AuditId`] was already approved by [`Self::verify_mail_outbound`].
     pub(crate) async fn mint_scheduled_mail_outbound(
         storage: &StorageBundle,
+        account_id: AccountId,
         audit_id: AuditId,
-        raw_mime: RawMimePayload,
+        mut raw_mime: RawMimePayload,
         stamp_auto_submitted: bool,
     ) -> Result<VerifiedOutbound<RawMimePayload>, CorvusError> {
         let Some((entry, _)) = storage.accounts.get_audit_with_undo(audit_id).await? else {
@@ -415,14 +423,23 @@ impl GuardrailGate {
                 id: audit_id.to_string(),
             });
         };
-        if !entry.allowed {
+        if !entry.allowed
+            || entry.operation != "mail.send"
+            || entry.account_id != Some(account_id)
+            || entry.resource_id.as_deref() != Some(raw_mime.message_id.as_str())
+        {
             return Err(CorvusError::PolicyDenied {
                 layer: PolicyLayerKind::Guardrail,
                 code: "policy.scheduled_send_not_authorized".to_owned(),
                 required_capability: Some("mail:send".to_owned()),
-                detail: format!("originating audit '{audit_id}' was not allowed"),
+                detail: format!(
+                    "originating audit '{audit_id}' does not authorize this scheduled send"
+                ),
                 remediation: Some("Re-submit the outbound send through GuardrailGate.".to_owned()),
             });
+        }
+        if stamp_auto_submitted {
+            ensure_auto_submitted_header(&mut raw_mime);
         }
         Ok(VerifiedOutbound::new(
             raw_mime,
@@ -439,19 +456,26 @@ impl GuardrailGate {
         effective: &EffectivePermissions,
         payload: SchedulingPayload,
     ) -> Result<VerifiedOutbound<SchedulingPayload>, CorvusError> {
+        ensure_active_principal(principal)?;
+        ensure_account_in_scope(principal, account_id)?;
         let now = Utc::now();
+        let resource_id = payload.calendar_id.to_string();
+
         if let Err(layer) = effective.require(PermissionSet::CALENDAR_WRITE) {
-            record_audit(
+            let _ = append_audit(
                 storage,
-                principal,
-                Some(account_id),
-                "calendar.scheduling.send",
-                "calendar",
-                Some(&payload.calendar_id.to_string()),
-                false,
-                Some(layer),
-                Some("calendar:write"),
-                now,
+                AuditRecord {
+                    principal,
+                    account_id: Some(account_id),
+                    operation: "calendar.scheduling.send",
+                    resource_kind: "calendar",
+                    resource_id: Some(&resource_id),
+                    allowed: false,
+                    violated_layer: Some(layer),
+                    required_capability: Some("calendar:write"),
+                    undo_op: None,
+                    occurred_at: now,
+                },
             )
             .await?;
             return Err(policy_denied_error(
@@ -461,17 +485,20 @@ impl GuardrailGate {
             ));
         }
 
-        let audit_id = record_audit(
+        let audit_id = append_audit(
             storage,
-            principal,
-            Some(account_id),
-            "calendar.scheduling.send",
-            "calendar",
-            Some(&payload.calendar_id.to_string()),
-            true,
-            None,
-            Some("calendar:write"),
-            now,
+            AuditRecord {
+                principal,
+                account_id: Some(account_id),
+                operation: "calendar.scheduling.send",
+                resource_kind: "calendar",
+                resource_id: Some(&resource_id),
+                allowed: true,
+                violated_layer: None,
+                required_capability: Some("calendar:write"),
+                undo_op: None,
+                occurred_at: now,
+            },
         )
         .await?;
         let stamp = principal.actor_kind != core_model::ActorKind::Human;
@@ -486,19 +513,26 @@ impl GuardrailGate {
         effective: &EffectivePermissions,
         request: ShareLinkRequest,
     ) -> Result<VerifiedOutbound<ShareLinkRequest>, CorvusError> {
+        ensure_active_principal(principal)?;
+        ensure_account_in_scope(principal, account_id)?;
         let now = Utc::now();
+        let resource_id = request.node_id.to_string();
+
         if let Err(layer) = effective.require(PermissionSet::FILES_SHARE) {
-            record_audit(
+            let _ = append_audit(
                 storage,
-                principal,
-                Some(account_id),
-                "files.share_link.create",
-                "file_node",
-                Some(&request.node_id.to_string()),
-                false,
-                Some(layer),
-                Some("files:share"),
-                now,
+                AuditRecord {
+                    principal,
+                    account_id: Some(account_id),
+                    operation: "files.share_link.create",
+                    resource_kind: "file_node",
+                    resource_id: Some(&resource_id),
+                    allowed: false,
+                    violated_layer: Some(layer),
+                    required_capability: Some("files:share"),
+                    undo_op: None,
+                    occurred_at: now,
+                },
             )
             .await?;
             return Err(policy_denied_error(
@@ -508,21 +542,90 @@ impl GuardrailGate {
             ));
         }
 
-        let audit_id = record_audit(
+        let audit_id = append_audit(
             storage,
-            principal,
-            Some(account_id),
-            "files.share_link.create",
-            "file_node",
-            Some(&request.node_id.to_string()),
-            true,
-            None,
-            Some("files:share"),
-            now,
+            AuditRecord {
+                principal,
+                account_id: Some(account_id),
+                operation: "files.share_link.create",
+                resource_kind: "file_node",
+                resource_id: Some(&resource_id),
+                allowed: true,
+                violated_layer: None,
+                required_capability: Some("files:share"),
+                undo_op: None,
+                occurred_at: now,
+            },
         )
         .await?;
         let stamp = principal.actor_kind != core_model::ActorKind::Human;
         Ok(VerifiedOutbound::new(request, audit_id, stamp))
+    }
+}
+
+fn ensure_account_in_scope(
+    principal: &Principal,
+    account_id: AccountId,
+) -> Result<(), CorvusError> {
+    if !principal.scope.is_account_visible(account_id) {
+        return Err(CorvusError::NotFound {
+            resource: "account",
+            id: account_id.to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn handle_existing_idempotency(
+    key: &str,
+    payload_sha256: &str,
+    existing: IdempotencyRecord,
+) -> Result<OutboundDecision<OutboundSubmission>, CorvusError> {
+    if existing.request_payload_sha256 != payload_sha256 {
+        return Err(CorvusError::Conflict {
+            code: "idempotency.payload_mismatch".to_owned(),
+            detail: format!("Idempotency-Key '{key}' was already used with a different payload"),
+        });
+    }
+    match existing.state {
+        IdempotencyState::Completed => {
+            if let Some(cached) = existing.response_json {
+                return Ok(OutboundDecision::IdempotentReplay(cached));
+            }
+            Err(CorvusError::Conflict {
+                code: "idempotency.already_completed".to_owned(),
+                detail: format!("Idempotency-Key '{key}' already completed"),
+            })
+        }
+        IdempotencyState::InProgress => Err(CorvusError::Conflict {
+            code: "idempotency.in_progress".to_owned(),
+            detail: format!("Idempotency-Key '{key}' is currently in progress"),
+        }),
+        IdempotencyState::Failed => Err(CorvusError::Conflict {
+            code: "idempotency.previously_failed".to_owned(),
+            detail: format!("Idempotency-Key '{key}' previously failed; use a new key"),
+        }),
+    }
+}
+
+/// Ensures `raw_mime` carries an RFC 3834 `Auto-Submitted` header before witness minting.
+fn ensure_auto_submitted_header(payload: &mut RawMimePayload) {
+    let raw = payload.raw_mime.as_ref();
+    let header_end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .or_else(|| raw.windows(2).position(|w| w == b"\n\n"))
+        .unwrap_or(raw.len());
+    let header_block = String::from_utf8_lossy(&raw[..header_end]);
+    let already_present = header_block.lines().any(|line| {
+        line.split_once(':')
+            .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("Auto-Submitted"))
+    });
+    if !already_present {
+        let mut stamped = Vec::with_capacity(raw.len() + 32);
+        stamped.extend_from_slice(b"Auto-Submitted: auto-generated\r\n");
+        stamped.extend_from_slice(raw);
+        payload.raw_mime = Bytes::from(stamped);
     }
 }
 
@@ -583,37 +686,4 @@ pub(crate) fn policy_denied_error(
         detail: detail.into(),
         remediation: Some(remediation.to_owned()),
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn record_audit(
-    storage: &StorageBundle,
-    principal: &Principal,
-    account_id: Option<AccountId>,
-    operation: &str,
-    resource_kind: &str,
-    resource_id: Option<&str>,
-    allowed: bool,
-    violated_layer: Option<PolicyLayerKind>,
-    required_capability: Option<&str>,
-    occurred_at: DateTime<Utc>,
-) -> Result<AuditId, CorvusError> {
-    let audit_id = AuditId::new_v7();
-    let entry = AuditEntry {
-        id: audit_id,
-        principal_id: principal.id,
-        actor_kind: principal.actor_kind,
-        account_id,
-        operation: operation.to_owned(),
-        resource_kind: resource_kind.to_owned(),
-        resource_id: resource_id.map(ToOwned::to_owned),
-        allowed,
-        violated_layer,
-        required_capability: required_capability.map(ToOwned::to_owned),
-        undoable: false,
-        undone_at: None,
-        occurred_at,
-    };
-    storage.accounts.append_audit(&entry, None).await?;
-    Ok(audit_id)
 }

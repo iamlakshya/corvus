@@ -14,7 +14,8 @@ use storage_core::{AuditUndoOp, LocatorKind, MessageListFilter};
 
 use crate::drivers::MessageMutation;
 use crate::mail::ScopedMail;
-pub(crate) use crate::mail::undo::{UNDO_TTL_DAYS, UndoPayload, execute_undo_op};
+use crate::mail::undo::resolve_remote_container_ids;
+pub(crate) use crate::mail::undo::{UNDO_TTL_DAYS, UndoPayload};
 
 /// Custom keyword storing operator-toggled message importance.
 const KEYWORD_IMPORTANT: &str = "$important";
@@ -165,6 +166,7 @@ impl ScopedMail {
             .map(|c| c.id)
             .take(1)
             .collect();
+        self.assert_containers_visible(&archive_ids)?;
 
         self.apply_message_delta(
             message_id,
@@ -202,6 +204,7 @@ impl ScopedMail {
                 resource: "trash_container",
                 id: self.account.id.to_string(),
             })?;
+        self.assert_containers_visible(&[trash_id])?;
 
         let virtual_ids = self.virtual_container_ids().await?;
         let msg = self.get_message(message_id).await?;
@@ -251,6 +254,7 @@ impl ScopedMail {
             .collect();
 
         let add: Vec<ContainerId> = junk_id.into_iter().collect();
+        self.assert_containers_visible(&add)?;
         self.apply_message_delta(
             message_id,
             "mail.triage.mark_spam",
@@ -328,14 +332,8 @@ impl ScopedMail {
         )
         .await?;
 
-        for &cid in add.iter().chain(remove) {
-            if !self.principal.scope.is_container_visible(cid) {
-                return Err(CorvusError::NotFound {
-                    resource: "container",
-                    id: cid.to_string(),
-                });
-            }
-        }
+        self.assert_containers_visible(add)?;
+        self.assert_containers_visible(remove)?;
 
         self.apply_message_delta(
             message_id,
@@ -425,13 +423,24 @@ impl ScopedMail {
             });
         }
 
+        let mail_store = &self.engine.storage().mail;
+        let container_exists = mail_store
+            .get_container(container_id)
+            .await?
+            .is_some_and(|c| c.account_id == self.account.id);
+        if !container_exists {
+            return Err(CorvusError::NotFound {
+                resource: "container",
+                id: container_id.to_string(),
+            });
+        }
+
         let virtual_ids = self.virtual_container_ids().await?;
         let part_filter: Option<HashSet<MessageId>> = match &scope {
             MarkAllReadScope::Whole => None,
             MarkAllReadScope::Part { message_ids } => Some(message_ids.iter().copied().collect()),
         };
 
-        let mail_store = &self.engine.storage().mail;
         let page = mail_store
             .list_messages(&MessageListFilter {
                 account_ids: vec![self.account.id],
@@ -455,9 +464,6 @@ impl ScopedMail {
             {
                 continue;
             }
-            msg.keywords.push(Keyword::Seen);
-            msg.version = msg.version.saturating_add(1);
-            mail_store.upsert_message(&msg).await?;
             self.push_driver_mutation(
                 msg.id,
                 &MessageMutation {
@@ -466,20 +472,30 @@ impl ScopedMail {
                 },
             )
             .await?;
+            msg.keywords.push(Keyword::Seen);
+            msg.version = msg.version.saturating_add(1);
+            mail_store.upsert_message(&msg).await?;
             updated_ids.push(msg.id);
         }
 
         let audit_id = AuditId::new_v7();
-        let undo_op = (!updated_ids.is_empty()).then(|| AuditUndoOp {
-            audit_id,
-            op_kind: "mail.containers.mark_all_read".to_owned(),
-            inverse_payload_json: serde_json::to_value(UndoPayload::RevertMarkAllRead {
+        let undo_op = if updated_ids.is_empty() {
+            None
+        } else {
+            let inverse_payload_json = serde_json::to_value(UndoPayload::RevertMarkAllRead {
                 account_id: self.account.id,
                 message_ids: updated_ids.clone(),
             })
-            .unwrap_or_default(),
-            expires_at: Utc::now() + Duration::days(UNDO_TTL_DAYS),
-        });
+            .map_err(|err| CorvusError::Internal {
+                detail: format!("failed to serialize mark_all_read undo payload: {err}"),
+            })?;
+            Some(AuditUndoOp {
+                audit_id,
+                op_kind: "mail.containers.mark_all_read".to_owned(),
+                inverse_payload_json,
+                expires_at: Utc::now() + Duration::days(UNDO_TTL_DAYS),
+            })
+        };
 
         let recorded_id = self
             .record_allowed_audit(
@@ -499,6 +515,18 @@ impl ScopedMail {
         })
     }
 
+    fn assert_containers_visible(&self, ids: &[ContainerId]) -> Result<(), CorvusError> {
+        for &cid in ids {
+            if !self.principal.scope.is_container_visible(cid) {
+                return Err(CorvusError::NotFound {
+                    resource: "container",
+                    id: cid.to_string(),
+                });
+            }
+        }
+        Ok(())
+    }
+
     async fn resolve_label_target(
         &self,
         label_id: LabelId,
@@ -516,7 +544,15 @@ impl ScopedMail {
                 id: label_id.to_string(),
             })?;
         Ok(match label.container_id {
-            Some(cid) => (vec![cid], Vec::new()),
+            Some(cid) => {
+                if !self.principal.scope.is_container_visible(cid) {
+                    return Err(CorvusError::NotFound {
+                        resource: "label",
+                        id: label_id.to_string(),
+                    });
+                }
+                (vec![cid], Vec::new())
+            }
             None => (
                 Vec::new(),
                 vec![Keyword::Custom(format!("$label:{label_id}"))],
@@ -539,6 +575,25 @@ impl ScopedMail {
         let previous_container_ids = msg.container_ids.clone();
         let previous_keywords = msg.keywords.clone();
 
+        let storage = self.engine.storage();
+        let mutation = MessageMutation {
+            add_remote_containers: resolve_remote_container_ids(
+                storage,
+                self.account.id,
+                add_containers,
+            )
+            .await?,
+            remove_remote_containers: resolve_remote_container_ids(
+                storage,
+                self.account.id,
+                remove_containers,
+            )
+            .await?,
+            add_keywords: add_keywords.to_vec(),
+            remove_keywords: remove_keywords.to_vec(),
+        };
+        self.push_driver_mutation(message_id, &mutation).await?;
+
         for cid in remove_containers {
             msg.container_ids.retain(|c| c != cid);
         }
@@ -557,15 +612,7 @@ impl ScopedMail {
         }
 
         msg.version = msg.version.saturating_add(1);
-        self.engine.storage().mail.upsert_message(&msg).await?;
-
-        let mutation = MessageMutation {
-            add_remote_containers: self.resolve_remote_container_ids(add_containers).await?,
-            remove_remote_containers: self.resolve_remote_container_ids(remove_containers).await?,
-            add_keywords: add_keywords.to_vec(),
-            remove_keywords: remove_keywords.to_vec(),
-        };
-        self.push_driver_mutation(message_id, &mutation).await?;
+        storage.mail.upsert_message(&msg).await?;
 
         let audit_id = AuditId::new_v7();
         let undo_op = AuditUndoOp {
@@ -610,23 +657,6 @@ impl ScopedMail {
             message: msg,
             undoable: true,
         })
-    }
-
-    async fn resolve_remote_container_ids(
-        &self,
-        ids: &[ContainerId],
-    ) -> Result<Vec<String>, CorvusError> {
-        let mail_store = &self.engine.storage().mail;
-        let mut out = Vec::with_capacity(ids.len());
-        for &cid in ids {
-            if let Some(loc) = mail_store
-                .get_locator_by_entity(self.account.id, LocatorKind::Container, &cid.to_string())
-                .await?
-            {
-                out.push(loc.remote_id);
-            }
-        }
-        Ok(out)
     }
 
     async fn push_driver_mutation(

@@ -3,25 +3,27 @@
 //! strict account visibility (`NotFound` on out-of-scope access), account/profile
 //! management (`ScopedAccounts`), and 7-day reversible audit undo (`ScopedAudit`).
 
+use std::collections::{BTreeSet, HashSet};
 use std::sync::{Arc, PoisonError, RwLock};
 
 use chrono::Utc;
 use core_model::{
-    AccountId, ActorKind, AuditEntry, AuditId, ConnectedAccount, CorvusError, EffectivePermissions,
-    EventSeqId, Page, PageCursor, PermissionSet, PolicyLayer, PolicyLayerKind, Principal,
-    PrincipalId, Profile, ProfileId, SendMode,
+    AccountId, ActorKind, AuditEntry, AuditId, ConnectedAccount, Container, ContainerId,
+    CorvusError, EffectivePermissions, Page, PageCursor, PermissionSet, PolicyLayer,
+    PolicyLayerKind, Principal, PrincipalId, Profile, ProfileId, SendMode,
 };
 use runtime_net::EndpointRuntime;
 use serde::{Deserialize, Serialize};
-use storage_core::{NewOutboxEvent, StorageBundle};
+use storage_core::StorageBundle;
 
+use crate::audit::{emit_outbox_event, ensure_active_principal};
 use crate::drivers::{
     CalendarCapabilities, ContactsCapabilities, DriverRegistry, FilesCapabilities,
     MailDriverCapabilities, ServerRulesCapabilities,
 };
 use crate::guardrails::policy_denied_error;
 use crate::mail::ScopedMail;
-use crate::mail::triage::execute_undo_op;
+use crate::mail::undo::{UndoPayload, execute_undo_payload};
 use crate::workflows::{ScopedApprovals, ScopedWorkflows};
 
 /// Pre-resolved summary of a caller's effective capabilities and driver features
@@ -167,7 +169,7 @@ impl ScopedWorkspace {
         &self,
         account_id: AccountId,
     ) -> Result<(ConnectedAccount, EffectivePermissions), CorvusError> {
-        self.ensure_active_principal()?;
+        ensure_active_principal(&self.principal)?;
 
         if !self.principal.scope.is_account_visible(account_id) {
             return Err(CorvusError::NotFound {
@@ -280,19 +282,6 @@ impl ScopedWorkspace {
             principal: self.principal.clone(),
         }
     }
-
-    fn ensure_active_principal(&self) -> Result<(), CorvusError> {
-        if !self.principal.is_active(Utc::now()) {
-            return Err(CorvusError::PolicyDenied {
-                layer: PolicyLayerKind::Principal,
-                code: "policy.principal_inactive".to_owned(),
-                required_capability: None,
-                detail: "caller principal is revoked or expired".to_owned(),
-                remediation: Some("Authenticate with an active principal token.".to_owned()),
-            });
-        }
-        Ok(())
-    }
 }
 
 /// Workspace-scoped handle for listing and administering accounts and profiles.
@@ -307,7 +296,7 @@ impl ScopedAccounts {
         &self,
         profile_id: Option<ProfileId>,
     ) -> Result<Vec<ConnectedAccount>, CorvusError> {
-        ensure_active(&self.principal)?;
+        ensure_active_principal(&self.principal)?;
         let all = self
             .engine
             .storage()
@@ -324,7 +313,7 @@ impl ScopedAccounts {
         &self,
         account_id: AccountId,
     ) -> Result<ConnectedAccount, CorvusError> {
-        ensure_active(&self.principal)?;
+        ensure_active_principal(&self.principal)?;
         if !self.principal.scope.is_account_visible(account_id) {
             return Err(CorvusError::NotFound {
                 resource: "account",
@@ -344,6 +333,12 @@ impl ScopedAccounts {
 
     pub async fn upsert_account(&self, account: &ConnectedAccount) -> Result<(), CorvusError> {
         self.require_admin()?;
+        if !self.principal.scope.is_account_visible(account.id) {
+            return Err(CorvusError::NotFound {
+                resource: "account",
+                id: account.id.to_string(),
+            });
+        }
         self.engine
             .storage()
             .accounts
@@ -370,8 +365,26 @@ impl ScopedAccounts {
     }
 
     pub async fn list_profiles(&self) -> Result<Vec<Profile>, CorvusError> {
-        ensure_active(&self.principal)?;
-        Ok(self.engine.storage().accounts.list_profiles().await?)
+        ensure_active_principal(&self.principal)?;
+        let all_profiles = self.engine.storage().accounts.list_profiles().await?;
+        let is_account_restricted = self.principal.scope.allowed_accounts.is_some()
+            || !self.principal.scope.denied_accounts.is_empty();
+        if !is_account_restricted {
+            return Ok(all_profiles);
+        }
+        let visible_accounts = self.list_accounts(None).await?;
+        let visible_profile_ids: HashSet<ProfileId> = visible_accounts
+            .into_iter()
+            .flat_map(|a| a.profile_ids)
+            .collect();
+        Ok(all_profiles
+            .into_iter()
+            .filter_map(|mut p| {
+                p.account_ids
+                    .retain(|aid| self.principal.scope.is_account_visible(*aid));
+                (visible_profile_ids.contains(&p.id) || !p.account_ids.is_empty()).then_some(p)
+            })
+            .collect())
     }
 
     pub async fn upsert_profile(&self, profile: &Profile) -> Result<(), CorvusError> {
@@ -385,9 +398,8 @@ impl ScopedAccounts {
     }
 
     fn require_admin(&self) -> Result<(), CorvusError> {
-        ensure_active(&self.principal)?;
-        let instance = self.engine.instance_policy();
-        let l1 = instance.resolve();
+        ensure_active_principal(&self.principal)?;
+        let l1 = self.engine.instance_policy().resolve();
         if !l1.contains(PermissionSet::ADMIN) {
             return Err(policy_denied_error(
                 PolicyLayerKind::Instance,
@@ -422,7 +434,7 @@ impl ScopedAudit {
         limit: u32,
         cursor: Option<&PageCursor>,
     ) -> Result<Page<AuditEntry>, CorvusError> {
-        ensure_active(&self.principal)?;
+        ensure_active_principal(&self.principal)?;
         if let Some(acc_id) = account_id
             && !self.principal.scope.is_account_visible(acc_id)
         {
@@ -442,69 +454,48 @@ impl ScopedAudit {
         let visible: Vec<AuditEntry> = page
             .items
             .into_iter()
-            .filter(|e| {
-                e.account_id
-                    .is_none_or(|acc| self.principal.scope.is_account_visible(acc))
-            })
+            .filter(|e| self.is_audit_visible(e))
             .collect();
-        let total = Some(visible.len() as u64);
+        let total = page.next_cursor.is_none().then_some(visible.len() as u64);
         Ok(Page::new(visible, page.next_cursor, total))
     }
 
     pub async fn get_audit(&self, id: AuditId) -> Result<AuditEntry, CorvusError> {
-        ensure_active(&self.principal)?;
+        ensure_active_principal(&self.principal)?;
         let (entry, _) = self
             .engine
             .storage()
             .accounts
             .get_audit_with_undo(id)
             .await?
+            .filter(|(e, _)| self.is_audit_visible(e))
             .ok_or_else(|| CorvusError::NotFound {
                 resource: "audit",
                 id: id.to_string(),
             })?;
-        if let Some(acc_id) = entry.account_id
-            && !self.principal.scope.is_account_visible(acc_id)
-        {
-            return Err(CorvusError::NotFound {
-                resource: "audit",
-                id: id.to_string(),
-            });
-        }
         Ok(entry)
     }
 
     /// Reverses a recorded undoable mutation within its 7-day [`storage_core::AuditUndoOp`]
-    /// retention window and marks the audit entry as undone.
+    /// retention window, enforcing scope, permissions, and atomic single-undo CAS.
     pub async fn undo_audit(&self, id: AuditId) -> Result<AuditEntry, CorvusError> {
-        ensure_active(&self.principal)?;
+        ensure_active_principal(&self.principal)?;
         let (mut entry, undo_opt) = self
             .engine
             .storage()
             .accounts
             .get_audit_with_undo(id)
             .await?
+            .filter(|(e, _)| self.is_audit_visible(e))
             .ok_or_else(|| CorvusError::NotFound {
                 resource: "audit",
                 id: id.to_string(),
             })?;
 
-        if let Some(acc_id) = entry.account_id
-            && !self.principal.scope.is_account_visible(acc_id)
-        {
-            return Err(CorvusError::NotFound {
-                resource: "audit",
-                id: id.to_string(),
-            });
-        }
-
+        let is_effective_admin = self.is_effective_admin();
         let can_undo_actor = entry.principal_id == self.principal.id
             || self.principal.actor_kind == ActorKind::Human
-            || self
-                .principal
-                .policy
-                .resolve()
-                .contains(PermissionSet::ADMIN);
+            || is_effective_admin;
         if !can_undo_actor {
             return Err(CorvusError::PolicyDenied {
                 layer: PolicyLayerKind::Principal,
@@ -542,14 +533,11 @@ impl ScopedAudit {
             });
         }
 
-        execute_undo_op(
-            self.engine.storage(),
-            self.engine.drivers(),
-            self.engine.runtime(),
-            &undo_op,
-        )
-        .await?;
+        let payload = UndoPayload::parse(&undo_op)?;
+        self.authorize_undo_payload(&entry, &payload).await?;
 
+        // Atomically claim the single-undo transition BEFORE applying side effects so
+        // concurrent callers can never double-execute upstream driver mutations.
         let marked = self
             .engine
             .storage()
@@ -563,40 +551,177 @@ impl ScopedAudit {
             });
         }
 
+        execute_undo_payload(
+            self.engine.storage(),
+            self.engine.drivers(),
+            self.engine.runtime(),
+            payload,
+        )
+        .await?;
+
         entry.undone_at = Some(now);
-        let _ = self
-            .engine
-            .storage()
-            .outbox
-            .append_event(&NewOutboxEvent {
-                id: EventSeqId::new_v7(),
-                event_type: "audit.undone".to_owned(),
-                schema_version: "1".to_owned(),
-                account_id: entry.account_id,
-                resource_kind: "audit".to_owned(),
-                resource_id: id.to_string(),
-                payload_json: serde_json::json!({
-                    "audit_id": id,
-                    "undone_by": self.principal.id,
-                    "operation": entry.operation,
-                }),
-                occurred_at: now,
-            })
-            .await?;
+        emit_outbox_event(
+            self.engine.storage(),
+            entry.account_id,
+            "audit.undone",
+            "audit",
+            &id.to_string(),
+            serde_json::json!({
+                "audit_id": id,
+                "undone_by": self.principal.id,
+                "operation": entry.operation,
+            }),
+            now,
+        )
+        .await?;
 
         Ok(entry)
     }
+
+    fn is_effective_admin(&self) -> bool {
+        self.engine
+            .instance_policy()
+            .resolve()
+            .contains(PermissionSet::ADMIN)
+            && self
+                .principal
+                .policy
+                .resolve()
+                .contains(PermissionSet::ADMIN)
+    }
+
+    fn is_audit_visible(&self, entry: &AuditEntry) -> bool {
+        match entry.account_id {
+            Some(acc_id) => self.principal.scope.is_account_visible(acc_id),
+            None => {
+                entry.principal_id == self.principal.id
+                    || self.is_effective_admin()
+                    || (self.principal.scope.allowed_accounts.is_none()
+                        && self.principal.scope.denied_accounts.is_empty())
+            }
+        }
+    }
+
+    async fn authorize_undo_payload(
+        &self,
+        entry: &AuditEntry,
+        payload: &UndoPayload,
+    ) -> Result<(), CorvusError> {
+        let account_id = payload.account_id();
+        if let Some(entry_acc) = entry.account_id
+            && entry_acc != account_id
+        {
+            return Err(CorvusError::Conflict {
+                code: "audit.account_mismatch".to_owned(),
+                detail: format!(
+                    "undo payload account does not match audit entry '{}'",
+                    entry.id
+                ),
+            });
+        }
+
+        let (_, effective) = self
+            .engine
+            .scope(&self.principal)
+            .resolve_account_permissions(account_id)
+            .await?;
+
+        let required = required_permission_for_undo(entry, payload);
+        if !effective.allows(PermissionSet::ADMIN)
+            && let Err(layer) = effective.require(required)
+        {
+            return Err(policy_denied_error(
+                layer,
+                required,
+                format!(
+                    "undoing '{}' requires current account capability",
+                    entry.operation
+                ),
+            ));
+        }
+
+        let virtual_ids: BTreeSet<ContainerId> = self
+            .engine
+            .storage()
+            .mail
+            .list_containers(account_id)
+            .await?
+            .into_iter()
+            .filter(Container::is_virtual)
+            .map(|c| c.id)
+            .collect();
+
+        match payload {
+            UndoPayload::RestoreMessageState {
+                message_id,
+                previous_container_ids,
+                ..
+            } => {
+                let msg = self
+                    .engine
+                    .storage()
+                    .mail
+                    .get_message(*message_id)
+                    .await?
+                    .filter(|m| m.account_id == account_id)
+                    .ok_or_else(|| CorvusError::NotFound {
+                        resource: "message",
+                        id: message_id.to_string(),
+                    })?;
+                if !self
+                    .principal
+                    .scope
+                    .is_message_visible(&msg.container_ids, &virtual_ids)
+                    || !self
+                        .principal
+                        .scope
+                        .is_message_visible(previous_container_ids, &virtual_ids)
+                {
+                    return Err(CorvusError::NotFound {
+                        resource: "audit",
+                        id: entry.id.to_string(),
+                    });
+                }
+            }
+            UndoPayload::RevertMarkAllRead { message_ids, .. } => {
+                for &message_id in message_ids {
+                    if let Some(msg) = self
+                        .engine
+                        .storage()
+                        .mail
+                        .get_message(message_id)
+                        .await?
+                        .filter(|m| m.account_id == account_id)
+                        && !self
+                            .principal
+                            .scope
+                            .is_message_visible(&msg.container_ids, &virtual_ids)
+                    {
+                        return Err(CorvusError::NotFound {
+                            resource: "audit",
+                            id: entry.id.to_string(),
+                        });
+                    }
+                }
+            }
+            UndoPayload::UnblockSender { .. } => {}
+        }
+
+        Ok(())
+    }
 }
 
-fn ensure_active(principal: &Principal) -> Result<(), CorvusError> {
-    if !principal.is_active(Utc::now()) {
-        return Err(CorvusError::PolicyDenied {
-            layer: PolicyLayerKind::Principal,
-            code: "policy.principal_inactive".to_owned(),
-            required_capability: None,
-            detail: "caller principal is revoked or expired".to_owned(),
-            remediation: Some("Authenticate with an active principal token.".to_owned()),
-        });
+fn required_permission_for_undo(entry: &AuditEntry, payload: &UndoPayload) -> PermissionSet {
+    if let Some(cap) = entry
+        .required_capability
+        .as_deref()
+        .and_then(PermissionSet::from_capability_name)
+    {
+        return cap;
     }
-    Ok(())
+    match payload {
+        UndoPayload::RestoreMessageState { .. } => PermissionSet::MAIL_MOVE,
+        UndoPayload::RevertMarkAllRead { .. } => PermissionSet::MAIL_MARK,
+        UndoPayload::UnblockSender { .. } => PermissionSet::WORKFLOWS_WRITE,
+    }
 }

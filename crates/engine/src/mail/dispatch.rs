@@ -3,13 +3,17 @@
 
 use bytes::Bytes;
 use chrono::{Duration, Utc};
-use core_model::{AuditId, CorvusError, DraftId, Keyword, PermissionSet, StandardContainerRole};
+use core_model::{
+    AccountId, AuditId, CorvusError, DraftId, Keyword, PermissionSet, StandardContainerRole,
+};
 use serde::{Deserialize, Serialize};
-use storage_core::{AutomationKind, AutomationState, LocatorKind, ScheduledAutomation};
+use storage_core::{
+    AutomationKind, AutomationState, LocatorKind, ScheduledAutomation, StorageBundle,
+};
 use uuid::Uuid;
 
-use crate::drivers::{DriverError, MailDriver, RawMimePayload, SentCopyPolicy};
-use crate::guardrails::{GuardrailGate, VerifiedOutbound};
+use crate::drivers::{DriverCtx, DriverError, MailDriver, RawMimePayload, SentCopyPolicy};
+use crate::guardrails::{GuardrailGate, VerifiedOutbound, sha256_hex};
 use crate::mail::ScopedMail;
 use crate::mail::compose::SendMailOutcome;
 
@@ -49,13 +53,22 @@ impl ScopedMail {
         Ok(wf.cancel_automation(automation_id).await?)
     }
 
-    /// Executes a due scheduled send job (Undo-Send / Send-Later) through the driver,
-    /// handling pre-dot `AmbiguousSend` -> `AutomationState::MaybeSent` safely.
+    /// Executes a due claimed scheduled send job (Undo-Send / Send-Later) through the driver,
+    /// refusing cancelled/completed/unclaimed jobs and handling pre-dot `AmbiguousSend` ->
+    /// `AutomationState::MaybeSent` safely.
     pub async fn dispatch_scheduled_send(
         &self,
         automation_id: &str,
         claim_token: &str,
     ) -> Result<SendMailOutcome, CorvusError> {
+        self.require(
+            PermissionSet::MAIL_SEND,
+            "mail.outbox.dispatch",
+            "automation",
+            Some(automation_id),
+        )
+        .await?;
+
         let storage = self.engine.storage();
         let job = storage
             .workflows
@@ -66,6 +79,27 @@ impl ScopedMail {
                 resource: "automation",
                 id: automation_id.to_owned(),
             })?;
+
+        if !matches!(
+            job.kind,
+            AutomationKind::SendMessage | AutomationKind::SendDraft
+        ) {
+            return Err(CorvusError::Conflict {
+                code: "automation.invalid_kind".to_owned(),
+                detail: format!("automation '{automation_id}' is not an outbound send job"),
+            });
+        }
+
+        if job.state != AutomationState::Claimed || job.claim_token.as_deref() != Some(claim_token)
+        {
+            return Err(CorvusError::Conflict {
+                code: "automation.not_claimed".to_owned(),
+                detail: format!(
+                    "automation '{automation_id}' is in state {:?} or claim token does not match",
+                    job.state
+                ),
+            });
+        }
 
         let payload: ScheduledSendPayload =
             serde_json::from_value(job.payload_json).map_err(|err| CorvusError::Internal {
@@ -80,6 +114,13 @@ impl ScopedMail {
                 resource: "blob",
                 id: payload.blob_sha256.clone(),
             })?;
+        if sha256_hex(&raw_bytes) != payload.blob_sha256 {
+            return Err(CorvusError::Conflict {
+                code: "automation.payload_integrity_mismatch".to_owned(),
+                detail: "scheduled send blob digest does not match payload record".to_owned(),
+            });
+        }
+
         let raw_mime: RawMimePayload =
             serde_json::from_slice(&raw_bytes).map_err(|err| CorvusError::Internal {
                 detail: format!("corrupted scheduled send blob: {err}"),
@@ -87,6 +128,7 @@ impl ScopedMail {
 
         let witness = GuardrailGate::mint_scheduled_mail_outbound(
             storage,
+            self.account.id,
             payload.audit_id,
             raw_mime,
             payload.stamp_auto_submitted,
@@ -98,22 +140,15 @@ impl ScopedMail {
                 witness,
                 payload.draft_id,
                 payload.idempotency_key.as_deref(),
+                Some((automation_id, claim_token)),
             )
             .await?;
 
-        match &outcome {
-            SendMailOutcome::MaybeSent { reason, .. } => {
-                let _ = storage
-                    .workflows
-                    .mark_automation_maybe_sent(automation_id, claim_token, reason)
-                    .await?;
-            }
-            _ => {
-                let _ = storage
-                    .workflows
-                    .complete_automation(automation_id, claim_token)
-                    .await?;
-            }
+        if !matches!(outcome, SendMailOutcome::MaybeSent { .. }) {
+            let _ = storage
+                .workflows
+                .complete_automation(automation_id, claim_token)
+                .await?;
         }
 
         Ok(outcome)
@@ -124,11 +159,15 @@ impl ScopedMail {
         witness: VerifiedOutbound<RawMimePayload>,
         draft_id: Option<DraftId>,
         idempotency_key: Option<&str>,
+        existing_automation: Option<(&str, &str)>,
     ) -> Result<SendMailOutcome, CorvusError> {
-        let driver = self.mail_driver().ok_or_else(|| CorvusError::NotFound {
-            resource: "mail_driver",
-            id: self.account.id.to_string(),
-        })?;
+        let Some(driver) = self.mail_driver() else {
+            self.fail_idempotency_if_present(idempotency_key).await;
+            return Err(CorvusError::NotFound {
+                resource: "mail_driver",
+                id: self.account.id.to_string(),
+            });
+        };
 
         let audit_id = witness.audit_id();
         let message_id = witness.payload().message_id.clone();
@@ -143,9 +182,14 @@ impl ScopedMail {
                     && sent_copy_policy == SentCopyPolicy::AppendToSent
                     && !driver.capabilities().submission_auto_files_sent
                 {
-                    sent_copy_filed = self
-                        .append_to_sent_container(driver.as_ref(), raw_mime_copy)
-                        .await?;
+                    sent_copy_filed = append_to_sent_container(
+                        self.engine.storage(),
+                        driver.as_ref(),
+                        &self.driver_ctx(),
+                        self.account.id,
+                        raw_mime_copy,
+                    )
+                    .await?;
                 }
 
                 if let Some(did) = draft_id {
@@ -190,32 +234,22 @@ impl ScopedMail {
                 Ok(outcome)
             }
             Err(DriverError::AmbiguousSend { reason }) => {
-                let now = Utc::now();
-                let automation_id = format!("aut_{}", Uuid::now_v7());
-                let claim_token = format!("claim_{}", Uuid::now_v7());
-                let job = ScheduledAutomation {
-                    id: automation_id.clone(),
-                    account_id: self.account.id,
-                    kind: AutomationKind::SendMessage,
-                    state: AutomationState::Claimed,
-                    run_at: now,
-                    payload_json: serde_json::json!({
-                        "message_id": message_id,
-                        "audit_id": audit_id,
-                    }),
-                    attempt: 1,
-                    max_attempts: 1,
-                    claim_token: Some(claim_token.clone()),
-                    claim_expires_at: Some(now + Duration::minutes(5)),
-                    last_error: Some(reason.clone()),
-                    created_at: now,
-                    updated_at: now,
-                };
                 let wf = &self.engine.storage().workflows;
-                wf.enqueue_automation(&job).await?;
-                let _ = wf
-                    .mark_automation_maybe_sent(&automation_id, &claim_token, &reason)
-                    .await?;
+                let automation_id = if let Some((aut_id, claim_token)) = existing_automation {
+                    let _ = wf
+                        .mark_automation_maybe_sent(aut_id, claim_token, &reason)
+                        .await?;
+                    aut_id.to_owned()
+                } else {
+                    park_new_maybe_sent_automation(
+                        self.engine.storage(),
+                        self.account.id,
+                        &message_id,
+                        audit_id,
+                        &reason,
+                    )
+                    .await?
+                };
 
                 self.emit_event(
                     "outbox.maybe_sent",
@@ -230,59 +264,21 @@ impl ScopedMail {
                 )
                 .await?;
 
-                Ok(SendMailOutcome::MaybeSent {
+                let outcome = SendMailOutcome::MaybeSent {
                     automation_id,
                     message_id,
                     reason,
                     audit_id,
-                })
+                };
+                self.complete_idempotency_if_present(idempotency_key, &outcome)
+                    .await?;
+                Ok(outcome)
             }
             Err(err) => {
-                if let Some(key) = idempotency_key {
-                    let _ = self
-                        .engine
-                        .storage()
-                        .accounts
-                        .fail_idempotency(self.principal.id, "mail.send", key)
-                        .await;
-                }
+                self.fail_idempotency_if_present(idempotency_key).await;
                 Err(CorvusError::from(err))
             }
         }
-    }
-
-    async fn append_to_sent_container(
-        &self,
-        driver: &dyn MailDriver,
-        raw_mime: Bytes,
-    ) -> Result<bool, CorvusError> {
-        let mail_store = &self.engine.storage().mail;
-        let containers = mail_store.list_containers(self.account.id).await?;
-        let Some(sent_container) = containers
-            .iter()
-            .find(|c| c.effective_role() == Some(StandardContainerRole::Sent))
-        else {
-            return Ok(false);
-        };
-        let remote_container_id = mail_store
-            .get_locator_by_entity(
-                self.account.id,
-                LocatorKind::Container,
-                &sent_container.id.to_string(),
-            )
-            .await?
-            .map(|l| l.remote_id)
-            .unwrap_or_else(|| sent_container.full_path.clone());
-
-        let _ = driver
-            .append_raw_message(
-                &self.driver_ctx(),
-                &remote_container_id,
-                raw_mime,
-                &[Keyword::Seen],
-            )
-            .await?;
-        Ok(true)
     }
 
     pub(crate) async fn complete_idempotency_if_present(
@@ -302,4 +298,85 @@ impl ScopedMail {
         }
         Ok(())
     }
+
+    pub(crate) async fn fail_idempotency_if_present(&self, key: Option<&str>) {
+        if let Some(k) = key.map(str::trim).filter(|k| !k.is_empty()) {
+            let _ = self
+                .engine
+                .storage()
+                .accounts
+                .fail_idempotency(self.principal.id, "mail.send", k)
+                .await;
+        }
+    }
+}
+
+/// Persists an ambiguous outbound send in `AutomationState::MaybeSent` so workers
+/// never auto-retry it without operator review.
+pub(crate) async fn park_new_maybe_sent_automation(
+    storage: &StorageBundle,
+    account_id: AccountId,
+    message_id: &str,
+    audit_id: AuditId,
+    reason: &str,
+) -> Result<String, CorvusError> {
+    let now = Utc::now();
+    let automation_id = format!("aut_{}", Uuid::now_v7());
+    let claim_token = format!("claim_{}", Uuid::now_v7());
+    let job = ScheduledAutomation {
+        id: automation_id.clone(),
+        account_id,
+        kind: AutomationKind::SendMessage,
+        state: AutomationState::Claimed,
+        run_at: now,
+        payload_json: serde_json::json!({
+            "message_id": message_id,
+            "audit_id": audit_id,
+        }),
+        attempt: 1,
+        max_attempts: 1,
+        claim_token: Some(claim_token.clone()),
+        claim_expires_at: Some(now + Duration::minutes(5)),
+        last_error: Some(reason.to_owned()),
+        created_at: now,
+        updated_at: now,
+    };
+    storage.workflows.enqueue_automation(&job).await?;
+    let _ = storage
+        .workflows
+        .mark_automation_maybe_sent(&automation_id, &claim_token, reason)
+        .await?;
+    Ok(automation_id)
+}
+
+/// Appends a copy of a transmitted RFC 5322 message into the account's `Sent` container.
+pub(crate) async fn append_to_sent_container(
+    storage: &StorageBundle,
+    driver: &dyn MailDriver,
+    ctx: &DriverCtx,
+    account_id: AccountId,
+    raw_mime: Bytes,
+) -> Result<bool, CorvusError> {
+    let containers = storage.mail.list_containers(account_id).await?;
+    let Some(sent_container) = containers
+        .iter()
+        .find(|c| c.effective_role() == Some(StandardContainerRole::Sent))
+    else {
+        return Ok(false);
+    };
+    let remote_container_id = storage
+        .mail
+        .get_locator_by_entity(
+            account_id,
+            LocatorKind::Container,
+            &sent_container.id.to_string(),
+        )
+        .await?
+        .map(|l| l.remote_id)
+        .unwrap_or_else(|| sent_container.full_path.clone());
+
+    let _ = driver
+        .append_raw_message(ctx, &remote_container_id, raw_mime, &[Keyword::Seen])
+        .await?;
+    Ok(true)
 }
