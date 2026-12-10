@@ -1162,6 +1162,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "drivers-jmap"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "bytes",
+ "chrono",
+ "core-model",
+ "engine",
+ "futures-util",
+ "percent-encoding",
+ "rand 0.9.5",
+ "reqwest 0.12.28",
+ "runtime-net",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "storage-core",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "dsa"
 version = "0.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
