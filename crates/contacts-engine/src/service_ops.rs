@@ -14,9 +14,10 @@ use crate::conflicts::{
 };
 use crate::import_merge::{
     ImportMergeStrategy, ImportReport, export_contacts_vcf, import_vcf_stream,
+    load_all_contacts_in_book,
 };
 use crate::learned::{
-    AutocompleteCandidate, ingest_mail_interactions, promote_learned_to_saved,
+    AutocompleteCandidate, ingest_mail_interactions, normalize_email, promote_learned_to_saved,
     rank_autocomplete_candidates,
 };
 use crate::service::ScopedContacts;
@@ -43,9 +44,15 @@ impl ScopedContacts {
             Some(&local.id.to_string()),
         )
         .await?;
-        let _ = self.load_owned_contact(local.id).await?;
+        let existing = self.load_owned_contact(local.id).await?;
+        let _ = self.load_writable_book(existing.address_book_id).await?;
+        let mut pinned_local = local.clone();
+        pinned_local.account_id = self.account.id;
+        pinned_local.address_book_id = existing.address_book_id;
+        pinned_local.created_at = existing.created_at;
+
         let now = Utc::now();
-        let outcome = three_way_merge(base, local, remote, now);
+        let outcome = three_way_merge(base, &pinned_local, remote, now);
         match &outcome {
             ThreeWayMergeOutcome::CleanMerge { merged, .. } => {
                 self.engine
@@ -124,13 +131,15 @@ impl ScopedContacts {
             Some(&contact_id.to_string()),
         )
         .await?;
-        let _ = self.load_owned_contact(contact_id).await?;
+        let existing = self.load_owned_contact(contact_id).await?;
+        let _ = self.load_writable_book(existing.address_book_id).await?;
         let conflict = self
             .engine
             .storage()
             .contacts
             .get_contact_conflict(contact_id)
             .await?
+            .filter(|c| c.account_id == self.account.id)
             .ok_or_else(|| CorvusError::NotFound {
                 resource: "contact_conflict",
                 id: contact_id.to_string(),
@@ -197,6 +206,7 @@ impl ScopedContacts {
         )
         .await?;
         let mut contact = self.load_owned_contact(contact_id).await?;
+        let _ = self.load_writable_book(contact.address_book_id).await?;
         let shrunk = mime_context::shrink_contact_photo(raw_photo_bytes).map_err(|err| {
             CorvusError::Validation {
                 code: "contacts.invalid_photo".to_owned(),
@@ -277,20 +287,20 @@ impl ScopedContacts {
         self.require_read("contacts.directory.search", "account", None)
             .await?;
         let fetch_limit = (limit.max(1) * 4).min(500) as u32;
-        let saved = self
-            .engine
-            .storage()
-            .contacts
-            .search_contacts(&[self.account.id], query, fetch_limit)
-            .await?;
-        let learned = if include_learned {
-            self.engine
-                .storage()
-                .contacts
-                .search_learned_contacts(&[self.account.id], query, fetch_limit)
-                .await?
+        let contacts_store = self.engine.storage().contacts.as_ref();
+        let account_ids = [self.account.id];
+        let (saved, learned) = if include_learned {
+            tokio::try_join!(
+                contacts_store.search_contacts(&account_ids, query, fetch_limit),
+                contacts_store.search_learned_contacts(&account_ids, query, fetch_limit),
+            )?
         } else {
-            Vec::new()
+            (
+                contacts_store
+                    .search_contacts(&account_ids, query, fetch_limit)
+                    .await?,
+                Vec::new(),
+            )
         };
         Ok(rank_autocomplete_candidates(
             query,
@@ -308,12 +318,14 @@ impl ScopedContacts {
     ) -> Result<SavedContact, CorvusError> {
         self.require_write("contacts.learned.promote", "contact", Some(email))
             .await?;
-        let _ = self.load_owned_book(address_book_id).await?;
+        let _ = self.load_writable_book(address_book_id).await?;
+        let normalized_email =
+            normalize_email(email).unwrap_or_else(|| email.trim().to_ascii_lowercase());
         let learned = self
             .engine
             .storage()
             .contacts
-            .get_learned_contact_by_email(self.account.id, email)
+            .get_learned_contact_by_email(self.account.id, &normalized_email)
             .await?
             .ok_or_else(|| CorvusError::NotFound {
                 resource: "learned_contact",
@@ -362,12 +374,10 @@ impl ScopedContacts {
             )
             .await?;
         }
-        let book = self.load_owned_book(address_book_id).await?;
-        if strategy != ImportMergeStrategy::Preview && book.read_only {
-            return Err(CorvusError::Conflict {
-                code: "contacts.address_book_read_only".to_owned(),
-                detail: format!("address book '{}' is read-only", book.id),
-            });
+        if strategy == ImportMergeStrategy::Preview {
+            let _ = self.load_owned_book(address_book_id).await?;
+        } else {
+            let _ = self.load_writable_book(address_book_id).await?;
         }
 
         let now = Utc::now();
@@ -424,21 +434,10 @@ impl ScopedContacts {
         )
         .await?;
         let _ = self.load_owned_book(address_book_id).await?;
-        let mut all = Vec::new();
-        let mut cursor = None;
-        for _ in 0..1_000 {
-            let page = self
-                .engine
-                .storage()
-                .contacts
-                .list_contacts(address_book_id, 500, cursor.as_ref())
-                .await?;
-            all.extend(page.items);
-            if page.next_cursor.is_none() {
-                break;
-            }
-            cursor = page.next_cursor;
-        }
+        let all =
+            load_all_contacts_in_book(self.engine.storage().contacts.as_ref(), address_book_id)
+                .await
+                .map_err(CorvusError::from)?;
         Ok(export_contacts_vcf(&all, version))
     }
 }

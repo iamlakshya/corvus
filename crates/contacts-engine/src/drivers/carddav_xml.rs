@@ -2,7 +2,38 @@
 
 use engine::{DriverError, DriverResult};
 use quick_xml::Reader;
-use quick_xml::events::Event;
+use quick_xml::events::{BytesRef, Event};
+
+const MAX_DAV_XML_DEPTH: usize = 64;
+const MAX_DAV_RESPONSES: usize = 100_000;
+
+fn push_xml_entity(buf: &mut String, entity: &BytesRef<'_>) -> DriverResult<()> {
+    if let Some(ch) = entity
+        .resolve_char_ref()
+        .map_err(|err| DriverError::InvalidInput {
+            detail: format!("invalid XML character reference in CardDAV multistatus: {err}"),
+        })?
+    {
+        buf.push(ch);
+        return Ok(());
+    }
+    let name = entity.decode().map_err(|err| DriverError::InvalidInput {
+        detail: format!("invalid XML entity name in CardDAV multistatus: {err}"),
+    })?;
+    match name.as_ref() {
+        "amp" => buf.push('&'),
+        "lt" => buf.push('<'),
+        "gt" => buf.push('>'),
+        "quot" => buf.push('"'),
+        "apos" => buf.push('\''),
+        other => {
+            return Err(DriverError::InvalidInput {
+                detail: format!("disallowed or unknown XML entity '&{other};' in CardDAV XML"),
+            });
+        }
+    }
+    Ok(())
+}
 
 #[derive(Debug, Default)]
 pub(crate) struct DavResponse {
@@ -43,6 +74,9 @@ pub(crate) fn parse_top_level_sync_token(xml: &str) -> Option<String> {
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
+                if stack.len() >= MAX_DAV_XML_DEPTH {
+                    break;
+                }
                 let name = local_name_of(e.name().as_ref());
                 if name == "sync-token" && !stack.iter().any(|s| s == "response") {
                     capturing = true;
@@ -50,9 +84,15 @@ pub(crate) fn parse_top_level_sync_token(xml: &str) -> Option<String> {
                 }
                 stack.push(name);
             }
+            Ok(Event::DocType(_)) => break,
             Ok(Event::Text(t)) if capturing => {
                 if let Ok(decoded) = t.decode() {
                     text_acc.push_str(&decoded);
+                }
+            }
+            Ok(Event::GeneralRef(ref e)) if capturing => {
+                if push_xml_entity(&mut text_acc, e).is_err() {
+                    break;
                 }
             }
             Ok(Event::End(e)) => {
@@ -84,7 +124,17 @@ pub(crate) fn parse_multistatus_xml(xml: &str) -> DriverResult<Vec<DavResponse>>
 
     loop {
         match reader.read_event_into(&mut buf) {
+            Ok(Event::DocType(_)) => {
+                return Err(DriverError::InvalidInput {
+                    detail: "DOCTYPE declarations are forbidden in CardDAV XML".to_owned(),
+                });
+            }
             Ok(Event::Start(e)) => {
+                if stack.len() >= MAX_DAV_XML_DEPTH {
+                    return Err(DriverError::InvalidInput {
+                        detail: format!("CardDAV XML nesting depth exceeded {MAX_DAV_XML_DEPTH}"),
+                    });
+                }
                 let name = local_name_of(e.name().as_ref());
                 if name == "response" {
                     current = Some(DavResponse::default());
@@ -98,6 +148,11 @@ pub(crate) fn parse_multistatus_xml(xml: &str) -> DriverResult<Vec<DavResponse>>
                 text_buf.clear();
             }
             Ok(Event::Empty(e)) => {
+                if stack.len() >= MAX_DAV_XML_DEPTH {
+                    return Err(DriverError::InvalidInput {
+                        detail: format!("CardDAV XML nesting depth exceeded {MAX_DAV_XML_DEPTH}"),
+                    });
+                }
                 let name = local_name_of(e.name().as_ref());
                 if name == "addressbook"
                     && stack.iter().any(|s| s == "resourcetype")
@@ -110,6 +165,9 @@ pub(crate) fn parse_multistatus_xml(xml: &str) -> DriverResult<Vec<DavResponse>>
                 if let Ok(decoded) = t.decode() {
                     text_buf.push_str(&decoded);
                 }
+            }
+            Ok(Event::GeneralRef(ref e)) => {
+                push_xml_entity(&mut text_buf, e)?;
             }
             Ok(Event::CData(c)) => {
                 if let Ok(decoded) = std::str::from_utf8(c.as_ref()) {
@@ -155,6 +213,13 @@ pub(crate) fn parse_multistatus_xml(xml: &str) -> DriverResult<Vec<DavResponse>>
                             resp.address_data = Some(text_buf.clone());
                         }
                         "response" => {
+                            if results.len() >= MAX_DAV_RESPONSES {
+                                return Err(DriverError::InvalidInput {
+                                    detail: format!(
+                                        "CardDAV multistatus exceeded {MAX_DAV_RESPONSES} responses"
+                                    ),
+                                });
+                            }
                             if let Some(done) = current.take() {
                                 results.push(done);
                             }

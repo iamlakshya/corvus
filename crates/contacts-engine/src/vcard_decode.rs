@@ -25,12 +25,14 @@ pub(crate) fn format_value_line(v: &ContactValueLine, version: VcardVersion) -> 
     };
 
     let mut params = Vec::new();
-    if let Some(label) = v.label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let upper = label.to_ascii_uppercase();
-        if version == VcardVersion::V2_1 {
-            params.push(upper);
-        } else {
-            params.push(format!("TYPE={}", format_param_value(&upper)));
+    if let Some(label) = v.label.as_deref() {
+        let sanitized = sanitize_param_value(label, version);
+        if !sanitized.is_empty() {
+            if version == VcardVersion::V2_1 {
+                params.push(sanitized);
+            } else {
+                params.push(format!("TYPE={sanitized}"));
+            }
         }
     }
     if v.is_primary {
@@ -66,16 +68,18 @@ pub(crate) fn format_photo_line(jpeg_bytes: &[u8], version: VcardVersion) -> Str
 }
 
 /// Folds a logical vCard line at 75 octets (RFC 6350 Section 3.2) without splitting UTF-8 codepoints.
+///
+/// Strips any raw CR/LF/NUL bytes as defense-in-depth against property/line injection.
 #[must_use]
 pub(crate) fn fold_vcard_line(line: &str, line_ending: &str) -> String {
-    if line.len() <= 75 {
-        return line.to_owned();
-    }
     let mut out = String::with_capacity(line.len() + (line.len() / 74) * 3);
     let mut line_bytes = 0usize;
     let mut first = true;
 
     for ch in line.chars() {
+        if matches!(ch, '\r' | '\n' | '\0') {
+            continue;
+        }
         let ch_len = ch.len_utf8();
         let max_bytes = if first { 75 } else { 74 };
         if line_bytes + ch_len > max_bytes && line_bytes > 0 {
@@ -90,19 +94,14 @@ pub(crate) fn fold_vcard_line(line: &str, line_ending: &str) -> String {
     out
 }
 
-/// Escapes special vCard characters for RFC 2426 / RFC 6350 text values.
+/// Escapes special vCard characters for RFC 2426 / RFC 6350 text values and neutralizes raw CR/LF/NUL.
 #[must_use]
 pub(crate) fn escape_vcard_value(val: &str, version: VcardVersion) -> String {
-    if version == VcardVersion::V2_1 {
-        return val.replace("\r\n", "\\n").replace('\n', "\\n");
-    }
     let mut out = String::with_capacity(val.len());
     let mut chars = val.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
-            '\\' => out.push_str("\\\\"),
-            ';' => out.push_str("\\;"),
-            ',' => out.push_str("\\,"),
+            '\0' => {}
             '\r' => {
                 if chars.peek() == Some(&'\n') {
                     let _ = chars.next();
@@ -110,17 +109,42 @@ pub(crate) fn escape_vcard_value(val: &str, version: VcardVersion) -> String {
                 out.push_str("\\n");
             }
             '\n' => out.push_str("\\n"),
+            '\\' if version != VcardVersion::V2_1 => out.push_str("\\\\"),
+            ';' if version != VcardVersion::V2_1 => out.push_str("\\;"),
+            ',' if version != VcardVersion::V2_1 => out.push_str("\\,"),
             other => out.push(other),
         }
     }
     out
 }
 
-fn format_param_value(val: &str) -> String {
-    if val.contains(':') || val.contains(';') || val.contains(',') || val.contains(' ') {
-        format!("\"{}\"", val.replace('"', ""))
+/// Sanitizes a vCard parameter value (e.g. `TYPE=...` or vCard 2.1 bare token) against
+/// CR/LF/control-char injection and parameter delimiter smuggling.
+fn sanitize_param_value(raw: &str, version: VcardVersion) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control() && *c != '"')
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    if version == VcardVersion::V2_1 {
+        return cleaned
+            .chars()
+            .filter(|c| !matches!(c, ':' | ';' | ',' | ' ' | '\t'))
+            .collect();
+    }
+    if cleaned.is_empty() {
+        return cleaned;
+    }
+    if cleaned.contains(':')
+        || cleaned.contains(';')
+        || cleaned.contains(',')
+        || cleaned.contains(' ')
+        || cleaned.contains('\t')
+    {
+        format!("\"{cleaned}\"")
     } else {
-        val.to_owned()
+        cleaned
     }
 }
 
@@ -174,6 +198,14 @@ pub(crate) fn parse_card_lines(
             continue;
         }
 
+        if first_body.len() > limits.max_property_bytes {
+            return Err(ContactsError::LimitExceeded {
+                kind: "vcard_property_bytes",
+                limit: limits.max_property_bytes,
+                actual: first_body.len(),
+            });
+        }
+
         let is_qp_line = line_declares_qp(first_body);
         let mut raw_text = first_body.clone();
         let mut unfolded = first_body.clone();
@@ -184,7 +216,11 @@ pub(crate) fn parse_card_lines(
             let (next_body, next_term) = &physical[idx];
 
             // vCard 2.1 Quoted-Printable soft line break (`=` at end of line).
-            if is_qp_line && unfolded.ends_with('=') {
+            // Never swallow an `END:VCARD` terminator into a malformed QP line.
+            if is_qp_line
+                && unfolded.ends_with('=')
+                && !next_body.trim().eq_ignore_ascii_case("END:VCARD")
+            {
                 raw_text.push_str(prev_term);
                 raw_text.push_str(next_body);
                 unfolded.pop();
@@ -547,12 +583,65 @@ pub(crate) fn resolve_value_label(
     }
 }
 
+/// Projects a multi-valued vCard property line (`EMAIL`, `TEL`, `ADR`, `URL`, `IMPP`,
+/// `X-SOCIALPROFILE`) into its canonical [`ContactValueLine`], returning `None` if the
+/// line is a different property or has an empty semantic value.
+pub(crate) fn raw_line_to_contact_value(
+    line: &RawVcardLine,
+    group_labels: &HashMap<String, String>,
+) -> Option<ContactValueLine> {
+    let (kind, value) = match line.name.as_str() {
+        "EMAIL" => (
+            ContactValueKind::Email,
+            line.decoded_value.trim().to_owned(),
+        ),
+        "TEL" => {
+            let raw = line.decoded_value.trim();
+            let stripped = if raw.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("tel:")) {
+                raw[4..].trim()
+            } else {
+                raw
+            };
+            (ContactValueKind::Phone, stripped.to_owned())
+        }
+        "ADR" => {
+            let parts = split_unescaped(&decode_qp_only(line), ';');
+            let formatted: Vec<&str> = parts
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect();
+            (ContactValueKind::Address, formatted.join(", "))
+        }
+        "URL" => (ContactValueKind::Url, line.decoded_value.trim().to_owned()),
+        "IMPP" => (ContactValueKind::Im, line.decoded_value.trim().to_owned()),
+        "X-SOCIALPROFILE" => (
+            ContactValueKind::Social,
+            line.decoded_value.trim().to_owned(),
+        ),
+        _ => return None,
+    };
+
+    if value.is_empty() {
+        return None;
+    }
+
+    Some(ContactValueLine {
+        kind,
+        label: resolve_value_label(line, group_labels),
+        value,
+        is_primary: line.is_pref(),
+    })
+}
+
+const MAX_DECODED_PHOTO_BYTES: usize = 16 * 1024 * 1024;
+
 pub(crate) fn decode_photo_line(line: &RawVcardLine) -> Option<(Vec<u8>, Option<String>)> {
     let raw = line.raw_value.trim();
-    if let Some(rest) = raw
-        .strip_prefix("data:")
-        .or_else(|| raw.strip_prefix("DATA:"))
-        && let Some((meta, data)) = rest.split_once(',')
+    if raw
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+        && let Some((meta, data)) = raw[5..].split_once(',')
     {
         let media = meta
             .split(';')
@@ -560,7 +649,10 @@ pub(crate) fn decode_photo_line(line: &RawVcardLine) -> Option<(Vec<u8>, Option<
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
         let compact: String = data.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-        if let Ok(bytes) = BASE64_STANDARD.decode(compact.as_bytes()) {
+        if compact.len() / 4 * 3 <= MAX_DECODED_PHOTO_BYTES
+            && let Ok(bytes) = BASE64_STANDARD.decode(compact.as_bytes())
+            && bytes.len() <= MAX_DECODED_PHOTO_BYTES
+        {
             return Some((bytes, media));
         }
     }
@@ -573,7 +665,10 @@ pub(crate) fn decode_photo_line(line: &RawVcardLine) -> Option<(Vec<u8>, Option<
     });
     if is_b64 {
         let compact: String = raw.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-        if let Ok(bytes) = BASE64_STANDARD.decode(compact.as_bytes()) {
+        if compact.len() / 4 * 3 <= MAX_DECODED_PHOTO_BYTES
+            && let Ok(bytes) = BASE64_STANDARD.decode(compact.as_bytes())
+            && bytes.len() <= MAX_DECODED_PHOTO_BYTES
+        {
             let media = line.param("MEDIATYPE").map(ToOwned::to_owned).or_else(|| {
                 line.type_values()
                     .first()

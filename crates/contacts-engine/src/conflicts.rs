@@ -213,6 +213,8 @@ pub fn apply_resolution(
         ConflictResolutionStrategy::ManualMerge(mut custom) => {
             custom.id = conflict.contact_id;
             custom.account_id = conflict.account_id;
+            custom.address_book_id = conflict.local_snapshot.address_book_id;
+            custom.created_at = conflict.local_snapshot.created_at;
             *custom
         }
     };

@@ -511,3 +511,217 @@ async fn scoped_contacts_enforces_permissions_resource_scope_audit_and_full_life
     assert!(exported.contains("FN:Bob Learned"));
     assert!(state_ref.lock().unwrap().outbox.len() >= 3);
 }
+
+#[tokio::test]
+async fn scoped_contacts_blocks_read_only_book_writes_and_cross_account_idor() {
+    let mem = InMemoryStore::default();
+    let acc1 = AccountId::new_v7();
+    let acc2 = AccountId::new_v7();
+    mem.upsert_account(&make_test_account(acc1, PermissionPreset::Standard))
+        .await
+        .unwrap();
+    mem.upsert_account(&make_test_account(acc2, PermissionPreset::Standard))
+        .await
+        .unwrap();
+
+    let runtime = Arc::new(EndpointRuntime::new(EndpointRuntimeConfig::default()).unwrap());
+    let engine = CorvusEngine::new(mem.build_bundle(), Arc::new(DriverRegistry::new()), runtime);
+
+    let p1 = make_test_principal(
+        PermissionPreset::Standard,
+        ResourceScope {
+            allowed_accounts: Some(BTreeSet::from([acc1])),
+            ..ResourceScope::default()
+        },
+    );
+    let p2 = make_test_principal(
+        PermissionPreset::Standard,
+        ResourceScope {
+            allowed_accounts: Some(BTreeSet::from([acc2])),
+            ..ResourceScope::default()
+        },
+    );
+    let ws1 = engine.scope(&p1);
+    let ws2 = engine.scope(&p2);
+    let c1 = ScopedContacts::open(&ws1, acc1).await.unwrap();
+    let c2 = ScopedContacts::open(&ws2, acc2).await.unwrap();
+
+    // Seed writable & read-only address books in acc1, and a private book+contact in acc2.
+    let rw_book = c1
+        .create_address_book(CreateAddressBookInput {
+            name: "Writable".to_owned(),
+            description: None,
+            read_only: false,
+            is_primary: true,
+        })
+        .await
+        .unwrap();
+    let ro_book = c1
+        .create_address_book(CreateAddressBookInput {
+            name: "Shared RO".to_owned(),
+            description: None,
+            read_only: true,
+            is_primary: false,
+        })
+        .await
+        .unwrap();
+    let acc2_book = c2
+        .create_address_book(CreateAddressBookInput {
+            name: "Acc2 Private".to_owned(),
+            description: None,
+            read_only: false,
+            is_primary: true,
+        })
+        .await
+        .unwrap();
+    let acc2_contact = c2
+        .create_contact(base_contact(acc2, acc2_book.id), None)
+        .await
+        .unwrap();
+
+    // Seed a synced contact directly into acc1's read-only book.
+    let ro_contact = base_contact(acc1, ro_book.id);
+    engine
+        .storage()
+        .contacts
+        .upsert_contact(&ro_contact)
+        .await
+        .unwrap();
+
+    // Cross-account IDOR checks: acc1 handle MUST get NotFound for every acc2 resource!
+    assert!(matches!(
+        c1.get_contact(acc2_contact.id).await,
+        Err(CorvusError::NotFound {
+            resource: "contact",
+            ..
+        })
+    ));
+    assert!(matches!(
+        c1.list_contacts(acc2_book.id, 10, None).await,
+        Err(CorvusError::NotFound {
+            resource: "address_book",
+            ..
+        })
+    ));
+    assert!(matches!(
+        c1.delete_address_book(acc2_book.id).await,
+        Err(CorvusError::NotFound {
+            resource: "address_book",
+            ..
+        })
+    ));
+    assert!(matches!(
+        c1.export_vcf(acc2_book.id, VcardVersion::V3_0).await,
+        Err(CorvusError::NotFound {
+            resource: "address_book",
+            ..
+        })
+    ));
+
+    // Read-only address book write guards across ALL mutation endpoints!
+    fn is_ro_err<T>(res: &Result<T, CorvusError>) -> bool {
+        matches!(
+            res,
+            Err(CorvusError::Conflict { code, .. }) if code == "contacts.address_book_read_only"
+        )
+    }
+
+    assert!(is_ro_err(
+        &c1.create_contact(base_contact(acc1, ro_book.id), None)
+            .await
+    ));
+    // Moving a contact OUT of a read-only book into a writable book must be rejected!
+    let mut moved_out = ro_contact.clone();
+    moved_out.address_book_id = rw_book.id;
+    assert!(is_ro_err(&c1.update_contact(moved_out, None).await));
+    assert!(is_ro_err(
+        &c1.delete_contact(ro_contact.id, None, None).await
+    ));
+    assert!(is_ro_err(
+        &c1.set_contact_photo(ro_contact.id, &make_test_jpeg(64, 64, false))
+            .await
+    ));
+    assert!(is_ro_err(
+        &c1.handle_etag_conflict(Some(&ro_contact), &ro_contact, &ro_contact)
+            .await
+    ));
+
+    // Ingest learned contact and verify read-only book rejects promotion, while writable book accepts case-insensitive lookup.
+    let _ = c1
+        .ingest_mail_interactions(
+            &[EmailAddress::with_name("Carol", "carol@example.com")],
+            true,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+    assert!(is_ro_err(
+        &c1.promote_learned_contact("CAROL@EXAMPLE.COM", ro_book.id)
+            .await
+    ));
+    let promoted = c1
+        .promote_learned_contact("  CAROL@Example.COM ", rw_book.id)
+        .await
+        .unwrap();
+    assert_eq!(promoted.full_name, "Carol");
+
+    // Forged ManualMerge address_book_id & account_id must be pinned back to the contact's real ownership!
+    let rw_contact = c1
+        .create_contact(base_contact(acc1, rw_book.id), None)
+        .await
+        .unwrap();
+    let mut local_edit = rw_contact.clone();
+    local_edit.account_id = acc2; // Forged account_id
+    local_edit.address_book_id = ro_book.id; // Forged address_book_id
+    local_edit.title = Some("Local Title".to_owned());
+    let mut remote_edit = rw_contact.clone();
+    remote_edit.etag = Some("\"v5\"".to_owned());
+    remote_edit.title = Some("Remote Title".to_owned());
+    let outcome = c1
+        .handle_etag_conflict(Some(&rw_contact), &local_edit, &remote_edit)
+        .await
+        .unwrap();
+    assert!(matches!(outcome, ThreeWayMergeOutcome::Conflict { .. }));
+
+    let mut forged_manual = rw_contact.clone();
+    forged_manual.account_id = acc2;
+    forged_manual.address_book_id = ro_book.id;
+    forged_manual.title = Some("Manual Title".to_owned());
+    let resolved = c1
+        .resolve_conflict(
+            rw_contact.id,
+            ConflictResolutionStrategy::ManualMerge(Box::new(forged_manual)),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(resolved.account_id, acc1);
+    assert_eq!(resolved.address_book_id, rw_book.id);
+    assert_eq!(resolved.title.as_deref(), Some("Manual Title"));
+}
+
+#[test]
+fn merge_contact_values_preserves_distinct_nonstandard_emails() {
+    let acc = AccountId::new_v7();
+    let book = AddressBookId::new_v7();
+    let now = Utc::now();
+    let mut existing = base_contact(acc, book);
+    existing.values = vec![ContactValueLine {
+        kind: ContactValueKind::Email,
+        label: Some("local".to_owned()),
+        value: "alice@localhost".to_owned(),
+        is_primary: true,
+    }];
+    let mut incoming = base_contact(acc, book);
+    incoming.values = vec![ContactValueLine {
+        kind: ContactValueKind::Email,
+        label: Some("local".to_owned()),
+        value: "bob@localhost".to_owned(),
+        is_primary: false,
+    }];
+
+    let merged = contacts_engine::merge_contact_values(&existing, &incoming, now);
+    assert_eq!(merged.values.len(), 2);
+    assert!(merged.values.iter().any(|v| v.value == "alice@localhost"));
+    assert!(merged.values.iter().any(|v| v.value == "bob@localhost"));
+}

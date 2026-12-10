@@ -184,13 +184,7 @@ impl ScopedContacts {
     ) -> Result<SavedContact, CorvusError> {
         self.require_write("contacts.create", "contact", None)
             .await?;
-        let book = self.load_owned_book(contact.address_book_id).await?;
-        if book.read_only {
-            return Err(CorvusError::Conflict {
-                code: "contacts.address_book_read_only".to_owned(),
-                detail: format!("address book '{}' is read-only", book.id),
-            });
-        }
+        let _ = self.load_writable_book(contact.address_book_id).await?;
 
         let now = Utc::now();
         contact.account_id = self.account.id;
@@ -238,12 +232,9 @@ impl ScopedContacts {
         self.require_write("contacts.update", "contact", Some(&contact.id.to_string()))
             .await?;
         let existing = self.load_owned_contact(contact.id).await?;
-        let book = self.load_owned_book(contact.address_book_id).await?;
-        if book.read_only {
-            return Err(CorvusError::Conflict {
-                code: "contacts.address_book_read_only".to_owned(),
-                detail: format!("address book '{}' is read-only", book.id),
-            });
+        let _ = self.load_writable_book(existing.address_book_id).await?;
+        if contact.address_book_id != existing.address_book_id {
+            let _ = self.load_writable_book(contact.address_book_id).await?;
         }
 
         let now = Utc::now();
@@ -303,7 +294,8 @@ impl ScopedContacts {
     ) -> Result<bool, CorvusError> {
         self.require_write("contacts.delete", "contact", Some(&id.to_string()))
             .await?;
-        let _ = self.load_owned_contact(id).await?;
+        let existing = self.load_owned_contact(id).await?;
+        let _ = self.load_writable_book(existing.address_book_id).await?;
 
         if let Some(driver) = self.engine.drivers().contacts_driver(self.account.id)
             && let (Some(remote_book), Some(remote_contact)) = (book_remote_id, contact_remote_id)
@@ -348,8 +340,9 @@ impl ScopedContacts {
             });
         };
         let ctx = DriverCtx::new(self.account.id, self.engine.runtime().clone());
-        let books = driver.sync_address_books(&ctx).await?;
-        for book in &books {
+        let mut books = driver.sync_address_books(&ctx).await?;
+        for book in &mut books {
+            book.account_id = self.account.id;
             self.engine
                 .storage()
                 .contacts
@@ -401,6 +394,20 @@ impl ScopedContacts {
                 resource: "address_book",
                 id: id.to_string(),
             })?;
+        Ok(book)
+    }
+
+    pub(crate) async fn load_writable_book(
+        &self,
+        id: AddressBookId,
+    ) -> Result<AddressBook, CorvusError> {
+        let book = self.load_owned_book(id).await?;
+        if book.read_only {
+            return Err(CorvusError::Conflict {
+                code: "contacts.address_book_read_only".to_owned(),
+                detail: format!("address book '{}' is read-only", book.id),
+            });
+        }
         Ok(book)
     }
 

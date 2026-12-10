@@ -27,8 +27,9 @@ use crate::drivers::carddav_xml::{
 };
 
 use crate::drivers::{
-    ContactsAuth, ContactsHttpTransport, RuntimeNetContactsTransport, ensure_same_origin,
-    map_http_status, send_authenticated, validate_http_url,
+    ContactsAuth, ContactsHttpTransport, MAX_API_RESPONSE_BYTES, RuntimeNetContactsTransport,
+    append_path_segments, ensure_same_origin, map_http_status, read_bounded_text,
+    send_authenticated, validate_href_no_traversal, validate_http_url, validate_path_segment,
 };
 use crate::vcard::{VcardDocument, VcardVersion};
 use crate::vcard_patch::patch_vcard;
@@ -267,13 +268,13 @@ impl CardDavDriver {
             .await
         {
             Ok(res) => res,
-            Err(DriverError::PreconditionFailed { .. } | DriverError::AuthRequired { .. })
-                if sync_token.is_some() =>
-            {
-                // RFC 6578: expired/invalid sync-token -> transparent full resync with empty token.
-                self.execute_sync_collection(ctx, &book_url, None).await?
+            Err(SyncCollectionErr::ExpiredToken) if sync_token.is_some() => {
+                // RFC 6578: expired/invalid sync-token (403/412) -> transparent full resync.
+                self.execute_sync_collection(ctx, &book_url, None)
+                    .await
+                    .map_err(SyncCollectionErr::into_driver_error)?
             }
-            Err(err) => return Err(err),
+            Err(err) => return Err(err.into_driver_error()),
         };
 
         let mut changed_hrefs: Vec<String> = Vec::new();
@@ -379,9 +380,7 @@ impl CardDavDriver {
         let status = resp.status();
         let headers = resp.headers().clone();
         let etag = extract_etag(&headers);
-        let body = resp.text().await.map_err(|err| DriverError::Transport {
-            detail: format!("failed reading CardDAV GET body: {err}"),
-        })?;
+        let body = read_bounded_text(resp, MAX_API_RESPONSE_BYTES, "CardDAV GET").await?;
         if !status.is_success() {
             return Err(map_http_status(
                 status, &headers, body, "contact", card_href,
@@ -424,7 +423,9 @@ impl CardDavDriver {
         let status = resp.status();
         let resp_headers = resp.headers().clone();
         let new_etag = extract_etag(&resp_headers);
-        let body = resp.text().await.unwrap_or_default();
+        let body = read_bounded_text(resp, MAX_API_RESPONSE_BYTES, "CardDAV PUT")
+            .await
+            .unwrap_or_default();
 
         if status == StatusCode::PRECONDITION_FAILED {
             let (remote_vcard, remote_etag) = match self.get_vcard(ctx, card_href).await {
@@ -480,7 +481,9 @@ impl CardDavDriver {
 
         let status = resp.status();
         let resp_headers = resp.headers().clone();
-        let body = resp.text().await.unwrap_or_default();
+        let body = read_bounded_text(resp, MAX_API_RESPONSE_BYTES, "CardDAV DELETE")
+            .await
+            .unwrap_or_default();
         if status == StatusCode::NOT_FOUND {
             return Err(DriverError::NotFound {
                 resource: "contact",
@@ -504,7 +507,7 @@ impl CardDavDriver {
         ctx: &DriverCtx,
         book_url: &Url,
         sync_token: Option<&str>,
-    ) -> DriverResult<(Vec<DavResponse>, Option<String>)> {
+    ) -> Result<(Vec<DavResponse>, Option<String>), SyncCollectionErr> {
         let token_xml = sync_token.map(xml_escape).unwrap_or_default();
         let body = format!(
             r#"<?xml version="1.0" encoding="utf-8"?>
@@ -516,11 +519,28 @@ impl CardDavDriver {
   </D:prop>
 </D:sync-collection>"#
         );
-        let xml = self
-            .dav_request(ctx, "REPORT", book_url, Some("1"), &body)
-            .await?;
+        let (status, resp_headers, xml) = self
+            .dav_request_raw(ctx, "REPORT", book_url, Some("1"), &body)
+            .await
+            .map_err(SyncCollectionErr::Driver)?;
+        if !status.is_success() {
+            if matches!(
+                status,
+                StatusCode::PRECONDITION_FAILED | StatusCode::FORBIDDEN
+            ) && sync_token.is_some()
+            {
+                return Err(SyncCollectionErr::ExpiredToken);
+            }
+            return Err(SyncCollectionErr::Driver(map_http_status(
+                status,
+                &resp_headers,
+                xml,
+                "address_book",
+                book_url.path(),
+            )));
+        }
         let next_token = parse_top_level_sync_token(&xml);
-        let items = parse_multistatus_xml(&xml)?;
+        let items = parse_multistatus_xml(&xml).map_err(SyncCollectionErr::Driver)?;
         Ok((items, next_token))
     }
 
@@ -532,6 +552,29 @@ impl CardDavDriver {
         depth: Option<&str>,
         xml_body: &str,
     ) -> DriverResult<String> {
+        let (status, resp_headers, text) = self
+            .dav_request_raw(ctx, method_str, url, depth, xml_body)
+            .await?;
+        if !status.is_success() {
+            return Err(map_http_status(
+                status,
+                &resp_headers,
+                text,
+                "address_book",
+                url.path(),
+            ));
+        }
+        Ok(text)
+    }
+
+    async fn dav_request_raw(
+        &self,
+        ctx: &DriverCtx,
+        method_str: &str,
+        url: &Url,
+        depth: Option<&str>,
+        xml_body: &str,
+    ) -> DriverResult<(StatusCode, reqwest::header::HeaderMap, String)> {
         let method =
             Method::from_bytes(method_str.as_bytes()).map_err(|err| DriverError::InvalidInput {
                 detail: format!("invalid WebDAV HTTP method '{method_str}': {err}"),
@@ -554,22 +597,12 @@ impl CardDavDriver {
 
         let status = resp.status();
         let resp_headers = resp.headers().clone();
-        let text = resp.text().await.map_err(|err| DriverError::Transport {
-            detail: format!("failed reading CardDAV XML response: {err}"),
-        })?;
-        if !status.is_success() {
-            return Err(map_http_status(
-                status,
-                &resp_headers,
-                text,
-                "address_book",
-                url.path(),
-            ));
-        }
-        Ok(text)
+        let text = read_bounded_text(resp, MAX_API_RESPONSE_BYTES, "CardDAV XML").await?;
+        Ok((status, resp_headers, text))
     }
 
     fn resolve_href(&self, href: &str) -> DriverResult<Url> {
+        validate_href_no_traversal(href, "CardDAV")?;
         let joined = self
             .base_url
             .join(href.trim())
@@ -630,13 +663,16 @@ impl ContactsDriver for CardDavDriver {
         book_remote_id: &str,
         contact: &SavedContact,
     ) -> DriverResult<(String, Option<String>)> {
-        let base_href = book_remote_id.trim_end_matches('/');
-        let safe_uid: String = contact
-            .uid
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-            .collect();
-        let card_href = format!("{base_href}/{safe_uid}.vcf");
+        let book_url = self.resolve_href(book_remote_id)?;
+        let validated_uid = validate_path_segment(&contact.uid, "contact_uid")?;
+        if validated_uid.starts_with('.') {
+            return Err(DriverError::InvalidInput {
+                detail: format!("CardDAV contact UID must not start with '.': '{validated_uid}'"),
+            });
+        }
+        let filename = format!("{validated_uid}.vcf");
+        let card_url = append_path_segments(&book_url, &[&filename])?;
+        let card_href = card_url.path().to_owned();
 
         // When updating an existing card (ETag present), attempt surgical line-indexed patching
         // against the current remote vCard so unknown `X-*` / `ITEMn.X-ABLabel` lines survive!
@@ -675,14 +711,29 @@ impl ContactsDriver for CardDavDriver {
             || contact_remote_id.starts_with("http://")
             || contact_remote_id.starts_with("https://")
         {
+            // `delete_vcard` validates traversal + same-origin via `resolve_href`.
             contact_remote_id.to_owned()
         } else {
-            format!(
-                "{}/{}",
-                book_remote_id.trim_end_matches('/'),
-                contact_remote_id.trim_start_matches('/')
-            )
+            let book_url = self.resolve_href(book_remote_id)?;
+            let seg = validate_path_segment(contact_remote_id, "contact_remote_id")?;
+            append_path_segments(&book_url, &[&seg])?.path().to_owned()
         };
         self.delete_vcard(ctx, &card_href, None).await
+    }
+}
+
+enum SyncCollectionErr {
+    ExpiredToken,
+    Driver(DriverError),
+}
+
+impl SyncCollectionErr {
+    fn into_driver_error(self) -> DriverError {
+        match self {
+            Self::ExpiredToken => DriverError::PreconditionFailed {
+                detail: "CardDAV sync-token expired or invalid".to_owned(),
+            },
+            Self::Driver(e) => e,
+        }
     }
 }

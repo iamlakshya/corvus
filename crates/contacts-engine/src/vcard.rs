@@ -20,11 +20,12 @@ use uuid::Uuid;
 
 use crate::error::ContactsError;
 use crate::vcard_decode::{
-    collect_group_labels, decode_photo_line, decode_qp_only, parse_card_lines, resolve_value_label,
-    split_physical_lines, split_unescaped,
+    collect_group_labels, decode_photo_line, decode_qp_only, parse_card_lines,
+    raw_line_to_contact_value, split_physical_lines, split_unescaped,
 };
 pub(crate) use crate::vcard_decode::{
-    escape_vcard_value, fold_vcard_line, format_photo_line, format_value_line,
+    collect_group_labels as vcard_group_labels, escape_vcard_value, fold_vcard_line,
+    format_photo_line, format_value_line, raw_line_to_contact_value as line_to_contact_value,
 };
 
 /// Default DoS guard limits for parsing untrusted `.vcf` streams.
@@ -343,76 +344,9 @@ impl VcardDocument {
                         }
                     }
                 }
-                "EMAIL" => {
-                    let val = line.decoded_value.trim();
-                    if !val.is_empty() {
-                        values.push(ContactValueLine {
-                            kind: ContactValueKind::Email,
-                            label: resolve_value_label(line, &group_labels),
-                            value: val.to_owned(),
-                            is_primary: line.is_pref(),
-                        });
-                    }
-                }
-                "TEL" => {
-                    let raw = line.decoded_value.trim();
-                    let val = raw.strip_prefix("tel:").unwrap_or(raw).trim();
-                    if !val.is_empty() {
-                        values.push(ContactValueLine {
-                            kind: ContactValueKind::Phone,
-                            label: resolve_value_label(line, &group_labels),
-                            value: val.to_owned(),
-                            is_primary: line.is_pref(),
-                        });
-                    }
-                }
-                "ADR" => {
-                    let parts = split_unescaped(&decode_qp_only(line), ';');
-                    let formatted: Vec<&str> = parts
-                        .iter()
-                        .map(|s| s.trim())
-                        .filter(|s| !s.is_empty())
-                        .collect();
-                    if !formatted.is_empty() {
-                        values.push(ContactValueLine {
-                            kind: ContactValueKind::Address,
-                            label: resolve_value_label(line, &group_labels),
-                            value: formatted.join(", "),
-                            is_primary: line.is_pref(),
-                        });
-                    }
-                }
-                "URL" => {
-                    let val = line.decoded_value.trim();
-                    if !val.is_empty() {
-                        values.push(ContactValueLine {
-                            kind: ContactValueKind::Url,
-                            label: resolve_value_label(line, &group_labels),
-                            value: val.to_owned(),
-                            is_primary: line.is_pref(),
-                        });
-                    }
-                }
-                "IMPP" => {
-                    let val = line.decoded_value.trim();
-                    if !val.is_empty() {
-                        values.push(ContactValueLine {
-                            kind: ContactValueKind::Im,
-                            label: resolve_value_label(line, &group_labels),
-                            value: val.to_owned(),
-                            is_primary: line.is_pref(),
-                        });
-                    }
-                }
-                "X-SOCIALPROFILE" => {
-                    let val = line.decoded_value.trim();
-                    if !val.is_empty() {
-                        values.push(ContactValueLine {
-                            kind: ContactValueKind::Social,
-                            label: resolve_value_label(line, &group_labels),
-                            value: val.to_owned(),
-                            is_primary: line.is_pref(),
-                        });
+                "EMAIL" | "TEL" | "ADR" | "URL" | "IMPP" | "X-SOCIALPROFILE" => {
+                    if let Some(val_line) = raw_line_to_contact_value(line, &group_labels) {
+                        values.push(val_line);
                     }
                 }
                 "PHOTO" => {

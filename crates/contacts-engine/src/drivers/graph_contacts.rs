@@ -30,8 +30,10 @@ use crate::drivers::graph_contacts_model::{
 };
 
 use crate::drivers::{
-    ContactsAuth, ContactsHttpTransport, RuntimeNetContactsTransport, ensure_same_origin,
-    map_http_status, send_authenticated, validate_http_url, validate_path_segment,
+    ContactsAuth, ContactsHttpTransport, MAX_API_RESPONSE_BYTES, MAX_PHOTO_RESPONSE_BYTES,
+    RuntimeNetContactsTransport, append_path_segments, ensure_same_origin, map_http_status,
+    read_bounded_bytes, read_bounded_text, send_authenticated, validate_http_url,
+    validate_path_segment,
 };
 
 const DEFAULT_GRAPH_BASE_URL: &str = "https://graph.microsoft.com/v1.0";
@@ -128,9 +130,10 @@ impl GraphContactsDriver {
         &self,
         ctx: &DriverCtx,
     ) -> DriverResult<Vec<GraphContactFolder>> {
-        let mut url = self.endpoint_url("me/contactFolders")?;
+        let mut url = self.endpoint_segments(&["me", "contactFolders"])?;
         let mut folders = Vec::new();
-        let mut seen_urls = HashSet::new();
+        let mut seen_urls = HashSet::from([url.as_str().to_owned()]);
+        let mut completed = false;
 
         for _ in 0..self.max_pages {
             let bytes = self
@@ -153,15 +156,26 @@ impl GraphContactsDriver {
                         detail: format!("invalid Graph @odata.nextLink: {err}"),
                     })?;
                     ensure_same_origin(&self.base_url, &parsed)?;
-                    if !seen_urls.insert(next) {
+                    if !seen_urls.insert(parsed.as_str().to_owned()) {
                         return Err(DriverError::InvalidInput {
                             detail: "Graph contactFolders pagination cycle detected".to_owned(),
                         });
                     }
                     url = parsed;
                 }
-                _ => break,
+                _ => {
+                    completed = true;
+                    break;
+                }
             }
+        }
+        if !completed {
+            return Err(DriverError::InvalidInput {
+                detail: format!(
+                    "Graph contactFolders exceeded max_pages limit ({})",
+                    self.max_pages
+                ),
+            });
         }
         Ok(folders)
     }
@@ -178,9 +192,9 @@ impl GraphContactsDriver {
         let fresh_url = match folder_id.filter(|f| !f.is_empty() && *f != "default") {
             Some(fid) => {
                 let clean = validate_path_segment(fid, "contact_folder")?;
-                self.endpoint_url(&format!("me/contactFolders/{clean}/contacts/delta"))?
+                self.endpoint_segments(&["me", "contactFolders", &clean, "contacts", "delta"])?
             }
-            None => self.endpoint_url("me/contacts/delta")?,
+            None => self.endpoint_segments(&["me", "contacts", "delta"])?,
         };
 
         let start_url = match delta_link {
@@ -237,9 +251,9 @@ impl GraphContactsDriver {
         let url = match folder_id.filter(|f| !f.is_empty() && *f != "default") {
             Some(fid) => {
                 let clean = validate_path_segment(fid, "contact_folder")?;
-                self.endpoint_url(&format!("me/contactFolders/{clean}/contacts"))?
+                self.endpoint_segments(&["me", "contactFolders", &clean, "contacts"])?
             }
-            None => self.endpoint_url("me/contacts")?,
+            None => self.endpoint_segments(&["me", "contacts"])?,
         };
         let wire = saved_contact_to_graph(contact);
         let body = serde_json::to_vec(&wire).map_err(|err| DriverError::InvalidInput {
@@ -272,7 +286,7 @@ impl GraphContactsDriver {
         contact: &SavedContact,
     ) -> DriverResult<(String, Option<String>)> {
         let clean_id = validate_path_segment(contact_id, "contact")?;
-        let url = self.endpoint_url(&format!("me/contacts/{clean_id}"))?;
+        let url = self.endpoint_segments(&["me", "contacts", &clean_id])?;
         let wire = saved_contact_to_graph(contact);
         let body = serde_json::to_vec(&wire).map_err(|err| DriverError::InvalidInput {
             detail: format!("failed serializing Graph contact PATCH: {err}"),
@@ -306,7 +320,7 @@ impl GraphContactsDriver {
         contact_id: &str,
     ) -> DriverResult<()> {
         let clean_id = validate_path_segment(contact_id, "contact")?;
-        let url = self.endpoint_url(&format!("me/contacts/{clean_id}"))?;
+        let url = self.endpoint_segments(&["me", "contacts", &clean_id])?;
         let _ = self
             .execute_json(ctx, Method::DELETE, &url, None, &[], "contact", &clean_id)
             .await?;
@@ -320,7 +334,7 @@ impl GraphContactsDriver {
         contact_id: &str,
     ) -> DriverResult<Option<Bytes>> {
         let clean_id = validate_path_segment(contact_id, "contact")?;
-        let url = self.endpoint_url(&format!("me/contacts/{clean_id}/photo/$value"))?;
+        let url = self.endpoint_segments(&["me", "contacts", &clean_id, "photo", "$value"])?;
         let resp = send_authenticated(
             self.transport.as_ref(),
             &self.auth,
@@ -337,9 +351,8 @@ impl GraphContactsDriver {
         if status == StatusCode::NOT_FOUND {
             return Ok(None);
         }
-        let bytes = resp.bytes().await.map_err(|err| DriverError::Transport {
-            detail: format!("failed reading Graph photo bytes: {err}"),
-        })?;
+        let bytes =
+            read_bounded_bytes(resp, MAX_PHOTO_RESPONSE_BYTES, "Graph photo/$value").await?;
         if !status.is_success() {
             let text = String::from_utf8_lossy(&bytes).into_owned();
             return Err(map_http_status(
@@ -367,7 +380,7 @@ impl GraphContactsDriver {
                 detail: format!("invalid contact photo: {err}"),
             }
         })?;
-        let url = self.endpoint_url(&format!("me/contacts/{clean_id}/photo/$value"))?;
+        let url = self.endpoint_segments(&["me", "contacts", &clean_id, "photo", "$value"])?;
         let resp = send_authenticated(
             self.transport.as_ref(),
             &self.auth,
@@ -381,7 +394,9 @@ impl GraphContactsDriver {
         .await?;
         let status = resp.status();
         let headers = resp.headers().clone();
-        let body = resp.text().await.unwrap_or_default();
+        let body = read_bounded_text(resp, MAX_API_RESPONSE_BYTES, "Graph photo upload")
+            .await
+            .unwrap_or_default();
         if !status.is_success() {
             return Err(map_http_status(
                 status,
@@ -401,8 +416,9 @@ impl GraphContactsDriver {
     ) -> Result<(Vec<SavedContact>, Vec<String>, Option<String>), DeltaFetchErr> {
         let mut upserted = Vec::new();
         let mut deleted_ids = Vec::new();
-        let mut seen_urls = HashSet::new();
+        let mut seen_urls = HashSet::from([url.as_str().to_owned()]);
         let mut delta_link_out: Option<String> = None;
+        let mut completed = false;
         let now = Utc::now();
         let book_id = AddressBookId::new_v7();
 
@@ -422,11 +438,9 @@ impl GraphContactsDriver {
 
             let status = resp.status();
             let headers = resp.headers().clone();
-            let bytes = resp.bytes().await.map_err(|err| {
-                DeltaFetchErr::Driver(DriverError::Transport {
-                    detail: format!("failed reading Graph delta body: {err}"),
-                })
-            })?;
+            let bytes = read_bounded_bytes(resp, MAX_API_RESPONSE_BYTES, "Graph delta")
+                .await
+                .map_err(DeltaFetchErr::Driver)?;
 
             if status == StatusCode::GONE {
                 return Err(DeltaFetchErr::Expired);
@@ -467,6 +481,7 @@ impl GraphContactsDriver {
                 })?;
                 ensure_same_origin(&self.base_url, &parsed_dl).map_err(DeltaFetchErr::Driver)?;
                 delta_link_out = Some(dl);
+                completed = true;
                 break;
             }
 
@@ -479,15 +494,27 @@ impl GraphContactsDriver {
                     })?;
                     ensure_same_origin(&self.base_url, &parsed_nl)
                         .map_err(DeltaFetchErr::Driver)?;
-                    if !seen_urls.insert(nl) {
+                    if !seen_urls.insert(parsed_nl.as_str().to_owned()) {
                         return Err(DeltaFetchErr::Driver(DriverError::InvalidInput {
                             detail: "Graph contacts delta pagination cycle detected".to_owned(),
                         }));
                     }
                     url = parsed_nl;
                 }
-                _ => break,
+                _ => {
+                    completed = true;
+                    break;
+                }
             }
+        }
+
+        if !completed {
+            return Err(DeltaFetchErr::Driver(DriverError::InvalidInput {
+                detail: format!(
+                    "Graph contacts delta sync exceeded max_pages limit ({})",
+                    self.max_pages
+                ),
+            }));
         }
 
         Ok((upserted, deleted_ids, delta_link_out))
@@ -520,9 +547,7 @@ impl GraphContactsDriver {
         .await?;
         let status = resp.status();
         let resp_headers = resp.headers().clone();
-        let bytes = resp.bytes().await.map_err(|err| DriverError::Transport {
-            detail: format!("failed reading Graph Contacts response: {err}"),
-        })?;
+        let bytes = read_bounded_bytes(resp, MAX_API_RESPONSE_BYTES, "Graph Contacts").await?;
         if !status.is_success() {
             let text = String::from_utf8_lossy(&bytes).into_owned();
             return Err(map_http_status(status, &resp_headers, text, resource, id));
@@ -530,12 +555,8 @@ impl GraphContactsDriver {
         Ok(bytes)
     }
 
-    fn endpoint_url(&self, rel: &str) -> DriverResult<Url> {
-        self.base_url
-            .join(rel.trim_start_matches('/'))
-            .map_err(|err| DriverError::InvalidInput {
-                detail: format!("failed constructing Graph URL '{rel}': {err}"),
-            })
+    fn endpoint_segments(&self, segments: &[&str]) -> DriverResult<Url> {
+        append_path_segments(&self.base_url, segments)
     }
 }
 

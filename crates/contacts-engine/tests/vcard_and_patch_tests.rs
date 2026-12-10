@@ -352,3 +352,217 @@ fn shrink_contact_photo_converts_png_to_jpeg_within_1600px() {
     assert!(shrunk.bytes.starts_with(&[0xFF, 0xD8]));
     assert!(!jpeg_contains_app_metadata(&shrunk.bytes));
 }
+
+#[test]
+fn vcard_blocks_property_and_parameter_line_injection_across_all_versions() {
+    let now = Utc::now();
+    let injected = core_model::SavedContact {
+        id: core_model::ContactId::new_v7(),
+        address_book_id: AddressBookId::new_v7(),
+        account_id: AccountId::new_v7(),
+        uid: "uid-inject\r\nEMAIL:smuggled-uid@evil.example".to_owned(),
+        full_name: "Alice\r\nEMAIL:smuggled-fn@evil.example\r\nEND:VCARD\r\nBEGIN:VCARD\r\nFN:Fake"
+            .to_owned(),
+        given_name: Some("Alice\rFake".to_owned()),
+        family_name: Some("Smith\nFake".to_owned()),
+        nickname: None,
+        organization: Some("Acme\r\nPHOTO:evil".to_owned()),
+        title: Some("CEO\rSmuggled".to_owned()),
+        notes: Some("Line1\r\nEMAIL:smuggled-note@evil.example\rBareCR".to_owned()),
+        values: vec![ContactValueLine {
+            kind: ContactValueKind::Email,
+            label: Some("WORK\r\nEMAIL:smuggled-label@evil.example\r\nX-EVIL:1".to_owned()),
+            value: "alice@example.com\r\nEMAIL:smuggled-val@evil.example".to_owned(),
+            is_primary: true,
+        }],
+        groups: vec!["VIP\r\nEMAIL:smuggled-cat@evil.example".to_owned()],
+        photo_blob_sha256: None,
+        etag: None,
+        has_conflict: false,
+        created_at: now,
+        updated_at: now,
+    };
+
+    for version in [VcardVersion::V2_1, VcardVersion::V3_0, VcardVersion::V4_0] {
+        let rendered = VcardDocument::from_saved_contact(&injected, None, version);
+        let cards = VcardDocument::parse_many(&rendered, &VcardParseLimits::default()).unwrap();
+        assert_eq!(
+            cards.len(),
+            1,
+            "injection must never smuggle a second BEGIN:VCARD for {version:?}"
+        );
+        let email_lines: Vec<_> = cards[0]
+            .lines
+            .iter()
+            .filter(|l| l.name == "EMAIL")
+            .collect();
+        assert_eq!(
+            email_lines.len(),
+            1,
+            "injection must never smuggle extra EMAIL properties for {version:?}"
+        );
+        assert!(
+            !cards[0].lines.iter().any(|l| l.name == "X-EVIL"),
+            "label injection must never smuggle X-EVIL property for {version:?}"
+        );
+        assert!(
+            !cards[0].lines.iter().any(|l| l.name == "PHOTO"),
+            "ORG injection must never smuggle PHOTO property for {version:?}"
+        );
+    }
+
+    // Also verify surgical patching neutralizes injected fields & labels.
+    let base_vcf = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:u1\r\nFN:Clean\r\nEND:VCARD\r\n";
+    let base_doc = VcardDocument::parse_single(base_vcf).unwrap();
+    let patched = patch_vcard(&base_doc, &injected, None).unwrap();
+    let reparsed = VcardDocument::parse_many(&patched.vcard, &VcardParseLimits::default()).unwrap();
+    assert_eq!(reparsed.len(), 1);
+    assert_eq!(
+        reparsed[0]
+            .lines
+            .iter()
+            .filter(|l| l.name == "EMAIL")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn vcard_folding_handles_multibyte_utf8_without_panicking_and_roundtrips() {
+    let now = Utc::now();
+    let long_utf8 = "日本語テスト🦀🔥éüñ".repeat(12);
+    let contact = core_model::SavedContact {
+        id: core_model::ContactId::new_v7(),
+        address_book_id: AddressBookId::new_v7(),
+        account_id: AccountId::new_v7(),
+        uid: "utf8-fold-1".to_owned(),
+        full_name: long_utf8.clone(),
+        given_name: None,
+        family_name: None,
+        nickname: None,
+        organization: None,
+        title: None,
+        notes: Some(format!("Prefix-{long_utf8}")),
+        values: Vec::new(),
+        groups: Vec::new(),
+        photo_blob_sha256: None,
+        etag: None,
+        has_conflict: false,
+        created_at: now,
+        updated_at: now,
+    };
+
+    let vcf = VcardDocument::from_saved_contact(&contact, None, VcardVersion::V4_0);
+    for physical_line in vcf.split("\r\n").filter(|l| !l.is_empty()) {
+        assert!(
+            physical_line.len() <= 75,
+            "folded physical line exceeded 75 octets: {} bytes",
+            physical_line.len()
+        );
+    }
+    let reparsed = VcardDocument::parse_single(&vcf)
+        .unwrap()
+        .to_saved_contact(contact.account_id, contact.address_book_id, now)
+        .unwrap();
+    assert_eq!(reparsed.contact.full_name, long_utf8);
+    assert_eq!(
+        reparsed.contact.notes.as_deref(),
+        Some(format!("Prefix-{long_utf8}").as_str())
+    );
+}
+
+#[test]
+fn vcard_single_unfolded_line_enforces_max_property_bytes_and_qp_preserves_end_vcard() {
+    let huge_note = "A".repeat(256);
+    let single_line_vcf =
+        format!("BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Big\r\nNOTE:{huge_note}\r\nEND:VCARD\r\n");
+    let err = VcardDocument::parse_many(
+        &single_line_vcf,
+        &VcardParseLimits {
+            max_property_bytes: 128,
+            ..VcardParseLimits::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        ContactsError::LimitExceeded {
+            kind: "vcard_property_bytes",
+            ..
+        }
+    ));
+
+    // Malformed vCard 2.1 trailing `=` right before END:VCARD must NOT swallow END:VCARD!
+    let qp_eof_vcf = "BEGIN:VCARD\r\nVERSION:2.1\r\nFN:QP Test\r\nNOTE;ENCODING=QUOTED-PRINTABLE:Trailing=\r\nEND:VCARD\r\n";
+    let doc = VcardDocument::parse_single(qp_eof_vcf).unwrap();
+    assert!(doc.lines.iter().any(|l| l.name == "END"));
+    let parsed = doc
+        .to_saved_contact(AccountId::new_v7(), AddressBookId::new_v7(), Utc::now())
+        .unwrap();
+    assert_eq!(parsed.contact.notes.as_deref(), Some("Trailing="));
+}
+
+#[test]
+fn surgical_patch_handles_empty_email_alignment_and_cleans_orphaned_ablabel_on_edit() {
+    let original_vcf = concat!(
+        "BEGIN:VCARD\r\n",
+        "VERSION:3.0\r\n",
+        "UID:align-1\r\n",
+        "FN:Grace Hopper\r\n",
+        "EMAIL:\r\n",
+        "EMAIL;type=WORK:keep@navy.mil\r\n",
+        "ITEM1.EMAIL;type=INTERNET:old@navy.mil\r\n",
+        "ITEM1.X-ABLabel:OldCustom\r\n",
+        "X-KEEP:verbatim\r\n",
+        "END:VCARD\r\n",
+    );
+
+    let doc = VcardDocument::parse_single(original_vcf).unwrap();
+    let mut contact = doc
+        .to_saved_contact(AccountId::new_v7(), AddressBookId::new_v7(), Utc::now())
+        .unwrap()
+        .contact;
+
+    // Modify ITEM1.EMAIL while keeping `keep@navy.mil` untouched.
+    for v in &mut contact.values {
+        if v.value == "old@navy.mil" {
+            v.value = "new@navy.mil".to_owned();
+        }
+    }
+
+    let patched = patch_vcard(&doc, &contact, None).unwrap();
+    assert!(patched.vcard.contains("EMAIL;type=WORK:keep@navy.mil\r\n"));
+    assert!(patched.vcard.contains("new@navy.mil"));
+    assert!(!patched.vcard.contains("old@navy.mil"));
+    // Because ITEM1.EMAIL was replaced with an ungrouped EMAIL line, ITEM1.X-ABLabel must not be orphaned!
+    assert!(!patched.vcard.contains("ITEM1.X-ABLabel:OldCustom"));
+    assert!(patched.vcard.contains("X-KEEP:verbatim\r\n"));
+}
+
+#[test]
+fn shrink_contact_photo_rejects_oversized_bytes_and_png_decompression_bomb() {
+    let oversized = vec![0u8; mime_context::photo_shrink::MAX_PHOTO_INPUT_BYTES + 1];
+    let err = mime_context::shrink_contact_photo(&oversized).unwrap_err();
+    assert!(matches!(
+        err,
+        mime_context::MimeContextError::SizeLimitExceeded { .. }
+    ));
+
+    // Craft a minimal valid PNG IHDR claiming 30_000 x 30_000 pixels (decompression bomb > 16384px).
+    let mut bomb_png = vec![
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, // PNG signature
+        0x00, 0x00, 0x00, 0x0D, // IHDR length = 13
+        b'I', b'H', b'D', b'R',
+    ];
+    bomb_png.extend_from_slice(&30_000u32.to_be_bytes()); // width = 30000
+    bomb_png.extend_from_slice(&30_000u32.to_be_bytes()); // height = 30000
+    bomb_png.extend_from_slice(&[8, 2, 0, 0, 0]); // 8-bit RGB
+    // Append dummy CRC + IEND chunk
+    bomb_png.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+    bomb_png.extend_from_slice(&[
+        0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+    ]);
+
+    let bomb_err = mime_context::shrink_contact_photo(&bomb_png).unwrap_err();
+    assert!(matches!(bomb_err, mime_context::MimeContextError::Image(_)));
+}

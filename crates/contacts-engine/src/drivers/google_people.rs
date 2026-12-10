@@ -30,8 +30,9 @@ use crate::drivers::google_people_model::{
 };
 
 use crate::drivers::{
-    ContactsAuth, ContactsHttpTransport, RuntimeNetContactsTransport, map_http_status,
-    send_authenticated, validate_http_url,
+    ContactsAuth, ContactsHttpTransport, MAX_API_RESPONSE_BYTES, RuntimeNetContactsTransport,
+    append_path_segments, ensure_same_origin, map_http_status, read_bounded_bytes,
+    sanitize_error_detail, send_authenticated, validate_http_url, validate_path_segment,
 };
 
 const DEFAULT_PEOPLE_BASE_URL: &str = "https://people.googleapis.com";
@@ -259,15 +260,15 @@ impl GooglePeopleDriver {
         contact: &SavedContact,
         update_fields: &[&str],
     ) -> DriverResult<(String, Option<String>)> {
-        let clean_res = validate_google_resource_name(resource_name)?;
+        let (clean_res, suffix) = validate_google_resource_name(resource_name)?;
         let mask = if update_fields.is_empty() {
             compute_surgical_update_mask(contact).join(",")
         } else {
             update_fields.join(",")
         };
-        let path = format!("/v1/{clean_res}:updateContact");
-        let url = self.build_url(
-            &path,
+        let action_segment = format!("{suffix}:updateContact");
+        let url = self.build_segment_url(
+            &["v1", "people", &action_segment],
             &[
                 ("updatePersonFields", &mask),
                 ("personFields", DEFAULT_PERSON_FIELDS),
@@ -294,9 +295,8 @@ impl GooglePeopleDriver {
 
         let status = resp.status();
         let headers = resp.headers().clone();
-        let bytes = resp.bytes().await.map_err(|err| DriverError::Transport {
-            detail: format!("failed reading Google updateContact body: {err}"),
-        })?;
+        let bytes =
+            read_bounded_bytes(resp, MAX_API_RESPONSE_BYTES, "Google updateContact").await?;
 
         if !status.is_success() {
             let text = String::from_utf8_lossy(&bytes).into_owned();
@@ -304,7 +304,9 @@ impl GooglePeopleDriver {
                 || (status == StatusCode::BAD_REQUEST
                     && (text.contains("etag") || text.contains("FAILED_PRECONDITION")))
             {
-                return Err(DriverError::PreconditionFailed { detail: text });
+                return Err(DriverError::PreconditionFailed {
+                    detail: sanitize_error_detail(&text),
+                });
             }
             return Err(map_http_status(
                 status, &headers, text, "contact", &clean_res,
@@ -324,9 +326,9 @@ impl GooglePeopleDriver {
         ctx: &DriverCtx,
         resource_name: &str,
     ) -> DriverResult<()> {
-        let clean_res = validate_google_resource_name(resource_name)?;
-        let path = format!("/v1/{clean_res}:deleteContact");
-        let url = self.build_url(&path, &[])?;
+        let (clean_res, suffix) = validate_google_resource_name(resource_name)?;
+        let action_segment = format!("{suffix}:deleteContact");
+        let url = self.build_segment_url(&["v1", "people", &action_segment], &[])?;
         let _ = self
             .execute_json(ctx, Method::DELETE, &url, None, "contact", &clean_res)
             .await?;
@@ -346,6 +348,7 @@ impl GooglePeopleDriver {
         let now = Utc::now();
         let book_id = AddressBookId::new_v7();
 
+        let mut completed = false;
         for _ in 0..self.max_pages {
             let page_size_s = self.page_size.to_string();
             let mut params: Vec<(&str, &str)> = vec![
@@ -379,11 +382,9 @@ impl GooglePeopleDriver {
 
             let status = resp.status();
             let headers = resp.headers().clone();
-            let bytes = resp.bytes().await.map_err(|err| {
-                ConnectionsFetchErr::Driver(DriverError::Transport {
-                    detail: format!("failed reading Google connections body: {err}"),
-                })
-            })?;
+            let bytes = read_bounded_bytes(resp, MAX_API_RESPONSE_BYTES, "Google connections")
+                .await
+                .map_err(ConnectionsFetchErr::Driver)?;
 
             if status == StatusCode::GONE {
                 return Err(ConnectionsFetchErr::ExpiredSyncToken);
@@ -434,8 +435,20 @@ impl GooglePeopleDriver {
                     }
                     page_token = Some(next_pt);
                 }
-                _ => break,
+                _ => {
+                    completed = true;
+                    break;
+                }
             }
+        }
+
+        if !completed {
+            return Err(ConnectionsFetchErr::Driver(DriverError::InvalidInput {
+                detail: format!(
+                    "Google People connections sync exceeded max_pages limit ({})",
+                    self.max_pages
+                ),
+            }));
         }
 
         Ok((upserted, deleted, next_sync_token))
@@ -468,9 +481,7 @@ impl GooglePeopleDriver {
         .await?;
         let status = resp.status();
         let resp_headers = resp.headers().clone();
-        let bytes = resp.bytes().await.map_err(|err| DriverError::Transport {
-            detail: format!("failed reading Google People body: {err}"),
-        })?;
+        let bytes = read_bounded_bytes(resp, MAX_API_RESPONSE_BYTES, "Google People").await?;
         if !status.is_success() {
             let text = String::from_utf8_lossy(&bytes).into_owned();
             return Err(map_http_status(status, &resp_headers, text, resource, id));
@@ -485,6 +496,18 @@ impl GooglePeopleDriver {
             .map_err(|err| DriverError::InvalidInput {
                 detail: format!("failed building Google People URL '{path}': {err}"),
             })?;
+        ensure_same_origin(&self.base_url, &url)?;
+        if !query.is_empty() {
+            let mut pairs = url.query_pairs_mut();
+            for (k, v) in query {
+                pairs.append_pair(k, v);
+            }
+        }
+        Ok(url)
+    }
+
+    fn build_segment_url(&self, segments: &[&str], query: &[(&str, &str)]) -> DriverResult<Url> {
+        let mut url = append_path_segments(&self.base_url, segments)?;
         if !query.is_empty() {
             let mut pairs = url.query_pairs_mut();
             for (k, v) in query {
@@ -585,24 +608,20 @@ impl ConnectionsFetchErr {
     }
 }
 
-fn validate_google_resource_name(raw: &str) -> DriverResult<String> {
+fn validate_google_resource_name(raw: &str) -> DriverResult<(String, String)> {
     let trimmed = raw.trim().trim_start_matches('/');
     let Some(suffix) = trimmed.strip_prefix("people/") else {
         return Err(DriverError::InvalidInput {
             detail: format!("invalid Google People resourceName '{raw}' (expected 'people/...')"),
         });
     };
-    if suffix.is_empty()
-        || suffix.contains('/')
-        || suffix.contains("..")
-        || suffix.contains('?')
-        || suffix.contains('#')
-    {
+    let clean_suffix = validate_path_segment(suffix, "google_resource_name")?;
+    if clean_suffix.contains(':') {
         return Err(DriverError::InvalidInput {
             detail: format!("unsafe Google People resourceName '{raw}'"),
         });
     }
-    Ok(format!("people/{suffix}"))
+    Ok((format!("people/{clean_suffix}"), clean_suffix))
 }
 
 fn compute_surgical_update_mask(contact: &SavedContact) -> Vec<&'static str> {

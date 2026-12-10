@@ -18,7 +18,7 @@ use mime_context::photo_shrink::ShrunkPhoto;
 use crate::error::ContactsError;
 use crate::vcard::{
     RawVcardLine, VcardDocument, VcardVersion, escape_vcard_value, fold_vcard_line,
-    format_photo_line, format_value_line,
+    format_photo_line, format_value_line, line_to_contact_value, vcard_group_labels,
 };
 
 /// Result of applying a surgical line-indexed vCard patch.
@@ -98,68 +98,29 @@ pub fn patch_vcard(
         changed_properties.push("N".to_owned());
     }
 
-    // 3. NICKNAME
-    if baseline.nickname != target.nickname {
-        let replacement = target
-            .nickname
-            .as_deref()
-            .map(|n| fold_vcard_line(&format!("NICKNAME:{}", escape_vcard_value(n, version)), le));
-        replace_or_insert_single(
-            &original.lines,
-            &mut slots,
-            &mut insertions,
-            "NICKNAME",
-            replacement,
-        );
-        changed_properties.push("NICKNAME".to_owned());
-    }
-
-    // 4. ORG
-    if baseline.organization != target.organization {
-        let replacement = target
-            .organization
-            .as_deref()
-            .map(|o| fold_vcard_line(&format!("ORG:{}", escape_vcard_value(o, version)), le));
-        replace_or_insert_single(
-            &original.lines,
-            &mut slots,
-            &mut insertions,
-            "ORG",
-            replacement,
-        );
-        changed_properties.push("ORG".to_owned());
-    }
-
-    // 5. TITLE
-    if baseline.title != target.title {
-        let replacement = target
-            .title
-            .as_deref()
-            .map(|t| fold_vcard_line(&format!("TITLE:{}", escape_vcard_value(t, version)), le));
-        replace_or_insert_single(
-            &original.lines,
-            &mut slots,
-            &mut insertions,
-            "TITLE",
-            replacement,
-        );
-        changed_properties.push("TITLE".to_owned());
-    }
-
-    // 6. NOTE
-    if baseline.notes != target.notes {
-        let replacement = target
-            .notes
-            .as_deref()
-            .map(|n| fold_vcard_line(&format!("NOTE:{}", escape_vcard_value(n, version)), le));
-        replace_or_insert_single(
-            &original.lines,
-            &mut slots,
-            &mut insertions,
-            "NOTE",
-            replacement,
-        );
-        changed_properties.push("NOTE".to_owned());
+    // 3-6. Scalar optional properties (NICKNAME, ORG, TITLE, NOTE)
+    for (prop_name, base_val, target_val) in [
+        ("NICKNAME", &baseline.nickname, &target.nickname),
+        ("ORG", &baseline.organization, &target.organization),
+        ("TITLE", &baseline.title, &target.title),
+        ("NOTE", &baseline.notes, &target.notes),
+    ] {
+        if base_val != target_val {
+            let replacement = target_val.as_deref().map(|v| {
+                fold_vcard_line(
+                    &format!("{prop_name}:{}", escape_vcard_value(v, version)),
+                    le,
+                )
+            });
+            replace_or_insert_single(
+                &original.lines,
+                &mut slots,
+                &mut insertions,
+                prop_name,
+                replacement,
+            );
+            changed_properties.push(prop_name.to_owned());
+        }
     }
 
     // 7. CATEGORIES
@@ -186,6 +147,7 @@ pub fn patch_vcard(
     }
 
     // 8. Multi-valued properties (EMAIL, TEL, ADR, URL, IMPP, X-SOCIALPROFILE)
+    let group_labels = vcard_group_labels(&original.lines);
     let mut removed_groups: HashSet<String> = HashSet::new();
     for (kind, prop_name) in [
         (ContactValueKind::Email, "EMAIL"),
@@ -203,11 +165,11 @@ pub fn patch_vcard(
         if !value_slices_equal(&base_vals, &target_vals) {
             patch_multi_valued_property(
                 &original.lines,
+                &group_labels,
                 &mut slots,
                 &mut insertions,
                 &mut removed_groups,
                 prop_name,
-                &base_vals,
                 &target_vals,
                 version,
                 le,
@@ -217,13 +179,16 @@ pub fn patch_vcard(
     }
 
     // Remove orphaned `ITEMn.X-ABLabel` lines ONLY if every paired property in that
-    // group was deleted and no surviving line references that group.
+    // group was removed or replaced with an ungrouped line (no untouched original line
+    // in that group still survives verbatim).
     if !removed_groups.is_empty() {
         let surviving_groups: HashSet<String> = original
             .lines
             .iter()
             .enumerate()
-            .filter(|(idx, l)| slots[*idx].is_some() && l.name != "X-ABLABEL")
+            .filter(|(idx, l)| {
+                l.name != "X-ABLABEL" && slots[*idx].as_deref() == Some(l.raw_text.as_str())
+            })
             .filter_map(|(_, l)| l.group.as_ref().map(|g| g.to_ascii_uppercase()))
             .collect();
 
@@ -294,29 +259,29 @@ fn replace_or_insert_single(
 #[allow(clippy::too_many_arguments)]
 fn patch_multi_valued_property(
     lines: &[RawVcardLine],
+    group_labels: &HashMap<String, String>,
     slots: &mut [Option<String>],
     insertions: &mut Vec<String>,
     removed_groups: &mut HashSet<String>,
     prop_name: &str,
-    base_vals: &[&ContactValueLine],
     target_vals: &[&ContactValueLine],
     version: VcardVersion,
     le: &str,
 ) {
-    // Collect physical line indices belonging to `prop_name` in document order.
-    let prop_indices: Vec<usize> = lines
+    // Collect physical line indices belonging to `prop_name` paired with their canonical
+    // parsed value (so empty/unparseable lines never shift positional alignment).
+    let prop_entries: Vec<(usize, Option<ContactValueLine>)> = lines
         .iter()
         .enumerate()
         .filter(|(_, l)| l.name == prop_name)
-        .map(|(idx, _)| idx)
+        .map(|(idx, l)| (idx, line_to_contact_value(l, group_labels)))
         .collect();
 
-    // Map each existing line index to its parsed baseline value (positional alignment).
     let mut unmatched_targets: Vec<bool> = vec![true; target_vals.len()];
-    let mut kept_indices: HashMap<usize, bool> = HashMap::new();
+    let mut kept_indices: HashSet<usize> = HashSet::new();
 
-    for (pos, &line_idx) in prop_indices.iter().enumerate() {
-        if let Some(base_val) = base_vals.get(pos)
+    for (line_idx, parsed_val) in &prop_entries {
+        if let Some(base_val) = parsed_val
             && let Some(t_idx) = target_vals
                 .iter()
                 .enumerate()
@@ -324,11 +289,11 @@ fn patch_multi_valued_property(
         {
             // Exact unchanged entry: keep the original raw line byte-for-byte!
             unmatched_targets[t_idx] = false;
-            kept_indices.insert(line_idx, true);
+            kept_indices.insert(*line_idx);
         } else {
-            // Entry was modified or deleted; mark slot deleted and track group if any.
-            slots[line_idx] = None;
-            if let Some(group) = &lines[line_idx].group {
+            // Entry was modified, empty, or deleted; mark slot deleted and track group if any.
+            slots[*line_idx] = None;
+            if let Some(group) = &lines[*line_idx].group {
                 removed_groups.insert(group.to_ascii_uppercase());
             }
         }
@@ -336,10 +301,10 @@ fn patch_multi_valued_property(
 
     // For any target values that weren't matched to an untouched line, reuse vacated
     // line slots in-place when available, or append before `END:VCARD`.
-    let vacated_slots: Vec<usize> = prop_indices
+    let vacated_slots: Vec<usize> = prop_entries
         .iter()
-        .copied()
-        .filter(|idx| !kept_indices.contains_key(idx))
+        .map(|(idx, _)| *idx)
+        .filter(|idx| !kept_indices.contains(idx))
         .collect();
     let mut vacate_iter = vacated_slots.into_iter();
 

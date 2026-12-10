@@ -24,14 +24,14 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 runtime-net.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2 = "0.10"
 storage-core.workspace = true
 thiserror.workspace = true
-tokio = { version = "1", features = ["rt", "sync", "time"] }
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 tracing = "0.1"
 url = { version = "2", features = ["serde"] }
 uuid.workspace = true
 
 [dev-dependencies]
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+sha2 = "0.10"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }

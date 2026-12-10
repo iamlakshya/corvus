@@ -350,7 +350,10 @@ fn has_equivalent_value(existing: &[ContactValueLine], candidate: &ContactValueL
         }
         match e.kind {
             ContactValueKind::Email => {
-                normalize_email(&e.value) == normalize_email(&candidate.value)
+                match (normalize_email(&e.value), normalize_email(&candidate.value)) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => e.value.trim().eq_ignore_ascii_case(candidate.value.trim()),
+                }
             }
             ContactValueKind::Phone => {
                 match (
@@ -366,7 +369,7 @@ fn has_equivalent_value(existing: &[ContactValueLine], candidate: &ContactValueL
     })
 }
 
-async fn load_all_contacts_in_book(
+pub(crate) async fn load_all_contacts_in_book(
     store: &dyn ContactsStore,
     address_book_id: AddressBookId,
 ) -> Result<Vec<SavedContact>, ContactsError> {

@@ -30,8 +30,8 @@ pub use crate::drivers::jscontact::{
 };
 
 use crate::drivers::{
-    ContactsAuth, ContactsHttpTransport, RuntimeNetContactsTransport, ensure_same_origin,
-    map_http_status, send_authenticated, validate_http_url,
+    ContactsAuth, ContactsHttpTransport, MAX_API_RESPONSE_BYTES, RuntimeNetContactsTransport,
+    ensure_same_origin, map_http_status, read_bounded_bytes, send_authenticated, validate_http_url,
 };
 
 pub const CAPABILITY_CORE: &str = "urn:ietf:params:jmap:core";
@@ -183,9 +183,7 @@ impl JmapContactsDriver {
         .await?;
         let status = resp.status();
         let headers = resp.headers().clone();
-        let bytes = resp.bytes().await.map_err(|err| DriverError::Transport {
-            detail: format!("failed reading JMAP session body: {err}"),
-        })?;
+        let bytes = read_bounded_bytes(resp, MAX_API_RESPONSE_BYTES, "JMAP session").await?;
         if !status.is_success() {
             let text = String::from_utf8_lossy(&bytes).into_owned();
             return Err(map_http_status(
@@ -323,7 +321,6 @@ impl JmapContactsDriver {
             set_args.insert("ifInState".to_owned(), Value::String(state.to_owned()));
         }
 
-        let is_update = existing_jmap_id.is_some();
         if let Some(id) = existing_jmap_id {
             let mut update_map = serde_json::Map::new();
             update_map.insert(id.to_owned(), card_val);
@@ -345,8 +342,7 @@ impl JmapContactsDriver {
             .and_then(Value::as_str)
             .map(ToOwned::to_owned);
 
-        if is_update {
-            let id = existing_jmap_id.unwrap_or_default();
+        if let Some(id) = existing_jmap_id {
             if let Some(not_updated) = args
                 .get("notUpdated")
                 .and_then(Value::as_object)
@@ -452,6 +448,7 @@ impl JmapContactsDriver {
         let api_url = Url::parse(&session.api_url).map_err(|err| DriverError::InvalidInput {
             detail: format!("invalid JMAP apiUrl: {err}"),
         })?;
+        ensure_same_origin(&self.session_url, &api_url)?;
         Ok((api_url, acc_id))
     }
 
@@ -481,9 +478,7 @@ impl JmapContactsDriver {
         .await?;
         let status = resp.status();
         let headers = resp.headers().clone();
-        let bytes = resp.bytes().await.map_err(|err| DriverError::Transport {
-            detail: format!("failed reading JMAP response body: {err}"),
-        })?;
+        let bytes = read_bounded_bytes(resp, MAX_API_RESPONSE_BYTES, "JMAP API").await?;
         if !status.is_success() {
             let text = String::from_utf8_lossy(&bytes).into_owned();
             return Err(map_http_status(

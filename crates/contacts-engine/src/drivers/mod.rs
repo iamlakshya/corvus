@@ -229,6 +229,80 @@ impl ContactsHttpTransport for DirectReqwestContactsTransport {
     }
 }
 
+/// Hard cap on JSON / XML / vCard upstream API response bodies (32 MiB).
+pub(crate) const MAX_API_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Hard cap on downloaded contact photo binary responses (`photo/$value`, 16 MiB).
+pub(crate) const MAX_PHOTO_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum characters preserved from upstream error response bodies in `DriverError`.
+const MAX_ERROR_DETAIL_CHARS: usize = 512;
+
+/// Reads an HTTP response body while enforcing a strict streaming byte cap (`max_bytes`).
+pub(crate) async fn read_bounded_bytes(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    context: &str,
+) -> DriverResult<bytes::Bytes> {
+    if let Some(content_len) = resp.content_length()
+        && content_len > max_bytes as u64
+    {
+        return Err(DriverError::InvalidInput {
+            detail: format!(
+                "{context} response length {content_len} bytes exceeds maximum limit of {max_bytes} bytes"
+            ),
+        });
+    }
+
+    let initial_cap = resp
+        .content_length()
+        .and_then(|n| usize::try_from(n).ok())
+        .map_or(0, |n| n.min(max_bytes).min(64 * 1024));
+    let mut buf = Vec::with_capacity(initial_cap);
+
+    while let Some(chunk) = resp.chunk().await.map_err(|err| DriverError::Transport {
+        detail: format!("failed reading {context} response body: {err}"),
+    })? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(DriverError::InvalidInput {
+                detail: format!("{context} response exceeded maximum limit of {max_bytes} bytes"),
+            });
+        }
+        buf.extend_from_slice(&chunk);
+    }
+
+    Ok(bytes::Bytes::from(buf))
+}
+
+/// Reads a UTF-8 HTTP response body while enforcing a strict streaming byte cap (`max_bytes`).
+pub(crate) async fn read_bounded_text(
+    resp: reqwest::Response,
+    max_bytes: usize,
+    context: &str,
+) -> DriverResult<String> {
+    let bytes = read_bounded_bytes(resp, max_bytes, context).await?;
+    String::from_utf8(bytes.to_vec()).map_err(|err| DriverError::InvalidInput {
+        detail: format!("{context} response is not valid UTF-8: {err}"),
+    })
+}
+
+/// Truncates and strips control characters from upstream error response snippets.
+pub(crate) fn sanitize_error_detail(raw: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.chars() {
+        if out.len() >= MAX_ERROR_DETAIL_CHARS {
+            out.push_str("...");
+            break;
+        }
+        if ch.is_control() {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out.trim().to_owned()
+}
+
 pub(crate) fn validate_http_url(url: &Url) -> DriverResult<()> {
     if !matches!(url.scheme(), "http" | "https") {
         return Err(DriverError::InvalidInput {
@@ -267,6 +341,11 @@ pub(crate) fn ensure_same_origin(base_url: &Url, candidate: &Url) -> DriverResul
     Ok(())
 }
 
+fn contains_encoded_traversal(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") || lower.contains("%00")
+}
+
 pub(crate) fn validate_path_segment(segment: &str, label: &str) -> DriverResult<String> {
     let trimmed = segment.trim();
     if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
@@ -278,12 +357,70 @@ pub(crate) fn validate_path_segment(segment: &str, label: &str) -> DriverResult<
         || trimmed.contains('\\')
         || trimmed.contains('?')
         || trimmed.contains('#')
+        || trimmed.chars().any(char::is_control)
+        || contains_encoded_traversal(trimmed)
     {
         return Err(DriverError::InvalidInput {
-            detail: format!("{label} segment contains disallowed delimiter characters"),
+            detail: format!(
+                "{label} segment contains disallowed delimiter or traversal characters"
+            ),
         });
     }
     Ok(trimmed.to_owned())
+}
+
+/// Rejects dot-segments (`.` / `..`), backslashes, control characters, and percent-encoded
+/// traversal sequences in a raw relative or absolute URL path BEFORE `Url::join` normalizes them.
+pub(crate) fn validate_href_no_traversal(href: &str, label: &str) -> DriverResult<()> {
+    let trimmed = href.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) || trimmed.contains('\\') {
+        return Err(DriverError::InvalidInput {
+            detail: format!("unsafe {label} href '{href}'"),
+        });
+    }
+    if contains_encoded_traversal(trimmed) {
+        return Err(DriverError::InvalidInput {
+            detail: format!("{label} href contains percent-encoded path traversal"),
+        });
+    }
+    // Extract path component before `?` or `#`, skipping scheme+authority if absolute.
+    let without_query = trimmed.split(['?', '#']).next().unwrap_or("");
+    let path_part = if let Some((_, after_scheme)) = without_query.split_once("://") {
+        after_scheme
+            .find('/')
+            .map_or("", |slash_idx| &after_scheme[slash_idx..])
+    } else if let Some(after_proto_rel) = without_query.strip_prefix("//") {
+        after_proto_rel
+            .find('/')
+            .map_or("", |slash_idx| &after_proto_rel[slash_idx..])
+    } else {
+        without_query
+    };
+    if path_part.split('/').any(|seg| seg == "." || seg == "..") {
+        return Err(DriverError::InvalidInput {
+            detail: format!("{label} href contains disallowed dot-segment"),
+        });
+    }
+    Ok(())
+}
+
+/// Appends raw path segments onto `base` with proper RFC 3986 path-segment percent encoding
+/// and verifies the resulting URL stays strictly on the same origin.
+pub(crate) fn append_path_segments(base: &Url, segments: &[&str]) -> DriverResult<Url> {
+    let mut url = base.clone();
+    {
+        let mut segs = url
+            .path_segments_mut()
+            .map_err(|()| DriverError::InvalidInput {
+                detail: "base URL cannot be a base for path segments".to_owned(),
+            })?;
+        segs.pop_if_empty();
+        for seg in segments {
+            segs.push(seg);
+        }
+    }
+    ensure_same_origin(base, &url)?;
+    Ok(url)
 }
 
 pub(crate) fn check_cancelled(ctx: &DriverCtx) -> DriverResult<()> {
@@ -329,6 +466,7 @@ pub(crate) fn map_http_status(
     resource: &'static str,
     id: &str,
 ) -> DriverError {
+    let detail = sanitize_error_detail(&detail);
     match status {
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => DriverError::AuthRequired { detail },
         StatusCode::NOT_FOUND => DriverError::NotFound {
