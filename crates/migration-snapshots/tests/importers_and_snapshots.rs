@@ -456,7 +456,7 @@ async fn snapshot_export_corrupt_checksum_rejection_and_clean_restore_roundtrip(
         eml_dir.path().join("invoice.eml"),
         sample_multipart_eml_with_attachment("snap-att-1@example.com"),
     )
-    .await_or_sync();
+    .unwrap();
     let import_sum = import_eml_directory(&src.bundle, &opts, eml_dir.path())
         .await
         .unwrap();
@@ -542,13 +542,4 @@ async fn snapshot_export_corrupt_checksum_rejection_and_clean_restore_roundtrip(
     let att_sha = restored_atts[0].blob_sha256.as_deref().unwrap();
     let att_bytes = dst_bundle.blobs.get_bytes(att_sha).await.unwrap().unwrap();
     assert!(att_bytes.starts_with(b"%PDF-1.4"));
-}
-
-trait UnwrapSyncExt {
-    fn await_or_sync(self);
-}
-impl UnwrapSyncExt for std::io::Result<()> {
-    fn await_or_sync(self) {
-        self.unwrap();
-    }
 }

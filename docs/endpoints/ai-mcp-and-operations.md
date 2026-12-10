@@ -17,9 +17,9 @@ This document specifies the programmatic & wire contracts introduced by `crates/
 | Tool Name | Required Effective Permissions / Constraints | Untrusted Output Spotlighted? |
 | --- | --- | --- |
 | `workspace_capabilities` | Any active authenticated principal | No (metadata only) |
-| `mail_list_threads` | `mail:read` | Yes (`subject`, `snippet`) |
-| `mail_read_thread_context` | `mail:read` | Yes (`subject`, `body_markdown`, attachment `filename`) |
-| `mail_search` | `mail:read` | Yes (`subject`, `snippet`) |
+| `mail_list_threads` | `mail:read` | Yes (`subject`, `snippet`, participant display names) |
+| `mail_read_thread_context` | `mail:read` | Yes (`subject`, `body_markdown`, sender/participant display names, attachment `filename`) |
+| `mail_search` | `mail:read` | Yes (`subject`, `snippet`, sender display names) |
 | `mail_draft_create` | `mail:draft:own` or `mail:draft:any` | No |
 | `mail_triage` | Any of `mail:mark`, `mail:move`, `mail:label`, `mail:trash` | No |
 | `mail_send` | `mail:send` **AND** `send_mode != disabled` | No (flows through `GuardrailGate` -> `VerifiedOutbound` / `ApprovalQueue`) |
@@ -59,7 +59,7 @@ All network calls route through `runtime_net::EndpointRuntime::http_client()` (4
 ### 2.2 DOM-Safe Preservation Guarantees
 - **HTML (`ContentKind::Html`):** Parses via `scraper`; skips `<code>`, `<pre>`, `<script>`, `<style>`, `<kbd>`, `<samp>`, `<var>`, `<svg>`, `<math>`, `<noscript>`; preserves all `<a href>` and inline attributes; protects raw URLs and email addresses inside text nodes; HTML-escapes translated output to prevent XSS injection.
 - **Markdown (`ContentKind::Markdown`):** Preserves fenced code blocks, inline code spans, link targets `[label](url)` (translating only `label`), raw URLs, and email addresses.
-- **15-Day Cache:** Keyed by `sha256(source_text + "\0" + target_lang + "\0" + provider_id)` with 15-day TTL (`DEFAULT_TRANSLATION_CACHE_TTL_DAYS = 15`).
+- **15-Day Cache:** Keyed by length-prefixed SHA-256 over `(source_text, content_kind, source_lang, target_lang, provider_id, redact_pii, restore_pii_locally)` with 15-day TTL (`DEFAULT_TRANSLATION_CACHE_TTL_DAYS = 15`).
 
 ### 2.3 Streaming AI Assistant & 4-Tier Routing
 - **SSE Client (`OpenAiChatClient`):** Streams `/v1/chat/completions` with `stream: true`, enforces `HARD_MAX_COMPLETION_TOKENS` (`8192`) and `MAX_AI_RESPONSE_BYTES` (`2 MiB`), and redacts API keys from `Debug` output and HTTP errors.

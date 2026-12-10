@@ -11,7 +11,7 @@ description = "Corvus Model Context Protocol (MCP) server over stdio and Streama
 workspace = true
 
 [dependencies]
-axum = { version = "0.8", features = ["macros"] }
+axum = "0.8"
 chrono.workspace = true
 core-model.workspace = true
 engine.workspace = true
@@ -26,9 +26,7 @@ storage-core.workspace = true
 thiserror.workspace = true
 tokio = { version = "1", features = ["io-std", "io-util", "rt-multi-thread", "sync", "time"] }
 tokio-util = "0.7"
-tower-service = "0.3"
 tracing = "0.1"
-uuid.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true

@@ -713,7 +713,7 @@ pub(crate) fn is_local_endpoint_url(url_str: &str) -> bool {
     }
 }
 
-pub(crate) fn join_endpoint(base: &str, suffix: &str) -> Result<Url, AiTranslateError> {
+fn join_endpoint(base: &str, suffix: &str) -> Result<Url, AiTranslateError> {
     let trimmed = base.trim().trim_end_matches('/');
     let full = format!("{trimmed}{suffix}");
     Url::parse(&full)

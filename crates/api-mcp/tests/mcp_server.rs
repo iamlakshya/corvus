@@ -574,7 +574,7 @@ async fn post_mcp_http(
 async fn streamable_http_mcp_enforces_dynamic_tools_and_approval_queue_send_flow() {
     let fx = setup_fixture().await;
 
-    // Register 3 principals: ReadOnly, Standard-SendDisabled, AI-ApprovalQueue, and Human-Admin
+    // Register 4 principals: ReadOnly, Standard-SendDisabled, AI-ApprovalQueue, and Human-Admin
     let ro_tok = "cvk_http_readonly";
     let disabled_tok = "cvk_http_send_disabled";
     let agent_tok = "cvk_http_agent_approval";

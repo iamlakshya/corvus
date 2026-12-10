@@ -215,11 +215,7 @@ pub fn mcp_http_router_with_config(engine: CorvusEngine, config: McpHttpConfig) 
     http_cfg.legacy_session_mode = false;
     http_cfg.json_response = config.json_response;
     http_cfg.cancellation_token = config.cancellation_token;
-    if let Some(hosts) = config.allowed_hosts {
-        http_cfg.allowed_hosts = hosts;
-    } else {
-        http_cfg.allowed_hosts = Vec::new();
-    }
+    http_cfg.allowed_hosts = config.allowed_hosts.unwrap_or_default();
 
     let service: StreamableHttpService<CorvusMcpHandler, LocalSessionManager> =
         StreamableHttpService::new(
@@ -247,11 +243,8 @@ async fn mcp_bearer_auth_middleware(
     mut req: Request,
     next: Next,
 ) -> Response {
-    let token = match extract_bearer_from_headers(req.headers()) {
-        Some(t) => t,
-        None => {
-            return unauthorized_response("missing or malformed Authorization Bearer token");
-        }
+    let Some(token) = extract_bearer_from_headers(req.headers()) else {
+        return unauthorized_response("missing or malformed Authorization Bearer token");
     };
 
     match authenticate_bearer_token(&engine, &token).await {

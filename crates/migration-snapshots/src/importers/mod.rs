@@ -237,7 +237,7 @@ pub async fn ingest_raw_message(
     };
 
     // Ensure thread row exists before inserting message (FK-safe on SQLite/Postgres).
-    let existing_thread_msgs = storage
+    let mut thread_msgs = storage
         .mail
         .list_messages(&MessageListFilter {
             account_ids: vec![opts.account_id],
@@ -248,7 +248,6 @@ pub async fn ingest_raw_message(
         })
         .await?
         .items;
-    let mut thread_msgs = existing_thread_msgs;
     thread_msgs.push(message.clone());
     if let Some(thread) = ThreadResolver::build_thread_summary(
         thread_resolution.thread_id,

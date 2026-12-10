@@ -68,8 +68,6 @@ name = "ai-translate"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "axum",
- "bytes",
  "chrono",
  "core-model",
  "futures",
@@ -221,9 +219,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tower",
- "tower-service",
  "tracing",
- "uuid",
 ]
 
 [[package]]

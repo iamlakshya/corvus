@@ -110,30 +110,16 @@ pub fn check_hallucinations(source_thread_text: &str, generated_text: &str) -> H
 pub fn strip_fabricated_entities(generated_text: &str, report: &HallucinationReport) -> String {
     let mut out = generated_text.to_owned();
     // Replace longest matches first so shorter prefixes never leave trailing fragments.
-    let mut urls: Vec<&str> = report.fabricated_urls.iter().map(String::as_str).collect();
-    urls.sort_by_key(|s| std::cmp::Reverse(s.len()));
-    for url in urls {
-        out = out.replace(url, "[REDACTED_UNVERIFIED_URL]");
-    }
-
-    let mut emails: Vec<&str> = report
-        .fabricated_emails
-        .iter()
-        .map(String::as_str)
-        .collect();
-    emails.sort_by_key(|s| std::cmp::Reverse(s.len()));
-    for email in emails {
-        out = out.replace(email, "[REDACTED_UNVERIFIED_EMAIL]");
-    }
-
-    let mut phones: Vec<&str> = report
-        .fabricated_phones
-        .iter()
-        .map(String::as_str)
-        .collect();
-    phones.sort_by_key(|s| std::cmp::Reverse(s.len()));
-    for phone in phones {
-        out = out.replace(phone, "[REDACTED_UNVERIFIED_PHONE]");
+    for (entities, marker) in [
+        (&report.fabricated_urls, "[REDACTED_UNVERIFIED_URL]"),
+        (&report.fabricated_emails, "[REDACTED_UNVERIFIED_EMAIL]"),
+        (&report.fabricated_phones, "[REDACTED_UNVERIFIED_PHONE]"),
+    ] {
+        let mut sorted: Vec<&str> = entities.iter().map(String::as_str).collect();
+        sorted.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        for entity in sorted {
+            out = out.replace(entity, marker);
+        }
     }
     out
 }

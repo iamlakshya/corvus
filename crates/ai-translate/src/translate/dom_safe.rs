@@ -133,17 +133,20 @@ impl PlanBuilder {
         }
     }
 
+    fn push_literal_for_mode(&mut self, text: &str, escape: EscapeMode) {
+        if matches!(escape, EscapeMode::HtmlText) {
+            self.push_literal(&escape_html_text(text));
+        } else {
+            self.push_literal(text);
+        }
+    }
+
     fn push_segment(&mut self, text: &str, escape: EscapeMode) {
         if text.is_empty() {
             return;
         }
-        let escape_literal = matches!(escape, EscapeMode::HtmlText);
         if !has_translatable_chars(text) {
-            if escape_literal {
-                self.push_literal(&escape_html_text(text));
-            } else {
-                self.push_literal(text);
-            }
+            self.push_literal_for_mode(text, escape);
             return;
         }
 
@@ -155,12 +158,7 @@ impl PlanBuilder {
         let trailing_start = leading_len + trimmed.len();
 
         if leading_len > 0 {
-            let lead = &text[..leading_len];
-            if escape_literal {
-                self.push_literal(&escape_html_text(lead));
-            } else {
-                self.push_literal(lead);
-            }
+            self.push_literal_for_mode(&text[..leading_len], escape);
         }
 
         let idx = self.segments.len();
@@ -169,12 +167,7 @@ impl PlanBuilder {
             .push(OutputPiece::Segment { index: idx, escape });
 
         if trailing_start < text.len() {
-            let trail = &text[trailing_start..];
-            if escape_literal {
-                self.push_literal(&escape_html_text(trail));
-            } else {
-                self.push_literal(trail);
-            }
+            self.push_literal_for_mode(&text[trailing_start..], escape);
         }
     }
 
@@ -187,18 +180,12 @@ impl PlanBuilder {
             return;
         }
 
-        let escape_literal = matches!(escape, EscapeMode::HtmlText);
         let mut cursor = 0usize;
         for (start, end) in protected {
             if start > cursor {
                 self.push_segment(&text[cursor..start], escape);
             }
-            let literal = &text[start..end];
-            if escape_literal {
-                self.push_literal(&escape_html_text(literal));
-            } else {
-                self.push_literal(literal);
-            }
+            self.push_literal_for_mode(&text[start..end], escape);
             cursor = end;
         }
         if cursor < text.len() {
@@ -337,12 +324,12 @@ fn build_markdown_plan(markdown: &str, builder: &mut PlanBuilder) {
         let prefix_len = markdown_line_prefix_len(chunk);
         builder.push_literal(&chunk[..prefix_len]);
         let rest = &chunk[prefix_len..];
-        let (body, newline) = match rest.strip_suffix("\r\n") {
-            Some(b) => (b, "\r\n"),
-            None => match rest.strip_suffix('\n') {
-                Some(b) => (b, "\n"),
-                None => (rest, ""),
-            },
+        let (body, newline) = if let Some(b) = rest.strip_suffix("\r\n") {
+            (b, "\r\n")
+        } else if let Some(b) = rest.strip_suffix('\n') {
+            (b, "\n")
+        } else {
+            (rest, "")
         };
         process_markdown_inline(body, builder);
         builder.push_literal(newline);
@@ -513,7 +500,7 @@ fn parse_markdown_link(line: &str, open_bracket: usize) -> Option<(usize, usize)
 
 /// Finds non-overlapping byte spans `(start, end)` of URLs and email addresses
 /// inside plain text so translation never corrupts them.
-pub(crate) fn find_protected_entity_spans(text: &str) -> Vec<(usize, usize)> {
+fn find_protected_entity_spans(text: &str) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
     let bytes = text.as_bytes();
     let mut i = 0usize;
@@ -628,7 +615,7 @@ fn is_email_local_byte(b: u8) -> bool {
 
 /// Escapes HTML text content to guarantee zero XSS injection on re-assembly.
 #[must_use]
-pub(crate) fn escape_html_text(input: &str) -> String {
+fn escape_html_text(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
         match ch {

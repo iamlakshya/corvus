@@ -44,15 +44,12 @@ impl<R: BufRead> MboxrdReader<R> {
         let mut saw_any_content = false;
 
         loop {
-            let line = match self.read_line_bytes()? {
-                Some(l) => l,
-                None => {
-                    self.eof = true;
-                    break;
-                }
+            let Some(line) = self.read_line_bytes()? else {
+                self.eof = true;
+                break;
             };
 
-            if is_mbox_from_separator(&line) {
+            if line.starts_with(b"From ") {
                 if saw_any_content {
                     // Save this separator for the next message call and finish the current message.
                     self.pending_line = Some(line);
@@ -110,11 +107,6 @@ impl<R: BufRead> MboxrdReader<R> {
         }
         Ok(Some(buf))
     }
-}
-
-/// Returns `true` if `line` is an RFC 4155 `From ` message separator.
-fn is_mbox_from_separator(line: &[u8]) -> bool {
-    line.starts_with(b"From ")
 }
 
 /// Applies RFC 4155 `mboxrd` unescaping: strips a single leading `>` from any

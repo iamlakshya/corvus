@@ -6,7 +6,7 @@
 
 use core_model::{
     AccountId, ActorKind, ApprovalId, ApprovalStatus, CorvusError, EmailAddress, MessageId,
-    PermissionSet, Principal, SendMode, ThreadId,
+    PermissionSet, SendMode, ThreadId,
 };
 use engine::{
     DraftInput, ScopedWorkspace, SearchMode, SearchRequest, SendMailRequest, SendOptions,
@@ -170,7 +170,7 @@ pub async fn invoke_tool(
 async fn handle_workspace_capabilities(
     workspace: &ScopedWorkspace,
 ) -> Result<CallToolResult, McpError> {
-    let principal: &Principal = workspace.principal();
+    let principal = workspace.principal();
     let accounts = workspace
         .accounts()
         .list_accounts(None)
@@ -515,7 +515,6 @@ async fn handle_mail_send(
         .await
         .map_err(corvus_err_to_mcp)?;
 
-    // Strictly flows through ScopedMail::send_message -> GuardrailGate -> VerifiedOutbound / ApprovalQueue!
     let outcome = mail
         .send_message(SendMailRequest {
             to: req.to.into_iter().map(EmailAddress::new).collect(),

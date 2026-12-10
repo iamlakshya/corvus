@@ -17,10 +17,10 @@ use core_model::{
     Label, Message, MessageBody, MtaRelay, Principal, Profile, SenderIdentity, Signature, Thread,
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use storage_core::{LocatorRecord, MessageListFilter, StorageBundle, ThreadListFilter};
 
 use crate::MigrationError;
+use crate::importers::sha256_hex;
 use crate::safe_fs::{
     MAX_WALK_DEPTH, ensure_within_canonical_root, read_bounded_file, reject_if_symlink,
     resolve_safe_relative_path,
@@ -403,7 +403,7 @@ async fn verify_and_load_snapshot(
     let db_text = String::from_utf8(db_bytes).map_err(|_| {
         MigrationError::InvalidFormat("db_export.jsonl is not valid UTF-8".to_owned())
     })?;
-    let mut records = Vec::with_capacity(manifest.total_records);
+    let mut records = Vec::with_capacity(manifest.total_records.min(4096));
     for (line_idx, raw_line) in db_text.split('\n').enumerate() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         if line.len() > MAX_SNAPSHOT_JSONL_LINE_BYTES {
@@ -601,8 +601,4 @@ async fn apply_snapshot_record(
 
 fn is_valid_sha256_hex(candidate: &str) -> bool {
     candidate.len() == 64 && candidate.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
 }
