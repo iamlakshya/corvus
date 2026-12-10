@@ -13,6 +13,8 @@ use bytes::Bytes;
 use core_model::{CloudShareLink, CloudShareProvider};
 use engine::{DriverCtx, DriverError, DriverResult, ShareLinkRequest, VerifiedOutbound};
 
+use crate::transport::contains_encoded_traversal;
+
 pub use gdrive::{GoogleDriveConfig, GoogleDriveLinkProvider};
 pub use nextcloud::{NextcloudConfig, NextcloudLinkProvider};
 pub use onedrive::{OneDriveConfig, OneDriveLinkProvider};
@@ -42,7 +44,8 @@ pub trait CloudLinkProvider: Send + Sync {
     async fn revoke_share_link(&self, ctx: &DriverCtx, link_id: &str) -> DriverResult<()>;
 }
 
-/// Validates and sanitizes an outbound share filename (preventing path traversal / control chars).
+/// Validates and sanitizes an outbound share filename (preventing path traversal,
+/// percent-encoded traversal, slashes, and control characters).
 pub(crate) fn sanitize_filename(raw: &str) -> DriverResult<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
@@ -51,12 +54,44 @@ pub(crate) fn sanitize_filename(raw: &str) -> DriverResult<String> {
         || trimmed == "."
         || trimmed == ".."
         || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || contains_encoded_traversal(trimmed)
     {
         return Err(DriverError::InvalidInput {
             detail: format!("invalid share filename '{raw}'"),
         });
     }
     Ok(trimmed.to_owned())
+}
+
+/// Validates a relative cloud folder or prefix path into clean, traversal-free segments.
+///
+/// Rejects NUL/control bytes, backslashes, empty segments (`//`), `.`/`..` dot-segments,
+/// and case-insensitive percent-encoded traversal (`%2e`, `%2f`, `%5c`, `%00`).
+pub(crate) fn sanitize_relative_folder_path(raw: &str) -> DriverResult<Vec<String>> {
+    if raw.contains('\\')
+        || raw.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || contains_encoded_traversal(raw)
+    {
+        return Err(DriverError::InvalidInput {
+            detail: "cloud folder path contains forbidden traversal or control characters"
+                .to_owned(),
+        });
+    }
+    let trimmed = raw.trim().trim_matches('/');
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut segments = Vec::new();
+    for seg in trimmed.split('/') {
+        let s = seg.trim();
+        if s.is_empty() || s == "." || s == ".." || contains_encoded_traversal(s) {
+            return Err(DriverError::InvalidInput {
+                detail: format!("cloud folder path contains forbidden segment '{seg}'"),
+            });
+        }
+        segments.push(s.to_owned());
+    }
+    Ok(segments)
 }
 
 /// Computes `(start, end_inclusive)` byte slices for chunked resumable upload.

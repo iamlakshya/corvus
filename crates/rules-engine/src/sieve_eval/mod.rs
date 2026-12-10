@@ -360,11 +360,18 @@ fn collect_addresses(ctx: &SortMessageContext<'_>, header_name: &str) -> Vec<Str
 }
 
 fn extract_address_part(address: &str, part: AddressPart) -> &str {
-    let trimmed = address.trim().trim_start_matches('<').trim_end_matches('>');
+    let trimmed = address.trim();
+    let bare = if let Some((_, after_open)) = trimmed.split_once('<')
+        && let Some((inside, _)) = after_open.split_once('>')
+    {
+        inside.trim()
+    } else {
+        trimmed.trim_start_matches('<').trim_end_matches('>')
+    };
     match part {
-        AddressPart::All => trimmed,
-        AddressPart::LocalPart => trimmed.split_once('@').map_or(trimmed, |(l, _)| l),
-        AddressPart::Domain => trimmed.split_once('@').map_or("", |(_, d)| d),
+        AddressPart::All => bare,
+        AddressPart::LocalPart => bare.split_once('@').map_or(bare, |(l, _)| l),
+        AddressPart::Domain => bare.split_once('@').map_or("", |(_, d)| d),
     }
 }
 

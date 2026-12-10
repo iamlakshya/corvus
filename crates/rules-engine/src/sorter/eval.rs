@@ -11,6 +11,10 @@ use crate::sorter::{MAX_EXPR_DEPTH, SortError, SortMessageContext};
 
 /// Maximum compiled regex memory budget (1 MiB) to guard against ReDoS.
 const REGEX_SIZE_LIMIT: usize = 1024 * 1024;
+/// Maximum raw regex pattern length (8 KiB) to prevent parser CPU exhaustion.
+const MAX_REGEX_PATTERN_BYTES: usize = 8 * 1024;
+/// Maximum regex AST nesting depth.
+const REGEX_NEST_LIMIT: u32 = 64;
 
 /// Text comparison predicate used inside [`RuleExpr`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -310,10 +314,19 @@ fn eval_text_candidates(candidates: &[String], pred: &TextPredicate) -> Result<b
             .iter()
             .any(|c| text_ends_with(c, &pred.value, pred.case_sensitive))),
         RuleOp::MatchesRegex => {
+            if pred.value.len() > MAX_REGEX_PATTERN_BYTES {
+                return Err(SortError::InvalidRegex {
+                    pattern: format!("<pattern too long: {} bytes>", pred.value.len()),
+                    detail: format!(
+                        "regex pattern exceeds maximum length ({MAX_REGEX_PATTERN_BYTES} bytes)"
+                    ),
+                });
+            }
             let regex = RegexBuilder::new(&pred.value)
                 .case_insensitive(!pred.case_sensitive)
                 .size_limit(REGEX_SIZE_LIMIT)
                 .dfa_size_limit(REGEX_SIZE_LIMIT)
+                .nest_limit(REGEX_NEST_LIMIT)
                 .build()
                 .map_err(|err| SortError::InvalidRegex {
                     pattern: pred.value.clone(),

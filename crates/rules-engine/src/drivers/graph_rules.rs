@@ -1,7 +1,7 @@
 //! Microsoft Graph Message Rules (`/me/mailFolders/inbox/messageRules`) &
 //! Automatic Replies (`/me/mailboxSettings`) [`engine::ServerRulesDriver`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use async_trait::async_trait;
 use chrono::{DateTime, NaiveDateTime, Utc};
@@ -13,16 +13,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use storage_core::ServerRuleMirror;
 use url::Url;
-use uuid::Uuid;
 
 use crate::compiler::{
     CompiledServerRules, GraphMessageRulePayload, GraphRuleActions, GraphRuleConditions,
     OffloadNameMap, OffloadTarget, compile_longest_prefix,
 };
 use crate::transport::{
-    HttpAuth, RulesHttpTransport, check_cancelled, encode_path_segment, join_base_url,
-    map_http_status, sha256_hex,
+    HttpAuth, MAX_HTTP_RESPONSE_BYTES, RulesHttpTransport, check_cancelled, deterministic_rule_id,
+    encode_safe_path_segment, join_base_url, map_http_status_with_headers, send_bounded,
+    sha256_hex, validate_same_origin_url,
 };
+
+/// Maximum `@odata.nextLink` pagination pages followed while listing Graph message rules.
+const MAX_GRAPH_RULE_PAGES: usize = 32;
 
 /// Configuration for [`GraphRulesDriver`].
 #[derive(Debug, Clone)]
@@ -67,6 +70,8 @@ struct RemoteGraphRule {
 struct GraphRuleListResponse {
     #[serde(default)]
     value: Vec<RemoteGraphRule>,
+    #[serde(rename = "@odata.nextLink", default)]
+    next_link: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -105,44 +110,59 @@ impl GraphRulesDriver {
         Self { config }
     }
 
-    /// Lists inbox message rules via `GET /v1.0/me/mailFolders/inbox/messageRules`.
+    /// Lists inbox message rules via `GET /v1.0/me/mailFolders/inbox/messageRules`,
+    /// following same-origin `@odata.nextLink` pages within [`MAX_GRAPH_RULE_PAGES`].
     pub async fn list_raw_rules(
         &self,
         ctx: &DriverCtx,
     ) -> DriverResult<Vec<(String, GraphMessageRulePayload)>> {
-        check_cancelled(ctx)?;
-        let url = join_base_url(
+        let mut next_url = Some(join_base_url(
             &self.config.base_url,
             "v1.0/me/mailFolders/inbox/messageRules",
-        )?;
-        let req = self
-            .config
-            .transport
-            .prepare_request(ctx, Method::GET, &url)?;
-        let resp =
-            self.config
-                .auth
-                .apply(req)?
-                .send()
-                .await
-                .map_err(|err| DriverError::Transport {
-                    detail: format!("Graph list messageRules failed: {err}"),
+        )?);
+        let mut visited = HashSet::new();
+        let mut all_rules = Vec::new();
+        let mut pages = 0usize;
+
+        while let Some(url) = next_url.take() {
+            check_cancelled(ctx)?;
+            pages += 1;
+            if pages > MAX_GRAPH_RULE_PAGES {
+                return Err(DriverError::Transport {
+                    detail: format!(
+                        "Graph messageRules pagination exceeded maximum page bound ({MAX_GRAPH_RULE_PAGES})"
+                    ),
+                });
+            }
+            if !visited.insert(url.as_str().to_owned()) {
+                return Err(DriverError::Transport {
+                    detail: "Graph messageRules pagination cycle detected on @odata.nextLink"
+                        .to_owned(),
+                });
+            }
+
+            let req = self
+                .config
+                .transport
+                .prepare_request(ctx, Method::GET, &url)?;
+            let authed = self.config.auth.apply(req)?;
+            let (status, headers, bytes) =
+                send_bounded(authed, MAX_HTTP_RESPONSE_BYTES, "Graph list messageRules").await?;
+            if !status.is_success() {
+                return Err(map_http_status_with_headers(
+                    status,
+                    &headers,
+                    &bytes,
+                    "graph_rule",
+                    "list",
+                ));
+            }
+            let parsed: GraphRuleListResponse =
+                serde_json::from_slice(&bytes).map_err(|err| DriverError::Transport {
+                    detail: format!("invalid Graph messageRules list JSON: {err}"),
                 })?;
-        let status = resp.status();
-        let bytes = resp.bytes().await.map_err(|err| DriverError::Transport {
-            detail: format!("Graph list messageRules read error: {err}"),
-        })?;
-        if !status.is_success() {
-            return Err(map_http_status(status, &bytes, "graph_rule", "list"));
-        }
-        let parsed: GraphRuleListResponse =
-            serde_json::from_slice(&bytes).map_err(|err| DriverError::Transport {
-                detail: format!("invalid Graph messageRules list JSON: {err}"),
-            })?;
-        Ok(parsed
-            .value
-            .into_iter()
-            .map(|r| {
+
+            all_rules.extend(parsed.value.into_iter().map(|r| {
                 (
                     r.id,
                     GraphMessageRulePayload {
@@ -154,8 +174,18 @@ impl GraphRulesDriver {
                         actions: r.actions,
                     },
                 )
-            })
-            .collect())
+            }));
+
+            if let Some(raw_next) = parsed.next_link {
+                let candidate = Url::parse(&raw_next).map_err(|err| DriverError::InvalidInput {
+                    detail: format!("invalid Graph @odata.nextLink URL: {err}"),
+                })?;
+                validate_same_origin_url(&self.config.base_url, &candidate)?;
+                self.config.transport.validate_url(ctx, &candidate)?;
+                next_url = Some(candidate);
+            }
+        }
+        Ok(all_rules)
     }
 
     /// Creates a Graph inbox rule via `POST /v1.0/me/mailFolders/inbox/messageRules`.
@@ -176,23 +206,22 @@ impl GraphRulesDriver {
             .config
             .transport
             .prepare_request(ctx, Method::POST, &url)?;
-        let resp = self
+        let authed = self
             .config
             .auth
             .apply(req)?
             .header(CONTENT_TYPE, "application/json")
-            .body(body_bytes)
-            .send()
-            .await
-            .map_err(|err| DriverError::Transport {
-                detail: format!("Graph create messageRule failed: {err}"),
-            })?;
-        let status = resp.status();
-        let bytes = resp.bytes().await.map_err(|err| DriverError::Transport {
-            detail: format!("Graph create messageRule read error: {err}"),
-        })?;
+            .body(body_bytes);
+        let (status, headers, bytes) =
+            send_bounded(authed, MAX_HTTP_RESPONSE_BYTES, "Graph create messageRule").await?;
         if !status.is_success() {
-            return Err(map_http_status(status, &bytes, "graph_rule", "create"));
+            return Err(map_http_status_with_headers(
+                status,
+                &headers,
+                &bytes,
+                "graph_rule",
+                "create",
+            ));
         }
         let created: RemoteGraphRule =
             serde_json::from_slice(&bytes).map_err(|err| DriverError::Transport {
@@ -209,10 +238,8 @@ impl GraphRulesDriver {
         payload: &GraphMessageRulePayload,
     ) -> DriverResult<()> {
         check_cancelled(ctx)?;
-        let path = format!(
-            "v1.0/me/mailFolders/inbox/messageRules/{}",
-            encode_path_segment(rule_id)
-        );
+        let safe_id = encode_safe_path_segment("graph_rule", rule_id)?;
+        let path = format!("v1.0/me/mailFolders/inbox/messageRules/{safe_id}");
         let url = join_base_url(&self.config.base_url, &path)?;
         let body_bytes = serde_json::to_vec(payload).map_err(|err| DriverError::InvalidInput {
             detail: format!("failed to serialize Graph rule patch: {err}"),
@@ -221,23 +248,22 @@ impl GraphRulesDriver {
             .config
             .transport
             .prepare_request(ctx, Method::PATCH, &url)?;
-        let resp = self
+        let authed = self
             .config
             .auth
             .apply(req)?
             .header(CONTENT_TYPE, "application/json")
-            .body(body_bytes)
-            .send()
-            .await
-            .map_err(|err| DriverError::Transport {
-                detail: format!("Graph patch messageRule failed: {err}"),
-            })?;
-        let status = resp.status();
-        let bytes = resp.bytes().await.map_err(|err| DriverError::Transport {
-            detail: format!("Graph patch messageRule read error: {err}"),
-        })?;
+            .body(body_bytes);
+        let (status, headers, bytes) =
+            send_bounded(authed, MAX_HTTP_RESPONSE_BYTES, "Graph patch messageRule").await?;
         if !status.is_success() {
-            return Err(map_http_status(status, &bytes, "graph_rule", rule_id));
+            return Err(map_http_status_with_headers(
+                status,
+                &headers,
+                &bytes,
+                "graph_rule",
+                rule_id,
+            ));
         }
         Ok(())
     }
@@ -245,30 +271,24 @@ impl GraphRulesDriver {
     /// Deletes a Graph inbox rule via `DELETE /v1.0/me/mailFolders/inbox/messageRules/{id}`.
     pub async fn delete_rule(&self, ctx: &DriverCtx, rule_id: &str) -> DriverResult<()> {
         check_cancelled(ctx)?;
-        let path = format!(
-            "v1.0/me/mailFolders/inbox/messageRules/{}",
-            encode_path_segment(rule_id)
-        );
+        let safe_id = encode_safe_path_segment("graph_rule", rule_id)?;
+        let path = format!("v1.0/me/mailFolders/inbox/messageRules/{safe_id}");
         let url = join_base_url(&self.config.base_url, &path)?;
         let req = self
             .config
             .transport
             .prepare_request(ctx, Method::DELETE, &url)?;
-        let resp =
-            self.config
-                .auth
-                .apply(req)?
-                .send()
-                .await
-                .map_err(|err| DriverError::Transport {
-                    detail: format!("Graph delete messageRule failed: {err}"),
-                })?;
-        let status = resp.status();
-        let bytes = resp.bytes().await.map_err(|err| DriverError::Transport {
-            detail: format!("Graph delete messageRule read error: {err}"),
-        })?;
+        let authed = self.config.auth.apply(req)?;
+        let (status, headers, bytes) =
+            send_bounded(authed, MAX_HTTP_RESPONSE_BYTES, "Graph delete messageRule").await?;
         if !status.is_success() {
-            return Err(map_http_status(status, &bytes, "graph_rule", rule_id));
+            return Err(map_http_status_with_headers(
+                status,
+                &headers,
+                &bytes,
+                "graph_rule",
+                rule_id,
+            ));
         }
         Ok(())
     }
@@ -363,21 +383,21 @@ impl ServerRulesDriver for GraphRulesDriver {
             .config
             .transport
             .prepare_request(ctx, Method::GET, &url)?;
-        let resp =
-            self.config
-                .auth
-                .apply(req)?
-                .send()
-                .await
-                .map_err(|err| DriverError::Transport {
-                    detail: format!("Graph get automaticRepliesSetting failed: {err}"),
-                })?;
-        let status = resp.status();
-        let bytes = resp.bytes().await.map_err(|err| DriverError::Transport {
-            detail: format!("Graph get automaticRepliesSetting read error: {err}"),
-        })?;
+        let authed = self.config.auth.apply(req)?;
+        let (status, headers, bytes) = send_bounded(
+            authed,
+            MAX_HTTP_RESPONSE_BYTES,
+            "Graph get automaticRepliesSetting",
+        )
+        .await?;
         if !status.is_success() {
-            return Err(map_http_status(status, &bytes, "graph_ooo", "me"));
+            return Err(map_http_status_with_headers(
+                status,
+                &headers,
+                &bytes,
+                "graph_ooo",
+                "me",
+            ));
         }
         let setting: GraphAutoRepliesSetting =
             serde_json::from_slice(&bytes).map_err(|err| DriverError::Transport {
@@ -466,23 +486,26 @@ impl ServerRulesDriver for GraphRulesDriver {
             .config
             .transport
             .prepare_request(ctx, Method::PATCH, &url)?;
-        let resp = self
+        let authed = self
             .config
             .auth
             .apply(req)?
             .header(CONTENT_TYPE, "application/json")
-            .body(body_bytes)
-            .send()
-            .await
-            .map_err(|err| DriverError::Transport {
-                detail: format!("Graph patch mailboxSettings failed: {err}"),
-            })?;
-        let status = resp.status();
-        let bytes = resp.bytes().await.map_err(|err| DriverError::Transport {
-            detail: format!("Graph patch mailboxSettings read error: {err}"),
-        })?;
+            .body(body_bytes);
+        let (status, headers, bytes) = send_bounded(
+            authed,
+            MAX_HTTP_RESPONSE_BYTES,
+            "Graph patch mailboxSettings",
+        )
+        .await?;
         if !status.is_success() {
-            return Err(map_http_status(status, &bytes, "graph_ooo", "me"));
+            return Err(map_http_status_with_headers(
+                status,
+                &headers,
+                &bytes,
+                "graph_ooo",
+                "me",
+            ));
         }
         Ok(())
     }
@@ -496,16 +519,4 @@ fn parse_graph_datetime(raw: &str) -> Option<DateTime<Utc>> {
     NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%S")
         .ok()
         .map(|naive| naive.and_utc())
-}
-
-fn deterministic_rule_id(namespace: &str, remote_id: &str) -> RuleId {
-    let hex = sha256_hex(format!("{namespace}:{remote_id}").as_bytes());
-    let mut bytes = [0u8; 16];
-    for (idx, chunk) in hex.as_bytes()[..32].as_chunks::<2>().0.iter().enumerate() {
-        let pair = std::str::from_utf8(chunk).unwrap_or("00");
-        bytes[idx] = u8::from_str_radix(pair, 16).unwrap_or(0);
-    }
-    bytes[6] = (bytes[6] & 0x0f) | 0x50;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    RuleId::from_uuid(Uuid::from_bytes(bytes))
 }

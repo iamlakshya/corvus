@@ -37,6 +37,9 @@ pub enum CompilerError {
 
     #[error("rule '{rule_id}' has invalid action list: {detail}")]
     InvalidActions { rule_id: RuleId, detail: String },
+
+    #[error("unsupported rule condition for target compiler: {detail}")]
+    UnsupportedCondition { detail: String },
 }
 
 /// Name resolution maps translating canonical IDs into provider-specific folder/label names.
@@ -261,8 +264,19 @@ fn check_sieve_support(rule: &MailRule, profile: &SieveExtensionProfile) -> Opti
             RuleField::AuthVerdict | RuleField::Category => {
                 return Some(format!("Sieve lacks native {:?} predicate", cond.field));
             }
-            RuleField::Body if !profile.body => {
-                return Some("Sieve server does not advertise 'body' extension".to_owned());
+            RuleField::Body => {
+                if !profile.body {
+                    return Some("Sieve server does not advertise 'body' extension".to_owned());
+                }
+                if matches!(
+                    cond.op,
+                    RuleOp::Exists | RuleOp::GreaterThan | RuleOp::LessThan
+                ) {
+                    return Some(format!(
+                        "Sieve body test does not support {:?} operator",
+                        cond.op
+                    ));
+                }
             }
             RuleField::Header(name) => {
                 if validate_sieve_header_name(name).is_err() {
@@ -282,7 +296,14 @@ fn check_sieve_support(rule: &MailRule, profile: &SieveExtensionProfile) -> Opti
                     return Some("Sieve size threshold must be an unsigned integer".to_owned());
                 }
             }
-            _ => {}
+            _ => {
+                if matches!(cond.op, RuleOp::GreaterThan | RuleOp::LessThan) {
+                    return Some(format!(
+                        "Sieve does not support {:?} on {:?} without relational extension",
+                        cond.op, cond.field
+                    ));
+                }
+            }
         }
         if matches!(cond.op, RuleOp::MatchesRegex) && !profile.regex {
             return Some("Sieve server does not advertise 'regex' extension".to_owned());
@@ -349,13 +370,23 @@ fn check_gmail_support(rule: &MailRule) -> Option<String> {
                     cond.field
                 ));
             }
-            RuleField::SizeBytes
+            RuleField::SizeBytes => {
                 if !matches!(cond.op, RuleOp::GreaterThan | RuleOp::LessThan)
-                    || cond.value.trim().parse::<u64>().is_err() =>
-            {
-                return Some("Gmail size filter requires numeric GreaterThan/LessThan".to_owned());
+                    || cond.value.trim().parse::<u64>().is_err()
+                {
+                    return Some(
+                        "Gmail size filter requires numeric GreaterThan/LessThan".to_owned(),
+                    );
+                }
             }
-            _ => {}
+            _ => {
+                if matches!(cond.op, RuleOp::GreaterThan | RuleOp::LessThan) {
+                    return Some(format!(
+                        "Gmail filters do not support {:?} on {:?}",
+                        cond.op, cond.field
+                    ));
+                }
+            }
         }
     }
     for action in &rule.actions {
@@ -391,11 +422,41 @@ fn check_graph_support(rule: &MailRule) -> Option<String> {
                 ));
             }
         }
-        if matches!(cond.field, RuleField::AuthVerdict | RuleField::Category) {
-            return Some(format!(
-                "Graph messageRules do not support {:?} condition field",
-                cond.field
-            ));
+        match &cond.field {
+            RuleField::AuthVerdict | RuleField::Category => {
+                return Some(format!(
+                    "Graph messageRules do not support {:?} condition field",
+                    cond.field
+                ));
+            }
+            RuleField::SizeBytes => {
+                if !matches!(cond.op, RuleOp::GreaterThan | RuleOp::LessThan)
+                    || cond.value.trim().parse::<u64>().is_err()
+                {
+                    return Some(
+                        "Graph size filter requires numeric GreaterThan/LessThan".to_owned(),
+                    );
+                }
+            }
+            RuleField::Header(name) => {
+                if validate_sieve_header_name(name).is_err() {
+                    return Some(format!("invalid header name '{name}' for Graph rule"));
+                }
+                if matches!(cond.op, RuleOp::GreaterThan | RuleOp::LessThan) {
+                    return Some(format!(
+                        "Graph messageRules do not support {:?} on Header",
+                        cond.op
+                    ));
+                }
+            }
+            _ => {
+                if matches!(cond.op, RuleOp::GreaterThan | RuleOp::LessThan) {
+                    return Some(format!(
+                        "Graph messageRules do not support {:?} on {:?}",
+                        cond.op, cond.field
+                    ));
+                }
+            }
         }
     }
     for action in &rule.actions {

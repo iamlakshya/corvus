@@ -10,15 +10,15 @@ use reqwest::header::CONTENT_TYPE;
 use serde::{Deserialize, Serialize};
 use storage_core::ServerRuleMirror;
 use url::Url;
-use uuid::Uuid;
 
 use crate::compiler::{
     CompiledServerRules, GmailFilterAction, GmailFilterCriteria, GmailFilterPayload,
     OffloadNameMap, OffloadTarget, compile_longest_prefix,
 };
 use crate::transport::{
-    HttpAuth, RulesHttpTransport, check_cancelled, encode_path_segment, join_base_url,
-    map_http_status, sha256_hex,
+    HttpAuth, MAX_HTTP_RESPONSE_BYTES, RulesHttpTransport, check_cancelled, deterministic_rule_id,
+    encode_safe_path_segment, join_base_url, map_http_status_with_headers, send_bounded,
+    sha256_hex,
 };
 
 /// Configuration for [`GmailFiltersDriver`].
@@ -104,21 +104,17 @@ impl GmailFiltersDriver {
             .config
             .transport
             .prepare_request(ctx, Method::GET, &url)?;
-        let resp =
-            self.config
-                .auth
-                .apply(req)?
-                .send()
-                .await
-                .map_err(|err| DriverError::Transport {
-                    detail: format!("Gmail list filters failed: {err}"),
-                })?;
-        let status = resp.status();
-        let body = resp.bytes().await.map_err(|err| DriverError::Transport {
-            detail: format!("Gmail list filters read error: {err}"),
-        })?;
+        let authed = self.config.auth.apply(req)?;
+        let (status, headers, body) =
+            send_bounded(authed, MAX_HTTP_RESPONSE_BYTES, "Gmail list filters").await?;
         if !status.is_success() {
-            return Err(map_http_status(status, &body, "gmail_filter", "list"));
+            return Err(map_http_status_with_headers(
+                status,
+                &headers,
+                &body,
+                "gmail_filter",
+                "list",
+            ));
         }
         let parsed: ListFiltersResponse =
             serde_json::from_slice(&body).map_err(|err| DriverError::Transport {
@@ -155,23 +151,22 @@ impl GmailFiltersDriver {
             .config
             .transport
             .prepare_request(ctx, Method::POST, &url)?;
-        let resp = self
+        let authed = self
             .config
             .auth
             .apply(req)?
             .header(CONTENT_TYPE, "application/json")
-            .body(body_bytes)
-            .send()
-            .await
-            .map_err(|err| DriverError::Transport {
-                detail: format!("Gmail create filter failed: {err}"),
-            })?;
-        let status = resp.status();
-        let bytes = resp.bytes().await.map_err(|err| DriverError::Transport {
-            detail: format!("Gmail create filter read error: {err}"),
-        })?;
+            .body(body_bytes);
+        let (status, headers, bytes) =
+            send_bounded(authed, MAX_HTTP_RESPONSE_BYTES, "Gmail create filter").await?;
         if !status.is_success() {
-            return Err(map_http_status(status, &bytes, "gmail_filter", "create"));
+            return Err(map_http_status_with_headers(
+                status,
+                &headers,
+                &bytes,
+                "gmail_filter",
+                "create",
+            ));
         }
         let created: RemoteGmailFilter =
             serde_json::from_slice(&bytes).map_err(|err| DriverError::Transport {
@@ -183,30 +178,24 @@ impl GmailFiltersDriver {
     /// Deletes a Gmail filter via `DELETE users/me/settings/filters/{id}`.
     pub async fn delete_filter(&self, ctx: &DriverCtx, filter_id: &str) -> DriverResult<()> {
         check_cancelled(ctx)?;
-        let path = format!(
-            "gmail/v1/users/me/settings/filters/{}",
-            encode_path_segment(filter_id)
-        );
+        let safe_id = encode_safe_path_segment("gmail_filter", filter_id)?;
+        let path = format!("gmail/v1/users/me/settings/filters/{safe_id}");
         let url = join_base_url(&self.config.base_url, &path)?;
         let req = self
             .config
             .transport
             .prepare_request(ctx, Method::DELETE, &url)?;
-        let resp =
-            self.config
-                .auth
-                .apply(req)?
-                .send()
-                .await
-                .map_err(|err| DriverError::Transport {
-                    detail: format!("Gmail delete filter failed: {err}"),
-                })?;
-        let status = resp.status();
-        let bytes = resp.bytes().await.map_err(|err| DriverError::Transport {
-            detail: format!("Gmail delete filter read error: {err}"),
-        })?;
+        let authed = self.config.auth.apply(req)?;
+        let (status, headers, bytes) =
+            send_bounded(authed, MAX_HTTP_RESPONSE_BYTES, "Gmail delete filter").await?;
         if !status.is_success() {
-            return Err(map_http_status(status, &bytes, "gmail_filter", filter_id));
+            return Err(map_http_status_with_headers(
+                status,
+                &headers,
+                &bytes,
+                "gmail_filter",
+                filter_id,
+            ));
         }
         Ok(())
     }
@@ -299,21 +288,17 @@ impl ServerRulesDriver for GmailFiltersDriver {
             .config
             .transport
             .prepare_request(ctx, Method::GET, &url)?;
-        let resp =
-            self.config
-                .auth
-                .apply(req)?
-                .send()
-                .await
-                .map_err(|err| DriverError::Transport {
-                    detail: format!("Gmail get vacation failed: {err}"),
-                })?;
-        let status = resp.status();
-        let bytes = resp.bytes().await.map_err(|err| DriverError::Transport {
-            detail: format!("Gmail get vacation read error: {err}"),
-        })?;
+        let authed = self.config.auth.apply(req)?;
+        let (status, headers, bytes) =
+            send_bounded(authed, MAX_HTTP_RESPONSE_BYTES, "Gmail get vacation").await?;
         if !status.is_success() {
-            return Err(map_http_status(status, &bytes, "gmail_vacation", "me"));
+            return Err(map_http_status_with_headers(
+                status,
+                &headers,
+                &bytes,
+                "gmail_vacation",
+                "me",
+            ));
         }
         let settings: GmailVacationSettings =
             serde_json::from_slice(&bytes).map_err(|err| DriverError::Transport {
@@ -355,23 +340,22 @@ impl ServerRulesDriver for GmailFiltersDriver {
             .config
             .transport
             .prepare_request(ctx, Method::PUT, &url)?;
-        let resp = self
+        let authed = self
             .config
             .auth
             .apply(req)?
             .header(CONTENT_TYPE, "application/json")
-            .body(body_bytes)
-            .send()
-            .await
-            .map_err(|err| DriverError::Transport {
-                detail: format!("Gmail put vacation failed: {err}"),
-            })?;
-        let status = resp.status();
-        let bytes = resp.bytes().await.map_err(|err| DriverError::Transport {
-            detail: format!("Gmail put vacation read error: {err}"),
-        })?;
+            .body(body_bytes);
+        let (status, headers, bytes) =
+            send_bounded(authed, MAX_HTTP_RESPONSE_BYTES, "Gmail put vacation").await?;
         if !status.is_success() {
-            return Err(map_http_status(status, &bytes, "gmail_vacation", "me"));
+            return Err(map_http_status_with_headers(
+                status,
+                &headers,
+                &bytes,
+                "gmail_vacation",
+                "me",
+            ));
         }
         Ok(())
     }
@@ -380,16 +364,4 @@ impl ServerRulesDriver for GmailFiltersDriver {
 fn parse_epoch_millis(raw: &str) -> Option<DateTime<Utc>> {
     let millis = raw.trim().parse::<i64>().ok()?;
     Utc.timestamp_millis_opt(millis).single()
-}
-
-fn deterministic_rule_id(namespace: &str, remote_id: &str) -> RuleId {
-    let hex = sha256_hex(format!("{namespace}:{remote_id}").as_bytes());
-    let mut bytes = [0u8; 16];
-    for (idx, chunk) in hex.as_bytes()[..32].as_chunks::<2>().0.iter().enumerate() {
-        let pair = std::str::from_utf8(chunk).unwrap_or("00");
-        bytes[idx] = u8::from_str_radix(pair, 16).unwrap_or(0);
-    }
-    bytes[6] = (bytes[6] & 0x0f) | 0x50;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    RuleId::from_uuid(Uuid::from_bytes(bytes))
 }

@@ -12,6 +12,10 @@ use crate::drivers::managesieve::ManageSieveCapabilities;
 pub const MAX_LINE_BYTES: usize = 16 * 1024;
 /// Maximum permitted byte length of a ManageSieve literal `{N}\r\n...` (1 MiB).
 pub const MAX_LITERAL_BYTES: usize = 1024 * 1024;
+/// Maximum permitted data lines in a single ManageSieve response block.
+pub const MAX_RESPONSE_LINES: usize = 4_096;
+/// Maximum total accumulated payload bytes in a single ManageSieve response block (2 MiB).
+pub const MAX_RESPONSE_TOTAL_BYTES: usize = 2 * 1024 * 1024;
 
 /// Parsed RFC 5804 response status (`OK`, `NO`, `BYE`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,11 +80,13 @@ pub async fn read_bounded_line<R: AsyncBufRead + Unpin>(reader: &mut R) -> Drive
 }
 
 /// Reads a complete ManageSieve response block terminating with `OK`, `NO`, or `BYE`,
-/// resolving any `{N}` literal payloads inline within `MAX_LITERAL_BYTES`.
+/// resolving any `{N}` literal payloads inline within `MAX_LITERAL_BYTES`,
+/// `MAX_RESPONSE_LINES`, and `MAX_RESPONSE_TOTAL_BYTES`.
 pub async fn read_response<R: AsyncBufRead + Unpin>(
     reader: &mut R,
 ) -> DriverResult<ManageSieveResponse> {
     let mut data_lines = Vec::new();
+    let mut total_bytes = 0usize;
 
     loop {
         let line = read_bounded_line(reader).await?;
@@ -92,11 +98,23 @@ pub async fn read_response<R: AsyncBufRead + Unpin>(
                 data_lines,
             });
         }
-        if let Some(lit_len) = parse_literal_length(&line) {
+        if data_lines.len() >= MAX_RESPONSE_LINES {
+            return Err(DriverError::Transport {
+                detail: format!("ManageSieve response exceeded {MAX_RESPONSE_LINES} line limit"),
+            });
+        }
+        if let Some(lit_len) = parse_literal_length(&line)? {
             if lit_len > MAX_LITERAL_BYTES {
                 return Err(DriverError::Transport {
                     detail: format!(
                         "ManageSieve literal ({lit_len} bytes) exceeds {MAX_LITERAL_BYTES} byte limit"
+                    ),
+                });
+            }
+            if total_bytes.saturating_add(lit_len) > MAX_RESPONSE_TOTAL_BYTES {
+                return Err(DriverError::Transport {
+                    detail: format!(
+                        "ManageSieve response exceeded {MAX_RESPONSE_TOTAL_BYTES} total byte limit"
                     ),
                 });
             }
@@ -108,12 +126,26 @@ pub async fn read_response<R: AsyncBufRead + Unpin>(
                     detail: format!("ManageSieve failed reading literal payload: {err}"),
                 })?;
             // Consume trailing CRLF after literal per RFC 5804 §4.
-            let _ = read_bounded_line(reader).await?;
+            let trailing = read_bounded_line(reader).await?;
+            if !trailing.is_empty() {
+                return Err(DriverError::Transport {
+                    detail: "ManageSieve unexpected trailing data after literal payload".to_owned(),
+                });
+            }
             let text = String::from_utf8(bytes).map_err(|err| DriverError::Transport {
                 detail: format!("ManageSieve literal is not valid UTF-8: {err}"),
             })?;
+            total_bytes = total_bytes.saturating_add(text.len());
             data_lines.push(text);
         } else {
+            total_bytes = total_bytes.saturating_add(line.len());
+            if total_bytes > MAX_RESPONSE_TOTAL_BYTES {
+                return Err(DriverError::Transport {
+                    detail: format!(
+                        "ManageSieve response exceeded {MAX_RESPONSE_TOTAL_BYTES} total byte limit"
+                    ),
+                });
+            }
             data_lines.push(line);
         }
     }
@@ -190,9 +222,15 @@ pub fn parse_quoted_tokens(line: &str) -> Vec<String> {
     out
 }
 
-/// Quotes a ManageSieve string argument, rejecting NUL/CR/LF control characters.
+/// Quotes a non-empty ManageSieve script-name argument, rejecting empty names and
+/// NUL/CR/LF/ASCII control characters per RFC 5804 §1.6.
 pub fn quote_ms_string(raw: &str) -> DriverResult<String> {
-    if raw.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n') {
+    if raw.is_empty() {
+        return Err(DriverError::InvalidInput {
+            detail: "ManageSieve script name must not be empty".to_owned(),
+        });
+    }
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return Err(DriverError::InvalidInput {
             detail: "ManageSieve string argument contains forbidden control characters".to_owned(),
         });
@@ -212,11 +250,13 @@ pub fn quote_ms_string(raw: &str) -> DriverResult<String> {
 
 /// Builds RFC 4616 SASL `PLAIN` base64 initial response (`\0user\0pass`).
 pub fn encode_sasl_plain(username: &str, password: &str) -> DriverResult<String> {
-    if username.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n')
+    if username.is_empty()
+        || username.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n')
         || password.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n')
     {
         return Err(DriverError::InvalidInput {
-            detail: "SASL PLAIN credentials contain forbidden control characters".to_owned(),
+            detail: "SASL PLAIN credentials are empty or contain forbidden control characters"
+                .to_owned(),
         });
     }
     let mut payload = Vec::with_capacity(username.len() + password.len() + 2);
@@ -229,15 +269,18 @@ pub fn encode_sasl_plain(username: &str, password: &str) -> DriverResult<String>
 
 /// Builds Google/Microsoft SASL `XOAUTH2` base64 initial response.
 pub fn encode_sasl_xoauth2(username: &str, access_token: &str) -> DriverResult<String> {
-    if username
-        .bytes()
-        .any(|b| b == 0 || b == 1 || b == b'\r' || b == b'\n')
+    if username.is_empty()
+        || access_token.is_empty()
+        || username
+            .bytes()
+            .any(|b| b == 0 || b == 1 || b == b'\r' || b == b'\n')
         || access_token
             .bytes()
             .any(|b| b == 0 || b == 1 || b == b'\r' || b == b'\n')
     {
         return Err(DriverError::InvalidInput {
-            detail: "SASL XOAUTH2 inputs contain forbidden control characters".to_owned(),
+            detail: "SASL XOAUTH2 inputs are empty or contain forbidden control characters"
+                .to_owned(),
         });
     }
     let raw = format!("user={username}\x01auth=Bearer {access_token}\x01\x01");
@@ -280,9 +323,21 @@ fn unquote_opt(raw: &str) -> String {
     }
 }
 
-fn parse_literal_length(line: &str) -> Option<usize> {
+fn parse_literal_length(line: &str) -> DriverResult<Option<usize>> {
     let trimmed = line.trim();
-    let inner = trimmed.strip_prefix('{')?.strip_suffix('}')?;
+    let Some(inner) = trimmed.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
+        return Ok(None);
+    };
     let digits = inner.strip_suffix('+').unwrap_or(inner);
-    digits.parse::<usize>().ok()
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Ok(None);
+    }
+    let len = digits
+        .parse::<usize>()
+        .map_err(|_| DriverError::Transport {
+            detail: format!(
+                "ManageSieve literal length '{digits}' overflows and exceeds {MAX_LITERAL_BYTES} byte limit"
+            ),
+        })?;
+    Ok(Some(len))
 }

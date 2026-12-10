@@ -9,13 +9,19 @@ use crate::compiler::{CompilerError, escape_sieve_string};
 
 /// Synthesizes an RFC 5230 `vacation` Sieve script from [`AutoReplyConfig`].
 pub fn synthesize_vacation_sieve(config: &AutoReplyConfig) -> Result<String, CompilerError> {
+    if config.body_text.as_bytes().contains(&0) {
+        return Err(CompilerError::ForbiddenControlChar);
+    }
+
     let mut requires = vec!["\"vacation\""];
     if config.starts_at.is_some() || config.ends_at.is_some() {
         requires.push("\"date\"");
         requires.push("\"relational\"");
     }
 
-    let meta_json = serde_json::to_string(config).unwrap_or_default();
+    let meta_json = serde_json::to_string(config)
+        .unwrap_or_default()
+        .replace(['\r', '\n', '\0'], " ");
     let escaped_subj = escape_sieve_string(&config.subject)?;
     let days = config.min_interval_days.max(1);
 
@@ -53,11 +59,16 @@ pub fn synthesize_vacation_sieve(config: &AutoReplyConfig) -> Result<String, Com
     let _ = writeln!(script, "{indent}    :days {days}");
     let _ = writeln!(script, "{indent}    :subject {escaped_subj}");
     let _ = writeln!(script, "{indent}    text:");
-    for line in config.body_text.lines() {
-        if line.starts_with('.') {
-            let _ = writeln!(script, ".{line}");
-        } else {
-            let _ = writeln!(script, "{line}");
+    // Normalize CRLF and bare CR to LF so attacker-controlled bare '\r' can never
+    // smuggle an unstuffed '.' terminator to break out of the RFC 5228 `text:` block.
+    let normalized_body = config.body_text.replace("\r\n", "\n").replace('\r', "\n");
+    if !normalized_body.is_empty() {
+        for line in normalized_body.split('\n') {
+            if line.starts_with('.') {
+                let _ = writeln!(script, ".{line}");
+            } else {
+                let _ = writeln!(script, "{line}");
+            }
         }
     }
     script.push_str(".\n;\n");

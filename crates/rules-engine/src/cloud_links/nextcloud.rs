@@ -11,10 +11,10 @@ use serde::Deserialize;
 use serde_json::Value;
 use url::Url;
 
-use crate::cloud_links::{CloudLinkProvider, sanitize_filename};
+use crate::cloud_links::{CloudLinkProvider, sanitize_filename, sanitize_relative_folder_path};
 use crate::transport::{
-    HttpAuth, RulesHttpTransport, check_cancelled, encode_path_segment, join_base_url,
-    map_http_status,
+    HttpAuth, MAX_HTTP_RESPONSE_BYTES, RulesHttpTransport, check_cancelled, encode_path_segment,
+    encode_safe_path_segment, join_base_url, map_http_status_with_headers, send_bounded,
 };
 
 /// Configuration for [`NextcloudLinkProvider`].
@@ -98,53 +98,46 @@ impl CloudLinkProvider for NextcloudLinkProvider {
         let filename = sanitize_filename(&req.filename)?;
         let total_len = payload.len();
 
-        let (dav_rel_path, ocs_share_path) = match &self.config.target_folder {
-            Some(folder) if !folder.trim().is_empty() => {
-                let raw_clean = folder.trim_matches('/');
-                let encoded_folder = raw_clean
-                    .split('/')
-                    .map(encode_path_segment)
-                    .collect::<Vec<_>>()
-                    .join("/");
-                (
-                    format!("{encoded_folder}/{}", encode_path_segment(&filename)),
-                    format!("/{raw_clean}/{filename}"),
-                )
-            }
-            _ => (encode_path_segment(&filename), format!("/{filename}")),
+        let safe_user = encode_safe_path_segment("nextcloud_username", &self.config.username)?;
+        let encoded_filename = encode_safe_path_segment("nextcloud_filename", &filename)?;
+        let folder_segments = match &self.config.target_folder {
+            Some(folder) => sanitize_relative_folder_path(folder)?,
+            None => Vec::new(),
+        };
+        let (dav_rel_path, ocs_share_path) = if folder_segments.is_empty() {
+            (encoded_filename, format!("/{filename}"))
+        } else {
+            let encoded_folder = folder_segments
+                .iter()
+                .map(|seg| encode_path_segment(seg))
+                .collect::<Vec<_>>()
+                .join("/");
+            let clean_folder = folder_segments.join("/");
+            (
+                format!("{encoded_folder}/{encoded_filename}"),
+                format!("/{clean_folder}/{filename}"),
+            )
         };
 
         // Step 1: WebDAV PUT file bytes.
-        let dav_path = format!(
-            "remote.php/dav/files/{}/{dav_rel_path}",
-            encode_path_segment(&self.config.username)
-        );
+        let dav_path = format!("remote.php/dav/files/{safe_user}/{dav_rel_path}");
         let dav_url = join_base_url(&self.config.base_url, &dav_path)?;
         let put_req = self
             .config
             .transport
             .prepare_request(ctx, Method::PUT, &dav_url)?;
-        let put_resp = self
+        let authed_put = self
             .config
             .auth
             .apply(put_req)?
             .header(CONTENT_TYPE, content_type)
-            .body(payload)
-            .send()
-            .await
-            .map_err(|err| DriverError::Transport {
-                detail: format!("Nextcloud WebDAV PUT failed: {err}"),
-            })?;
-        let put_status = put_resp.status();
-        let put_bytes = put_resp
-            .bytes()
-            .await
-            .map_err(|err| DriverError::Transport {
-                detail: format!("Nextcloud WebDAV PUT read error: {err}"),
-            })?;
+            .body(payload);
+        let (put_status, put_headers, put_bytes) =
+            send_bounded(authed_put, MAX_HTTP_RESPONSE_BYTES, "Nextcloud WebDAV PUT").await?;
         if !put_status.is_success() {
-            return Err(map_http_status(
+            return Err(map_http_status_with_headers(
                 put_status,
+                &put_headers,
                 &put_bytes,
                 "nextcloud_file",
                 &filename,
@@ -177,29 +170,24 @@ impl CloudLinkProvider for NextcloudLinkProvider {
             .config
             .transport
             .prepare_request(ctx, Method::POST, &ocs_url)?;
-        let ocs_resp = self
+        let authed_ocs = self
             .config
             .auth
             .apply(ocs_req)?
             .header("OCS-APIRequest", "true")
             .header(ACCEPT, "application/json")
             .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .body(form_body)
-            .send()
-            .await
-            .map_err(|err| DriverError::Transport {
-                detail: format!("Nextcloud OCS share creation failed: {err}"),
-            })?;
-        let ocs_status = ocs_resp.status();
-        let ocs_bytes = ocs_resp
-            .bytes()
-            .await
-            .map_err(|err| DriverError::Transport {
-                detail: format!("Nextcloud OCS share read error: {err}"),
-            })?;
+            .body(form_body);
+        let (ocs_status, ocs_headers, ocs_bytes) = send_bounded(
+            authed_ocs,
+            MAX_HTTP_RESPONSE_BYTES,
+            "Nextcloud OCS share creation",
+        )
+        .await?;
         if !ocs_status.is_success() {
-            return Err(map_http_status(
+            return Err(map_http_status_with_headers(
                 ocs_status,
+                &ocs_headers,
                 &ocs_bytes,
                 "nextcloud_share",
                 &filename,
@@ -245,10 +233,8 @@ impl CloudLinkProvider for NextcloudLinkProvider {
 
     async fn revoke_share_link(&self, ctx: &DriverCtx, link_id: &str) -> DriverResult<()> {
         check_cancelled(ctx)?;
-        let path = format!(
-            "ocs/v2.php/apps/files_sharing/api/v1/shares/{}",
-            encode_path_segment(link_id)
-        );
+        let safe_id = encode_safe_path_segment("nextcloud_share", link_id)?;
+        let path = format!("ocs/v2.php/apps/files_sharing/api/v1/shares/{safe_id}");
         let mut url = join_base_url(&self.config.base_url, &path)?;
         url.set_query(Some("format=json"));
 
@@ -256,23 +242,26 @@ impl CloudLinkProvider for NextcloudLinkProvider {
             .config
             .transport
             .prepare_request(ctx, Method::DELETE, &url)?;
-        let resp = self
+        let authed = self
             .config
             .auth
             .apply(req)?
             .header("OCS-APIRequest", "true")
-            .header(ACCEPT, "application/json")
-            .send()
-            .await
-            .map_err(|err| DriverError::Transport {
-                detail: format!("Nextcloud OCS delete share failed: {err}"),
-            })?;
-        let status = resp.status();
-        let bytes = resp.bytes().await.map_err(|err| DriverError::Transport {
-            detail: format!("Nextcloud OCS delete share read error: {err}"),
-        })?;
+            .header(ACCEPT, "application/json");
+        let (status, headers, bytes) = send_bounded(
+            authed,
+            MAX_HTTP_RESPONSE_BYTES,
+            "Nextcloud OCS delete share",
+        )
+        .await?;
         if !status.is_success() {
-            return Err(map_http_status(status, &bytes, "nextcloud_share", link_id));
+            return Err(map_http_status_with_headers(
+                status,
+                &headers,
+                &bytes,
+                "nextcloud_share",
+                link_id,
+            ));
         }
         Ok(())
     }

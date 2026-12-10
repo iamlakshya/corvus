@@ -13,7 +13,7 @@ use std::task::{Context, Poll};
 
 use async_trait::async_trait;
 use chrono::Utc;
-use core_model::{AutoReplyConfig, MailRule, RuleId};
+use core_model::{AutoReplyConfig, MailRule};
 use engine::{DriverCtx, DriverError, DriverResult, ServerRulesCapabilities, ServerRulesDriver};
 use runtime_net::{ensure_pre_tls_buffer_empty, server_name_from_str, upgrade_starttls};
 use serde::{Deserialize, Serialize};
@@ -32,7 +32,9 @@ use crate::drivers::managesieve_proto::{
     parse_quoted_tokens, quote_ms_string, read_response,
 };
 use crate::drivers::managesieve_vacation::{parse_vacation_metadata, synthesize_vacation_sieve};
-use crate::transport::{check_cancelled, map_net_error, sha256_hex};
+use crate::transport::{
+    check_cancelled, extract_sieve_rule_mirrors, map_net_error, redact_secrets, sha256_hex,
+};
 
 /// Default managed script name uploaded by [`ManageSieveDriver::sync_server_rules`].
 pub const DEFAULT_MANAGED_SCRIPT_NAME: &str = "corvus-managed";
@@ -244,6 +246,17 @@ impl ManageSieveDriver {
     /// authenticates, and returns an active session.
     async fn connect_and_auth(&self, ctx: &DriverCtx) -> DriverResult<Session> {
         check_cancelled(ctx)?;
+        if self.config.host.trim().is_empty()
+            || self
+                .config
+                .host
+                .bytes()
+                .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        {
+            return Err(DriverError::InvalidInput {
+                detail: "ManageSieve host is empty or contains invalid characters".to_owned(),
+            });
+        }
 
         let (mut reader, mut caps) = match self.config.tls_mode {
             ManageSieveTlsMode::ImplicitTls => {
@@ -342,7 +355,10 @@ impl ManageSieveDriver {
         let auth_resp = read_response(&mut reader).await?;
         if auth_resp.status != ResponseStatus::Ok {
             return Err(DriverError::AuthRequired {
-                detail: format!("ManageSieve AUTHENTICATE failed: {}", auth_resp.message),
+                detail: format!(
+                    "ManageSieve AUTHENTICATE failed: {}",
+                    redact_secrets(&auth_resp.message)
+                ),
             });
         }
         if !auth_resp.data_lines.is_empty() {
@@ -521,24 +537,11 @@ impl ServerRulesDriver for ManageSieveDriver {
         let body = exec_get_script(&mut session, &target_name).await?;
         session.logout().await;
 
-        let hash = sha256_hex(body.as_bytes());
-        let now = Utc::now();
-        let mut mirrors = Vec::new();
-        for line in body.lines() {
-            if let Some(rest) = line.strip_prefix("# corvus-rule-id: ")
-                && let Some(id_token) = rest.split_whitespace().next()
-                && let Ok(rule_id) = id_token.parse::<RuleId>()
-            {
-                mirrors.push(ServerRuleMirror {
-                    account_id: ctx.account_id,
-                    rule_id,
-                    remote_rule_id: format!("{target_name}:{rule_id}"),
-                    synced_hash: hash.clone(),
-                    synced_at: now,
-                });
-            }
-        }
-        Ok(mirrors)
+        Ok(extract_sieve_rule_mirrors(
+            ctx.account_id,
+            &target_name,
+            &body,
+        ))
     }
 
     async fn sync_server_rules(
@@ -565,7 +568,10 @@ impl ServerRulesDriver for ManageSieveDriver {
 
         let script_name = self.config.managed_script_name.clone();
         let CompiledServerRules::Sieve(compiled) = partition.compiled else {
-            let _ = exec_set_active(&mut session, None).await;
+            let scripts = exec_list_scripts(&mut session).await?;
+            if scripts.iter().any(|s| s.name == script_name && s.active) {
+                exec_set_active(&mut session, None).await?;
+            }
             session.logout().await;
             return Ok(Vec::new());
         };
@@ -628,8 +634,17 @@ impl ServerRulesDriver for ManageSieveDriver {
         let mut session = self.connect_and_auth(ctx).await?;
         let name = self.config.vacation_script_name.clone();
         if !config.enabled {
-            let _ = exec_set_active(&mut session, None).await;
-            let _ = exec_delete_script(&mut session, &name).await;
+            let scripts = exec_list_scripts(&mut session).await?;
+            if scripts.iter().any(|s| s.name == name && s.active) {
+                exec_set_active(&mut session, None).await?;
+            }
+            match exec_delete_script(&mut session, &name).await {
+                Ok(()) | Err(DriverError::NotFound { .. }) => {}
+                Err(err) => {
+                    session.logout().await;
+                    return Err(err);
+                }
+            }
             session.logout().await;
             return Ok(());
         }
@@ -687,6 +702,11 @@ async fn exec_get_script(session: &mut Session, name: &str) -> DriverResult<Stri
 }
 
 async fn exec_put_script(session: &mut Session, name: &str, script: &str) -> DriverResult<()> {
+    if script.as_bytes().contains(&0) {
+        return Err(DriverError::InvalidInput {
+            detail: "Sieve script contains forbidden NUL byte".to_owned(),
+        });
+    }
     if script.len() > MAX_LITERAL_BYTES {
         return Err(DriverError::InvalidInput {
             detail: format!("Sieve script exceeds {MAX_LITERAL_BYTES} byte limit"),
@@ -754,6 +774,11 @@ async fn exec_check_script(
     session: &mut Session,
     script: &str,
 ) -> DriverResult<SieveValidationResult> {
+    if script.as_bytes().contains(&0) {
+        return Err(DriverError::InvalidInput {
+            detail: "Sieve script contains forbidden NUL byte".to_owned(),
+        });
+    }
     if script.len() > MAX_LITERAL_BYTES {
         return Err(DriverError::InvalidInput {
             detail: format!("Sieve script exceeds {MAX_LITERAL_BYTES} byte limit"),

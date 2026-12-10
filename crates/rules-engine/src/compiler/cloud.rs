@@ -331,10 +331,16 @@ pub fn compile_graph_message_rules(
 }
 
 fn gmail_quote(raw: &str) -> String {
-    if raw.contains(char::is_whitespace) || raw.contains('"') {
-        format!("\"{}\"", raw.replace('"', "\\\""))
+    let cleaned = raw.replace(['\r', '\n', '\0'], " ");
+    let needs_quote = cleaned.contains(char::is_whitespace)
+        || cleaned
+            .chars()
+            .any(|c| matches!(c, '"' | '\\' | '(' | ')' | '{' | '}'));
+    if needs_quote {
+        let escaped = cleaned.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("\"{escaped}\"")
     } else {
-        raw.to_owned()
+        cleaned
     }
 }
 

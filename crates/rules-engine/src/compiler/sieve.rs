@@ -73,7 +73,7 @@ pub fn compile_sieve_script(
                 detail: err.to_string(),
             })?;
 
-        let safe_comment = rule.name.replace(['\r', '\n'], " ");
+        let safe_comment = rule.name.replace(['\r', '\n', '\0'], " ");
         let _ = writeln!(body, "# corvus-rule-id: {} ({})", rule.id, safe_comment);
 
         let test_expr = compile_sieve_rule_test(rule, &mut required)?;
@@ -178,22 +178,32 @@ fn compile_sieve_condition(
             compile_sieve_match("header", validated, cond, comp, required)
         }
         RuleField::SizeBytes => {
-            let n: u64 = cond.value.trim().parse().unwrap_or(0);
+            let n: u64 =
+                cond.value
+                    .trim()
+                    .parse()
+                    .map_err(|_| CompilerError::UnsupportedCondition {
+                        detail: format!("invalid Sieve size threshold '{}'", cond.value),
+                    })?;
             match cond.op {
                 RuleOp::GreaterThan => Ok(format!("size :over {n}")),
                 RuleOp::LessThan => Ok(format!("size :under {n}")),
-                _ => Ok("false".to_owned()),
+                other => Err(CompilerError::UnsupportedCondition {
+                    detail: format!("Sieve size test does not support {other:?}"),
+                }),
             }
         }
         RuleField::Body => {
             required.insert("body".to_owned());
-            let (negate, match_type, value) = sieve_match_parts(cond, required);
+            let (negate, match_type, value) = sieve_match_parts(cond, required)?;
             let escaped = escape_sieve_string(&value)?;
             let expr = format!("body :text {match_type}{comp} {escaped}");
             Ok(if negate { format!("not {expr}") } else { expr })
         }
         RuleField::HasAttachment | RuleField::AuthVerdict | RuleField::Category => {
-            Ok("false".to_owned())
+            Err(CompilerError::UnsupportedCondition {
+                detail: format!("Sieve lacks native {:?} predicate", cond.field),
+            })
         }
     }
 }
@@ -209,7 +219,7 @@ fn compile_sieve_match(
     if matches!(cond.op, RuleOp::Exists) {
         return Ok(format!("exists {hdr_q}"));
     }
-    let (negate, match_type, value) = sieve_match_parts(cond, required);
+    let (negate, match_type, value) = sieve_match_parts(cond, required)?;
     let val_q = escape_sieve_string(&value)?;
     let expr = format!("{test_kind} {match_type}{comp} {hdr_q} {val_q}");
     Ok(if negate { format!("not {expr}") } else { expr })
@@ -218,27 +228,29 @@ fn compile_sieve_match(
 fn sieve_match_parts(
     cond: &RuleCondition,
     required: &mut BTreeSet<String>,
-) -> (bool, &'static str, String) {
+) -> Result<(bool, &'static str, String), CompilerError> {
     match cond.op {
-        RuleOp::Contains => (false, ":contains", cond.value.clone()),
-        RuleOp::NotContains => (true, ":contains", cond.value.clone()),
-        RuleOp::Equals => (false, ":is", cond.value.clone()),
-        RuleOp::NotEquals => (true, ":is", cond.value.clone()),
-        RuleOp::StartsWith => (
+        RuleOp::Contains => Ok((false, ":contains", cond.value.clone())),
+        RuleOp::NotContains => Ok((true, ":contains", cond.value.clone())),
+        RuleOp::Equals => Ok((false, ":is", cond.value.clone())),
+        RuleOp::NotEquals => Ok((true, ":is", cond.value.clone())),
+        RuleOp::StartsWith => Ok((
             false,
             ":matches",
             format!("{}*", escape_sieve_glob_literal(&cond.value)),
-        ),
-        RuleOp::EndsWith => (
+        )),
+        RuleOp::EndsWith => Ok((
             false,
             ":matches",
             format!("*{}", escape_sieve_glob_literal(&cond.value)),
-        ),
+        )),
         RuleOp::MatchesRegex => {
             required.insert("regex".to_owned());
-            (false, ":regex", cond.value.clone())
+            Ok((false, ":regex", cond.value.clone()))
         }
-        _ => (false, ":contains", cond.value.clone()),
+        other => Err(CompilerError::UnsupportedCondition {
+            detail: format!("Sieve match test does not support {other:?}"),
+        }),
     }
 }
 

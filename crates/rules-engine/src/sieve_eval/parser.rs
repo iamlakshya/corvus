@@ -34,6 +34,12 @@ pub fn parse_sieve(script: &str) -> Result<SieveProgram, SieveError> {
             max: MAX_SIEVE_SCRIPT_BYTES,
         });
     }
+    if let Some(pos) = script.as_bytes().iter().position(|&b| b == 0) {
+        return Err(SieveError::Syntax {
+            pos,
+            detail: "Sieve script contains forbidden NUL byte".to_owned(),
+        });
+    }
     let tokens = tokenize(script)?;
     let mut parser = Parser { tokens, pos: 0 };
     parser.parse_program()
@@ -273,6 +279,15 @@ fn lex_multiline_text(input: &str, after_colon: usize) -> Result<(String, usize)
             detail: "multiline text: missing newline".to_owned(),
         });
     };
+    // RFC 5228 §2.4.2: only optional SP/HTAB and optional `# comment` may follow `text:` before CRLF/LF.
+    let header_tail = rest[..nl_offset].trim_end_matches('\r');
+    let trimmed_tail = header_tail.trim_start_matches([' ', '\t']);
+    if !trimmed_tail.is_empty() && !trimmed_tail.starts_with('#') {
+        return Err(SieveError::Syntax {
+            pos: after_colon,
+            detail: "unexpected trailing tokens after 'text:' before newline".to_owned(),
+        });
+    }
     let mut cursor = after_colon + nl_offset + 1;
     let mut out = String::new();
     while cursor < input.len() {
@@ -288,7 +303,12 @@ fn lex_multiline_text(input: &str, after_colon: usize) -> Result<(String, usize)
         if raw_line == "." {
             return Ok((out, cursor));
         }
-        let unstuffed = raw_line.strip_prefix("..").unwrap_or(raw_line);
+        // RFC 5228 §2.4.2 dot-unstuffing removes exactly ONE leading dot from lines starting with ".."
+        let unstuffed = if raw_line.starts_with("..") {
+            &raw_line[1..]
+        } else {
+            raw_line
+        };
         out.push_str(unstuffed);
         out.push('\n');
     }

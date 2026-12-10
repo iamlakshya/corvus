@@ -285,7 +285,15 @@ impl OooService {
             return Ok(LocalOooOutcome::SkippedInactive);
         }
 
-        let safety = evaluate_rfc3834_safety(req.inbound_message, req.headers, req.own_addresses);
+        let mut effective_own: Vec<String> = req.own_addresses.to_vec();
+        if !effective_own.iter().any(|a| {
+            a.trim()
+                .eq_ignore_ascii_case(req.from_identity.address.trim())
+        }) {
+            effective_own.push(req.from_identity.address.clone());
+        }
+
+        let safety = evaluate_rfc3834_safety(req.inbound_message, req.headers, &effective_own);
         if !safety.allowed {
             return Ok(LocalOooOutcome::SkippedUnsafe {
                 reasons: safety.block_reasons,
@@ -521,13 +529,29 @@ pub fn evaluate_rfc3834_safety(
     }
 
     for val in header_vals("return-path") {
-        let t = val.trim();
-        if t.is_empty() || t == "<>" {
+        let stripped = val
+            .trim()
+            .trim_matches(|c: char| c == '<' || c == '>' || c.is_ascii_whitespace());
+        if stripped.is_empty() {
             reasons.push("null_return_path".to_owned());
         }
     }
 
-    // Determine reply target (`Reply-To` or `From`) and check own/system sender addresses.
+    // Check every `From` address against `own_addresses` so spoofed/retargeted `Reply-To`
+    // headers cannot cause self-reply loops.
+    for from_addr in &message.from {
+        let from_norm = from_addr.address.trim();
+        if !from_norm.is_empty()
+            && own_addresses
+                .iter()
+                .any(|own| own.trim().eq_ignore_ascii_case(from_norm))
+        {
+            reasons.push("own_address_loop".to_owned());
+            break;
+        }
+    }
+
+    // Determine reply target (`Reply-To` or `From`) and check own/system/malformed addresses.
     let target = message
         .reply_to
         .first()
@@ -538,10 +562,18 @@ pub fn evaluate_rfc3834_safety(
         None => reasons.push("missing_sender_address".to_owned()),
         Some(addr) if addr.is_empty() => reasons.push("empty_sender_address".to_owned()),
         Some(addr) => {
+            if addr
+                .bytes()
+                .any(|b| b < 0x20 || b == 0x7f || b.is_ascii_whitespace())
+                || !addr.contains('@')
+            {
+                reasons.push("invalid_reply_target".to_owned());
+            }
             let lower = addr.to_ascii_lowercase();
             if own_addresses
                 .iter()
                 .any(|own| own.trim().eq_ignore_ascii_case(&lower))
+                && !reasons.iter().any(|r| r == "own_address_loop")
             {
                 reasons.push("own_address_loop".to_owned());
             }
@@ -600,7 +632,9 @@ fn build_auto_reply_mime(
         Some(name) if !name.is_empty() => {
             format!(
                 "\"{}\" <{}>",
-                sanitize_hdr(name).replace('"', "\\\""),
+                sanitize_hdr(name)
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\""),
                 sanitize_hdr(&from.address)
             )
         }

@@ -8,7 +8,7 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use core_model::{AutoReplyConfig, MailRule, RuleId};
+use core_model::{AutoReplyConfig, MailRule};
 use engine::{DriverCtx, DriverError, DriverResult, ServerRulesCapabilities, ServerRulesDriver};
 use reqwest::Method;
 use reqwest::header::CONTENT_TYPE;
@@ -22,7 +22,9 @@ use crate::compiler::{
     compile_longest_prefix,
 };
 use crate::transport::{
-    HttpAuth, RulesHttpTransport, check_cancelled, encode_path_segment, map_http_status, sha256_hex,
+    HttpAuth, MAX_HTTP_RESPONSE_BYTES, MAX_SIEVE_BLOB_BYTES, RulesHttpTransport, check_cancelled,
+    encode_safe_path_segment, extract_sieve_rule_mirrors, map_http_status_with_headers,
+    send_bounded, sha256_hex, validate_same_origin_url,
 };
 
 /// RFC 8620 core capability URN.
@@ -108,35 +110,33 @@ impl JmapSieveDriver {
         let Some(template) = &self.config.upload_url else {
             return Ok(format!("inline-{}", &sha256_hex(script.as_bytes())[..16]));
         };
-        let expanded = template.replace(
-            "{accountId}",
-            &encode_path_segment(&self.config.jmap_account_id),
-        );
+        let encoded_acct =
+            encode_safe_path_segment("jmap_account_id", &self.config.jmap_account_id)?;
+        let expanded = template.replace("{accountId}", &encoded_acct);
         let url = Url::parse(&expanded).map_err(|err| DriverError::InvalidInput {
-            detail: format!("invalid JMAP upload URL '{expanded}': {err}"),
+            detail: format!("invalid JMAP upload URL: {err}"),
         })?;
+        validate_same_origin_url(&self.config.api_url, &url)?;
         let req = self
             .config
             .transport
             .prepare_request(ctx, Method::POST, &url)?;
-        let resp = self
+        let authed = self
             .config
             .auth
             .apply(req)?
             .header(CONTENT_TYPE, "application/sieve")
-            .body(script.as_bytes().to_vec())
-            .send()
-            .await
-            .map_err(|err| DriverError::Transport {
-                detail: format!("JMAP Sieve blob upload failed: {err}"),
-            })?;
-
-        let status = resp.status();
-        let body = resp.bytes().await.map_err(|err| DriverError::Transport {
-            detail: format!("JMAP Sieve upload response read error: {err}"),
-        })?;
+            .body(script.as_bytes().to_vec());
+        let (status, headers, body) =
+            send_bounded(authed, MAX_HTTP_RESPONSE_BYTES, "JMAP Sieve blob upload").await?;
         if !status.is_success() {
-            return Err(map_http_status(status, &body, "sieve_blob", "upload"));
+            return Err(map_http_status_with_headers(
+                status,
+                &headers,
+                &body,
+                "sieve_blob",
+                "upload",
+            ));
         }
         let parsed: Value =
             serde_json::from_slice(&body).map_err(|err| DriverError::Transport {
@@ -163,38 +163,35 @@ impl JmapSieveDriver {
                 detail: "JMAP download_url is not configured".to_owned(),
             });
         };
+        let encoded_acct =
+            encode_safe_path_segment("jmap_account_id", &self.config.jmap_account_id)?;
+        let encoded_blob = encode_safe_path_segment("jmap_blob_id", blob_id)?;
         let expanded = template
-            .replace(
-                "{accountId}",
-                &encode_path_segment(&self.config.jmap_account_id),
-            )
-            .replace("{blobId}", &encode_path_segment(blob_id))
+            .replace("{accountId}", &encoded_acct)
+            .replace("{blobId}", &encoded_blob)
             .replace("{name}", "script.sieve")
             .replace("{type}", "application%2Fsieve");
         let url = Url::parse(&expanded).map_err(|err| DriverError::InvalidInput {
-            detail: format!("invalid JMAP download URL '{expanded}': {err}"),
+            detail: format!("invalid JMAP download URL: {err}"),
         })?;
+        validate_same_origin_url(&self.config.api_url, &url)?;
         let req = self
             .config
             .transport
             .prepare_request(ctx, Method::GET, &url)?;
-        let resp =
-            self.config
-                .auth
-                .apply(req)?
-                .send()
-                .await
-                .map_err(|err| DriverError::Transport {
-                    detail: format!("JMAP Sieve blob download failed: {err}"),
-                })?;
-        let status = resp.status();
-        let body = resp.bytes().await.map_err(|err| DriverError::Transport {
-            detail: format!("JMAP Sieve blob read error: {err}"),
-        })?;
+        let authed = self.config.auth.apply(req)?;
+        let (status, headers, body) =
+            send_bounded(authed, MAX_SIEVE_BLOB_BYTES, "JMAP Sieve blob download").await?;
         if !status.is_success() {
-            return Err(map_http_status(status, &body, "sieve_blob", blob_id));
+            return Err(map_http_status_with_headers(
+                status,
+                &headers,
+                &body,
+                "sieve_blob",
+                blob_id,
+            ));
         }
-        String::from_utf8(body.to_vec()).map_err(|err| DriverError::Transport {
+        String::from_utf8(body).map_err(|err| DriverError::Transport {
             detail: format!("JMAP Sieve blob is not UTF-8: {err}"),
         })
     }
@@ -356,23 +353,22 @@ impl JmapSieveDriver {
             .config
             .transport
             .prepare_request(ctx, Method::POST, &self.config.api_url)?;
-        let resp = self
+        let authed = self
             .config
             .auth
             .apply(req)?
             .header(CONTENT_TYPE, "application/json")
-            .body(body_bytes)
-            .send()
-            .await
-            .map_err(|err| DriverError::Transport {
-                detail: format!("JMAP HTTP request failed: {err}"),
-            })?;
-        let status = resp.status();
-        let bytes = resp.bytes().await.map_err(|err| DriverError::Transport {
-            detail: format!("JMAP HTTP response read error: {err}"),
-        })?;
+            .body(body_bytes);
+        let (status, headers, bytes) =
+            send_bounded(authed, MAX_HTTP_RESPONSE_BYTES, "JMAP HTTP request").await?;
         if !status.is_success() {
-            return Err(map_http_status(status, &bytes, "jmap_sieve", "api"));
+            return Err(map_http_status_with_headers(
+                status,
+                &headers,
+                &bytes,
+                "jmap_sieve",
+                "api",
+            ));
         }
         serde_json::from_slice(&bytes).map_err(|err| DriverError::Transport {
             detail: format!("invalid JMAP JSON response: {err}"),
@@ -398,27 +394,16 @@ impl ServerRulesDriver for JmapSieveDriver {
         else {
             return Ok(Vec::new());
         };
-        let Ok(body) = self.download_script_blob(ctx, &managed.blob_id).await else {
-            return Ok(Vec::new());
+        let body = match self.download_script_blob(ctx, &managed.blob_id).await {
+            Ok(body) => body,
+            Err(DriverError::NotSupported { .. }) => return Ok(Vec::new()),
+            Err(err) => return Err(err),
         };
-        let hash = sha256_hex(body.as_bytes());
-        let now = Utc::now();
-        let mut mirrors = Vec::new();
-        for line in body.lines() {
-            if let Some(rest) = line.strip_prefix("# corvus-rule-id: ")
-                && let Some(id_token) = rest.split_whitespace().next()
-                && let Ok(rule_id) = id_token.parse::<RuleId>()
-            {
-                mirrors.push(ServerRuleMirror {
-                    account_id: ctx.account_id,
-                    rule_id,
-                    remote_rule_id: format!("{}:{rule_id}", managed.id),
-                    synced_hash: hash.clone(),
-                    synced_at: now,
-                });
-            }
-        }
-        Ok(mirrors)
+        Ok(extract_sieve_rule_mirrors(
+            ctx.account_id,
+            &managed.id,
+            &body,
+        ))
     }
 
     async fn sync_server_rules(

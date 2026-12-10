@@ -13,10 +13,12 @@ use url::Url;
 
 use crate::cloud_links::{
     CloudLinkProvider, DEFAULT_UPLOAD_CHUNK_BYTES, compute_chunks, sanitize_filename,
+    sanitize_relative_folder_path,
 };
 use crate::transport::{
-    HttpAuth, RulesHttpTransport, check_cancelled, encode_path_segment, join_base_url,
-    map_http_status,
+    HttpAuth, MAX_HTTP_RESPONSE_BYTES, RulesHttpTransport, check_cancelled, encode_path_segment,
+    encode_safe_path_segment, join_base_url, map_http_status_with_headers, send_bounded,
+    validate_same_origin_url,
 };
 
 /// Configuration for [`OneDriveLinkProvider`].
@@ -101,21 +103,35 @@ impl CloudLinkProvider for OneDriveLinkProvider {
         let filename = sanitize_filename(&req.filename)?;
         let total_len = payload.len();
 
-        let item_path = match &self.config.folder_path {
-            Some(folder) if !folder.trim().is_empty() => {
-                let clean = folder
-                    .trim_matches('/')
-                    .split('/')
-                    .map(encode_path_segment)
-                    .collect::<Vec<_>>()
-                    .join("/");
-                format!("{clean}/{}", encode_path_segment(&filename))
-            }
-            _ => encode_path_segment(&filename),
+        let prefix_segments = sanitize_relative_folder_path(&self.config.drive_prefix)?;
+        if prefix_segments.is_empty() {
+            return Err(DriverError::InvalidInput {
+                detail: "OneDrive drive_prefix must not be empty".to_owned(),
+            });
+        }
+        let prefix = prefix_segments
+            .iter()
+            .map(|seg| encode_path_segment(seg))
+            .collect::<Vec<_>>()
+            .join("/");
+
+        let folder_segments = match &self.config.folder_path {
+            Some(folder) => sanitize_relative_folder_path(folder)?,
+            None => Vec::new(),
+        };
+        let encoded_file = encode_safe_path_segment("onedrive_filename", &filename)?;
+        let item_path = if folder_segments.is_empty() {
+            encoded_file
+        } else {
+            let clean = folder_segments
+                .iter()
+                .map(|seg| encode_path_segment(seg))
+                .collect::<Vec<_>>()
+                .join("/");
+            format!("{clean}/{encoded_file}")
         };
 
         // Step 1: POST createUploadSession.
-        let prefix = self.config.drive_prefix.trim_matches('/');
         let session_path = format!("{prefix}/root:/{item_path}:/createUploadSession");
         let session_init_url = join_base_url(&self.config.base_url, &session_path)?;
 
@@ -133,27 +149,22 @@ impl CloudLinkProvider for OneDriveLinkProvider {
             self.config
                 .transport
                 .prepare_request(ctx, Method::POST, &session_init_url)?;
-        let init_resp = self
+        let authed_init = self
             .config
             .auth
             .apply(init_req)?
             .header(CONTENT_TYPE, "application/json")
-            .body(init_body)
-            .send()
-            .await
-            .map_err(|err| DriverError::Transport {
-                detail: format!("OneDrive createUploadSession failed: {err}"),
-            })?;
-        let init_status = init_resp.status();
-        let init_bytes = init_resp
-            .bytes()
-            .await
-            .map_err(|err| DriverError::Transport {
-                detail: format!("OneDrive createUploadSession read error: {err}"),
-            })?;
+            .body(init_body);
+        let (init_status, init_headers, init_bytes) = send_bounded(
+            authed_init,
+            MAX_HTTP_RESPONSE_BYTES,
+            "OneDrive createUploadSession",
+        )
+        .await?;
         if !init_status.is_success() {
-            return Err(map_http_status(
+            return Err(map_http_status_with_headers(
                 init_status,
+                &init_headers,
                 &init_bytes,
                 "onedrive_upload",
                 &filename,
@@ -166,7 +177,8 @@ impl CloudLinkProvider for OneDriveLinkProvider {
         let upload_url = Url::parse(&session.upload_url).map_err(|err| DriverError::Transport {
             detail: format!("invalid OneDrive uploadUrl: {err}"),
         })?;
-        // Enforce SSRF policy on upstream-returned uploadUrl!
+        // Enforce same-origin, zero userinfo, no HTTPS->HTTP downgrade, and SSRF policy on uploadUrl!
+        validate_same_origin_url(&self.config.base_url, &upload_url)?;
         self.config.transport.validate_url(ctx, &upload_url)?;
 
         // Step 2: PUT chunks to uploadUrl.
@@ -175,22 +187,15 @@ impl CloudLinkProvider for OneDriveLinkProvider {
             let put = self
                 .config
                 .transport
-                .prepare_request(ctx, Method::PUT, &upload_url)?;
-            let resp = put
+                .prepare_request(ctx, Method::PUT, &upload_url)?
                 .header(CONTENT_TYPE, content_type)
-                .body(Vec::<u8>::new())
-                .send()
-                .await
-                .map_err(|err| DriverError::Transport {
-                    detail: format!("OneDrive empty upload failed: {err}"),
-                })?;
-            let status = resp.status();
-            let bytes = resp.bytes().await.map_err(|err| DriverError::Transport {
-                detail: format!("OneDrive upload read error: {err}"),
-            })?;
+                .body(Vec::<u8>::new());
+            let (status, headers, bytes) =
+                send_bounded(put, MAX_HTTP_RESPONSE_BYTES, "OneDrive empty upload").await?;
             if !status.is_success() {
-                return Err(map_http_status(
+                return Err(map_http_status_with_headers(
                     status,
+                    &headers,
                     &bytes,
                     "onedrive_upload",
                     &filename,
@@ -210,26 +215,19 @@ impl CloudLinkProvider for OneDriveLinkProvider {
                 let put = self
                     .config
                     .transport
-                    .prepare_request(ctx, Method::PUT, &upload_url)?;
-                let resp = put
+                    .prepare_request(ctx, Method::PUT, &upload_url)?
                     .header(CONTENT_TYPE, content_type)
                     .header(CONTENT_RANGE, range)
-                    .body(slice)
-                    .send()
-                    .await
-                    .map_err(|err| DriverError::Transport {
-                        detail: format!("OneDrive chunk upload failed: {err}"),
-                    })?;
-                let status = resp.status();
-                let bytes = resp.bytes().await.map_err(|err| DriverError::Transport {
-                    detail: format!("OneDrive chunk read error: {err}"),
-                })?;
+                    .body(slice);
+                let (status, headers, bytes) =
+                    send_bounded(put, MAX_HTTP_RESPONSE_BYTES, "OneDrive chunk upload").await?;
                 if idx + 1 < chunks.len() && status.as_u16() == 202 {
                     continue;
                 }
                 if !status.is_success() {
-                    return Err(map_http_status(
+                    return Err(map_http_status_with_headers(
                         status,
+                        &headers,
                         &bytes,
                         "onedrive_upload",
                         &filename,
@@ -248,10 +246,8 @@ impl CloudLinkProvider for OneDriveLinkProvider {
         };
 
         // Step 3: POST createLink.
-        let link_path = format!(
-            "{prefix}/items/{}/createLink",
-            encode_path_segment(&item_resp.id)
-        );
+        let safe_item_id = encode_safe_path_segment("onedrive_item", &item_resp.id)?;
+        let link_path = format!("{prefix}/items/{safe_item_id}/createLink");
         let link_url = join_base_url(&self.config.base_url, &link_path)?;
         let mut link_payload = json!({
             "type": "view",
@@ -272,27 +268,18 @@ impl CloudLinkProvider for OneDriveLinkProvider {
             .config
             .transport
             .prepare_request(ctx, Method::POST, &link_url)?;
-        let link_resp = self
+        let authed_link = self
             .config
             .auth
             .apply(link_req)?
             .header(CONTENT_TYPE, "application/json")
-            .body(link_body)
-            .send()
-            .await
-            .map_err(|err| DriverError::Transport {
-                detail: format!("OneDrive createLink failed: {err}"),
-            })?;
-        let link_status = link_resp.status();
-        let link_bytes = link_resp
-            .bytes()
-            .await
-            .map_err(|err| DriverError::Transport {
-                detail: format!("OneDrive createLink read error: {err}"),
-            })?;
+            .body(link_body);
+        let (link_status, link_headers, link_bytes) =
+            send_bounded(authed_link, MAX_HTTP_RESPONSE_BYTES, "OneDrive createLink").await?;
         if !link_status.is_success() {
-            return Err(map_http_status(
+            return Err(map_http_status_with_headers(
                 link_status,
+                &link_headers,
                 &link_bytes,
                 "onedrive_link",
                 &item_resp.id,
@@ -328,32 +315,36 @@ impl CloudLinkProvider for OneDriveLinkProvider {
                         "expected OneDrive link_id in '<item_id>:<perm_id>' format, got '{link_id}'"
                     ),
                 })?;
-        let prefix = self.config.drive_prefix.trim_matches('/');
-        let path = format!(
-            "{prefix}/items/{}/permissions/{}",
-            encode_path_segment(item_id),
-            encode_path_segment(perm_id)
-        );
+        let prefix_segments = sanitize_relative_folder_path(&self.config.drive_prefix)?;
+        if prefix_segments.is_empty() {
+            return Err(DriverError::InvalidInput {
+                detail: "OneDrive drive_prefix must not be empty".to_owned(),
+            });
+        }
+        let prefix = prefix_segments
+            .iter()
+            .map(|seg| encode_path_segment(seg))
+            .collect::<Vec<_>>()
+            .join("/");
+        let safe_item = encode_safe_path_segment("onedrive_item", item_id)?;
+        let safe_perm = encode_safe_path_segment("onedrive_permission", perm_id)?;
+        let path = format!("{prefix}/items/{safe_item}/permissions/{safe_perm}");
         let url = join_base_url(&self.config.base_url, &path)?;
         let req = self
             .config
             .transport
             .prepare_request(ctx, Method::DELETE, &url)?;
-        let resp =
-            self.config
-                .auth
-                .apply(req)?
-                .send()
-                .await
-                .map_err(|err| DriverError::Transport {
-                    detail: format!("OneDrive revoke link failed: {err}"),
-                })?;
-        let status = resp.status();
-        let bytes = resp.bytes().await.map_err(|err| DriverError::Transport {
-            detail: format!("OneDrive revoke link read error: {err}"),
-        })?;
+        let authed = self.config.auth.apply(req)?;
+        let (status, headers, bytes) =
+            send_bounded(authed, MAX_HTTP_RESPONSE_BYTES, "OneDrive revoke link").await?;
         if !status.is_success() {
-            return Err(map_http_status(status, &bytes, "onedrive_link", link_id));
+            return Err(map_http_status_with_headers(
+                status,
+                &headers,
+                &bytes,
+                "onedrive_link",
+                link_id,
+            ));
         }
         Ok(())
     }
