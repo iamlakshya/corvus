@@ -66,6 +66,8 @@ async fn spawn_test_server() -> (
         vault_key_base64: None,
         initial_policy: PolicyLayer::from_preset(PermissionPreset::Full),
         bootstrap_token: Some("cvk_realtime_admin".to_owned()),
+        bootstrap_token_file: None,
+        print_bootstrap_token: false,
         worker_interval: Duration::from_secs(60),
         worker_id: "rt-worker".to_owned(),
         cors_allowed_origins: Vec::new(),
@@ -416,12 +418,27 @@ async fn standard_webhooks_v1_dual_secret_rotation_delivery_and_ssrf_defense() {
 
     let client = reqwest::Client::new();
 
-    // 1. Create webhook via REST API -> captures initial secret `sec_v1`.
-    let create_resp: Value = client
+    // 1a. Verify REST webhook creation rejects loopback / plaintext SSRF targets upfront!
+    let ssrf_create = client
         .post(format!("{base_url}/v1/webhooks"))
         .bearer_auth(&admin_token)
         .json(&json!({
             "url": format!("http://{rx_addr}/hook"),
+            "event_types": ["message.sent"],
+            "payload_mode": "thin",
+            "enabled": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ssrf_create.status(), StatusCode::BAD_REQUEST);
+
+    // 1b. Create valid HTTPS webhook via REST API -> captures initial secret `sec_v1`.
+    let create_resp: Value = client
+        .post(format!("{base_url}/v1/webhooks"))
+        .bearer_auth(&admin_token)
+        .json(&json!({
+            "url": "https://hooks.example.com/corvus",
             "event_types": ["message.sent"],
             "payload_mode": "thin",
             "enabled": true
@@ -449,6 +466,24 @@ async fn standard_webhooks_v1_dual_secret_rotation_delivery_and_ssrf_defense() {
     let sec_v2 = rot_resp["signing_secret"].as_str().unwrap().to_owned();
     assert_eq!(rot_resp["webhook"]["has_previous_secret"], true);
     assert_ne!(sec_v1, sec_v2);
+
+    // Point stored subscription URL to local test receiver to exercise BOTH egress SSRF defense
+    // (defense-in-depth against DNS rebinding/legacy rows) AND dual-secret HMAC delivery.
+    let parsed_wh_id: core_model::WebhookId = wh_id.parse().unwrap();
+    let mut stored_sub = engine
+        .storage()
+        .outbox
+        .get_webhook(parsed_wh_id)
+        .await
+        .unwrap()
+        .unwrap();
+    stored_sub.url = format!("http://{rx_addr}/hook");
+    engine
+        .storage()
+        .outbox
+        .upsert_webhook(&stored_sub)
+        .await
+        .unwrap();
 
     // 3. Emit matching outbox event.
     let _ev = engine

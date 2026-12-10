@@ -16,14 +16,38 @@ use crate::dto::{
 use crate::problem::{ApiError, parse_id};
 use crate::state::AppState;
 
-/// Extracts the `Idempotency-Key` header if present and non-empty.
-fn extract_idempotency_key(headers: &HeaderMap) -> Option<String> {
-    headers
-        .get("idempotency-key")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
+/// Maximum accepted length in bytes for an `Idempotency-Key` header.
+const MAX_IDEMPOTENCY_KEY_LEN: usize = 128;
+
+/// Extracts and validates the optional `Idempotency-Key` header (`1..=128` bytes,
+/// ASCII `[A-Za-z0-9._-:]`). Rejects malformed headers with `400 Bad Request`.
+fn extract_idempotency_key(headers: &HeaderMap) -> Result<Option<String>, ApiError> {
+    let Some(raw_val) = headers.get("idempotency-key") else {
+        return Ok(None);
+    };
+    let text = raw_val.to_str().map_err(|_| {
+        ApiError::bad_request(
+            "request.invalid_idempotency_key",
+            "Idempotency-Key header must be valid ASCII/UTF-8",
+        )
+    })?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_IDEMPOTENCY_KEY_LEN {
+        return Err(ApiError::bad_request(
+            "request.invalid_idempotency_key",
+            format!("Idempotency-Key must be between 1 and {MAX_IDEMPOTENCY_KEY_LEN} characters"),
+        ));
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    {
+        return Err(ApiError::bad_request(
+            "request.invalid_idempotency_key",
+            "Idempotency-Key may contain only ASCII letters, digits, '-', '_', '.', and ':'",
+        ));
+    }
+    Ok(Some(trimmed.to_owned()))
 }
 
 /// Lists mutable drafts in `acc` visible to the caller.
@@ -244,6 +268,7 @@ pub async fn send_message(
     Json(req): Json<SendMessageRequest>,
 ) -> Result<Json<SendOutcomeDto>, ApiError> {
     let acc_id: AccountId = parse_id(&acc)?;
+    let idempotency_key = extract_idempotency_key(&headers)?;
     let mail = auth.workspace.mail(acc_id).await?;
     let outcome = mail
         .send_message(SendMailRequest {
@@ -260,7 +285,7 @@ pub async fn send_message(
             reply_target_safety: None,
             draft_id: None,
             options: SendOptions {
-                idempotency_key: extract_idempotency_key(&headers),
+                idempotency_key,
                 undo_send_secs: req.undo_send_secs,
                 send_at: req.send_at,
                 override_auto_reply_block: req.override_auto_reply_block,
@@ -299,6 +324,7 @@ pub async fn reply_to_message(
 ) -> Result<Json<SendOutcomeDto>, ApiError> {
     let acc_id: AccountId = parse_id(&acc)?;
     let parent_id: MessageId = parse_id(&id)?;
+    let idempotency_key = extract_idempotency_key(&headers)?;
     let mail = auth.workspace.mail(acc_id).await?;
     let outcome = mail
         .reply_to_message(
@@ -314,7 +340,7 @@ pub async fn reply_to_message(
                 body_html: req.body_html,
                 attachments: Vec::new(),
                 options: SendOptions {
-                    idempotency_key: extract_idempotency_key(&headers),
+                    idempotency_key,
                     undo_send_secs: req.undo_send_secs,
                     send_at: req.send_at,
                     override_auto_reply_block: req.override_auto_reply_block,
@@ -354,13 +380,14 @@ pub async fn send_draft(
 ) -> Result<Json<SendOutcomeDto>, ApiError> {
     let acc_id: AccountId = parse_id(&acc)?;
     let draft_id: DraftId = parse_id(&id)?;
+    let idempotency_key = extract_idempotency_key(&headers)?;
     let body = req.map(|Json(v)| v).unwrap_or_default();
     let mail = auth.workspace.mail(acc_id).await?;
     let outcome = mail
         .send_draft(
             draft_id,
             SendOptions {
-                idempotency_key: extract_idempotency_key(&headers),
+                idempotency_key,
                 undo_send_secs: body.undo_send_secs,
                 send_at: body.send_at,
                 override_auto_reply_block: body.override_auto_reply_block,

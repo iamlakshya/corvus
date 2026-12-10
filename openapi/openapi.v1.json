@@ -2920,6 +2920,16 @@
               "text/event-stream": {}
             }
           },
+          "400": {
+            "description": "Invalid Last-Event-ID or query filter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
           "401": {
             "description": "Unauthorized",
             "content": {
@@ -3286,7 +3296,7 @@
         "tags": [
           "Webhooks"
         ],
-        "summary": "Lists registered Standard Webhooks v1 subscriptions.",
+        "summary": "Lists registered Standard Webhooks v1 subscriptions visible to the caller's scope.",
         "operationId": "list_webhooks",
         "responses": {
           "200": {

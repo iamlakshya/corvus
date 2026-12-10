@@ -1,6 +1,8 @@
 //! 3-path OAuth PKCE helper (loopback callback server, manual URL paste-back, headless
 //! device/relay instructions) and restricted-permission local credential storage.
 
+use std::fmt;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -30,12 +32,24 @@ pub enum OAuthHelperError {
 }
 
 /// Stored local CLI credentials persisted to `~/.config/corvus/credentials.json` (`0600`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredCredentials {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub server_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bearer_token: Option<String>,
+}
+
+impl fmt::Debug for StoredCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoredCredentials")
+            .field("server_url", &self.server_url)
+            .field(
+                "bearer_token",
+                &self.bearer_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 /// Returns the default credentials file path (`$CORVUS_CONFIG_DIR/credentials.json` or
@@ -67,7 +81,8 @@ pub fn load_credentials(path: &Path) -> Result<Option<StoredCredentials>, OAuthH
     Ok(Some(creds))
 }
 
-/// Saves credentials to `path` with `0600` permissions on Unix platforms.
+/// Saves credentials to `path` with atomic `0600` permissions on Unix platforms
+/// (avoiding TOCTOU exposure before chmod).
 pub fn save_credentials(path: &Path, creds: &StoredCredentials) -> Result<(), OAuthHelperError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -76,12 +91,22 @@ pub fn save_credentials(path: &Path, creds: &StoredCredentials) -> Result<(), OA
     }
     let mut json = serde_json::to_string_pretty(creds)?;
     json.push('\n');
-    std::fs::write(path, json)?;
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     }
+    file.write_all(json.as_bytes())?;
+    file.flush()?;
     Ok(())
 }
 
@@ -96,6 +121,13 @@ pub struct PreparedOAuthFlow {
     pub instructions: String,
 }
 
+fn is_loopback_host(url: &Url) -> bool {
+    matches!(
+        url.host_str(),
+        Some("127.0.0.1" | "::1" | "[::1]" | "localhost")
+    )
+}
+
 /// Builds a PKCE S256 OAuth authorization URL for any of the 3 paths (`loopback`, `manual`, `headless`).
 pub fn prepare_pkce_flow(
     mode: &str,
@@ -104,8 +136,17 @@ pub fn prepare_pkce_flow(
     redirect_uri: &str,
     scopes: &[String],
 ) -> Result<(PreparedOAuthFlow, String), OAuthHelperError> {
-    let _auth_url = Url::parse(auth_endpoint)
+    let auth_url = Url::parse(auth_endpoint)
         .map_err(|e| OAuthHelperError::InvalidInput(format!("invalid auth_endpoint: {e}")))?;
+    match auth_url.scheme() {
+        "https" => {}
+        "http" if is_loopback_host(&auth_url) => {}
+        other => {
+            return Err(OAuthHelperError::InvalidInput(format!(
+                "auth_endpoint must use https:// (or loopback http://), got '{other}'"
+            )));
+        }
+    }
     let _redirect = Url::parse(redirect_uri)
         .map_err(|e| OAuthHelperError::InvalidInput(format!("invalid redirect_uri: {e}")))?;
     let pkce = generate_pkce_s256();
@@ -154,49 +195,76 @@ pub fn parse_manual_callback(
     Ok(parse_callback_url(callback_url, expected_state)?)
 }
 
-/// Binds an ephemeral loopback listener (`127.0.0.1:0`) and awaits a single OAuth redirect GET
-/// request within `timeout`, returning the parsed authorization code and CSRF state.
+/// Awaits an OAuth redirect `GET /callback?...` on `listener` within `timeout`, ignoring
+/// unrelated browser probes (such as `/favicon.ico`), and strictly validates CSRF `state`.
 pub async fn await_loopback_callback(
     listener: TcpListener,
     expected_state: &str,
     timeout: Duration,
 ) -> Result<OAuthCallbackResult, OAuthHelperError> {
     let local_addr = listener.local_addr()?;
-    let accept_res = tokio::time::timeout(timeout, listener.accept())
-        .await
-        .map_err(|_| OAuthHelperError::CallbackTimeout)?;
-    let (mut stream, _) = accept_res?;
+    let deadline = tokio::time::Instant::now() + timeout;
 
-    let mut buf = [0u8; 4096];
-    let n = stream.read(&mut buf).await?;
-    let req_text = String::from_utf8_lossy(&buf[..n]);
-    let request_target = req_text
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .ok_or_else(|| {
-            OAuthHelperError::InvalidInput("malformed HTTP callback request".to_owned())
-        })?;
+    loop {
+        let (mut stream, _) = tokio::time::timeout_at(deadline, listener.accept())
+            .await
+            .map_err(|_| OAuthHelperError::CallbackTimeout)??;
 
-    let full_url = format!("http://{local_addr}{request_target}");
-    let parsed = parse_callback_url(&full_url, expected_state);
+        let mut buf = [0u8; 4096];
+        let n = tokio::time::timeout_at(deadline, stream.read(&mut buf))
+            .await
+            .map_err(|_| OAuthHelperError::CallbackTimeout)??;
+        let req_text = String::from_utf8_lossy(&buf[..n]);
+        let request_line = req_text.lines().next().unwrap_or_default();
+        let mut parts = request_line.split_whitespace();
+        let method = parts.next().unwrap_or_default();
+        let Some(request_target) = parts.next() else {
+            write_http_reply(
+                &mut stream,
+                "HTTP/1.1 400 Bad Request",
+                "Malformed request.",
+            )
+            .await;
+            return Err(OAuthHelperError::InvalidInput(
+                "malformed HTTP callback request".to_owned(),
+            ));
+        };
 
-    let (status_line, body) = match &parsed {
-        Ok(_) => (
-            "HTTP/1.1 200 OK",
-            "Corvus authorization complete. You may close this browser tab.",
-        ),
-        Err(_) => (
-            "HTTP/1.1 400 Bad Request",
-            "Corvus authorization failed: invalid callback parameters or state mismatch.",
-        ),
-    };
+        // Ignore unrelated browser probes (e.g. /favicon.ico) and keep waiting for /callback.
+        let path_only = request_target.split('?').next().unwrap_or_default();
+        if method != "GET" || path_only != "/callback" {
+            write_http_reply(
+                &mut stream,
+                "HTTP/1.1 404 Not Found",
+                "Expected GET /callback.",
+            )
+            .await;
+            continue;
+        }
+
+        let full_url = format!("http://{local_addr}{request_target}");
+        let parsed = parse_callback_url(&full_url, expected_state);
+
+        let (status_line, body) = match &parsed {
+            Ok(_) => (
+                "HTTP/1.1 200 OK",
+                "Corvus authorization complete. You may close this browser tab.",
+            ),
+            Err(_) => (
+                "HTTP/1.1 400 Bad Request",
+                "Corvus authorization failed: invalid callback parameters or state mismatch.",
+            ),
+        };
+        write_http_reply(&mut stream, status_line, body).await;
+        return Ok(parsed?);
+    }
+}
+
+async fn write_http_reply(stream: &mut tokio::net::TcpStream, status_line: &str, body: &str) {
     let response = format!(
         "{status_line}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     let _ = stream.write_all(response.as_bytes()).await;
     let _ = stream.shutdown().await;
-
-    Ok(parsed?)
 }

@@ -145,7 +145,7 @@ impl ApiError {
             request_id: None,
             retryable: false,
             retry_after_secs: None,
-            violated_layer: layer.map(layer_name),
+            violated_layer: layer.map(|l| policy_layer_name(l).to_owned()),
             required_capability,
             remediation: None,
         })
@@ -223,7 +223,7 @@ impl From<CorvusError> for ApiError {
             request_id: None,
             retryable,
             retry_after_secs,
-            violated_layer: spec.violated_layer.map(layer_name),
+            violated_layer: spec.violated_layer.map(|l| policy_layer_name(l).to_owned()),
             required_capability: spec.required_capability,
             remediation: spec.remediation,
         })
@@ -320,12 +320,12 @@ where
         .map_err(|err| ApiError::from(CorvusError::from(err)))
 }
 
-fn layer_name(layer: PolicyLayerKind) -> String {
+pub(crate) const fn policy_layer_name(layer: PolicyLayerKind) -> &'static str {
     match layer {
-        PolicyLayerKind::Instance => "instance".to_owned(),
-        PolicyLayerKind::Account => "account".to_owned(),
-        PolicyLayerKind::ProviderGrant => "provider_grant".to_owned(),
-        PolicyLayerKind::Principal => "principal".to_owned(),
-        PolicyLayerKind::Guardrail => "guardrail".to_owned(),
+        PolicyLayerKind::Instance => "instance",
+        PolicyLayerKind::Account => "account",
+        PolicyLayerKind::ProviderGrant => "provider_grant",
+        PolicyLayerKind::Principal => "principal",
+        PolicyLayerKind::Guardrail => "guardrail",
     }
 }

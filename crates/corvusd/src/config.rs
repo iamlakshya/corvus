@@ -2,6 +2,7 @@
 //! backend detection, CAS backend selection, vault key configuration, and initial L1 policy).
 
 use std::env;
+use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -75,7 +76,7 @@ pub enum ConfigError {
 }
 
 /// Complete composition-root runtime configuration for `corvusd`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct CorvusConfig {
     pub bind_addr: SocketAddr,
     pub database_url: String,
@@ -89,12 +90,46 @@ pub struct CorvusConfig {
     pub initial_policy: PolicyLayer,
     /// Optional deterministic bootstrap admin token (`CORVUS_BOOTSTRAP_TOKEN`).
     pub bootstrap_token: Option<String>,
+    /// Optional restricted (`0600`) file path to write an auto-generated bootstrap admin token.
+    pub bootstrap_token_file: Option<PathBuf>,
+    /// Whether `corvusd` may emit an auto-generated bootstrap token once to stderr (`CORVUS_PRINT_BOOTSTRAP_TOKEN`).
+    pub print_bootstrap_token: bool,
     /// Background worker poll interval.
     pub worker_interval: Duration,
     /// Unique worker node identifier for fenced leases & delivery claims.
     pub worker_id: String,
     /// Allowed CORS origins (`*` when empty).
     pub cors_allowed_origins: Vec<String>,
+}
+
+impl fmt::Debug for CorvusConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CorvusConfig")
+            .field("bind_addr", &self.bind_addr)
+            .field("database_kind", &self.database_kind())
+            .field("data_dir", &self.data_dir)
+            .field("role", &self.role)
+            .field("vault_key_id", &self.vault_key_id)
+            .field(
+                "vault_key_hex",
+                &self.vault_key_hex.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "vault_key_base64",
+                &self.vault_key_base64.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("initial_policy", &self.initial_policy)
+            .field(
+                "bootstrap_token",
+                &self.bootstrap_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("bootstrap_token_file", &self.bootstrap_token_file)
+            .field("print_bootstrap_token", &self.print_bootstrap_token)
+            .field("worker_interval", &self.worker_interval)
+            .field("worker_id", &self.worker_id)
+            .field("cors_allowed_origins", &self.cors_allowed_origins)
+            .finish()
+    }
 }
 
 impl CorvusConfig {
@@ -195,6 +230,19 @@ impl CorvusConfig {
             })
             .unwrap_or_default();
 
+        let bootstrap_token = env::var("CORVUS_BOOTSTRAP_TOKEN")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let bootstrap_token_file = env::var("CORVUS_BOOTSTRAP_TOKEN_FILE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from);
+        let default_print = bootstrap_token.is_none() && bootstrap_token_file.is_none();
+        let print_bootstrap_token = match env::var("CORVUS_PRINT_BOOTSTRAP_TOKEN") {
+            Ok(v) => matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"),
+            Err(_) => default_print,
+        };
+
         Ok(Self {
             bind_addr,
             database_url,
@@ -205,7 +253,9 @@ impl CorvusConfig {
             vault_key_hex,
             vault_key_base64,
             initial_policy: PolicyLayer::from_preset(initial_preset),
-            bootstrap_token: env::var("CORVUS_BOOTSTRAP_TOKEN").ok(),
+            bootstrap_token,
+            bootstrap_token_file,
+            print_bootstrap_token,
             worker_interval: Duration::from_millis(worker_interval_ms),
             worker_id,
             cors_allowed_origins,

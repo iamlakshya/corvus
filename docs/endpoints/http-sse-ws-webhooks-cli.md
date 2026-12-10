@@ -19,7 +19,7 @@ This document summarizes the live v1 HTTP contract served by `crates/api-http` (
 
 - **Bearer Authentication:** Pass `Authorization: Bearer cvk_<hex>` on all `/v1/*` endpoints. Tokens are hashed with SHA-256 (`sha256:<hex>`) and resolved to an active, non-revoked, non-expired `Principal`. Browser SSE/WebSocket clients may pass `?access_token=cvk_...` exclusively on `/v1/events/stream` and `/v1/ws`.
 - **Correlation IDs:** Every response sets `x-request-id` (honoring client-provided UUIDs or minting a UUIDv4).
-- **Idempotency:** Pass `Idempotency-Key: <unique-key>` on `POST /v1/accounts/{acc}/messages/send`, `.../reply`, and `POST /v1/accounts/{acc}/drafts/{id}/send`. Exact retries replay the cached outcome; changed payloads with the same key return `409 Conflict`.
+- **Idempotency:** Pass `Idempotency-Key: <unique-key>` (`1..=128` ASCII `[A-Za-z0-9._-:]`) on `POST /v1/accounts/{acc}/messages/send`, `.../reply`, and `POST /v1/accounts/{acc}/drafts/{id}/send`. Invalid keys return `400 Bad Request`; exact retries replay the cached outcome; changed payloads with the same key return `409 Conflict`.
 - **RFC 9457 `application/problem+json`:** All errors return:
   ```json
   {
@@ -86,10 +86,11 @@ This document summarizes the live v1 HTTP contract served by `crates/api-http` (
 ## 4. Real-Time Streams (`SSE` & `WebSocket`)
 
 ### Server-Sent Events (`GET /v1/events/stream`)
-- Honors `Last-Event-ID: <seq>` header (or `?after_seq=<seq>`), optional `?account_id=acc_...`, and `?event_types=a,b`.
-- Replays durable events from `EventOutboxStore`, filters strictly by caller `ResourceScope`, fans out live updates, and emits periodic `: keepalive` comments.
+- Honors `Last-Event-ID: <seq>` header (strict unsigned 64-bit integer; invalid headers return `400 Bad Request`) or `?after_seq=<seq>`, optional `?account_id=acc_...`, and `?event_types=a,b`.
+- Replays bounded pages from `EventOutboxStore`, filters strictly by caller account & container `ResourceScope`, fans out live updates with bounded backpressure, and emits periodic `: keepalive` comments.
 
 ### Bidirectional WebSocket (`GET /v1/ws`)
+- Enforces `64 KiB` inbound frame/message caps, `512 KiB` outbound write buffer caps, and bounded subscription filter cardinality.
 - Client frames:
   - `{"type":"subscribe","account_ids":["acc_..."],"event_types":["message.sent"],"after_seq":0}`
   - `{"type":"unsubscribe","account_ids":[],"event_types":[]}`
@@ -102,10 +103,10 @@ This document summarizes the live v1 HTTP contract served by `crates/api-http` (
 
 Every webhook delivery carries:
 - `webhook-id`: Unique delivery message ID (`msg_whd_...`)
-- `webhook-timestamp`: Unix epoch seconds
+- `webhook-timestamp`: Unix epoch seconds (verified against a default `±300s` replay tolerance window)
 - `webhook-signature`: `v1,<base64(HMAC-SHA256(secret, "{webhook-id}.{webhook-timestamp}.{raw_body}"))>`
 
-During secret rotation (`POST /v1/webhooks/{id}/rotate-secret`), `webhook-signature` contains two space-delimited signatures (`v1,<primary> v1,<previous>`) so consumers can verify either secret with constant-time comparison while rolling credentials.
+Target URLs are validated on create/patch (`https://` required unless explicitly allowlisted, SSRF IP/host policy enforced) and again on every outbound delivery through `EndpointRuntime`. During secret rotation (`POST /v1/webhooks/{id}/rotate-secret`), `webhook-signature` contains two space-delimited signatures (`v1,<primary> v1,<previous>`) so consumers can verify either secret with constant-time comparison while rolling credentials.
 
 ---
 

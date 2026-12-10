@@ -16,6 +16,7 @@ use storage_core::StorageBundle;
 use storage_postgres::{PostgresConfig, PostgresStorage};
 use storage_sqlite::SqliteStorage;
 use thiserror::Error;
+use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
@@ -216,7 +217,7 @@ async fn load_or_init_vault(config: &CorvusConfig) -> Result<KeyringVault, Stora
     let mut raw = [0u8; MASTER_KEY_LEN];
     rand::rng().fill_bytes(&mut raw);
     let hex_str = encode_hex(&raw);
-    write_restricted_key_file(&key_path, &hex_str).await?;
+    write_restricted_file(&key_path, &hex_str).await?;
     info!(path = %key_path.display(), "generated local vault master key");
     Ok(KeyringVault::from_raw_keys(
         config.vault_key_id.clone(),
@@ -225,14 +226,23 @@ async fn load_or_init_vault(config: &CorvusConfig) -> Result<KeyringVault, Stora
     )?)
 }
 
-async fn write_restricted_key_file(path: &Path, contents: &str) -> std::io::Result<()> {
-    tokio::fs::write(path, format!("{contents}\n")).await?;
+/// Creates or truncates `path` with strict `0600` Unix permissions atomically at open time
+/// (eliminating TOCTOU exposure before chmod) and writes `contents` followed by a newline.
+pub(crate) async fn write_restricted_file(path: &Path, contents: &str) -> std::io::Result<()> {
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path).await?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let perms = std::fs::Permissions::from_mode(0o600);
-        tokio::fs::set_permissions(path, perms).await?;
+        tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).await?;
     }
+    file.write_all(format!("{contents}\n").as_bytes()).await?;
+    file.flush().await?;
     Ok(())
 }
 

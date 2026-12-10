@@ -301,10 +301,8 @@ async fn handle_accounts(
 ) -> Result<Value, CliError> {
     match action {
         AccountsCommand::List { profile_id } => {
-            let path = match profile_id {
-                Some(pid) => format!("/v1/accounts?profile_id={pid}"),
-                None => "/v1/accounts".to_owned(),
-            };
+            let path =
+                build_path_with_query("/v1/accounts", &[("profile_id", profile_id.as_deref())]);
             Ok(client.request_json(Method::GET, &path, None, None).await?)
         }
         AccountsCommand::Get { id } => Ok(client
@@ -343,18 +341,14 @@ async fn handle_mail(action: MailCommand, client: &CorvusClient) -> Result<Value
             limit,
         } => {
             let resource = if threads { "threads" } else { "messages" };
-            let mut qp = Vec::new();
-            if let Some(cid) = container {
-                qp.push(format!("container_id={cid}"));
-            }
-            if let Some(lim) = limit {
-                qp.push(format!("limit={lim}"));
-            }
-            let path = if qp.is_empty() {
-                format!("/v1/accounts/{account}/{resource}")
-            } else {
-                format!("/v1/accounts/{account}/{resource}?{}", qp.join("&"))
-            };
+            let limit_str = limit.map(|l| l.to_string());
+            let path = build_path_with_query(
+                &format!("/v1/accounts/{account}/{resource}"),
+                &[
+                    ("container_id", container.as_deref()),
+                    ("limit", limit_str.as_deref()),
+                ],
+            );
             Ok(client.request_json(Method::GET, &path, None, None).await?)
         }
         MailCommand::Read {
@@ -584,18 +578,13 @@ async fn handle_approvals(
 ) -> Result<Value, CliError> {
     match action {
         ApprovalsCommand::List { status, account } => {
-            let mut qp = Vec::new();
-            if let Some(st) = status {
-                qp.push(format!("status={st}"));
-            }
-            if let Some(acc) = account {
-                qp.push(format!("account_id={acc}"));
-            }
-            let path = if qp.is_empty() {
-                "/v1/approvals".to_owned()
-            } else {
-                format!("/v1/approvals?{}", qp.join("&"))
-            };
+            let path = build_path_with_query(
+                "/v1/approvals",
+                &[
+                    ("status", status.as_deref()),
+                    ("account_id", account.as_deref()),
+                ],
+            );
             Ok(client.request_json(Method::GET, &path, None, None).await?)
         }
         ApprovalsCommand::Approve { id, note } => Ok(client
@@ -655,6 +644,22 @@ async fn handle_webhooks(
                 None,
             )
             .await?),
+    }
+}
+
+fn build_path_with_query(path: &str, params: &[(&str, Option<&str>)]) -> String {
+    let mut ser = url::form_urlencoded::Serializer::new(String::new());
+    let mut has_any = false;
+    for &(key, val) in params {
+        if let Some(v) = val {
+            ser.append_pair(key, v);
+            has_any = true;
+        }
+    }
+    if has_any {
+        format!("{path}?{}", ser.finish())
+    } else {
+        path.to_owned()
     }
 }
 

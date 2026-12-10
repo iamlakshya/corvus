@@ -31,6 +31,9 @@ pub const HEADER_WEBHOOK_ID: &str = "webhook-id";
 pub const HEADER_WEBHOOK_TIMESTAMP: &str = "webhook-timestamp";
 pub const HEADER_WEBHOOK_SIGNATURE: &str = "webhook-signature";
 
+/// Default Standard Webhooks v1 replay-protection timestamp tolerance (5 minutes).
+pub const DEFAULT_WEBHOOK_TOLERANCE_SECS: i64 = 300;
+
 /// Errors returned by webhook secret generation, signing, or dispatch.
 #[derive(Debug, Error)]
 pub enum WebhookError {
@@ -177,8 +180,9 @@ pub fn build_signature_header(
     }
 }
 
-/// Verifies a `webhook-signature` header against `secret` using constant-time comparison.
-/// Supports space-delimited dual-secret rotation headers (`v1,<sig1> v1,<sig2>`).
+/// Verifies a Standard Webhooks v1 `webhook-signature` header against `secret` using
+/// constant-time comparison AND enforces the default 5-minute (`300s`) replay window against
+/// the current UTC clock. Supports space-delimited dual-secret headers (`v1,<sig1> v1,<sig2>`).
 #[must_use]
 pub fn verify_standard_webhook(
     secret: &str,
@@ -187,6 +191,35 @@ pub fn verify_standard_webhook(
     body: &[u8],
     signature_header: &str,
 ) -> bool {
+    verify_standard_webhook_with_tolerance(
+        secret,
+        webhook_id,
+        timestamp,
+        body,
+        signature_header,
+        Utc::now().timestamp(),
+        DEFAULT_WEBHOOK_TOLERANCE_SECS,
+    )
+}
+
+/// Verifies a Standard Webhooks v1 `webhook-signature` header at an explicit reference clock
+/// `now_timestamp` and replay tolerance window `tolerance_secs` (`|now - timestamp| <= tolerance`).
+#[must_use]
+pub fn verify_standard_webhook_with_tolerance(
+    secret: &str,
+    webhook_id: &str,
+    timestamp: i64,
+    body: &[u8],
+    signature_header: &str,
+    now_timestamp: i64,
+    tolerance_secs: i64,
+) -> bool {
+    let Ok(max_skew) = u64::try_from(tolerance_secs) else {
+        return false;
+    };
+    if now_timestamp.abs_diff(timestamp) > max_skew {
+        return false;
+    }
     let Ok(expected) = sign_standard_webhook(secret, webhook_id, timestamp, body) else {
         return false;
     };
@@ -410,8 +443,12 @@ impl WebhookDispatcher {
                         .await;
                     report.succeeded += 1;
                 }
-                Err((status, err_msg)) => {
-                    let exhausted = delivery.attempt >= self.config.max_attempts;
+                Err(DeliveryFailure {
+                    status,
+                    message: err_msg,
+                    permanent,
+                }) => {
+                    let exhausted = permanent || delivery.attempt >= self.config.max_attempts;
                     let (next_state, next_at) = if exhausted {
                         report.dead_lettered += 1;
                         (WebhookDeliveryState::DeadLetter, None)
@@ -440,8 +477,10 @@ impl WebhookDispatcher {
                     let _ = outbox
                         .record_webhook_delivery_result(&delivery.id, &claim_token, &outcome)
                         .await?;
-                    self.update_failure_counter(delivery.webhook_id, false, finished_at)
-                        .await;
+                    if !permanent {
+                        self.update_failure_counter(delivery.webhook_id, false, finished_at)
+                            .await;
+                    }
                 }
             }
         }
@@ -453,42 +492,56 @@ impl WebhookDispatcher {
         &self,
         delivery: &WebhookDelivery,
         now: DateTime<Utc>,
-    ) -> Result<u16, (Option<u16>, String)> {
+    ) -> Result<u16, DeliveryFailure> {
         let storage = self.engine.storage();
         let sub = storage
             .outbox
             .get_webhook(delivery.webhook_id)
             .await
-            .map_err(|e| (None, format!("load webhook failed: {e}")))?
-            .ok_or_else(|| (None, "webhook subscription deleted".to_owned()))?;
+            .map_err(|e| DeliveryFailure::transient(None, format!("load webhook failed: {e}")))?
+            .ok_or_else(|| DeliveryFailure::permanent("webhook subscription deleted"))?;
+
+        if !sub.enabled {
+            return Err(DeliveryFailure::permanent("webhook subscription disabled"));
+        }
 
         let events = storage
             .outbox
             .list_events_after(delivery.event_seq.saturating_sub(1), 8)
             .await
-            .map_err(|e| (None, format!("load outbox event failed: {e}")))?;
+            .map_err(|e| {
+                DeliveryFailure::transient(None, format!("load outbox event failed: {e}"))
+            })?;
         let event = events
             .into_iter()
             .find(|e| e.seq == delivery.event_seq)
             .ok_or_else(|| {
-                (
-                    None,
-                    format!("outbox event seq {} missing", delivery.event_seq),
-                )
+                DeliveryFailure::permanent(format!(
+                    "outbox event seq {} missing",
+                    delivery.event_seq
+                ))
             })?;
 
         let body_json = self.build_payload(&sub, &event).await;
-        let body_bytes = serde_json::to_vec(&body_json)
-            .map_err(|e| (None, format!("payload serialization failed: {e}")))?;
+        let body_bytes = serde_json::to_vec(&body_json).map_err(|e| {
+            DeliveryFailure::transient(None, format!("payload serialization failed: {e}"))
+        })?;
 
         let primary_secret = unseal_webhook_secret(storage.vault.as_ref(), sub.id, &sub.secret_ref)
             .await
-            .map_err(|e| (None, format!("unseal primary secret failed: {e}")))?;
+            .map_err(|e| {
+                DeliveryFailure::transient(None, format!("unseal primary secret failed: {e}"))
+            })?;
         let previous_secret = match sub.previous_secret_ref.as_deref() {
             Some(prev_ref) => Some(
                 unseal_webhook_secret(storage.vault.as_ref(), sub.id, prev_ref)
                     .await
-                    .map_err(|e| (None, format!("unseal previous secret failed: {e}")))?,
+                    .map_err(|e| {
+                        DeliveryFailure::transient(
+                            None,
+                            format!("unseal previous secret failed: {e}"),
+                        )
+                    })?,
             ),
             None => None,
         };
@@ -502,10 +555,11 @@ impl WebhookDispatcher {
             timestamp,
             &body_bytes,
         )
-        .map_err(|e| (None, format!("signing failed: {e}")))?;
+        .map_err(|e| DeliveryFailure::transient(None, format!("signing failed: {e}")))?;
 
-        let parsed_url = Url::parse(&sub.url)
-            .map_err(|e| (None, format!("invalid webhook url '{}': {e}", sub.url)))?;
+        let parsed_url = Url::parse(&sub.url).map_err(|e| {
+            DeliveryFailure::permanent(format!("invalid webhook url '{}': {e}", sub.url))
+        })?;
 
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
@@ -527,7 +581,7 @@ impl WebhookDispatcher {
                 .http_client()
                 .post(&parsed_url)
                 .map_err(|e| {
-                    (
+                    DeliveryFailure::transient(
                         None,
                         format!("SSRF policy rejected webhook destination: {e}"),
                     )
@@ -540,13 +594,16 @@ impl WebhookDispatcher {
             .body(body_bytes)
             .send()
             .await
-            .map_err(|e| (None, format!("HTTP transport error: {e}")))?;
+            .map_err(|e| DeliveryFailure::transient(None, format!("HTTP transport error: {e}")))?;
 
         let status = response.status().as_u16();
         if response.status().is_success() {
             Ok(status)
         } else {
-            Err((Some(status), format!("endpoint returned HTTP {status}")))
+            Err(DeliveryFailure::transient(
+                Some(status),
+                format!("endpoint returned HTTP {status}"),
+            ))
         }
     }
 
@@ -608,6 +665,30 @@ impl WebhookDispatcher {
             };
             sub.updated_at = now;
             let _ = outbox.upsert_webhook(&sub).await;
+        }
+    }
+}
+
+struct DeliveryFailure {
+    status: Option<u16>,
+    message: String,
+    permanent: bool,
+}
+
+impl DeliveryFailure {
+    fn transient(status: Option<u16>, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            message: message.into(),
+            permanent: false,
+        }
+    }
+
+    fn permanent(message: impl Into<String>) -> Self {
+        Self {
+            status: None,
+            message: message.into(),
+            permanent: true,
         }
     }
 }

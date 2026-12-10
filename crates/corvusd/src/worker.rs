@@ -120,13 +120,16 @@ impl WorkerLoop {
         {
             Ok(events) => {
                 for event in events {
-                    self.last_webhook_event_seq
-                        .fetch_max(event.seq, Ordering::SeqCst);
                     self.broadcaster.publish(event.clone());
                     match self.webhooks.enqueue_matching_deliveries(&event).await {
-                        Ok(n) => report.webhook_deliveries_enqueued += n,
+                        Ok(n) => {
+                            report.webhook_deliveries_enqueued += n;
+                            self.last_webhook_event_seq
+                                .fetch_max(event.seq, Ordering::SeqCst);
+                        }
                         Err(err) => {
-                            warn!(seq = event.seq, %err, "worker enqueue_matching_deliveries failed");
+                            warn!(seq = event.seq, %err, "worker enqueue_matching_deliveries failed; will retry on next tick");
+                            break;
                         }
                     }
                 }

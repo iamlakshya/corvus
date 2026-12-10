@@ -147,26 +147,22 @@ impl CorvusClient {
         max_events: Option<usize>,
         out: &mut dyn Write,
     ) -> Result<usize, ApiClientError> {
-        let mut query_parts = Vec::new();
+        let mut query_pairs: Vec<(&str, String)> = Vec::new();
         if let Some(seq) = after_seq {
-            query_parts.push(format!("after_seq={seq}"));
+            query_pairs.push(("after_seq", seq.to_string()));
         }
         if let Some(acc) = account_id {
-            query_parts.push(format!("account_id={acc}"));
+            query_pairs.push(("account_id", acc.to_owned()));
         }
         if let Some(et) = event_types {
-            query_parts.push(format!("event_types={et}"));
+            query_pairs.push(("event_types", et.to_owned()));
         }
-        let path = if query_parts.is_empty() {
-            "/v1/events/stream".to_owned()
-        } else {
-            format!("/v1/events/stream?{}", query_parts.join("&"))
-        };
-        let url = format!("{}{path}", self.base_url);
+        let url = format!("{}/v1/events/stream", self.base_url);
 
         let stream_client = reqwest::Client::builder().build()?;
         let mut req = stream_client
             .get(&url)
+            .query(&query_pairs)
             .header("Accept", "text/event-stream");
         if let Some(tok) = &self.token {
             req = req.bearer_auth(tok);

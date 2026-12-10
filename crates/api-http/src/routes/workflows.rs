@@ -5,8 +5,8 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use chrono::{Duration, Utc};
 use core_model::{
-    AccountId, ApprovalId, AuditId, MessageId, PageCursor, PrincipalId, ReplyReminderState,
-    SnoozeState, ThreadId,
+    AccountId, ApprovalId, AuditId, MessageId, PageCursor, PermissionSet, PolicyLayerKind,
+    PrincipalId, ReplyReminderState, SnoozeState, ThreadId,
 };
 use serde::Deserialize;
 use storage_core::DEFAULT_PAGE_LIMIT;
@@ -107,10 +107,18 @@ pub async fn unsnooze_thread(
 ) -> Result<Json<SnoozeDto>, ApiError> {
     let acc_id: AccountId = parse_id(&acc)?;
     let thread_id: ThreadId = parse_id(&id)?;
+    auth.require_workspace_capability(PermissionSet::WORKFLOWS_WRITE)?;
     let wf = auth.workspace.workflows(acc_id).await?;
 
     let snooze_id = match query.snooze_id {
-        Some(sid) if !sid.trim().is_empty() => sid,
+        Some(sid) if !sid.trim().is_empty() => {
+            if let Some(existing) = state.engine.storage().workflows.get_snooze(&sid).await?
+                && existing.thread_id != thread_id
+            {
+                return Err(ApiError::not_found("snooze", &sid));
+            }
+            sid
+        }
         _ => {
             let horizon = Utc::now() + Duration::days(36_500);
             let active = state
@@ -190,10 +198,23 @@ pub async fn cancel_reminder(
 ) -> Result<Json<DeleteResponse>, ApiError> {
     let acc_id: AccountId = parse_id(&acc)?;
     let msg_id: MessageId = parse_id(&id)?;
+    auth.require_workspace_capability(PermissionSet::WORKFLOWS_WRITE)?;
     let wf = auth.workspace.workflows(acc_id).await?;
 
     let reminder_id = match query.reminder_id {
-        Some(rid) if !rid.trim().is_empty() => rid,
+        Some(rid) if !rid.trim().is_empty() => {
+            if let Some(existing) = state
+                .engine
+                .storage()
+                .workflows
+                .get_reply_reminder(&rid)
+                .await?
+                && existing.message_id != msg_id
+            {
+                return Err(ApiError::not_found("reply_reminder", &rid));
+            }
+            rid
+        }
         _ => {
             let horizon = Utc::now() + Duration::days(36_500);
             let armed = state
@@ -419,12 +440,26 @@ pub async fn list_audit(
     auth: AuthContext,
     Query(query): Query<ListAuditQuery>,
 ) -> Result<Json<AuditPageDto>, ApiError> {
-    let principal_id = query
+    let requested_principal = query
         .principal_id
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .map(parse_id::<PrincipalId>)
         .transpose()?;
+    let principal_id = if auth.require_admin().is_ok() {
+        requested_principal
+    } else if let Some(pid) = requested_principal
+        && pid != auth.principal.id
+    {
+        return Err(ApiError::forbidden(
+            "policy.admin_required",
+            "non-admin principals may only query their own audit entries",
+            Some(PolicyLayerKind::Principal),
+            Some("admin".to_owned()),
+        ));
+    } else {
+        Some(auth.principal.id)
+    };
     let account_id = query
         .account_id
         .as_deref()

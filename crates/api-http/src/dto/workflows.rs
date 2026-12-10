@@ -2,8 +2,8 @@
 
 use chrono::{DateTime, Utc};
 use core_model::{
-    ApprovalRequest, ApprovalStatus, AuditEntry, PolicyLayerKind, ReplyReminder,
-    ReplyReminderState, SnoozeRecord, SnoozeState,
+    ApprovalRequest, ApprovalStatus, AuditEntry, ReplyReminder, ReplyReminderState, SnoozeRecord,
+    SnoozeState,
 };
 use engine::ApprovedSendOutcome;
 use serde::{Deserialize, Serialize};
@@ -11,7 +11,7 @@ use storage_core::{OutboxEvent, WebhookPayloadMode, WebhookSubscription};
 use utoipa::ToSchema;
 
 use crate::dto::actor_kind_to_str;
-use crate::problem::ApiError;
+use crate::problem::{ApiError, policy_layer_name};
 
 /// Request payload for `POST /v1/accounts/{acc}/threads/{id}/snooze`.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -237,16 +237,7 @@ impl From<AuditEntry> for AuditEntryDto {
             resource_kind: e.resource_kind,
             resource_id: e.resource_id,
             allowed: e.allowed,
-            violated_layer: e.violated_layer.map(|l| {
-                match l {
-                    PolicyLayerKind::Instance => "instance",
-                    PolicyLayerKind::Account => "account",
-                    PolicyLayerKind::ProviderGrant => "provider_grant",
-                    PolicyLayerKind::Principal => "principal",
-                    PolicyLayerKind::Guardrail => "guardrail",
-                }
-                .to_owned()
-            }),
+            violated_layer: e.violated_layer.map(|l| policy_layer_name(l).to_owned()),
             required_capability: e.required_capability,
             undoable: e.undoable,
             undone_at: e.undone_at,

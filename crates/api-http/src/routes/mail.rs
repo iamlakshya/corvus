@@ -381,15 +381,23 @@ pub async fn modify_message_labels(
     }
     let acc_id: AccountId = parse_id(&acc)?;
     let msg_id: MessageId = parse_id(&id)?;
+    let add_ids = req
+        .add
+        .iter()
+        .map(|raw| parse_id::<LabelId>(raw))
+        .collect::<Result<Vec<_>, _>>()?;
+    let remove_ids = req
+        .remove
+        .iter()
+        .map(|raw| parse_id::<LabelId>(raw))
+        .collect::<Result<Vec<_>, _>>()?;
     let mail = auth.workspace.mail(acc_id).await?;
 
     let mut last_receipt = None;
-    for raw in &req.add {
-        let lid: LabelId = parse_id(raw)?;
+    for lid in add_ids {
         last_receipt = Some(mail.add_label(msg_id, lid).await?);
     }
-    for raw in &req.remove {
-        let lid: LabelId = parse_id(raw)?;
+    for lid in remove_ids {
         last_receipt = Some(mail.remove_label(msg_id, lid).await?);
     }
     state.flush_outbox_events().await;

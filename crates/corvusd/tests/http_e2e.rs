@@ -202,6 +202,8 @@ impl TestHarness {
             vault_key_base64: None,
             initial_policy: PolicyLayer::default(), // PermissionPreset::Standard!
             bootstrap_token: Some("cvk_bootstrap_admin_test".to_owned()),
+            bootstrap_token_file: None,
+            print_bootstrap_token: false,
             worker_interval: std::time::Duration::from_secs(60),
             worker_id: "test-worker".to_owned(),
             cors_allowed_origins: Vec::new(),

@@ -1,9 +1,11 @@
 //! Real-time Server-Sent Events (`GET /v1/events/stream`) with `Last-Event-ID` cursor replay
 //! and authenticated bidirectional WebSocket streaming (`GET /v1/ws`), strictly filtered by
-//! the caller's [`core_model::ResourceScope`].
+//! the caller's [`core_model::ResourceScope`] (account AND container scope) with bounded
+//! backpressure and frame size caps.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::convert::Infallible;
+use std::time::Duration;
 
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
@@ -11,19 +13,40 @@ use axum::http::HeaderMap;
 use axum::response::IntoResponse;
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use chrono::Utc;
-use core_model::{AccountId, PermissionSet, ResourceScope};
+use core_model::{
+    AccountId, ContainerId, ContainerKind, MessageId, PermissionSet, ResourceScope, ThreadId,
+};
 use futures::StreamExt;
 use futures::stream::Stream;
 use serde::{Deserialize, Serialize};
 use storage_core::OutboxEvent;
 use tokio::sync::broadcast::error::RecvError;
-use tokio_stream::wrappers::UnboundedReceiverStream;
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
 use utoipa::IntoParams;
 
 use crate::auth::AuthContext;
 use crate::dto::OutboxEventDto;
 use crate::problem::{ApiError, parse_id};
 use crate::state::AppState;
+
+/// Bounded per-replay outbox page size.
+const REPLAY_PAGE_SIZE: u32 = 256;
+
+/// Bounded per-SSE-connection channel capacity preventing slow subscribers from OOMing `corvusd`.
+const SSE_CHANNEL_CAPACITY: usize = 256;
+
+/// Maximum time to wait when flushing a frame to a slow SSE/WS client before disconnecting.
+const STREAM_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Maximum inbound WebSocket message & frame size (64 KiB; client control commands are tiny JSON).
+const MAX_WS_MESSAGE_BYTES: usize = 64 * 1024;
+
+/// Maximum outbound WebSocket write buffer size (512 KiB) for backpressure enforcement.
+const MAX_WS_WRITE_BUFFER_BYTES: usize = 512 * 1024;
+
+/// Maximum number of distinct accounts or event types tracked per WebSocket subscription.
+const MAX_WS_SUBSCRIPTION_ITEMS: usize = 256;
 
 /// Query parameters accepted by `GET /v1/events/stream` (SSE).
 #[derive(Debug, Default, Deserialize, IntoParams)]
@@ -38,6 +61,32 @@ pub struct EventStreamQuery {
     pub access_token: Option<String>,
 }
 
+/// Strictly parses an optional `Last-Event-ID` header, rejecting malformed values with `400`.
+fn parse_last_event_id(headers: &HeaderMap, fallback: Option<u64>) -> Result<u64, ApiError> {
+    let Some(raw_val) = headers.get("last-event-id") else {
+        return Ok(fallback.unwrap_or(0));
+    };
+    let text = raw_val.to_str().map_err(|_| {
+        ApiError::bad_request(
+            "events.invalid_last_event_id",
+            "Last-Event-ID header must be valid ASCII/UTF-8",
+        )
+    })?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::bad_request(
+            "events.invalid_last_event_id",
+            "Last-Event-ID header must not be empty",
+        ));
+    }
+    trimmed.parse::<u64>().map_err(|_| {
+        ApiError::bad_request(
+            "events.invalid_last_event_id",
+            format!("Last-Event-ID '{trimmed}' must be an unsigned 64-bit integer"),
+        )
+    })
+}
+
 /// Server-Sent Events stream replaying from `Last-Event-ID` / `after_seq` and tailing live
 /// outbox events filtered by the caller's [`ResourceScope`].
 #[utoipa::path(
@@ -47,6 +96,7 @@ pub struct EventStreamQuery {
     params(EventStreamQuery),
     responses(
         (status = 200, description = "Text/event-stream of monotonic outbox events", content_type = "text/event-stream"),
+        (status = 400, description = "Invalid Last-Event-ID or query filter", body = crate::problem::ProblemDetails),
         (status = 401, description = "Unauthorized", body = crate::problem::ProblemDetails),
         (status = 403, description = "Missing events:read capability", body = crate::problem::ProblemDetails),
     ),
@@ -59,13 +109,7 @@ pub async fn events_sse(
     Query(query): Query<EventStreamQuery>,
 ) -> Result<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>, ApiError> {
     auth.require_workspace_capability(PermissionSet::EVENTS_READ)?;
-
-    let last_event_id = headers
-        .get("last-event-id")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .or(query.after_seq)
-        .unwrap_or(0);
+    let last_event_id = parse_last_event_id(&headers, query.after_seq)?;
 
     let account_filter = match query.account_id.as_deref() {
         Some(raw) if !raw.trim().is_empty() => {
@@ -89,7 +133,7 @@ pub async fn events_sse(
         })
         .unwrap_or_default();
 
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<SseEvent, Infallible>>();
+    let (tx, rx) = mpsc::channel::<Result<SseEvent, Infallible>>(SSE_CHANNEL_CAPACITY);
     let scope = auth.principal.scope.clone();
     let keepalive_interval = state.config.sse_keepalive_interval;
     let poll_interval = state.config.stream_poll_interval;
@@ -125,16 +169,13 @@ pub async fn events_sse(
                             if event.seq <= last_sent_seq {
                                 continue;
                             }
-                            if !event_visible_to_scope(&event, &scope) {
-                                last_sent_seq = event.seq;
-                                continue;
-                            }
-                            if matches_filters(&event, account_filter, &type_filter)
-                                && !send_sse_event(&tx, &event)
+                            last_sent_seq = event.seq;
+                            if event_visible_to_scope(&state, &event, &scope).await
+                                && matches_filters(&event, account_filter, &type_filter)
+                                && !send_sse_event(&tx, &event).await
                             {
                                 break;
                             }
-                            last_sent_seq = event.seq;
                         }
                         Err(RecvError::Lagged(_)) => {
                             if !replay_sse_batch(
@@ -171,7 +212,7 @@ pub async fn events_sse(
         }
     });
 
-    let stream = UnboundedReceiverStream::new(rx);
+    let stream = ReceiverStream::new(rx);
     Ok(Sse::new(stream).keep_alive(
         KeepAlive::new()
             .interval(keepalive_interval)
@@ -185,34 +226,20 @@ async fn replay_sse_batch(
     account_filter: Option<AccountId>,
     type_filter: &HashSet<String>,
     last_sent_seq: &mut u64,
-    tx: &tokio::sync::mpsc::UnboundedSender<Result<SseEvent, Infallible>>,
+    tx: &mpsc::Sender<Result<SseEvent, Infallible>>,
 ) -> bool {
-    let Ok(events) = state
-        .engine
-        .storage()
-        .outbox
-        .list_events_after(*last_sent_seq, 256)
-        .await
-    else {
-        return true;
-    };
-    for event in events {
-        if event.seq <= *last_sent_seq {
-            continue;
-        }
-        *last_sent_seq = event.seq;
-        if !event_visible_to_scope(&event, scope) {
-            continue;
-        }
-        if matches_filters(&event, account_filter, type_filter) && !send_sse_event(tx, &event) {
+    let visible = fetch_visible_events(state, scope, last_sent_seq).await;
+    for event in visible {
+        if matches_filters(&event, account_filter, type_filter) && !send_sse_event(tx, &event).await
+        {
             return false;
         }
     }
     true
 }
 
-fn send_sse_event(
-    tx: &tokio::sync::mpsc::UnboundedSender<Result<SseEvent, Infallible>>,
+async fn send_sse_event(
+    tx: &mpsc::Sender<Result<SseEvent, Infallible>>,
     event: &OutboxEvent,
 ) -> bool {
     let dto = OutboxEventDto::from(event.clone());
@@ -223,7 +250,9 @@ fn send_sse_event(
         .id(event.seq.to_string())
         .event(event.event_type.clone())
         .data(json);
-    tx.send(Ok(sse)).is_ok()
+    tokio::time::timeout(STREAM_SEND_TIMEOUT, tx.send(Ok(sse)))
+        .await
+        .is_ok_and(|res| res.is_ok())
 }
 
 /// Client-to-server control frame accepted on `GET /v1/ws`.
@@ -287,7 +316,11 @@ pub async fn events_ws(
 ) -> Result<impl IntoResponse, ApiError> {
     auth.require_workspace_capability(PermissionSet::EVENTS_READ)?;
     let scope = auth.principal.scope.clone();
-    Ok(ws.on_upgrade(move |socket| handle_ws_connection(socket, state, scope)))
+    Ok(ws
+        .max_message_size(MAX_WS_MESSAGE_BYTES)
+        .max_frame_size(MAX_WS_MESSAGE_BYTES)
+        .max_write_buffer_size(MAX_WS_WRITE_BUFFER_BYTES)
+        .on_upgrade(move |socket| handle_ws_connection(socket, state, scope)))
 }
 
 async fn handle_ws_connection(mut socket: WebSocket, state: AppState, scope: ResourceScope) {
@@ -328,11 +361,13 @@ async fn handle_ws_connection(mut socket: WebSocket, state: AppState, scope: Res
                                 event_types,
                                 after_seq,
                             }) => {
+                                // Validate all account IDs & cardinality atomically before mutating state.
+                                let mut validated_accounts = Vec::with_capacity(account_ids.len());
                                 let mut parse_err = None;
                                 for raw in account_ids {
                                     match raw.parse::<AccountId>() {
                                         Ok(id) if scope.is_account_visible(id) => {
-                                            sub_accounts.insert(id);
+                                            validated_accounts.push(id);
                                         }
                                         Ok(_) => {
                                             parse_err = Some((
@@ -347,6 +382,20 @@ async fn handle_ws_connection(mut socket: WebSocket, state: AppState, scope: Res
                                         }
                                     }
                                 }
+                                let validated_types: Vec<String> = event_types
+                                    .into_iter()
+                                    .map(|et| et.trim().to_owned())
+                                    .filter(|et| !et.is_empty())
+                                    .collect();
+                                if parse_err.is_none()
+                                    && (sub_accounts.len() + validated_accounts.len() > MAX_WS_SUBSCRIPTION_ITEMS
+                                        || sub_types.len() + validated_types.len() > MAX_WS_SUBSCRIPTION_ITEMS)
+                                {
+                                    parse_err = Some((
+                                        "ws.subscription_limit_exceeded",
+                                        format!("maximum {MAX_WS_SUBSCRIPTION_ITEMS} subscription filters per connection"),
+                                    ));
+                                }
                                 if let Some((code, detail)) = parse_err {
                                     let frame = WsServerFrame::Error {
                                         code: code.to_owned(),
@@ -357,11 +406,8 @@ async fn handle_ws_connection(mut socket: WebSocket, state: AppState, scope: Res
                                     }
                                     continue;
                                 }
-                                for et in event_types {
-                                    if !et.trim().is_empty() {
-                                        sub_types.insert(et.trim().to_owned());
-                                    }
-                                }
+                                sub_accounts.extend(validated_accounts);
+                                sub_types.extend(validated_types);
                                 subscribed = true;
                                 if let Some(seq) = after_seq {
                                     last_sent_seq = seq;
@@ -426,7 +472,7 @@ async fn handle_ws_connection(mut socket: WebSocket, state: AppState, scope: Res
                         }
                     }
                     Some(Ok(WsMessage::Ping(payload))) => {
-                        if socket.send(WsMessage::Pong(payload)).await.is_err() {
+                        if !send_ws_raw(&mut socket, WsMessage::Pong(payload)).await {
                             break;
                         }
                     }
@@ -442,7 +488,7 @@ async fn handle_ws_connection(mut socket: WebSocket, state: AppState, scope: Res
                             continue;
                         }
                         last_sent_seq = event.seq;
-                        if event_visible_to_scope(&event, &scope)
+                        if event_visible_to_scope(&state, &event, &scope).await
                             && ws_matches_filters(&event, &sub_accounts, &sub_types)
                         {
                             let frame = WsServerFrame::Event {
@@ -485,7 +531,7 @@ async fn handle_ws_connection(mut socket: WebSocket, state: AppState, scope: Res
                 }
             }
             _ = heartbeat.tick() => {
-                if socket.send(WsMessage::Ping(Vec::new().into())).await.is_err() {
+                if !send_ws_raw(&mut socket, WsMessage::Ping(Vec::new().into())).await {
                     break;
                 }
             }
@@ -501,23 +547,9 @@ async fn replay_ws_batch(
     last_sent_seq: &mut u64,
     socket: &mut WebSocket,
 ) -> bool {
-    let Ok(events) = state
-        .engine
-        .storage()
-        .outbox
-        .list_events_after(*last_sent_seq, 256)
-        .await
-    else {
-        return true;
-    };
-    for event in events {
-        if event.seq <= *last_sent_seq {
-            continue;
-        }
-        *last_sent_seq = event.seq;
-        if event_visible_to_scope(&event, scope)
-            && ws_matches_filters(&event, sub_accounts, sub_types)
-        {
+    let visible = fetch_visible_events(state, scope, last_sent_seq).await;
+    for event in visible {
+        if ws_matches_filters(&event, sub_accounts, sub_types) {
             let frame = WsServerFrame::Event {
                 event: OutboxEventDto::from(event),
             };
@@ -529,18 +561,182 @@ async fn replay_ws_batch(
     true
 }
 
+/// Fetches a bounded page of outbox events strictly after `last_sent_seq`, advances
+/// `last_sent_seq`, and returns only events permitted by `scope`.
+async fn fetch_visible_events(
+    state: &AppState,
+    scope: &ResourceScope,
+    last_sent_seq: &mut u64,
+) -> Vec<OutboxEvent> {
+    let Ok(events) = state
+        .engine
+        .storage()
+        .outbox
+        .list_events_after(*last_sent_seq, REPLAY_PAGE_SIZE)
+        .await
+    else {
+        return Vec::new();
+    };
+    let mut visible = Vec::with_capacity(events.len());
+    for event in events {
+        if event.seq <= *last_sent_seq {
+            continue;
+        }
+        *last_sent_seq = event.seq;
+        if event_visible_to_scope(state, &event, scope).await {
+            visible.push(event);
+        }
+    }
+    visible
+}
+
 async fn send_ws_frame(socket: &mut WebSocket, frame: &WsServerFrame) -> bool {
     let Ok(json) = serde_json::to_string(frame) else {
         return true;
     };
-    socket.send(WsMessage::Text(json.into())).await.is_ok()
+    send_ws_raw(socket, WsMessage::Text(json.into())).await
 }
 
-fn event_visible_to_scope(event: &OutboxEvent, scope: &ResourceScope) -> bool {
-    match event.account_id {
-        Some(acc_id) => scope.is_account_visible(acc_id),
-        None => scope.allowed_accounts.is_none() && scope.denied_accounts.is_empty(),
+async fn send_ws_raw(socket: &mut WebSocket, msg: WsMessage) -> bool {
+    tokio::time::timeout(STREAM_SEND_TIMEOUT, socket.send(msg))
+        .await
+        .is_ok_and(|res| res.is_ok())
+}
+
+/// Evaluates BOTH account-level and container-level [`ResourceScope`] visibility for an
+/// outbox event (used identically for replayed and live events). Fail-closed when container
+/// restrictions are active and container membership cannot be verified as visible.
+async fn event_visible_to_scope(
+    state: &AppState,
+    event: &OutboxEvent,
+    scope: &ResourceScope,
+) -> bool {
+    let has_container_scope =
+        scope.allowed_containers.is_some() || !scope.denied_containers.is_empty();
+
+    let Some(acc_id) = event.account_id else {
+        return scope.allowed_accounts.is_none()
+            && scope.denied_accounts.is_empty()
+            && !has_container_scope;
+    };
+    if !scope.is_account_visible(acc_id) {
+        return false;
     }
+    if !has_container_scope {
+        return true;
+    }
+
+    let virtual_ids = load_virtual_container_ids(state, acc_id).await;
+
+    // 1. Direct container resource event.
+    if event.resource_kind == "container" {
+        return event
+            .resource_id
+            .parse::<ContainerId>()
+            .ok()
+            .is_some_and(|cid| scope.is_container_visible(cid));
+    }
+
+    // 2. Explicit container hints in the event payload.
+    if let Some(cid_str) = event
+        .payload_json
+        .get("container_id")
+        .and_then(|v| v.as_str())
+    {
+        let Ok(cid) = cid_str.parse::<ContainerId>() else {
+            return false;
+        };
+        if !scope.is_container_visible(cid) {
+            return false;
+        }
+    }
+    if let Some(arr) = event
+        .payload_json
+        .get("container_ids")
+        .and_then(|v| v.as_array())
+    {
+        let mut cids = Vec::with_capacity(arr.len());
+        for item in arr {
+            let Some(cid) = item.as_str().and_then(|s| s.parse::<ContainerId>().ok()) else {
+                return false;
+            };
+            cids.push(cid);
+        }
+        if !cids.is_empty() && !scope.is_message_visible(&cids, &virtual_ids) {
+            return false;
+        }
+    }
+
+    // 3. Canonical message / thread container membership check (fail-closed if missing).
+    let mail = &state.engine.storage().mail;
+    match event.resource_kind.as_str() {
+        "message" => {
+            let Ok(msg_id) = event.resource_id.parse::<MessageId>() else {
+                return false;
+            };
+            let Ok(Some(msg)) = mail.get_message(msg_id).await else {
+                return false;
+            };
+            msg.account_id == acc_id && scope.is_message_visible(&msg.container_ids, &virtual_ids)
+        }
+        "thread" => {
+            let Ok(thread_id) = event.resource_id.parse::<ThreadId>() else {
+                return false;
+            };
+            let Ok(Some(thread)) = mail.get_thread(thread_id).await else {
+                return false;
+            };
+            thread.account_id == acc_id
+                && scope.is_message_visible(&thread.container_ids, &virtual_ids)
+        }
+        _ => {
+            if let Some(msg_id) = event
+                .payload_json
+                .get("message_id")
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse::<MessageId>().ok())
+            {
+                let Ok(Some(msg)) = mail.get_message(msg_id).await else {
+                    return false;
+                };
+                return msg.account_id == acc_id
+                    && scope.is_message_visible(&msg.container_ids, &virtual_ids);
+            }
+            if let Some(thread_id) = event
+                .payload_json
+                .get("thread_id")
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse::<ThreadId>().ok())
+            {
+                let Ok(Some(thread)) = mail.get_thread(thread_id).await else {
+                    return false;
+                };
+                return thread.account_id == acc_id
+                    && scope.is_message_visible(&thread.container_ids, &virtual_ids);
+            }
+            true
+        }
+    }
+}
+
+async fn load_virtual_container_ids(
+    state: &AppState,
+    account_id: AccountId,
+) -> BTreeSet<ContainerId> {
+    state
+        .engine
+        .storage()
+        .mail
+        .list_containers(account_id)
+        .await
+        .map(|containers| {
+            containers
+                .into_iter()
+                .filter(|c| c.kind == ContainerKind::Virtual)
+                .map(|c| c.id)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn matches_filters(

@@ -145,14 +145,22 @@ impl FromRequestParts<AppState> for AuthContext {
     }
 }
 
+/// Maximum accepted length in bytes for a raw Bearer token.
+const MAX_BEARER_TOKEN_LEN: usize = 512;
+
+fn is_valid_bearer_token(candidate: &str) -> bool {
+    !candidate.is_empty()
+        && candidate.len() <= MAX_BEARER_TOKEN_LEN
+        && candidate.bytes().all(|b| b.is_ascii_graphic())
+}
+
 fn extract_bearer_token(parts: &Parts) -> Option<String> {
-    if let Some(header_val) = parts.headers.get(AUTHORIZATION)
-        && let Ok(text) = header_val.to_str()
-    {
+    if let Some(header_val) = parts.headers.get(AUTHORIZATION) {
+        let text = header_val.to_str().ok()?;
         let mut split = text.splitn(2, char::is_whitespace);
         let scheme = split.next()?;
         let creds = split.next()?.trim();
-        if scheme.eq_ignore_ascii_case("bearer") && !creds.is_empty() {
+        if scheme.eq_ignore_ascii_case("bearer") && is_valid_bearer_token(creds) {
             return Some(creds.to_owned());
         }
         return None;
@@ -167,9 +175,8 @@ fn extract_bearer_token(parts: &Parts) -> Option<String> {
         for pair in query.split('&') {
             if let Some((k, v)) = pair.split_once('=')
                 && k == "access_token"
-                && !v.is_empty()
             {
-                return Some(v.to_owned());
+                return is_valid_bearer_token(v).then(|| v.to_owned());
             }
         }
     }

@@ -1,5 +1,8 @@
 //! Initial bootstrap admin token creation when a fresh database has zero principals.
 
+use std::fmt;
+use std::path::Path;
+
 use api_http::{generate_bearer_token, hash_bearer_token};
 use chrono::Utc;
 use core_model::{
@@ -8,11 +11,33 @@ use core_model::{
 };
 use storage_core::{StorageBundle, StorageError};
 
+use crate::storage::write_restricted_file;
+
 /// Outcome returned when `corvusd` creates an initial bootstrap admin principal.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct BootstrapAdmin {
     pub principal: Principal,
     pub raw_token: String,
+}
+
+impl fmt::Debug for BootstrapAdmin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BootstrapAdmin")
+            .field("principal_id", &self.principal.id)
+            .field("raw_token", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Persists the bootstrap admin Bearer token to `path` with strict `0600` Unix permissions
+/// (avoiding TOCTOU permission exposure and keeping secrets out of stdout/stderr logs).
+pub async fn write_bootstrap_token_file(path: &Path, raw_token: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    write_restricted_file(path, raw_token).await
 }
 
 /// Checks whether any [`Principal`] exists; if zero exist, creates an initial `Human` admin

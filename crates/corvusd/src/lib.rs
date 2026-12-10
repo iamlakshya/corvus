@@ -22,7 +22,7 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
-pub use bootstrap::{BootstrapAdmin, ensure_bootstrap_admin};
+pub use bootstrap::{BootstrapAdmin, ensure_bootstrap_admin, write_bootstrap_token_file};
 pub use config::{CasBackendConfig, ConfigError, CorvusConfig, CorvusRole, DatabaseKind};
 pub use storage::{OpenedStorage, StorageInitError, open_storage};
 pub use worker::{WorkerLoop, WorkerTickReport};

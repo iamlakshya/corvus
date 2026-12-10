@@ -29,13 +29,32 @@ async fn main() -> ExitCode {
     };
 
     if let Some(ref admin) = daemon.bootstrap_admin {
-        info!(
-            principal_id = %admin.principal.id,
-            "bootstrapped initial admin principal; export CORVUS_TOKEN with the generated token"
-        );
-        // Emit token to stderr once during first-run bootstrap so operators can capture it
-        // without mixing it into structured JSON log sinks on stdout.
-        eprintln!("CORVUS_BOOTSTRAP_TOKEN={}", admin.raw_token);
+        if let Some(ref token_file) = daemon.config.bootstrap_token_file {
+            if let Err(err) =
+                corvusd::write_bootstrap_token_file(token_file, &admin.raw_token).await
+            {
+                error!(%err, path = %token_file.display(), "failed to write bootstrap admin token file");
+                return ExitCode::from(1);
+            }
+            info!(
+                principal_id = %admin.principal.id,
+                path = %token_file.display(),
+                "bootstrapped initial admin principal and wrote token to restricted 0600 file"
+            );
+        } else if daemon.config.print_bootstrap_token {
+            info!(
+                principal_id = %admin.principal.id,
+                "bootstrapped initial admin principal; export CORVUS_TOKEN with the generated token"
+            );
+            // Emit token to stderr once during first-run bootstrap so operators can capture it
+            // without mixing it into structured JSON log sinks on stdout.
+            eprintln!("CORVUS_BOOTSTRAP_TOKEN={}", admin.raw_token);
+        } else {
+            info!(
+                principal_id = %admin.principal.id,
+                "bootstrapped initial admin principal (token printing suppressed)"
+            );
+        }
     }
 
     if let Err(err) = daemon.run(shutdown_signal()).await {

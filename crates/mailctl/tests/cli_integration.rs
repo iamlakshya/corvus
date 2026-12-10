@@ -161,6 +161,13 @@ async fn mailctl_executes_status_policy_accounts_send_jq_formats_and_errors() {
     assert_eq!(code, EXIT_OK);
     let saved = load_credentials(&creds).unwrap().unwrap();
     assert_eq!(saved.bearer_token.as_deref(), Some("cvk_secret_test"));
+    assert!(!format!("{saved:?}").contains("cvk_secret_test"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&creds).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "credentials file must be strictly 0600");
+    }
 
     // 2. `mailctl health` alias works with saved URL & token.
     let cli = Cli::try_parse_from([
@@ -335,7 +342,7 @@ async fn mailctl_oauth_3_paths_and_shell_completions() {
     let parsed: Value = serde_json::from_slice(&buf).unwrap();
     assert_eq!(parsed["code"], "auth_code_99");
 
-    // 3. Ephemeral loopback OAuth callback server capture.
+    // 3. Ephemeral loopback OAuth callback server ignores /favicon.ico and captures /callback.
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let state_token = "state_loopback_123";
@@ -345,6 +352,12 @@ async fn mailctl_oauth_3_paths_and_shell_completions() {
         Duration::from_secs(5),
     ));
     let client = reqwest::Client::new();
+    let favicon_resp = client
+        .get(format!("http://{addr}/favicon.ico"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(favicon_resp.status(), StatusCode::NOT_FOUND);
     let resp = client
         .get(format!(
             "http://{addr}/callback?code=loop_code_77&state={state_token}"
@@ -355,6 +368,34 @@ async fn mailctl_oauth_3_paths_and_shell_completions() {
     assert_eq!(resp.status(), StatusCode::OK);
     let cb_res = server_task.await.unwrap().unwrap();
     assert_eq!(cb_res.code, "loop_code_77");
+
+    // 3b. Reject non-HTTPS non-loopback OAuth auth endpoints and CSRF state mismatch.
+    assert!(
+        prepare_pkce_flow(
+            "manual",
+            "http://evil.example.com/oauth",
+            "corvus-cli",
+            "https://corvus.local/callback",
+            &[],
+        )
+        .is_err()
+    );
+    let listener_bad = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_bad = listener_bad.local_addr().unwrap();
+    let bad_task = tokio::spawn(await_loopback_callback(
+        listener_bad,
+        "expected_csrf_state",
+        Duration::from_secs(5),
+    ));
+    let bad_resp = client
+        .get(format!(
+            "http://{addr_bad}/callback?code=c1&state=wrong_state"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+    assert!(bad_task.await.unwrap().is_err());
 
     // 4. Shell completion generation & YAML / jq formatting sanity.
     let cli_comp = Cli::try_parse_from(["mailctl", "completion", "zsh"]).unwrap();
