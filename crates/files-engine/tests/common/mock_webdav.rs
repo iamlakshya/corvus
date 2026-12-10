@@ -42,6 +42,8 @@ pub struct MockWebDavState {
     pub drop_next_move_before_apply: bool,
     pub drop_next_delete_after_apply: bool,
     pub drop_next_delete_before_apply: bool,
+    pub drop_next_copy_before_apply: bool,
+    pub inject_cross_origin_href: Option<String>,
 }
 
 impl Default for MockWebDavState {
@@ -82,6 +84,8 @@ impl Default for MockWebDavState {
             drop_next_move_before_apply: false,
             drop_next_delete_after_apply: false,
             drop_next_delete_before_apply: false,
+            drop_next_copy_before_apply: false,
+            inject_cross_origin_href: None,
         }
     }
 }
@@ -202,7 +206,7 @@ fn dispatch_webdav(
         "GET" => Some(handle_get(&st, &path, req)),
         "PUT" => handle_put(&mut st, &path, req),
         "MOVE" => handle_move(&mut st, &path, req),
-        "COPY" => Some(handle_copy(&mut st, &path, req)),
+        "COPY" => handle_copy(&mut st, &path, req),
         "DELETE" => handle_delete(&mut st, &path, req),
         "LOCK" => Some(handle_lock(&mut st, &path, req)),
         "UNLOCK" => Some(handle_unlock(&mut st, &path, req)),
@@ -233,6 +237,11 @@ fn handle_propfind(
             {
                 append_response_xml(&mut xml, st, child_path, item);
             }
+        }
+        if let Some(ref evil_href) = st.inject_cross_origin_href {
+            xml.push_str("<d:response><d:href>");
+            xml.push_str(evil_href);
+            xml.push_str("</d:href><d:propstat><d:prop><d:resourcetype/></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>");
         }
     }
     xml.push_str("</d:multistatus>");
@@ -434,22 +443,26 @@ fn handle_copy(
     st: &mut MockWebDavState,
     path: &str,
     req: &ParsedHttpReq,
-) -> (u16, Vec<(String, String)>, Vec<u8>) {
+) -> Option<MockHttpResponse> {
+    if st.drop_next_copy_before_apply {
+        st.drop_next_copy_before_apply = false;
+        return None;
+    }
     let Some(dest_hdr) = req.headers.get("destination") else {
-        return (400, vec![], b"missing destination".to_vec());
+        return Some((400, vec![], b"missing destination".to_vec()));
     };
     let dest_path = extract_dest_path(dest_hdr);
     let overwrite = req.headers.get("overwrite").map_or("T", String::as_str) != "F";
     if st.items.contains_key(&dest_path) && !overwrite {
-        return (412, vec![], b"destination exists".to_vec());
+        return Some((412, vec![], b"destination exists".to_vec()));
     }
     let Some(mut cloned) = st.items.get(path).cloned() else {
-        return (404, vec![], b"source not found".to_vec());
+        return Some((404, vec![], b"source not found".to_vec()));
     };
     cloned.etag = st.next_etag();
     cloned.lock_token = None;
     st.items.insert(dest_path, cloned);
-    (201, vec![], Vec::new())
+    Some((201, vec![], Vec::new()))
 }
 
 fn handle_delete(

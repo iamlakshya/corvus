@@ -26,6 +26,15 @@ pub const MAX_ZIP_DECLARED_UNCOMPRESSED_BYTES: u64 = 64 * 1024 * 1024;
 /// Maximum JSON / `.eml` multipart nesting depth.
 const MAX_NESTING_DEPTH: usize = 32;
 
+/// Maximum HTML/XML tag nesting depth emitted during markup stripping.
+const MAX_MARKUP_DEPTH: usize = 128;
+
+/// Maximum ZIP entries inspected before rejecting an archive as a zip-bomb / file-count bomb.
+const MAX_ZIP_ENTRIES: usize = 10_000;
+
+/// Maximum MIME parts extracted from a single `.eml` attachment.
+const MAX_EML_PARTS: usize = 256;
+
 /// Tuning and safety limits for [`extract_attachment_text`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TextExtractConfig {
@@ -95,19 +104,20 @@ pub fn extract_attachment_text_with_config(
         });
     }
 
-    // Inspect ZIP local headers (magic PK\x03\x04) to reject zip bombs before any processing.
-    if bytes.starts_with(b"PK\x03\x04") {
+    // Inspect ZIP local & central-directory headers to reject zip bombs before any processing.
+    if bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06") {
         inspect_zip_headers_for_bomb(bytes, config)?;
     }
 
     let format = detect_format(mime_type, filename);
+    let output_budget = config.max_output_bytes.saturating_mul(2).max(1024);
     let raw_extracted = match format {
         ExtractedFormat::PlainText | ExtractedFormat::Markdown => decode_utf_text(bytes),
-        ExtractedFormat::Csv => normalize_csv_text(&decode_utf_text(bytes)),
-        ExtractedFormat::Json => extract_json_text(&decode_utf_text(bytes)),
-        ExtractedFormat::Html => strip_markup_to_text(&decode_utf_text(bytes), true),
-        ExtractedFormat::Xml => strip_markup_to_text(&decode_utf_text(bytes), false),
-        ExtractedFormat::Eml => extract_eml_text(bytes, 0),
+        ExtractedFormat::Csv => normalize_csv_text(&decode_utf_text(bytes), output_budget),
+        ExtractedFormat::Json => extract_json_text(&decode_utf_text(bytes), output_budget),
+        ExtractedFormat::Html => strip_markup_bounded(&decode_utf_text(bytes), true, output_budget),
+        ExtractedFormat::Xml => strip_markup_bounded(&decode_utf_text(bytes), false, output_budget),
+        ExtractedFormat::Eml => extract_eml_text(bytes, output_budget),
         ExtractedFormat::Unsupported => {
             return Ok(ExtractedAttachmentText {
                 format,
@@ -126,71 +136,43 @@ pub fn extract_attachment_text_with_config(
     })
 }
 
-/// Scans ZIP local-file headers (`PK\x03\x04`) for declared uncompressed size overflow or
-/// pathological compression ratios (zip-bomb defense without allocating decompression buffers).
+/// Scans ZIP local-file headers (`PK\x03\x04`) and Central Directory headers (`PK\x01\x02`)
+/// for declared uncompressed size overflow, ZIP64 sentinels, file-count bombs, or
+/// pathological compression ratios (without allocating decompression buffers).
 fn inspect_zip_headers_for_bomb(
     bytes: &[u8],
     config: &TextExtractConfig,
 ) -> Result<(), CorvusError> {
     let mut offset = 0usize;
-    let mut total_uncompressed: u64 = 0;
-    let mut entries = 0usize;
+    let mut local_uncompressed: u64 = 0;
+    let mut local_entries = 0usize;
 
-    while offset + 30 <= bytes.len() && entries < 10_000 {
-        if &bytes[offset..offset + 4] != b"PK\x03\x04" {
-            break;
+    while offset + 30 <= bytes.len() && &bytes[offset..offset + 4] == b"PK\x03\x04" {
+        local_entries += 1;
+        if local_entries > MAX_ZIP_ENTRIES {
+            return Err(zip_bomb_err(format!(
+                "archive entry count exceeds safe limit ({MAX_ZIP_ENTRIES})"
+            )));
         }
-        entries += 1;
-        let compressed = u64::from(u32::from_le_bytes([
+        let compressed = u32::from_le_bytes([
             bytes[offset + 18],
             bytes[offset + 19],
             bytes[offset + 20],
             bytes[offset + 21],
-        ]));
-        let uncompressed = u64::from(u32::from_le_bytes([
+        ]);
+        let uncompressed = u32::from_le_bytes([
             bytes[offset + 22],
             bytes[offset + 23],
             bytes[offset + 24],
             bytes[offset + 25],
-        ]));
+        ]);
         let name_len = usize::from(u16::from_le_bytes([bytes[offset + 26], bytes[offset + 27]]));
         let extra_len = usize::from(u16::from_le_bytes([bytes[offset + 28], bytes[offset + 29]]));
 
-        total_uncompressed = total_uncompressed.saturating_add(uncompressed);
-        if total_uncompressed > config.max_zip_uncompressed_bytes {
-            return Err(CorvusError::Validation {
-                code: "attachment.zip_bomb_detected".to_owned(),
-                detail: format!(
-                    "archive declared uncompressed size ({total_uncompressed} bytes) exceeds cap ({} bytes)",
-                    config.max_zip_uncompressed_bytes
-                ),
-            });
-        }
-        if compressed > 0 && uncompressed / compressed > config.max_zip_expansion_ratio {
-            return Err(CorvusError::Validation {
-                code: "attachment.zip_bomb_detected".to_owned(),
-                detail: format!(
-                    "archive compression ratio ({}:1) exceeds safe limit ({}:1)",
-                    uncompressed / compressed,
-                    config.max_zip_expansion_ratio
-                ),
-            });
-        }
-        if compressed == 0 && uncompressed > config.max_output_bytes as u64 {
-            return Err(CorvusError::Validation {
-                code: "attachment.zip_bomb_detected".to_owned(),
-                detail:
-                    "archive entry declares large uncompressed payload with zero compressed bytes"
-                        .to_owned(),
-            });
-        }
+        check_zip_entry_sizes(compressed, uncompressed, &mut local_uncompressed, config)?;
 
-        let Some(comp_usize) = usize::try_from(compressed).ok() else {
-            return Err(CorvusError::Validation {
-                code: "attachment.zip_bomb_detected".to_owned(),
-                detail: "archive compressed entry size overflows addressable memory".to_owned(),
-            });
-        };
+        let comp_usize = usize::try_from(compressed)
+            .map_err(|_| zip_bomb_err("archive compressed entry size overflows memory"))?;
         let next = offset
             .saturating_add(30)
             .saturating_add(name_len)
@@ -201,7 +183,92 @@ fn inspect_zip_headers_for_bomb(
         }
         offset = next;
     }
+
+    // Also inspect Central Directory entries (`PK\x01\x02`) to catch streaming/data-descriptor
+    // ZIP bombs whose local file headers declare 0/0 sizes.
+    let mut cd_uncompressed: u64 = 0;
+    let mut cd_entries = 0usize;
+    let mut scan = 0usize;
+    while scan + 46 <= bytes.len() {
+        let Some(rel) = bytes[scan..].windows(4).position(|w| w == b"PK\x01\x02") else {
+            break;
+        };
+        let pos = scan + rel;
+        if pos + 46 > bytes.len() {
+            break;
+        }
+        cd_entries += 1;
+        if cd_entries > MAX_ZIP_ENTRIES {
+            return Err(zip_bomb_err(format!(
+                "archive central directory entry count exceeds safe limit ({MAX_ZIP_ENTRIES})"
+            )));
+        }
+        let compressed = u32::from_le_bytes([
+            bytes[pos + 20],
+            bytes[pos + 21],
+            bytes[pos + 22],
+            bytes[pos + 23],
+        ]);
+        let uncompressed = u32::from_le_bytes([
+            bytes[pos + 24],
+            bytes[pos + 25],
+            bytes[pos + 26],
+            bytes[pos + 27],
+        ]);
+        let name_len = usize::from(u16::from_le_bytes([bytes[pos + 28], bytes[pos + 29]]));
+        let extra_len = usize::from(u16::from_le_bytes([bytes[pos + 30], bytes[pos + 31]]));
+        let comment_len = usize::from(u16::from_le_bytes([bytes[pos + 32], bytes[pos + 33]]));
+
+        check_zip_entry_sizes(compressed, uncompressed, &mut cd_uncompressed, config)?;
+
+        let step = 46usize
+            .saturating_add(name_len)
+            .saturating_add(extra_len)
+            .saturating_add(comment_len);
+        scan = pos.saturating_add(step.max(4));
+    }
     Ok(())
+}
+
+fn check_zip_entry_sizes(
+    compressed_u32: u32,
+    uncompressed_u32: u32,
+    total_uncompressed: &mut u64,
+    config: &TextExtractConfig,
+) -> Result<(), CorvusError> {
+    if compressed_u32 == u32::MAX || uncompressed_u32 == u32::MAX {
+        return Err(zip_bomb_err(
+            "archive uses ZIP64 4 GiB sentinel size exceeding safe extraction limits",
+        ));
+    }
+    let compressed = u64::from(compressed_u32);
+    let uncompressed = u64::from(uncompressed_u32);
+    *total_uncompressed = total_uncompressed.saturating_add(uncompressed);
+    if *total_uncompressed > config.max_zip_uncompressed_bytes {
+        return Err(zip_bomb_err(format!(
+            "archive declared uncompressed size ({} bytes) exceeds cap ({} bytes)",
+            *total_uncompressed, config.max_zip_uncompressed_bytes
+        )));
+    }
+    if compressed > 0 && uncompressed > compressed.saturating_mul(config.max_zip_expansion_ratio) {
+        return Err(zip_bomb_err(format!(
+            "archive compression ratio exceeds safe limit ({}:1)",
+            config.max_zip_expansion_ratio
+        )));
+    }
+    if compressed == 0 && uncompressed > 0 {
+        return Err(zip_bomb_err(
+            "archive entry declares non-zero uncompressed payload with zero compressed bytes",
+        ));
+    }
+    Ok(())
+}
+
+fn zip_bomb_err(detail: impl Into<String>) -> CorvusError {
+    CorvusError::Validation {
+        code: "attachment.zip_bomb_detected".to_owned(),
+        detail: detail.into(),
+    }
 }
 
 /// Classifies an attachment's extractable format from its MIME type and optional filename.
@@ -269,10 +336,8 @@ pub fn decode_utf_text(bytes: &[u8]) -> String {
     if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
         return decode_utf16(rest, false);
     }
-    if let Ok(s) = std::str::from_utf8(bytes) {
-        return s.to_owned();
-    }
     // Heuristic UTF-16 detection when BOM is absent (alternating NUL bytes on ASCII text).
+    // Must run BEFORE std::str::from_utf8 because NUL is valid UTF-8!
     if bytes.len() >= 4 && bytes.len().is_multiple_of(2) {
         let sample = &bytes[..bytes.len().min(64)];
         let odd_nuls = sample
@@ -289,6 +354,9 @@ pub fn decode_utf_text(bytes: &[u8]) -> String {
         if even_nuls * 4 >= half * 3 && odd_nuls == 0 {
             return decode_utf16(bytes, false);
         }
+    }
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_owned();
     }
     String::from_utf8_lossy(bytes).into_owned()
 }
@@ -309,10 +377,13 @@ fn decode_utf16(bytes: &[u8], little_endian: bool) -> String {
     String::from_utf16_lossy(&units)
 }
 
-fn normalize_csv_text(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
+fn normalize_csv_text(raw: &str, max_out: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_out));
     for line in raw.lines() {
         for cell in line.split([',', '\t', ';']) {
+            if out.len() >= max_out {
+                return out;
+            }
             let trimmed = cell.trim().trim_matches('"');
             if !trimmed.is_empty() {
                 out.push_str(trimmed);
@@ -324,19 +395,19 @@ fn normalize_csv_text(raw: &str) -> String {
     out
 }
 
-fn extract_json_text(raw: &str) -> String {
+fn extract_json_text(raw: &str, max_out: usize) -> String {
     match serde_json::from_str::<Value>(raw) {
         Ok(val) => {
             let mut out = String::new();
-            collect_json_tokens(&val, 0, &mut out);
+            collect_json_tokens(&val, 0, max_out, &mut out);
             out
         }
         Err(_) => raw.to_owned(),
     }
 }
 
-fn collect_json_tokens(val: &Value, depth: usize, out: &mut String) {
-    if depth > MAX_NESTING_DEPTH {
+fn collect_json_tokens(val: &Value, depth: usize, max_out: usize, out: &mut String) {
+    if depth > MAX_NESTING_DEPTH || out.len() >= max_out {
         return;
     }
     match val {
@@ -354,46 +425,75 @@ fn collect_json_tokens(val: &Value, depth: usize, out: &mut String) {
         }
         Value::Array(arr) => {
             for item in arr {
-                collect_json_tokens(item, depth + 1, out);
+                if out.len() >= max_out {
+                    break;
+                }
+                collect_json_tokens(item, depth + 1, max_out, out);
             }
         }
         Value::Object(map) => {
             for (k, v) in map {
+                if out.len() >= max_out {
+                    break;
+                }
                 out.push_str(k);
                 out.push(' ');
-                collect_json_tokens(v, depth + 1, out);
+                collect_json_tokens(v, depth + 1, max_out, out);
             }
         }
     }
 }
 
-/// Strips HTML/XML tags, drops `<script>`/`<style>` blocks in HTML mode, and decodes common entities.
+/// Strips HTML/XML tags, drops `<script>`/`<style>` blocks in HTML mode, enforces nesting-depth
+/// bounds, and decodes common entities in strictly linear O(n) time.
 #[must_use]
 pub fn strip_markup_to_text(input: &str, drop_script_and_style: bool) -> String {
-    let mut out = String::with_capacity(input.len());
+    strip_markup_bounded(
+        input,
+        drop_script_and_style,
+        DEFAULT_MAX_EXTRACT_OUTPUT_BYTES.saturating_mul(2),
+    )
+}
+
+fn strip_markup_bounded(input: &str, drop_script_and_style: bool, max_out: usize) -> String {
+    let mut out = String::with_capacity(input.len().min(max_out));
     let bytes = input.as_bytes();
     let mut i = 0usize;
     let mut skip_tag: Option<&'static str> = None;
+    let mut depth = 0usize;
 
-    while i < bytes.len() {
+    while i < bytes.len() && out.len() < max_out {
         if bytes[i] == b'<' {
             let Some(rel_end) = input[i..].find('>') else {
                 break;
             };
             let tag_inner = input[i + 1..i + rel_end].trim();
-            let lower = tag_inner.to_ascii_lowercase();
-            let tag_name = lower
+            let is_closing = tag_inner.starts_with('/');
+            let is_self_closing = tag_inner.ends_with('/');
+            let is_special = tag_inner.starts_with('!') || tag_inner.starts_with('?');
+            let tag_name = tag_inner
                 .trim_start_matches('/')
                 .split(|c: char| c.is_ascii_whitespace() || c == '/')
                 .next()
-                .unwrap_or_default();
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+
+            if !is_special && !tag_name.is_empty() {
+                if is_closing {
+                    depth = depth.saturating_sub(1);
+                } else if !is_self_closing
+                    && !(drop_script_and_style && is_void_html_tag(&tag_name))
+                {
+                    depth = depth.saturating_add(1);
+                }
+            }
 
             if drop_script_and_style {
                 if let Some(active) = skip_tag {
-                    if lower.starts_with('/') && tag_name == active {
+                    if is_closing && tag_name == active {
                         skip_tag = None;
                     }
-                } else if !lower.starts_with('/') && !lower.ends_with('/') {
+                } else if !is_closing && !is_self_closing {
                     if tag_name == "script" {
                         skip_tag = Some("script");
                     } else if tag_name == "style" {
@@ -401,7 +501,7 @@ pub fn strip_markup_to_text(input: &str, drop_script_and_style: bool) -> String 
                     }
                 }
             }
-            if skip_tag.is_none() {
+            if skip_tag.is_none() && depth <= MAX_MARKUP_DEPTH {
                 out.push(' ');
             }
             i += rel_end + 1;
@@ -409,25 +509,47 @@ pub fn strip_markup_to_text(input: &str, drop_script_and_style: bool) -> String 
         }
 
         let next_lt = input[i..].find('<').map_or(bytes.len(), |rel| i + rel);
-        if skip_tag.is_none() {
-            decode_html_entities_into(&input[i..next_lt], &mut out);
+        if skip_tag.is_none() && depth <= MAX_MARKUP_DEPTH {
+            decode_html_entities_into(&input[i..next_lt], max_out, &mut out);
         }
         i = next_lt;
     }
     out
 }
 
-fn decode_html_entities_into(segment: &str, out: &mut String) {
+fn is_void_html_tag(tag_name: &str) -> bool {
+    matches!(
+        tag_name,
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
+}
+
+fn decode_html_entities_into(segment: &str, max_out: usize, out: &mut String) {
     let mut rest = segment;
     while let Some(amp) = rest.find('&') {
+        if out.len() >= max_out {
+            return;
+        }
         out.push_str(&rest[..amp]);
         let after = &rest[amp + 1..];
-        if let Some(semi) = after.find(';')
-            && semi <= 12
-        {
+        // Bound semicolon scan to 13 bytes so adversarial "&&&&..." inputs stay strictly O(n).
+        if let Some(semi) = after.as_bytes().iter().take(13).position(|&b| b == b';') {
             let entity = &after[..semi];
-            if let Some(decoded) = resolve_entity(entity) {
-                out.push_str(&decoded);
+            if let Some(ch) = resolve_entity(entity) {
+                out.push(ch);
                 rest = &after[semi + 1..];
                 continue;
             }
@@ -435,46 +557,59 @@ fn decode_html_entities_into(segment: &str, out: &mut String) {
         out.push('&');
         rest = after;
     }
-    out.push_str(rest);
+    if out.len() < max_out {
+        out.push_str(rest);
+    }
 }
 
-fn resolve_entity(entity: &str) -> Option<String> {
+fn resolve_entity(entity: &str) -> Option<char> {
     match entity {
-        "amp" => Some("&".to_owned()),
-        "lt" => Some("<".to_owned()),
-        "gt" => Some(">".to_owned()),
-        "quot" => Some("\"".to_owned()),
-        "apos" | "#39" => Some("'".to_owned()),
-        "nbsp" => Some(" ".to_owned()),
+        "amp" => Some('&'),
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "quot" => Some('"'),
+        "apos" | "#39" => Some('\''),
+        "nbsp" => Some(' '),
         _ if entity.starts_with("#x") || entity.starts_with("#X") => {
             u32::from_str_radix(&entity[2..], 16)
                 .ok()
                 .and_then(char::from_u32)
-                .map(|c| c.to_string())
         }
-        _ if entity.starts_with('#') => entity[1..]
-            .parse::<u32>()
-            .ok()
-            .and_then(char::from_u32)
-            .map(|c| c.to_string()),
+        _ if entity.starts_with('#') => entity[1..].parse::<u32>().ok().and_then(char::from_u32),
         _ => None,
     }
 }
 
 /// Extracts headers (`Subject`, `From`, `To`, `Date`) and decoded text/HTML bodies from
 /// an RFC 5322 `.eml` payload (supporting single-part and multipart MIME recursively).
-fn extract_eml_text(bytes: &[u8], depth: usize) -> String {
-    if depth > MAX_NESTING_DEPTH {
-        return String::new();
-    }
-    let text = decode_utf_text(bytes);
-    let (header_block, body_block) = split_rfc5322_headers_and_body(&text);
-
+fn extract_eml_text(bytes: &[u8], max_out: usize) -> String {
+    let decoded = decode_utf_text(bytes);
     let mut out = String::new();
+    let mut parts_seen = 0usize;
+    extract_eml_str(&decoded, 0, max_out, &mut parts_seen, &mut out);
+    out
+}
+
+fn extract_eml_str(
+    text: &str,
+    depth: usize,
+    max_out: usize,
+    parts_seen: &mut usize,
+    out: &mut String,
+) {
+    if depth > MAX_NESTING_DEPTH || out.len() >= max_out || *parts_seen >= MAX_EML_PARTS {
+        return;
+    }
+    *parts_seen += 1;
+    let (header_block, body_block) = split_rfc5322_headers_and_body(text);
+
     let mut content_type = String::new();
     let mut transfer_encoding = String::new();
 
     for (name, value) in parse_unfolded_headers(header_block) {
+        if out.len() >= max_out {
+            return;
+        }
         match name.to_ascii_lowercase().as_str() {
             "subject" | "from" | "to" | "cc" | "date" => {
                 out.push_str(&name);
@@ -491,33 +626,33 @@ fn extract_eml_text(bytes: &[u8], depth: usize) -> String {
     if let Some(boundary) = extract_mime_boundary(&content_type) {
         let marker = format!("--{boundary}");
         for part in body_block.split(&marker).skip(1) {
-            if part.starts_with("--") {
+            if part.starts_with("--") || out.len() >= max_out || *parts_seen >= MAX_EML_PARTS {
                 break;
             }
             let part_trimmed = part.trim_start_matches(['\r', '\n']);
             if part_trimmed.is_empty() {
                 continue;
             }
-            let extracted_part = extract_eml_text(part_trimmed.as_bytes(), depth + 1);
-            if !extracted_part.is_empty() {
-                out.push_str(&extracted_part);
+            let before = out.len();
+            extract_eml_str(part_trimmed, depth + 1, max_out, parts_seen, out);
+            if out.len() > before {
                 out.push('\n');
             }
         }
-        return out;
+        return;
     }
 
     let decoded_body = decode_transfer_encoding(body_block, &transfer_encoding);
     let lower_ct = content_type.to_ascii_lowercase();
     if lower_ct.contains("text/html") {
-        out.push_str(&strip_markup_to_text(&decoded_body, true));
+        let remaining = max_out.saturating_sub(out.len());
+        out.push_str(&strip_markup_bounded(&decoded_body, true, remaining));
     } else if lower_ct.is_empty()
         || lower_ct.contains("text/")
         || lower_ct.contains("message/rfc822")
     {
         out.push_str(&decoded_body);
     }
-    out
 }
 
 fn split_rfc5322_headers_and_body(raw: &str) -> (&str, &str) {
@@ -713,5 +848,38 @@ mod tests {
             err2.to_problem_detail().code,
             "attachment.extract_size_limit"
         );
+    }
+
+    #[test]
+    fn rejects_central_directory_zip_bomb_and_bounds_html_depth_and_entities() {
+        // Streaming/data-descriptor ZIP bomb: local header declares 0/0, Central Directory has 50 MB!
+        let mut cd_bomb = vec![0u8; 30 + 46];
+        cd_bomb[0..4].copy_from_slice(b"PK\x03\x04");
+        cd_bomb[30..34].copy_from_slice(b"PK\x01\x02");
+        cd_bomb[50..54].copy_from_slice(&100u32.to_le_bytes());
+        cd_bomb[54..58].copy_from_slice(&50_000_000u32.to_le_bytes());
+        let err =
+            extract_attachment_text("application/zip", Some("stream.zip"), &cd_bomb).unwrap_err();
+        assert_eq!(err.to_problem_detail().code, "attachment.zip_bomb_detected");
+
+        // Adversarial 100k ampersands without semicolons must finish in linear O(n) time.
+        let amps = "&".repeat(100_000);
+        let res = extract_attachment_text("text/html", Some("amps.html"), amps.as_bytes()).unwrap();
+        assert_eq!(res.text.len(), 100_000);
+
+        // Deeply nested HTML stops emitting text past MAX_MARKUP_DEPTH (128).
+        let deep_html = format!(
+            "<p>top</p>{}deep-secret{}",
+            "<div>".repeat(150),
+            "</div>".repeat(150)
+        );
+        let deep_out =
+            extract_attachment_text("text/html", Some("deep.html"), deep_html.as_bytes()).unwrap();
+        assert!(deep_out.text.contains("top"));
+        assert!(!deep_out.text.contains("deep-secret"));
+
+        // BOM-less UTF-16 LE ASCII decodes cleanly instead of returning NUL-interleaved UTF-8.
+        let utf16_no_bom: Vec<u8> = "Hello".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(decode_utf_text(&utf16_no_bom), "Hello");
     }
 }

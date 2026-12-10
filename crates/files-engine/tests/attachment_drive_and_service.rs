@@ -433,3 +433,120 @@ async fn scoped_files_enforces_lock_lifecycle_and_path_traversal_at_service_boun
         .await
         .expect("ScopedFiles unlock_node");
 }
+
+#[tokio::test]
+async fn attachment_drive_and_scoped_files_block_cross_account_sender_traversal_and_virtual_share()
+{
+    use engine::ShareLinkRequest;
+
+    let (engine, mem, account, mut principal) = build_test_engine(None).await;
+    let inbox_id = seed_container(
+        &engine,
+        account.id,
+        "INBOX",
+        ContainerKind::Folder,
+        Some(StandardContainerRole::Inbox),
+    )
+    .await;
+    let dt = Utc.with_ymd_and_hms(2026, 12, 1, 9, 0, 0).unwrap();
+
+    // Seed message from malicious domain `attacker@..` with percent-encoded filename!
+    let (msg_id, _thread_id, att_id) = seed_message_with_attachment(
+        &engine,
+        account.id,
+        vec![inbox_id],
+        "attacker@..",
+        "Weird Sender",
+        dt,
+        "report%2e%2e.txt",
+        "text/plain",
+        b"safe payload",
+    )
+    .await;
+
+    // Seed a cross-account AttachmentMeta pointing at the same message_id (must never leak!)
+    let foreign_account = AccountId::new_v7();
+    let foreign_att_id = AttachmentId::new_v7();
+    engine
+        .storage()
+        .mail
+        .upsert_attachment_meta(&AttachmentMeta {
+            id: foreign_att_id,
+            message_id: Some(msg_id),
+            draft_id: None,
+            account_id: foreign_account,
+            blob_sha256: None,
+            filename: Some("foreign-secret.txt".to_owned()),
+            mime_type: "text/plain".to_owned(),
+            size_bytes: 12,
+            disposition: "attachment".to_owned(),
+            content_id: None,
+            location: AttachmentLocation::StandaloneAttachment,
+            is_likely_decorative: false,
+            availability: AttachmentAvailability::Stored,
+        })
+        .await
+        .unwrap();
+
+    let ws = engine.scope(&principal);
+    let scoped = ScopedFiles::open(&ws, account.id).await.unwrap();
+    let vspace_id = MailAttachmentDrive::space_id(account.id);
+
+    // 1. Malicious sender domain `..` collapses to `unknown`, never `/by-sender/..`!
+    let senders = scoped.list_children(vspace_id, "/by-sender").await.unwrap();
+    let sender_names: Vec<&str> = senders.iter().map(|n| n.name.as_str()).collect();
+    assert_eq!(sender_names, vec!["unknown"]);
+
+    // 2. Cross-account attachment is filtered out; `%` in filename is sanitized so open works!
+    let files = scoped
+        .list_children(vspace_id, "/by-sender/unknown")
+        .await
+        .unwrap();
+    assert_eq!(files.len(), 1);
+    assert!(!files[0].name.contains("foreign-secret"));
+    assert!(!files[0].name.contains('%'));
+
+    let virtual_path = format!("/by-sender/unknown/{}", files[0].name);
+    let stat = scoped
+        .stat_node(vspace_id, &virtual_path)
+        .await
+        .expect("stat virtual path")
+        .expect("stat present");
+    assert_eq!(stat.size_bytes, 12);
+
+    let (meta, mut reader) = scoped
+        .open_attachment(&virtual_path)
+        .await
+        .expect("open sanitized virtual attachment");
+    assert_eq!(meta.id, att_id);
+    let mut data = Vec::new();
+    reader.read_to_end(&mut data).await.unwrap();
+    assert_eq!(data, b"safe payload");
+
+    let audits = mem.state.lock().unwrap().audits.clone();
+    assert!(
+        audits
+            .iter()
+            .any(|(e, _)| e.operation == "files.attachments.read" && e.allowed),
+        "open_attachment must emit files.attachments.read audit entry"
+    );
+
+    // 3. create_share_link MUST reject VirtualAttachments space!
+    let share_err = scoped
+        .create_share_link(ShareLinkRequest {
+            space_id: vspace_id,
+            node_id: files[0].id,
+            filename: "report.txt".to_owned(),
+            expires_at: None,
+            password: None,
+        })
+        .await
+        .expect_err("virtual space must not allow external share links");
+    assert!(matches!(share_err, CorvusError::Validation { .. }));
+
+    // 4. Revoked principal is rejected even when calling MailAttachmentDrive directly!
+    principal.revoked = true;
+    let drive = MailAttachmentDrive::new(engine.storage().clone());
+    let revoked_err = drive.list_children(&principal, account.id, "/").await;
+    assert!(matches!(revoked_err, Err(CorvusError::PolicyDenied { .. })));
+}

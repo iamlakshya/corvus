@@ -6,7 +6,7 @@
 //! destroy), blob upload via RFC 8620 `uploadUrl`, streaming download via `downloadUrl`,
 //! and `VerifiedOutbound`-guarded share links when supported.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -514,9 +514,11 @@ impl JmapFilesDriver {
             args["destroy"] = json!(d);
         }
 
+        // Non-idempotent FileNode/set MUST use zero-retry submission semantics so any
+        // mid-wire drop, timeout, or 5xx maps strictly to AmbiguousSend -> Uncertain WAL.
         let resp = self
             .client
-            .call_batch(
+            .call_batch_submission(
                 ctx,
                 using,
                 vec![Invocation::new("FileNode/set", args, "s0")],
@@ -562,14 +564,21 @@ fn compute_node_paths(nodes: &[JmapFileNode]) -> HashMap<String, String> {
 
     for node in nodes {
         let mut segments: Vec<&str> = Vec::new();
+        let mut visited: HashSet<&str> = HashSet::new();
         let mut cur = Some(node);
         let mut depth = 0usize;
+        let mut valid = true;
         while let Some(item) = cur {
             depth += 1;
-            if depth > 64 {
+            if depth > 64 || !visited.insert(item.id.as_str()) {
+                valid = false;
                 break;
             }
             if !item.name.is_empty() && item.name != "/" {
+                if !is_safe_jmap_segment(&item.name) {
+                    valid = false;
+                    break;
+                }
                 segments.push(item.name.as_str());
             }
             cur = item
@@ -577,18 +586,34 @@ fn compute_node_paths(nodes: &[JmapFileNode]) -> HashMap<String, String> {
                 .as_deref()
                 .and_then(|pid| by_id.get(pid).copied());
         }
+        if !valid {
+            continue;
+        }
         segments.reverse();
         let full_path = if segments.is_empty() {
             "/".to_owned()
         } else {
-            format!("/{}", segments.join("/"))
+            let candidate = format!("/{}", segments.join("/"));
+            if normalize_relative_path(&candidate).is_err() {
+                continue;
+            }
+            candidate
         };
         paths.insert(node.id.clone(), full_path);
     }
     paths
 }
 
-fn check_set_errors(resp: &FileNodeSetResp) -> DriverResult<()> {
+fn is_safe_jmap_segment(name: &str) -> bool {
+    if name == "." || name == ".." {
+        return false;
+    }
+    !name
+        .bytes()
+        .any(|b| b == 0 || b < 0x20 || b == 0x7f || b == b'/' || b == b'\\')
+}
+
+pub(crate) fn check_set_errors(resp: &FileNodeSetResp) -> DriverResult<()> {
     if let Some((id, err)) = resp.not_created.iter().next() {
         return Err(map_filenode_set_error("create", id, err));
     }

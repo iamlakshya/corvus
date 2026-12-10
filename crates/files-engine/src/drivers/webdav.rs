@@ -18,13 +18,14 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::drivers::webdav_xml::{
-    WebDavDepth, WebDavEntry, WebDavPrivileges, build_lock_xml, build_propfind_xml,
-    normalize_lock_token, parse_lock_response_xml, parse_lock_timeout, parse_multistatus_xml,
+    MAX_WEBDAV_XML_BYTES, WebDavDepth, WebDavEntry, WebDavPrivileges, build_lock_xml,
+    build_propfind_xml, normalize_lock_token, parse_lock_response_xml, parse_lock_timeout,
+    parse_multistatus_xml,
 };
 use crate::drivers::{
     ConditionalUpload, ExtendedFilesDriver, FilesAuth, FilesHttpTransport, LockRequest,
-    OverwritePolicy, RuntimeNetFilesTransport, map_http_status, map_net_error,
-    validate_http_scheme,
+    OverwritePolicy, RuntimeNetFilesTransport, map_http_status, map_net_error, read_body_capped,
+    read_error_snippet, validate_header_value, validate_http_scheme, validate_lock_token,
 };
 use crate::path::{
     basename, build_origin_url, derive_node_id, derive_space_id, normalize_relative_path,
@@ -250,17 +251,11 @@ impl WebDavFilesDriver {
             .await?;
 
         let status = resp.status();
-        let body = resp.bytes().await.map_err(|err| DriverError::Transport {
-            detail: format!("failed to read WebDAV PROPFIND response body: {err}"),
-        })?;
         if status != StatusCode::MULTI_STATUS && !status.is_success() {
-            return Err(map_http_status(
-                status,
-                "file_node",
-                &rel,
-                &String::from_utf8_lossy(&body),
-            ));
+            let text = read_error_snippet(resp).await;
+            return Err(map_http_status(status, "file_node", &rel, &text));
         }
+        let body = read_body_capped(resp, MAX_WEBDAV_XML_BYTES, "WebDAV PROPFIND response").await?;
         parse_multistatus_xml(&body)
     }
 
@@ -276,7 +271,7 @@ impl WebDavFilesDriver {
         let resp = self.send_with_auth(ctx, method, &url, |req| req).await?;
         let status = resp.status();
         if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
+            let text = read_error_snippet(resp).await;
             return Err(map_http_status(status, "file_node", &rel, &text));
         }
         let now = Utc::now();
@@ -317,24 +312,39 @@ impl WebDavFilesDriver {
                 detail: "cannot PUT directly to root directory '/'".to_owned(),
             });
         }
+        if cond.if_match_etag.is_some() && cond.if_none_match_any {
+            return Err(DriverError::InvalidInput {
+                detail: "if_match_etag and if_none_match_any are mutually exclusive".to_owned(),
+            });
+        }
         let digest = sha256_hex(&body);
         let size_bytes = body.len() as u64;
-        let if_header = cond.lock_token.as_deref().map(format_if_lock_header);
+        let if_header = cond
+            .lock_token
+            .as_deref()
+            .map(build_if_lock_header)
+            .transpose()?;
+        let if_match_hdr = cond
+            .if_match_etag
+            .as_deref()
+            .map(|etag| validate_header_value(etag, "If-Match"))
+            .transpose()?;
         let content_type = cond
             .content_type
             .as_deref()
             .unwrap_or("application/octet-stream");
+        let content_type_hdr = validate_header_value(content_type, "Content-Type")?;
 
         let resp = self
             .send_with_auth(ctx, Method::PUT, &url, |mut req| {
-                req = req.header(CONTENT_TYPE, content_type);
-                if let Some(ref etag) = cond.if_match_etag {
-                    req = req.header(IF_MATCH, etag.as_str());
+                req = req.header(CONTENT_TYPE, content_type_hdr.clone());
+                if let Some(ref etag_hdr) = if_match_hdr {
+                    req = req.header(IF_MATCH, etag_hdr.clone());
                 } else if cond.if_none_match_any {
                     req = req.header("If-None-Match", "*");
                 }
                 if let Some(ref if_val) = if_header {
-                    req = req.header("If", if_val.as_str());
+                    req = req.header("If", if_val.clone());
                 }
                 req.body(body.clone())
             })
@@ -347,7 +357,7 @@ impl WebDavFilesDriver {
             .and_then(|v| v.to_str().ok())
             .map(ToOwned::to_owned);
         if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
+            let text = read_error_snippet(resp).await;
             return Err(map_http_status(status, "file_node", &rel, &text));
         }
 
@@ -383,22 +393,28 @@ impl WebDavFilesDriver {
                 detail: format!("cannot {verb} root directory '/'"),
             });
         }
+        if src_rel == dst_rel {
+            return Err(DriverError::InvalidInput {
+                detail: format!("cannot {verb} node '{src_rel}' onto itself"),
+            });
+        }
         let validated_dst =
             validate_same_origin_destination(&self.base_url, &raw_dst_url, &self.root_path)?;
+        let dst_hdr = validate_header_value(validated_dst.as_str(), "Destination")?;
         let method = custom_method(verb)?;
         let overwrite_hdr = match overwrite {
             OverwritePolicy::Forbid => "F",
             OverwritePolicy::Allow => "T",
         };
-        let if_header = lock_token.map(format_if_lock_header);
+        let if_header = lock_token.map(build_if_lock_header).transpose()?;
 
         let resp = self
             .send_with_auth(ctx, method, &src_url, |mut req| {
                 req = req
-                    .header("Destination", validated_dst.as_str())
+                    .header("Destination", dst_hdr.clone())
                     .header("Overwrite", overwrite_hdr);
                 if let Some(ref if_val) = if_header {
-                    req = req.header("If", if_val.as_str());
+                    req = req.header("If", if_val.clone());
                 }
                 req
             })
@@ -406,7 +422,7 @@ impl WebDavFilesDriver {
 
         let status = resp.status();
         if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
+            let text = read_error_snippet(resp).await;
             return Err(map_http_status(status, "file_node", &src_rel, &text));
         }
 
@@ -449,6 +465,12 @@ impl WebDavFilesDriver {
         request: &LockRequest,
     ) -> DriverResult<WebDavLockGrant> {
         let (rel, url) = self.resolve_target_url(path)?;
+        if request.owner.len() > 1024 || request.owner.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(DriverError::InvalidInput {
+                detail: "WebDAV LOCK owner exceeds length limit or contains control characters"
+                    .to_owned(),
+            });
+        }
         let method = custom_method("LOCK")?;
         let timeout_hdr = format!("Second-{}", request.timeout_secs.max(1));
         let xml = build_lock_xml(&request.owner, request.exclusive);
@@ -473,27 +495,21 @@ impl WebDavFilesDriver {
             .get("Timeout")
             .and_then(|v| v.to_str().ok())
             .and_then(parse_lock_timeout);
-        let body = resp.bytes().await.map_err(|err| DriverError::Transport {
-            detail: format!("failed to read WebDAV LOCK response: {err}"),
-        })?;
-
         if !status.is_success() {
-            return Err(map_http_status(
-                status,
-                "file_node",
-                &rel,
-                &String::from_utf8_lossy(&body),
-            ));
+            let text = read_error_snippet(resp).await;
+            return Err(map_http_status(status, "file_node", &rel, &text));
         }
+        let body = read_body_capped(resp, MAX_WEBDAV_XML_BYTES, "WebDAV LOCK response").await?;
 
         let parsed_lock = parse_lock_response_xml(&body)?;
-        let lock_token = header_token
+        let raw_token = header_token
             .or_else(|| parsed_lock.as_ref().and_then(|l| l.lock_token.clone()))
             .filter(|t| !t.is_empty())
             .ok_or_else(|| DriverError::Transient {
                 detail: "WebDAV LOCK response omitted Lock-Token header and XML locktoken"
                     .to_owned(),
             })?;
+        let lock_token = validate_lock_token(&raw_token)?;
         let timeout_secs = parsed_lock
             .as_ref()
             .and_then(|l| l.timeout_secs)
@@ -519,23 +535,18 @@ impl WebDavFilesDriver {
     /// Releases an RFC 4918 `LOCK` using `UNLOCK` + `Lock-Token: <token>`.
     pub async fn unlock(&self, ctx: &DriverCtx, path: &str, lock_token: &str) -> DriverResult<()> {
         let (rel, url) = self.resolve_target_url(path)?;
-        let token = normalize_lock_token(lock_token);
-        if token.is_empty() {
-            return Err(DriverError::InvalidInput {
-                detail: "WebDAV UNLOCK requires a non-empty lock_token".to_owned(),
-            });
-        }
-        let header_val = format!("<{token}>");
+        let token = validate_lock_token(lock_token)?;
+        let header_val = validate_header_value(&format!("<{token}>"), "Lock-Token")?;
         let method = custom_method("UNLOCK")?;
         let resp = self
             .send_with_auth(ctx, method, &url, |req| {
-                req.header("Lock-Token", header_val.as_str())
+                req.header("Lock-Token", header_val.clone())
             })
             .await?;
 
         let status = resp.status();
         if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
+            let text = read_error_snippet(resp).await;
             return Err(map_http_status(status, "file_node", &rel, &text));
         }
         Ok(())
@@ -622,7 +633,7 @@ impl WebDavFilesDriver {
         account_id: AccountId,
         entry: &WebDavEntry,
     ) -> DriverResult<Option<(FileNode, Option<WebDavPrivileges>)>> {
-        let raw_path = extract_href_path(&entry.href)?;
+        let raw_path = extract_href_path(&self.base_url, &entry.href)?;
         let rel = strip_root_prefix(&self.root_path, &raw_path)?;
         let now = Utc::now();
         let lock_owner = entry.active_lock.as_ref().and_then(|l| l.owner.clone());
@@ -704,17 +715,40 @@ pub fn format_if_lock_header(lock_token: &str) -> String {
     format!("(<{clean}>)")
 }
 
+/// Validates a lock token against RFC 4918 `If:` clause/header injection and builds a `HeaderValue`.
+pub(crate) fn build_if_lock_header(lock_token: &str) -> DriverResult<HeaderValue> {
+    let clean = validate_lock_token(lock_token)?;
+    validate_header_value(&format!("(<{clean}>)"), "If")
+}
+
 fn custom_method(verb: &str) -> DriverResult<Method> {
     Method::from_bytes(verb.as_bytes()).map_err(|err| DriverError::InvalidInput {
         detail: format!("invalid HTTP method '{verb}': {err}"),
     })
 }
 
-fn extract_href_path(href: &str) -> DriverResult<String> {
-    if href.starts_with("http://") || href.starts_with("https://") {
-        let parsed = Url::parse(href).map_err(|err| DriverError::Transient {
+fn extract_href_path(base_url: &Url, href: &str) -> DriverResult<String> {
+    if href.starts_with("//") {
+        return Err(DriverError::InvalidInput {
+            detail: format!("WebDAV href '{href}' uses forbidden protocol-relative URL"),
+        });
+    }
+    if href.contains("://") {
+        let parsed = Url::parse(href).map_err(|err| DriverError::InvalidInput {
             detail: format!("invalid WebDAV absolute href '{href}': {err}"),
         })?;
+        validate_http_scheme(&parsed)?;
+        let same_scheme = parsed.scheme().eq_ignore_ascii_case(base_url.scheme());
+        let same_host = parsed
+            .host_str()
+            .zip(base_url.host_str())
+            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+        let same_port = parsed.port_or_known_default() == base_url.port_or_known_default();
+        if !same_scheme || !same_host || !same_port {
+            return Err(DriverError::InvalidInput {
+                detail: format!("WebDAV href '{href}' violates same-origin policy"),
+            });
+        }
         Ok(parsed.path().to_owned())
     } else {
         Ok(href.to_owned())

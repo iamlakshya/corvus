@@ -178,20 +178,30 @@ pub async fn execute_safe_upload(
     cond: &ConditionalUpload,
 ) -> Result<SafeOpOutcome<FileNode>, CorvusError> {
     let norm_path = normalize_relative_path(path)?;
+    if cond.if_match_etag.is_some() && cond.if_none_match_any {
+        return Err(CorvusError::Validation {
+            code: "files.conflicting_preconditions".to_owned(),
+            detail: "if_match_etag and if_none_match_any are mutually exclusive".to_owned(),
+        });
+    }
     let size_bytes = body.len() as u64;
     let blob_meta = storage.blobs.put_bytes(body.clone()).await?;
     let payload_sha256 = blob_meta.sha256;
 
-    // Capture pre-operation ETag if not explicitly supplied so reconciliation can distinguish
-    // an unchanged pre-op file from a newly written one.
-    let pre_target_etag = match &cond.if_match_etag {
-        Some(etag) => Some(etag.clone()),
-        None => driver
-            .stat_node(ctx, space_remote_id, &norm_path)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|s| s.etag),
+    // Capture pre-operation ETag if not explicitly supplied (and not create-only `If-None-Match: *`)
+    // so reconciliation can distinguish an unchanged pre-op file from a newly written one.
+    let pre_target_etag = if cond.if_none_match_any {
+        None
+    } else {
+        match &cond.if_match_etag {
+            Some(etag) => Some(etag.clone()),
+            None => driver
+                .stat_node(ctx, space_remote_id, &norm_path)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|s| s.etag),
+        }
     };
 
     let now = Utc::now();
@@ -253,6 +263,12 @@ pub async fn execute_safe_move_or_copy(
     overwrite: OverwritePolicy,
     lock_token: Option<&str>,
 ) -> Result<SafeOpOutcome<FileNode>, CorvusError> {
+    if !matches!(kind, WalOpKind::Move | WalOpKind::Copy) {
+        return Err(CorvusError::Validation {
+            code: "files.invalid_wal_kind".to_owned(),
+            detail: "execute_safe_move_or_copy requires Move or Copy".to_owned(),
+        });
+    }
     let norm_src = normalize_relative_path(source_path)?;
     let norm_dst = normalize_relative_path(dest_path)?;
 
@@ -440,7 +456,7 @@ async fn persist_pending_and_dispatch(
     wal: &mut FileOpWalEntry,
 ) -> Result<String, CorvusError> {
     // Stage 1: Pending
-    upsert_wal_records(storage, wal, AutomationState::Pending, None).await?;
+    upsert_wal_records(storage, wal, AutomationState::Pending, None, 0).await?;
     // Stage 2: Dispatched (claimed with a unique fence token before any wire I/O)
     let claim_token = format!("claim_{}", uuid::Uuid::now_v7());
     wal.state = WalOpState::Dispatched;
@@ -450,6 +466,7 @@ async fn persist_pending_and_dispatch(
         wal,
         AutomationState::Claimed,
         Some(claim_token.clone()),
+        0,
     )
     .await?;
     Ok(claim_token)
@@ -468,8 +485,14 @@ async fn mark_reconciled(
         .workflows
         .complete_automation(&wal.op_id, claim_token)
         .await?;
-    upsert_wal_records(storage, wal, AutomationState::Completed, None).await?;
-    upsert_file_op_record(storage, wal, bytes_transferred.unwrap_or(0)).await?;
+    upsert_wal_records(
+        storage,
+        wal,
+        AutomationState::Completed,
+        None,
+        bytes_transferred.unwrap_or(0),
+    )
+    .await?;
     Ok(())
 }
 
@@ -486,8 +509,7 @@ async fn mark_uncertain(
         .workflows
         .mark_automation_maybe_sent(&wal.op_id, claim_token, reason)
         .await?;
-    upsert_wal_records(storage, wal, AutomationState::MaybeSent, None).await?;
-    upsert_file_op_record(storage, wal, 0).await?;
+    upsert_wal_records(storage, wal, AutomationState::MaybeSent, None, 0).await?;
     let _ = storage
         .outbox
         .append_event(&NewOutboxEvent {
@@ -522,8 +544,7 @@ async fn mark_failed(
         .workflows
         .fail_automation(&wal.op_id, claim_token, error, None)
         .await?;
-    upsert_wal_records(storage, wal, AutomationState::Failed, None).await?;
-    upsert_file_op_record(storage, wal, 0).await?;
+    upsert_wal_records(storage, wal, AutomationState::Failed, None, 0).await?;
     Ok(())
 }
 
@@ -535,8 +556,14 @@ pub(crate) async fn finalize_reconciled(
     wal.state = WalOpState::Reconciled;
     wal.last_error = None;
     wal.updated_at = Utc::now();
-    upsert_wal_records(storage, wal, AutomationState::Completed, None).await?;
-    upsert_file_op_record(storage, wal, bytes_transferred.unwrap_or(0)).await?;
+    upsert_wal_records(
+        storage,
+        wal,
+        AutomationState::Completed,
+        None,
+        bytes_transferred.unwrap_or(0),
+    )
+    .await?;
     Ok(())
 }
 
@@ -548,8 +575,7 @@ pub(crate) async fn finalize_failed(
     wal.state = WalOpState::Failed;
     wal.last_error = Some(error.to_owned());
     wal.updated_at = Utc::now();
-    upsert_wal_records(storage, wal, AutomationState::Failed, None).await?;
-    upsert_file_op_record(storage, wal, 0).await?;
+    upsert_wal_records(storage, wal, AutomationState::Failed, None, 0).await?;
     Ok(())
 }
 
@@ -558,6 +584,7 @@ async fn upsert_wal_records(
     wal: &FileOpWalEntry,
     auto_state: AutomationState,
     claim_token: Option<String>,
+    bytes_transferred: u64,
 ) -> Result<(), CorvusError> {
     let payload_json = serde_json::json!({
         "wal_type": FILE_OP_WAL_TYPE,
@@ -579,7 +606,7 @@ async fn upsert_wal_records(
         updated_at: wal.updated_at,
     };
     storage.workflows.enqueue_automation(&job).await?;
-    upsert_file_op_record(storage, wal, 0).await?;
+    upsert_file_op_record(storage, wal, bytes_transferred).await?;
     Ok(())
 }
 

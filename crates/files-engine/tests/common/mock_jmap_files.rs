@@ -24,6 +24,9 @@ pub struct MockJmapFilesState {
     pub changes_updated: Vec<String>,
     pub changes_destroyed: Vec<String>,
     pub force_cannot_calculate_changes: bool,
+    pub fail_next_set_with_503: bool,
+    pub set_call_count: usize,
+    pub override_share_url: Option<String>,
     pub upload_count: usize,
     pub next_id: u64,
 }
@@ -75,6 +78,9 @@ impl Default for MockJmapFilesState {
             changes_updated: Vec::new(),
             changes_destroyed: Vec::new(),
             force_cannot_calculate_changes: false,
+            fail_next_set_with_503: false,
+            set_call_count: 0,
+            override_share_url: None,
             upload_count: 0,
             next_id: 10,
         }
@@ -271,6 +277,20 @@ fn dispatch(
     if method == "POST" && path == "/jmap/api" {
         let req_val: Value = serde_json::from_slice(body).unwrap();
         let calls = req_val["methodCalls"].as_array().unwrap();
+        let is_set = calls
+            .iter()
+            .any(|c| matches!(c[0].as_str(), Some("FileNode/set" | "FileNodeShare/set")));
+        if is_set {
+            st.set_call_count += 1;
+            if st.fail_next_set_with_503 {
+                st.fail_next_set_with_503 = false;
+                return (
+                    503,
+                    "text/plain".to_owned(),
+                    b"service temporarily unavailable".to_vec(),
+                );
+            }
+        }
         let mut responses = Vec::new();
         for call in calls {
             let name = call[0].as_str().unwrap();
@@ -446,7 +466,10 @@ fn exec_jmap_method(
                 for (cid, obj) in map {
                     st.next_id += 1;
                     let sid = format!("shr-jmap-{}", st.next_id);
-                    let url = format!("http://{addr}/share/{sid}");
+                    let url = st
+                        .override_share_url
+                        .take()
+                        .unwrap_or_else(|| format!("http://{addr}/share/{sid}"));
                     let rec = json!({
                         "id": sid,
                         "url": url,

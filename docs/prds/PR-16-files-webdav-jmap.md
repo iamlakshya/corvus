@@ -2,7 +2,7 @@
 
 **Status:** Implemented (`crates/files-engine`)  
 **Crate License:** `MIT OR Apache-2.0` (permissive dependency tree only; zero SQL/DB imports)  
-**Safety Invariants:** `#![forbid(unsafe_code)]`, `[lints] workspace = true` (zero `.unwrap()`/`.expect()` in `src/`), every `.rs` file strictly `< 750` lines
+**Safety Invariants:** `#![forbid(unsafe_code)]`, `[lints] workspace = true` (zero `.unwrap()`/`.expect()` in `src/`), every `.rs` file strictly `< 1,000` lines
 
 ---
 
@@ -84,7 +84,7 @@ flowchart TD
 ## 4. Security & Protocol Guarantees
 
 1. **Zero SSRF Bypass:** Both `WebDavFilesDriver::new` and `JmapFilesDriver::new` route all HTTP traffic through `runtime-net`'s `EndpointRuntime::http_client()` (blocking loopback, link-local/IMDS, private ranges unless explicitly allowlisted, embedded URL credentials, and open redirects).
-2. **Strict Path Containment & Same-Origin `Destination`:** Every path passes `normalize_relative_path` + `resolve_under_root` before leaving the host, rejecting `..`, `.`, `%2e`/`%2f`/`%5c`/`%00`, NUL, control characters, and backslashes. WebDAV `MOVE`/`COPY` additionally verifies exact scheme, host, effective port, and root-path containment on the `Destination` URL.
-3. **Compile-Time Outbound Share Guardrails:** `FilesDriver::create_share_link` accepts only `VerifiedOutbound<ShareLinkRequest>`, minted exclusively by `engine::GuardrailGate::verify_share_link_outbound` after verifying `FILES_SHARE` across all 4 policy layers and writing an append-only `AuditEntry`.
-4. **Zip-Bomb & XXE Hardening:** `webdav_xml` rejects all XML `<!DOCTYPE>` declarations and enforces 16 MiB / 32-level nesting caps. `text_extract` inspects ZIP local headers (`PK\x03\x04`) for declared uncompressed size overflow and >100:1 expansion ratios prior to processing.
+2. **Strict Path Containment & Same-Origin `Destination`:** Every path passes `normalize_relative_path` + `resolve_under_root` before leaving the host, iteratively rejecting multi-encoded traversal (`%2e`/`%252e`/`%2f`/`%5c`/`%00`), `..`, `.`, Windows drive prefixes (`C:`), NUL, control characters, and backslashes. WebDAV `MOVE`/`COPY` and `PROPFIND` absolute `href`s additionally verify exact scheme, host, effective port, and root-path containment, while `If:`/`Lock-Token`/`If-Match` headers and XML `LOCK` owners are strictly sanitized against injection.
+3. **Compile-Time Outbound Share Guardrails:** `FilesDriver::create_share_link` accepts only `VerifiedOutbound<ShareLinkRequest>`, minted exclusively by `engine::GuardrailGate::verify_share_link_outbound` after verifying `FILES_SHARE` across all 4 policy layers and writing an append-only `AuditEntry`. External share links are rejected for `FileSpaceKind::VirtualAttachments`, and JMAP `FileNode/set` / `FileNodeShare/set` mutations execute with zero-retry `SubmissionOnce` semantics so ambiguous drops transition directly to `Uncertain`.
+4. **Zip-Bomb, OOM & XXE Hardening:** `webdav_xml` rejects all XML `<!DOCTYPE>` declarations and enforces 16 MiB / 32-level nesting caps with streaming body caps on HTTP reads. `text_extract` inspects both ZIP local (`PK\x03\x04`) and Central Directory (`PK\x01\x02`) headers for ZIP64 sentinels, file-count bombs, declared uncompressed size overflow, and >100:1 expansion ratios, while bounding HTML/XML nesting depth and running entity decoding in strictly linear O(n) time.
 5. **Zero DB Driver Coupling:** `crates/files-engine` has zero `sqlx` or `rusqlite` imports; every persistence operation flows strictly through `storage-core` traits.

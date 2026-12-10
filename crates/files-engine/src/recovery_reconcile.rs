@@ -6,7 +6,8 @@ use sha2::{Digest, Sha256};
 use storage_core::StorageBundle;
 use tokio::io::AsyncReadExt as _;
 
-use crate::drivers::{ConditionalUpload, ExtendedFilesDriver};
+use crate::drivers::{ConditionalUpload, ExtendedFilesDriver, OverwritePolicy};
+use crate::path::hex_encode;
 use crate::recovery::{
     FileOpWalEntry, MAX_RECONCILE_PROBE_BYTES, ReconcileOutcome, ReconcileResolution, WalOpKind,
     WalOpState, finalize_failed, finalize_reconciled, is_ambiguous_wire_error, load_wal_entry,
@@ -76,7 +77,7 @@ async fn reconcile_upload(
     {
         Ok(stat) => stat,
         Err(err) => {
-            return Ok(still_uncertain_outcome(
+            return Ok(still_uncertain(
                 wal,
                 format!("remote stat probe failed: {err}"),
             ));
@@ -92,92 +93,74 @@ async fn reconcile_upload(
             match probe_remote_sha256(driver, ctx, &wal.space_remote_id, &wal.target_path).await {
                 Ok(actual_sha) if actual_sha == expected_sha => {
                     wal.reconciled_etag = stat.etag;
-                    finalize_reconciled(storage, wal, wal.expected_size_bytes).await?;
-                    return Ok(ReconcileOutcome {
-                        op_id: wal.op_id.clone(),
-                        kind: wal.kind,
-                        target_path: wal.target_path.clone(),
-                        resolution: ReconcileResolution::AlreadyApplied,
-                        final_state: WalOpState::Reconciled,
-                        detail: Some("remote SHA-256 and size match staged CAS blob".to_owned()),
-                    });
+                    return finish_reconciled(
+                        storage,
+                        wal,
+                        ReconcileResolution::AlreadyApplied,
+                        wal.expected_size_bytes,
+                        "remote SHA-256 and size match staged CAS blob",
+                    )
+                    .await;
                 }
                 Ok(_) if !etag_unchanged => {
-                    let msg =
-                        "remote file exists with differing SHA-256 and changed ETag".to_owned();
-                    finalize_failed(storage, wal, &msg).await?;
-                    return Ok(ReconcileOutcome {
-                        op_id: wal.op_id.clone(),
-                        kind: wal.kind,
-                        target_path: wal.target_path.clone(),
-                        resolution: ReconcileResolution::ConflictDetected,
-                        final_state: WalOpState::Failed,
-                        detail: Some(msg),
-                    });
+                    return finish_conflict(
+                        storage,
+                        wal,
+                        "remote file exists with differing SHA-256 and changed ETag",
+                    )
+                    .await;
                 }
                 Ok(_) => {
-                    // File still has exact pre-op ETag and old bytes -> upload did not land; safe to retry.
+                    // File still has exact pre-op ETag and old bytes -> upload did not land.
                 }
                 Err(err) => {
-                    return Ok(still_uncertain_outcome(
+                    return Ok(still_uncertain(
                         wal,
                         format!("remote SHA-256 probe failed: {err}"),
                     ));
                 }
             }
         } else if !etag_unchanged {
-            let msg = format!(
-                "remote file size/ETag diverged from staged upload (expected {:?}, remote {})",
-                wal.expected_size_bytes, stat.size_bytes
-            );
-            finalize_failed(storage, wal, &msg).await?;
-            return Ok(ReconcileOutcome {
-                op_id: wal.op_id.clone(),
-                kind: wal.kind,
-                target_path: wal.target_path.clone(),
-                resolution: ReconcileResolution::ConflictDetected,
-                final_state: WalOpState::Failed,
-                detail: Some(msg),
-            });
+            return finish_conflict(
+                storage,
+                wal,
+                format!(
+                    "remote file size/ETag diverged from staged upload (expected {:?}, remote {})",
+                    wal.expected_size_bytes, stat.size_bytes
+                ),
+            )
+            .await;
         }
     }
 
     if !allow_safe_retry {
-        return Ok(ReconcileOutcome {
-            op_id: wal.op_id.clone(),
-            kind: wal.kind,
-            target_path: wal.target_path.clone(),
-            resolution: ReconcileResolution::SafeToRetry,
-            final_state: WalOpState::Uncertain,
-            detail: Some("remote target absent or unchanged; safe to retry from CAS".to_owned()),
-        });
+        return Ok(make_outcome(
+            wal,
+            ReconcileResolution::SafeToRetry,
+            WalOpState::Uncertain,
+            "remote target absent or unchanged; safe to retry from CAS",
+        ));
     }
 
     let Some(sha) = wal.payload_sha256.as_deref() else {
-        let msg = "missing staged payload_sha256 in WAL for upload retry".to_owned();
-        finalize_failed(storage, wal, &msg).await?;
-        return Ok(ReconcileOutcome {
-            op_id: wal.op_id.clone(),
-            kind: wal.kind,
-            target_path: wal.target_path.clone(),
-            resolution: ReconcileResolution::ConflictDetected,
-            final_state: WalOpState::Failed,
-            detail: Some(msg),
-        });
+        return finish_conflict(
+            storage,
+            wal,
+            "missing staged payload_sha256 in WAL for upload retry",
+        )
+        .await;
     };
     let Some(bytes) = storage.blobs.get_bytes(sha).await? else {
-        let msg = format!("staged CAS blob '{sha}' no longer present for retry");
-        finalize_failed(storage, wal, &msg).await?;
-        return Ok(ReconcileOutcome {
-            op_id: wal.op_id.clone(),
-            kind: wal.kind,
-            target_path: wal.target_path.clone(),
-            resolution: ReconcileResolution::ConflictDetected,
-            final_state: WalOpState::Failed,
-            detail: Some(msg),
-        });
+        return finish_conflict(
+            storage,
+            wal,
+            format!("staged CAS blob '{sha}' no longer present for retry"),
+        )
+        .await;
     };
 
+    // Enforce optimistic CAS (`If-Match` when replacing pre-op ETag, `If-None-Match: *` when
+    // creating) so a concurrent writer racing between probe and retry can NEVER be overwritten.
     let retry_cond = ConditionalUpload {
         content_type: wal.content_type.clone(),
         if_match_etag: wal.pre_op_target_etag.clone(),
@@ -196,33 +179,20 @@ async fn reconcile_upload(
     {
         Ok(node) => {
             wal.reconciled_etag = node.etag;
-            finalize_reconciled(storage, wal, Some(node.size_bytes)).await?;
-            Ok(ReconcileOutcome {
-                op_id: wal.op_id.clone(),
-                kind: wal.kind,
-                target_path: wal.target_path.clone(),
-                resolution: ReconcileResolution::RetriedAndCompleted,
-                final_state: WalOpState::Reconciled,
-                detail: Some(
-                    "safely retried upload from CAS with optimistic precondition".to_owned(),
-                ),
-            })
+            finish_reconciled(
+                storage,
+                wal,
+                ReconcileResolution::RetriedAndCompleted,
+                Some(node.size_bytes),
+                "safely retried upload from CAS with optimistic precondition",
+            )
+            .await
         }
-        Err(err) if is_ambiguous_wire_error(&err) => Ok(still_uncertain_outcome(
-            wal,
-            format!("retry wire drop: {err}"),
-        )),
+        Err(err) if is_ambiguous_wire_error(&err) => {
+            Ok(still_uncertain(wal, format!("retry wire drop: {err}")))
+        }
         Err(err) => {
-            let msg = format!("safe upload retry rejected: {err}");
-            finalize_failed(storage, wal, &msg).await?;
-            Ok(ReconcileOutcome {
-                op_id: wal.op_id.clone(),
-                kind: wal.kind,
-                target_path: wal.target_path.clone(),
-                resolution: ReconcileResolution::ConflictDetected,
-                final_state: WalOpState::Failed,
-                detail: Some(msg),
-            })
+            finish_conflict(storage, wal, format!("safe upload retry rejected: {err}")).await
         }
     }
 }
@@ -235,135 +205,105 @@ async fn reconcile_move(
     allow_safe_retry: bool,
 ) -> Result<ReconcileOutcome, CorvusError> {
     let Some(src_path) = wal.source_path.clone() else {
-        let msg = "move WAL entry missing source_path".to_owned();
-        finalize_failed(storage, wal, &msg).await?;
-        return Ok(ReconcileOutcome {
-            op_id: wal.op_id.clone(),
-            kind: wal.kind,
-            target_path: wal.target_path.clone(),
-            resolution: ReconcileResolution::ConflictDetected,
-            final_state: WalOpState::Failed,
-            detail: Some(msg),
-        });
+        return finish_conflict(storage, wal, "move WAL entry missing source_path").await;
     };
 
     let src_stat = match driver.stat_node(ctx, &wal.space_remote_id, &src_path).await {
         Ok(s) => s,
-        Err(err) => {
-            return Ok(still_uncertain_outcome(
-                wal,
-                format!("source probe error: {err}"),
-            ));
-        }
+        Err(err) => return Ok(still_uncertain(wal, format!("source probe error: {err}"))),
     };
     let dst_stat = match driver
         .stat_node(ctx, &wal.space_remote_id, &wal.target_path)
         .await
     {
         Ok(s) => s,
-        Err(err) => {
-            return Ok(still_uncertain_outcome(
-                wal,
-                format!("target probe error: {err}"),
-            ));
-        }
+        Err(err) => return Ok(still_uncertain(wal, format!("target probe error: {err}"))),
     };
 
     match (src_stat, dst_stat) {
         (None, Some(dst)) => {
-            wal.reconciled_etag = dst.etag;
-            finalize_reconciled(storage, wal, Some(dst.size_bytes)).await?;
-            Ok(ReconcileOutcome {
-                op_id: wal.op_id.clone(),
-                kind: wal.kind,
-                target_path: wal.target_path.clone(),
-                resolution: ReconcileResolution::AlreadyApplied,
-                final_state: WalOpState::Reconciled,
-                detail: Some(
-                    "source absent and destination present; move already landed".to_owned(),
-                ),
-            })
-        }
-        (Some(_), None) => {
-            if !allow_safe_retry {
-                return Ok(ReconcileOutcome {
-                    op_id: wal.op_id.clone(),
-                    kind: wal.kind,
-                    target_path: wal.target_path.clone(),
-                    resolution: ReconcileResolution::SafeToRetry,
-                    final_state: WalOpState::Uncertain,
-                    detail: Some(
-                        "source still exists and target absent; safe to retry MOVE".to_owned(),
-                    ),
-                });
+            if wal.pre_op_target_etag.is_some() && wal.pre_op_target_etag == dst.etag {
+                return finish_conflict(
+                    storage,
+                    wal,
+                    "source disappeared while target still holds pre-op ETag after MOVE",
+                )
+                .await;
             }
+            wal.reconciled_etag = dst.etag;
+            finish_reconciled(
+                storage,
+                wal,
+                ReconcileResolution::AlreadyApplied,
+                Some(dst.size_bytes),
+                "source absent and destination present; move already landed",
+            )
+            .await
+        }
+        (Some(src), None) => {
+            if wal.pre_op_source_etag.is_some() && wal.pre_op_source_etag != src.etag {
+                return finish_conflict(
+                    storage,
+                    wal,
+                    "source ETag changed after ambiguous MOVE; refusing to move newer version",
+                )
+                .await;
+            }
+            if !allow_safe_retry {
+                return Ok(make_outcome(
+                    wal,
+                    ReconcileResolution::SafeToRetry,
+                    WalOpState::Uncertain,
+                    "source still exists and target absent; safe to retry MOVE",
+                ));
+            }
+            // Probe confirmed destination is absent; ALWAYS enforce `OverwritePolicy::Forbid` on
+            // retry so a concurrent writer racing into `target_path` cannot be clobbered.
             match driver
                 .move_node(
                     ctx,
                     &wal.space_remote_id,
                     &src_path,
                     &wal.target_path,
-                    wal.overwrite,
+                    OverwritePolicy::Forbid,
                     wal.lock_token.as_deref(),
                 )
                 .await
             {
                 Ok(node) => {
                     wal.reconciled_etag = node.etag;
-                    finalize_reconciled(storage, wal, Some(node.size_bytes)).await?;
-                    Ok(ReconcileOutcome {
-                        op_id: wal.op_id.clone(),
-                        kind: wal.kind,
-                        target_path: wal.target_path.clone(),
-                        resolution: ReconcileResolution::RetriedAndCompleted,
-                        final_state: WalOpState::Reconciled,
-                        detail: Some(
-                            "safely retried MOVE after confirming target absent".to_owned(),
-                        ),
-                    })
+                    finish_reconciled(
+                        storage,
+                        wal,
+                        ReconcileResolution::RetriedAndCompleted,
+                        Some(node.size_bytes),
+                        "safely retried MOVE after confirming target absent",
+                    )
+                    .await
                 }
-                Err(err) if is_ambiguous_wire_error(&err) => Ok(still_uncertain_outcome(
-                    wal,
-                    format!("MOVE retry drop: {err}"),
-                )),
+                Err(err) if is_ambiguous_wire_error(&err) => {
+                    Ok(still_uncertain(wal, format!("MOVE retry drop: {err}")))
+                }
                 Err(err) => {
-                    let msg = format!("MOVE retry rejected: {err}");
-                    finalize_failed(storage, wal, &msg).await?;
-                    Ok(ReconcileOutcome {
-                        op_id: wal.op_id.clone(),
-                        kind: wal.kind,
-                        target_path: wal.target_path.clone(),
-                        resolution: ReconcileResolution::ConflictDetected,
-                        final_state: WalOpState::Failed,
-                        detail: Some(msg),
-                    })
+                    finish_conflict(storage, wal, format!("MOVE retry rejected: {err}")).await
                 }
             }
         }
         (Some(_), Some(_)) => {
-            let msg =
-                "both source and destination exist after ambiguous MOVE (split-brain)".to_owned();
-            finalize_failed(storage, wal, &msg).await?;
-            Ok(ReconcileOutcome {
-                op_id: wal.op_id.clone(),
-                kind: wal.kind,
-                target_path: wal.target_path.clone(),
-                resolution: ReconcileResolution::ConflictDetected,
-                final_state: WalOpState::Failed,
-                detail: Some(msg),
-            })
+            finish_conflict(
+                storage,
+                wal,
+                "both source and destination exist after ambiguous MOVE (split-brain)",
+            )
+            .await
         }
         (None, None) => {
-            let msg = "neither source nor destination exists after ambiguous MOVE".to_owned();
-            finalize_failed(storage, wal, &msg).await?;
-            Ok(ReconcileOutcome {
-                op_id: wal.op_id.clone(),
-                kind: wal.kind,
-                target_path: wal.target_path.clone(),
-                resolution: ReconcileResolution::ConflictDetected,
-                final_state: WalOpState::Failed,
-                detail: Some(msg),
-            })
+            finish_conflict(
+                storage,
+                wal,
+                "neither source nor destination exists after ambiguous MOVE",
+            )
+            .await
         }
     }
 }
@@ -380,104 +320,74 @@ async fn reconcile_copy(
         .await
     {
         Ok(s) => s,
-        Err(err) => {
-            return Ok(still_uncertain_outcome(
-                wal,
-                format!("copy probe error: {err}"),
-            ));
-        }
+        Err(err) => return Ok(still_uncertain(wal, format!("copy probe error: {err}"))),
     };
 
     if let Some(dst) = dst_stat {
+        if wal.pre_op_target_etag.is_some() && wal.pre_op_target_etag == dst.etag {
+            return finish_conflict(
+                storage,
+                wal,
+                "copy destination still holds pre-op ETag; refusing blind overwrite",
+            )
+            .await;
+        }
         let size_ok = wal
             .expected_size_bytes
             .is_none_or(|exp| exp == dst.size_bytes);
         if size_ok {
             wal.reconciled_etag = dst.etag;
-            finalize_reconciled(storage, wal, Some(dst.size_bytes)).await?;
-            return Ok(ReconcileOutcome {
-                op_id: wal.op_id.clone(),
-                kind: wal.kind,
-                target_path: wal.target_path.clone(),
-                resolution: ReconcileResolution::AlreadyApplied,
-                final_state: WalOpState::Reconciled,
-                detail: Some("copy destination already exists with matching size".to_owned()),
-            });
+            return finish_reconciled(
+                storage,
+                wal,
+                ReconcileResolution::AlreadyApplied,
+                Some(dst.size_bytes),
+                "copy destination already exists with matching size",
+            )
+            .await;
         }
-        let msg = "copy destination exists with mismatched size".to_owned();
-        finalize_failed(storage, wal, &msg).await?;
-        return Ok(ReconcileOutcome {
-            op_id: wal.op_id.clone(),
-            kind: wal.kind,
-            target_path: wal.target_path.clone(),
-            resolution: ReconcileResolution::ConflictDetected,
-            final_state: WalOpState::Failed,
-            detail: Some(msg),
-        });
+        return finish_conflict(storage, wal, "copy destination exists with mismatched size").await;
     }
 
     if !allow_safe_retry {
-        return Ok(ReconcileOutcome {
-            op_id: wal.op_id.clone(),
-            kind: wal.kind,
-            target_path: wal.target_path.clone(),
-            resolution: ReconcileResolution::SafeToRetry,
-            final_state: WalOpState::Uncertain,
-            detail: Some("copy target absent; safe to retry COPY".to_owned()),
-        });
+        return Ok(make_outcome(
+            wal,
+            ReconcileResolution::SafeToRetry,
+            WalOpState::Uncertain,
+            "copy target absent; safe to retry COPY",
+        ));
     }
 
     let Some(src_path) = wal.source_path.clone() else {
-        let msg = "copy WAL entry missing source_path".to_owned();
-        finalize_failed(storage, wal, &msg).await?;
-        return Ok(ReconcileOutcome {
-            op_id: wal.op_id.clone(),
-            kind: wal.kind,
-            target_path: wal.target_path.clone(),
-            resolution: ReconcileResolution::ConflictDetected,
-            final_state: WalOpState::Failed,
-            detail: Some(msg),
-        });
+        return finish_conflict(storage, wal, "copy WAL entry missing source_path").await;
     };
 
+    // Probe confirmed destination is absent; ALWAYS enforce `OverwritePolicy::Forbid` on retry.
     match driver
         .copy_node(
             ctx,
             &wal.space_remote_id,
             &src_path,
             &wal.target_path,
-            wal.overwrite,
+            OverwritePolicy::Forbid,
         )
         .await
     {
         Ok(node) => {
             wal.reconciled_etag = node.etag;
-            finalize_reconciled(storage, wal, Some(node.size_bytes)).await?;
-            Ok(ReconcileOutcome {
-                op_id: wal.op_id.clone(),
-                kind: wal.kind,
-                target_path: wal.target_path.clone(),
-                resolution: ReconcileResolution::RetriedAndCompleted,
-                final_state: WalOpState::Reconciled,
-                detail: Some("safely retried COPY".to_owned()),
-            })
+            finish_reconciled(
+                storage,
+                wal,
+                ReconcileResolution::RetriedAndCompleted,
+                Some(node.size_bytes),
+                "safely retried COPY",
+            )
+            .await
         }
-        Err(err) if is_ambiguous_wire_error(&err) => Ok(still_uncertain_outcome(
-            wal,
-            format!("COPY retry drop: {err}"),
-        )),
-        Err(err) => {
-            let msg = format!("COPY retry rejected: {err}");
-            finalize_failed(storage, wal, &msg).await?;
-            Ok(ReconcileOutcome {
-                op_id: wal.op_id.clone(),
-                kind: wal.kind,
-                target_path: wal.target_path.clone(),
-                resolution: ReconcileResolution::ConflictDetected,
-                final_state: WalOpState::Failed,
-                detail: Some(msg),
-            })
+        Err(err) if is_ambiguous_wire_error(&err) => {
+            Ok(still_uncertain(wal, format!("COPY retry drop: {err}")))
         }
+        Err(err) => finish_conflict(storage, wal, format!("COPY retry rejected: {err}")).await,
     }
 }
 
@@ -493,49 +403,38 @@ async fn reconcile_delete(
         .await
     {
         Ok(s) => s,
-        Err(err) => {
-            return Ok(still_uncertain_outcome(
-                wal,
-                format!("delete probe error: {err}"),
-            ));
-        }
+        Err(err) => return Ok(still_uncertain(wal, format!("delete probe error: {err}"))),
     };
 
     let Some(stat) = remote else {
-        finalize_reconciled(storage, wal, None).await?;
-        return Ok(ReconcileOutcome {
-            op_id: wal.op_id.clone(),
-            kind: wal.kind,
-            target_path: wal.target_path.clone(),
-            resolution: ReconcileResolution::AlreadyApplied,
-            final_state: WalOpState::Reconciled,
-            detail: Some("target already absent; delete succeeded before wire drop".to_owned()),
-        });
+        return finish_reconciled(
+            storage,
+            wal,
+            ReconcileResolution::AlreadyApplied,
+            None,
+            "target already absent; delete succeeded before wire drop",
+        )
+        .await;
     };
 
-    if wal.pre_op_target_etag.is_some() && wal.pre_op_target_etag != stat.etag {
-        let msg = "target ETag changed after ambiguous DELETE; refusing to delete newer version"
-            .to_owned();
-        finalize_failed(storage, wal, &msg).await?;
-        return Ok(ReconcileOutcome {
-            op_id: wal.op_id.clone(),
-            kind: wal.kind,
-            target_path: wal.target_path.clone(),
-            resolution: ReconcileResolution::ConflictDetected,
-            final_state: WalOpState::Failed,
-            detail: Some(msg),
-        });
+    let etag_changed = wal.pre_op_target_etag.is_some() && wal.pre_op_target_etag != stat.etag;
+    let missing_etag_proof = wal.pre_op_target_etag.is_none() && stat.etag.is_some();
+    if etag_changed || missing_etag_proof {
+        return finish_conflict(
+            storage,
+            wal,
+            "target ETag changed or unverified after ambiguous DELETE; refusing to delete newer version",
+        )
+        .await;
     }
 
     if !allow_safe_retry {
-        return Ok(ReconcileOutcome {
-            op_id: wal.op_id.clone(),
-            kind: wal.kind,
-            target_path: wal.target_path.clone(),
-            resolution: ReconcileResolution::SafeToRetry,
-            final_state: WalOpState::Uncertain,
-            detail: Some("target unchanged; safe to retry DELETE with If-Match".to_owned()),
-        });
+        return Ok(make_outcome(
+            wal,
+            ReconcileResolution::SafeToRetry,
+            WalOpState::Uncertain,
+            "target unchanged; safe to retry DELETE with If-Match",
+        ));
     }
 
     match driver
@@ -549,32 +448,19 @@ async fn reconcile_delete(
         .await
     {
         Ok(()) | Err(DriverError::NotFound { .. }) => {
-            finalize_reconciled(storage, wal, None).await?;
-            Ok(ReconcileOutcome {
-                op_id: wal.op_id.clone(),
-                kind: wal.kind,
-                target_path: wal.target_path.clone(),
-                resolution: ReconcileResolution::RetriedAndCompleted,
-                final_state: WalOpState::Reconciled,
-                detail: Some("safely retried DELETE with ETag precondition".to_owned()),
-            })
+            finish_reconciled(
+                storage,
+                wal,
+                ReconcileResolution::RetriedAndCompleted,
+                None,
+                "safely retried DELETE with ETag precondition",
+            )
+            .await
         }
-        Err(err) if is_ambiguous_wire_error(&err) => Ok(still_uncertain_outcome(
-            wal,
-            format!("DELETE retry drop: {err}"),
-        )),
-        Err(err) => {
-            let msg = format!("DELETE retry rejected: {err}");
-            finalize_failed(storage, wal, &msg).await?;
-            Ok(ReconcileOutcome {
-                op_id: wal.op_id.clone(),
-                kind: wal.kind,
-                target_path: wal.target_path.clone(),
-                resolution: ReconcileResolution::ConflictDetected,
-                final_state: WalOpState::Failed,
-                detail: Some(msg),
-            })
+        Err(err) if is_ambiguous_wire_error(&err) => {
+            Ok(still_uncertain(wal, format!("DELETE retry drop: {err}")))
         }
+        Err(err) => finish_conflict(storage, wal, format!("DELETE retry rejected: {err}")).await,
     }
 }
 
@@ -602,25 +488,61 @@ async fn probe_remote_sha256(
         hasher.update(&buf[..n]);
     }
     let digest = hasher.finalize();
-    Ok(sha256_hex_from_bytes(&digest))
+    Ok(hex_encode(&digest))
 }
 
-fn sha256_hex_from_bytes(digest: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::with_capacity(digest.len() * 2);
-    for b in digest {
-        let _ = write!(out, "{b:02x}");
-    }
-    out
+async fn finish_reconciled(
+    storage: &StorageBundle,
+    wal: &mut FileOpWalEntry,
+    resolution: ReconcileResolution,
+    bytes: Option<u64>,
+    detail: impl Into<String>,
+) -> Result<ReconcileOutcome, CorvusError> {
+    finalize_reconciled(storage, wal, bytes).await?;
+    Ok(make_outcome(
+        wal,
+        resolution,
+        WalOpState::Reconciled,
+        detail,
+    ))
 }
 
-fn still_uncertain_outcome(wal: &FileOpWalEntry, detail: String) -> ReconcileOutcome {
+async fn finish_conflict(
+    storage: &StorageBundle,
+    wal: &mut FileOpWalEntry,
+    detail: impl Into<String>,
+) -> Result<ReconcileOutcome, CorvusError> {
+    let msg = detail.into();
+    finalize_failed(storage, wal, &msg).await?;
+    Ok(make_outcome(
+        wal,
+        ReconcileResolution::ConflictDetected,
+        WalOpState::Failed,
+        msg,
+    ))
+}
+
+fn still_uncertain(wal: &FileOpWalEntry, detail: String) -> ReconcileOutcome {
+    make_outcome(
+        wal,
+        ReconcileResolution::StillUncertain,
+        WalOpState::Uncertain,
+        detail,
+    )
+}
+
+fn make_outcome(
+    wal: &FileOpWalEntry,
+    resolution: ReconcileResolution,
+    final_state: WalOpState,
+    detail: impl Into<String>,
+) -> ReconcileOutcome {
     ReconcileOutcome {
         op_id: wal.op_id.clone(),
         kind: wal.kind,
         target_path: wal.target_path.clone(),
-        resolution: ReconcileResolution::StillUncertain,
-        final_state: WalOpState::Uncertain,
-        detail: Some(detail),
+        resolution,
+        final_state,
+        detail: Some(detail.into()),
     }
 }

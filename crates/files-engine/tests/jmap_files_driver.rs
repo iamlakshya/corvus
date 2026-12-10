@@ -202,3 +202,110 @@ async fn jmap_filenode_changes_upload_download_move_dedup_copy_and_share() {
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn jmap_filenode_zero_retry_on_503_quarantines_traversal_names_and_guards_ranges() {
+    use engine::DriverError;
+    use files_engine::{SafeOpOutcome, WalOpState};
+    use serde_json::json;
+
+    let server = MockJmapFilesServer::start(MockJmapFilesState::default()).await;
+    let driver = Arc::new(
+        JmapFilesDriver::with_transport(
+            JmapFilesConfig::bearer(server.session_url(), "jmap-files-token"),
+            make_loopback_jmap_transport(),
+        )
+        .expect("build JmapFilesDriver"),
+    );
+
+    let (engine, _mem, account, principal) =
+        build_test_engine(Some(Arc::clone(&driver) as Arc<dyn FilesDriver>)).await;
+    let ws = engine.scope(&principal);
+    let scoped = ScopedFiles::open(&ws, account.id)
+        .await
+        .expect("open ScopedFiles")
+        .with_extended_driver(Arc::clone(&driver) as Arc<dyn ExtendedFilesDriver>);
+    let jmap_space = scoped
+        .list_spaces()
+        .await
+        .expect("list_spaces")
+        .into_iter()
+        .find(|s| s.kind == FileSpaceKind::Jmap)
+        .expect("jmap space");
+
+    // 1. Ambiguous HTTP 503 on FileNode/set MUST NOT blindly retry and MUST park Uncertain!
+    server.state.lock().unwrap().fail_next_set_with_503 = true;
+    server.state.lock().unwrap().set_call_count = 0;
+    let outcome = scoped
+        .upload_safe(
+            jmap_space.id,
+            "/Projects/critical.txt",
+            Bytes::from_static(b"do-not-double-write"),
+            &ConditionalUpload::default(),
+        )
+        .await
+        .expect("503 on FileNode/set must park Uncertain");
+    let SafeOpOutcome::Uncertain { wal } = outcome else {
+        panic!("expected SafeOpOutcome::Uncertain on FileNode/set 503");
+    };
+    assert_eq!(wal.state, WalOpState::Uncertain);
+    assert_eq!(
+        server.state.lock().unwrap().set_call_count,
+        1,
+        "FileNode/set MUST perform ZERO retries on ambiguous 503"
+    );
+
+    // 2. Untrusted remote node with dot-segment traversal name is quarantined from list_children!
+    server.state.lock().unwrap().nodes.insert(
+        "fn-evil".to_owned(),
+        json!({
+            "id": "fn-evil",
+            "parentId": "fn-dir-1",
+            "blobId": "b-initial",
+            "size": 17,
+            "name": "../escape.txt",
+            "type": "text/plain"
+        }),
+    );
+    let ctx = make_ctx(account.id);
+    let children = driver.list_children(&ctx, "/", "/Projects").await.unwrap();
+    assert!(
+        children.iter().all(|n| !n.name.contains("..")),
+        "untrusted remote traversal node name must never be exposed"
+    );
+
+    // 3. Range download slices cleanly without prefix OOM, and self-move is rejected!
+    let mut range_reader = driver
+        .download_range_capped(&ctx, "/", "/Projects/readme.txt", Some((8, 11)), 8)
+        .await
+        .expect("range download");
+    let mut slice = Vec::new();
+    range_reader.read_to_end(&mut slice).await.unwrap();
+    assert_eq!(slice, b"jmap");
+
+    let self_move = driver
+        .move_node(
+            &ctx,
+            "/",
+            "/Projects/readme.txt",
+            "/Projects/readme.txt",
+            OverwritePolicy::Allow,
+            None,
+        )
+        .await
+        .expect_err("self-move must be rejected");
+    assert!(matches!(self_move, DriverError::InvalidInput { .. }));
+
+    // 4. Non-HTTP(S) share URL from compromised server is rejected!
+    server.state.lock().unwrap().override_share_url = Some("javascript:alert(1)".to_owned());
+    let bad_share = scoped
+        .create_share_link(ShareLinkRequest {
+            space_id: jmap_space.id,
+            node_id: children[0].id,
+            filename: "readme.txt".to_owned(),
+            expires_at: None,
+            password: None,
+        })
+        .await;
+    assert!(bad_share.is_err());
+}

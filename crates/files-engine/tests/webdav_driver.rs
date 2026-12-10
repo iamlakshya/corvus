@@ -281,3 +281,122 @@ async fn webdav_mkcol_move_copy_range_download_and_traversal_guards() {
         .expect_err("SSRF transport must block 127.0.0.1");
     assert!(matches!(ssrf_err, DriverError::InvalidInput { .. }));
 }
+
+#[tokio::test]
+async fn webdav_blocks_header_injection_cross_origin_href_and_multi_encoded_traversal() {
+    let mut state = MockWebDavState::default();
+    state.seed_file("/dav/alice/note.txt", "text/plain", b"hello");
+    let server = MockWebDavServer::start(state).await;
+
+    let driver = WebDavFilesDriver::with_transport(
+        WebDavConfig::bearer(server.base_url(), "tok"),
+        make_loopback_files_transport(),
+    )
+    .expect("build driver");
+    let ctx = make_ctx(AccountId::new_v7());
+
+    // 1. RFC 4918 If: lock-token clause injection & CR/LF injection rejected upfront
+    for evil_token in [
+        "urn:uuid:123>) (<urn:uuid:injected",
+        "urn:uuid:123\r\nX-Injected: true",
+        "urn:uuid:123 bad-space",
+    ] {
+        let err = driver
+            .put_conditional(
+                &ctx,
+                "/note.txt",
+                Bytes::from_static(b"x"),
+                &ConditionalUpload {
+                    lock_token: Some(evil_token.to_owned()),
+                    ..ConditionalUpload::default()
+                },
+            )
+            .await
+            .expect_err("lock token injection must fail");
+        assert!(matches!(err, DriverError::InvalidInput { .. }));
+
+        let unlock_err = driver
+            .unlock(&ctx, "/note.txt", evil_token)
+            .await
+            .expect_err("unlock token injection must fail");
+        assert!(matches!(unlock_err, DriverError::InvalidInput { .. }));
+    }
+
+    // 2. CR/LF in If-Match / Content-Type / LOCK owner and conflicting preconditions rejected
+    let crlf_etag = driver
+        .put_conditional(
+            &ctx,
+            "/note.txt",
+            Bytes::from_static(b"x"),
+            &ConditionalUpload {
+                if_match_etag: Some("\"v1\"\r\nX-Evil: 1".to_owned()),
+                ..ConditionalUpload::default()
+            },
+        )
+        .await
+        .expect_err("CR/LF in If-Match must fail");
+    assert!(matches!(crlf_etag, DriverError::InvalidInput { .. }));
+
+    let conflict_cond = driver
+        .put_conditional(
+            &ctx,
+            "/note.txt",
+            Bytes::from_static(b"x"),
+            &ConditionalUpload {
+                if_match_etag: Some("\"v1\"".to_owned()),
+                if_none_match_any: true,
+                ..ConditionalUpload::default()
+            },
+        )
+        .await
+        .expect_err("conflicting preconditions must fail");
+    assert!(matches!(conflict_cond, DriverError::InvalidInput { .. }));
+
+    let bad_owner = driver
+        .lock(
+            &ctx,
+            "/note.txt",
+            &LockRequest {
+                owner: "alice\r\n</d:href>".to_owned(),
+                timeout_secs: 60,
+                exclusive: true,
+            },
+        )
+        .await
+        .expect_err("control chars in LOCK owner must fail");
+    assert!(matches!(bad_owner, DriverError::InvalidInput { .. }));
+
+    // 3. Double-encoded traversal, Windows drive prefixes, and self-MOVE rejected
+    for evil_path in [
+        "/docs/%252e%252e/secret.txt",
+        "C:/Windows/win.ini",
+        "/C:/Windows/win.ini",
+    ] {
+        let err = driver
+            .stat_node(&ctx, "/dav/alice", evil_path)
+            .await
+            .expect_err("traversal must fail");
+        assert!(matches!(err, DriverError::InvalidInput { .. }));
+    }
+    let self_move = driver
+        .move_node(
+            &ctx,
+            "/dav/alice",
+            "/note.txt",
+            "/note.txt",
+            OverwritePolicy::Allow,
+            None,
+        )
+        .await
+        .expect_err("self-move must fail");
+    assert!(matches!(self_move, DriverError::InvalidInput { .. }));
+
+    // 4. Cross-origin absolute <d:href> in PROPFIND multistatus rejected!
+    server.state.lock().unwrap().inject_cross_origin_href =
+        Some("https://evil.example.com/dav/alice/spoof.txt".to_owned());
+    let cross_origin_err = driver
+        .list_children(&ctx, "/dav/alice", "/")
+        .await
+        .expect_err("cross-origin href in multistatus must be rejected");
+    assert!(matches!(cross_origin_err, DriverError::InvalidInput { .. }));
+}

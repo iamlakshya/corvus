@@ -18,6 +18,9 @@ pub const MAX_WEBDAV_XML_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum permitted XML element nesting depth (guards against deeply nested DoS XML).
 pub const MAX_WEBDAV_XML_DEPTH: usize = 32;
 
+/// Maximum permitted text bytes accumulated inside a single XML element (1 MiB).
+const MAX_XML_ELEMENT_TEXT_BYTES: usize = 1024 * 1024;
+
 /// RFC 4918 `Depth` header values supported by Corvus WebDAV `PROPFIND`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WebDavDepth {
@@ -163,7 +166,8 @@ pub fn build_lock_xml(owner: &str, exclusive: bool) -> String {
     )
 }
 
-/// Escapes special XML characters for safe element text interpolation.
+/// Escapes special XML characters and drops XML 1.0 illegal control characters for safe
+/// element text interpolation.
 #[must_use]
 pub fn escape_xml_text(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
@@ -174,6 +178,7 @@ pub fn escape_xml_text(raw: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
+            c if (c as u32) < 0x20 && !matches!(c, '\t' | '\n' | '\r') => {}
             other => out.push(other),
         }
     }
@@ -186,80 +191,44 @@ pub fn escape_xml_text(raw: &str) -> String {
 /// (XXE defense), handles arbitrary XML namespace prefixes, and commits only
 /// `<propstat>` blocks whose `<status>` indicates HTTP `2xx` success.
 pub fn parse_multistatus_xml(xml_bytes: &[u8]) -> DriverResult<Vec<WebDavEntry>> {
-    validate_xml_size(xml_bytes)?;
-
-    let mut reader = Reader::from_reader(xml_bytes);
-    reader.config_mut().trim_text(false);
-
-    let mut buf = Vec::new();
-    let mut stack: Vec<String> = Vec::with_capacity(16);
-    let mut entries: Vec<WebDavEntry> = Vec::new();
-    let mut cur_response: Option<ResponseAcc> = None;
-    let mut cur_propstat: Option<PropstatAcc> = None;
-    let mut text_buf = String::new();
-
-    loop {
-        buf.clear();
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::DocType(_)) => {
-                return Err(DriverError::InvalidInput {
-                    detail: "WebDAV XML DOCTYPE declarations are forbidden (XXE protection)"
-                        .to_owned(),
-                });
-            }
-            Ok(Event::Start(ref e)) => {
-                let name = local_name_lower(e.name().as_ref());
-                stack.push(name.clone());
-                check_depth(stack.len())?;
-                text_buf.clear();
-                handle_open_tag(&stack, &name, &mut cur_response, &mut cur_propstat, false);
-            }
-            Ok(Event::Empty(ref e)) => {
-                let name = local_name_lower(e.name().as_ref());
-                stack.push(name.clone());
-                check_depth(stack.len())?;
-                handle_open_tag(&stack, &name, &mut cur_response, &mut cur_propstat, true);
-                let _ = stack.pop();
-            }
-            Ok(Event::Text(ref e)) => {
-                let decoded = e.xml10_content().map_err(|err| DriverError::Transient {
-                    detail: format!("WebDAV XML text decode error: {err}"),
-                })?;
-                text_buf.push_str(&decoded);
-            }
-            Ok(Event::CData(ref e)) => {
-                let decoded = String::from_utf8_lossy(e.as_ref());
-                text_buf.push_str(&decoded);
-            }
-            Ok(Event::GeneralRef(ref e)) => {
-                append_general_ref(&mut text_buf, e)?;
-            }
-            Ok(Event::End(_)) => {
-                let closing = stack.last().cloned().unwrap_or_default();
-                let value = text_buf.trim().to_owned();
-                text_buf.clear();
-
-                apply_closing_tag(
-                    &stack,
-                    &closing,
-                    &value,
-                    &mut cur_response,
-                    &mut cur_propstat,
-                    &mut entries,
-                );
-                let _ = stack.pop();
-            }
-            Ok(Event::Eof) => break,
-            Ok(_) => {}
-            Err(err) => {
-                return Err(DriverError::Transient {
-                    detail: format!("WebDAV multistatus XML parse error: {err}"),
-                });
-            }
-        }
+    struct MultiState {
+        entries: Vec<WebDavEntry>,
+        cur_response: Option<ResponseAcc>,
+        cur_propstat: Option<PropstatAcc>,
     }
 
-    Ok(entries)
+    let mut state = MultiState {
+        entries: Vec::new(),
+        cur_response: None,
+        cur_propstat: None,
+    };
+
+    drive_xml_events(
+        xml_bytes,
+        "multistatus",
+        &mut state,
+        |st, stack, name, is_empty| {
+            handle_open_tag(
+                stack,
+                name,
+                &mut st.cur_response,
+                &mut st.cur_propstat,
+                is_empty,
+            );
+        },
+        |st, stack, closing, value| {
+            apply_closing_tag(
+                stack,
+                closing,
+                value,
+                &mut st.cur_response,
+                &mut st.cur_propstat,
+                &mut st.entries,
+            );
+        },
+    )?;
+
+    Ok(state.entries)
 }
 
 /// Parses an RFC 4918 `LOCK` response XML (`<d:prop><d:lockdiscovery><d:activelock>...`)
@@ -270,12 +239,42 @@ pub fn parse_lock_response_xml(xml_bytes: &[u8]) -> DriverResult<Option<WebDavAc
         return Ok(None);
     }
 
+    let mut active_lock: Option<WebDavActiveLock> = None;
+    drive_xml_events(
+        xml_bytes,
+        "LOCK",
+        &mut active_lock,
+        |lock, stack, name, _is_empty| {
+            handle_lock_open(stack, name, lock);
+        },
+        |lock, stack, closing, value| {
+            if let Some(active) = lock.as_mut() {
+                apply_lock_text(stack, closing, value, active);
+            }
+        },
+    )?;
+
+    Ok(active_lock)
+}
+
+fn drive_xml_events<S, OnOpen, OnClose>(
+    xml_bytes: &[u8],
+    context: &str,
+    state: &mut S,
+    mut on_open: OnOpen,
+    mut on_close: OnClose,
+) -> DriverResult<()>
+where
+    OnOpen: FnMut(&mut S, &[String], &str, bool),
+    OnClose: FnMut(&mut S, &[String], &str, &str),
+{
+    validate_xml_size(xml_bytes)?;
+
     let mut reader = Reader::from_reader(xml_bytes);
     reader.config_mut().trim_text(false);
 
     let mut buf = Vec::new();
-    let mut stack: Vec<String> = Vec::with_capacity(12);
-    let mut active_lock: Option<WebDavActiveLock> = None;
+    let mut stack: Vec<String> = Vec::with_capacity(16);
     let mut text_buf = String::new();
 
     loop {
@@ -283,7 +282,9 @@ pub fn parse_lock_response_xml(xml_bytes: &[u8]) -> DriverResult<Option<WebDavAc
         match reader.read_event_into(&mut buf) {
             Ok(Event::DocType(_)) => {
                 return Err(DriverError::InvalidInput {
-                    detail: "WebDAV LOCK XML DOCTYPE declarations are forbidden".to_owned(),
+                    detail: format!(
+                        "WebDAV {context} XML DOCTYPE declarations are forbidden (XXE protection)"
+                    ),
                 });
             }
             Ok(Event::Start(ref e)) => {
@@ -291,47 +292,60 @@ pub fn parse_lock_response_xml(xml_bytes: &[u8]) -> DriverResult<Option<WebDavAc
                 stack.push(name.clone());
                 check_depth(stack.len())?;
                 text_buf.clear();
-                handle_lock_open(&stack, &name, &mut active_lock);
+                on_open(state, &stack, &name, false);
             }
             Ok(Event::Empty(ref e)) => {
                 let name = local_name_lower(e.name().as_ref());
                 stack.push(name.clone());
                 check_depth(stack.len())?;
-                handle_lock_open(&stack, &name, &mut active_lock);
+                on_open(state, &stack, &name, true);
                 let _ = stack.pop();
             }
             Ok(Event::Text(ref e)) => {
                 let decoded = e.xml10_content().map_err(|err| DriverError::Transient {
-                    detail: format!("WebDAV LOCK XML text decode error: {err}"),
+                    detail: format!("WebDAV {context} XML text decode error: {err}"),
                 })?;
-                text_buf.push_str(&decoded);
+                append_bounded_text(&mut text_buf, &decoded)?;
             }
             Ok(Event::CData(ref e)) => {
-                text_buf.push_str(&String::from_utf8_lossy(e.as_ref()));
+                let decoded = String::from_utf8_lossy(e.as_ref());
+                append_bounded_text(&mut text_buf, &decoded)?;
             }
             Ok(Event::GeneralRef(ref e)) => {
                 append_general_ref(&mut text_buf, e)?;
+                if text_buf.len() > MAX_XML_ELEMENT_TEXT_BYTES {
+                    return Err(DriverError::InvalidInput {
+                        detail: "WebDAV XML element text exceeds maximum allowed length".to_owned(),
+                    });
+                }
             }
             Ok(Event::End(_)) => {
                 let closing = stack.last().cloned().unwrap_or_default();
                 let value = text_buf.trim().to_owned();
                 text_buf.clear();
-                if let Some(lock) = active_lock.as_mut() {
-                    apply_lock_text(&stack, &closing, &value, lock);
-                }
+                on_close(state, &stack, &closing, &value);
                 let _ = stack.pop();
             }
             Ok(Event::Eof) => break,
             Ok(_) => {}
             Err(err) => {
                 return Err(DriverError::Transient {
-                    detail: format!("WebDAV LOCK XML parse error: {err}"),
+                    detail: format!("WebDAV {context} XML parse error: {err}"),
                 });
             }
         }
     }
+    Ok(())
+}
 
-    Ok(active_lock)
+fn append_bounded_text(buf: &mut String, chunk: &str) -> DriverResult<()> {
+    if buf.len().saturating_add(chunk.len()) > MAX_XML_ELEMENT_TEXT_BYTES {
+        return Err(DriverError::InvalidInput {
+            detail: "WebDAV XML element text exceeds maximum allowed length".to_owned(),
+        });
+    }
+    buf.push_str(chunk);
+    Ok(())
 }
 
 /// Parses an RFC 4918 `Timeout` value (e.g. `"Second-600"`, `"Infinite"`) into seconds.
@@ -758,8 +772,20 @@ mod tests {
     }
 
     #[test]
-    fn rejects_xxe_doctype_declarations() {
+    fn rejects_xxe_doctype_depth_overflow_and_escapes_lock_owner() {
         let evil = br#"<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe "boom">]><d:multistatus/>"#;
         assert!(parse_multistatus_xml(evil).is_err());
+        assert!(parse_lock_response_xml(evil).is_err());
+
+        // Deeply nested XML exceeding MAX_WEBDAV_XML_DEPTH (32) must be rejected.
+        let deep = format!("{}<leaf/>{}", "<a>".repeat(40), "</a>".repeat(40));
+        assert!(parse_multistatus_xml(deep.as_bytes()).is_err());
+
+        // LOCK owner XML injection & control characters must be escaped/stripped.
+        let xml = build_lock_xml("alice</d:href><d:evil/>\0\x07&\"'", true);
+        assert!(!xml.contains("<d:evil/>"));
+        assert!(!xml.contains('\0'));
+        assert!(!xml.contains('\x07'));
+        assert!(xml.contains("&lt;/d:href&gt;&lt;d:evil/&gt;&amp;&quot;&apos;"));
     }
 }

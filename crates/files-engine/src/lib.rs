@@ -23,6 +23,7 @@ pub mod path;
 pub mod recovery;
 mod recovery_reconcile;
 pub mod service;
+mod service_policy;
 pub mod text_extract;
 
 pub use attachment_drive::{

@@ -332,3 +332,88 @@ async fn delete_wire_drop_refuses_to_clobber_concurrently_recreated_file() {
         b"new-v2-precious"
     );
 }
+
+#[tokio::test]
+async fn reconcile_blocks_concurrent_source_change_on_move_and_stale_copy_overwrite() {
+    let mut state = MockWebDavState::default();
+    state.seed_file("/dav/alice/src.txt", "text/plain", b"src-v1");
+    state.seed_file("/dav/alice/copy-src.txt", "text/plain", b"abcdef");
+    state.seed_file("/dav/alice/copy-dst.txt", "text/plain", b"123456"); // same size!
+    state.drop_next_move_before_apply = true;
+    let (server, scoped, space_id, _engine) = setup_webdav_scoped(state).await;
+
+    // 1. MOVE drops before apply, then another writer updates /src.txt -> ConflictDetected!
+    let SafeOpOutcome::Uncertain { .. } = scoped
+        .move_safe(
+            space_id,
+            "/src.txt",
+            "/dst.txt",
+            OverwritePolicy::Allow,
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected Uncertain move");
+    };
+    server.state.lock().unwrap().seed_file(
+        "/dav/alice/src.txt",
+        "text/plain",
+        b"src-v2-concurrent",
+    );
+
+    let move_res = scoped
+        .reconcile_uncertain(Some(space_id), true)
+        .await
+        .unwrap();
+    assert_eq!(move_res.len(), 1);
+    assert_eq!(
+        move_res[0].resolution,
+        ReconcileResolution::ConflictDetected
+    );
+    assert_eq!(move_res[0].final_state, WalOpState::Failed);
+    assert!(
+        !server
+            .state
+            .lock()
+            .unwrap()
+            .items
+            .contains_key("/dav/alice/dst.txt")
+    );
+
+    // 2. COPY with Overwrite::Allow onto same-size existing target drops BEFORE apply:
+    //    reconcile MUST NOT misclassify unchanged pre-op target ETag as AlreadyApplied!
+    server.state.lock().unwrap().drop_next_copy_before_apply = true;
+    let SafeOpOutcome::Uncertain { .. } = scoped
+        .copy_safe(
+            space_id,
+            "/copy-src.txt",
+            "/copy-dst.txt",
+            OverwritePolicy::Allow,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected Uncertain copy");
+    };
+    let copy_res = scoped
+        .reconcile_uncertain(Some(space_id), true)
+        .await
+        .unwrap();
+    assert_eq!(copy_res.len(), 1);
+    assert_eq!(
+        copy_res[0].resolution,
+        ReconcileResolution::ConflictDetected
+    );
+    assert_eq!(
+        server
+            .state
+            .lock()
+            .unwrap()
+            .items
+            .get("/dav/alice/copy-dst.txt")
+            .unwrap()
+            .body,
+        b"123456"
+    );
+}

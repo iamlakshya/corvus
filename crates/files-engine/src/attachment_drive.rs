@@ -17,13 +17,14 @@ use bytes::Bytes;
 use chrono::{DateTime, Datelike as _, Utc};
 use core_model::{
     AccountId, AttachmentId, AttachmentMeta, Container, ContainerId, CorvusError, FileNode,
-    FileNodeKind, FileSpace, FileSpaceId, FileSpaceKind, Message, MessageId, Principal, SearchExpr,
-    SearchMode, SearchQueryAst, ThreadId,
+    FileNodeKind, FileSpace, FileSpaceId, FileSpaceKind, Message, MessageId, PolicyLayerKind,
+    Principal, SearchExpr, SearchMode, SearchQueryAst, ThreadId,
 };
 use engine::BoxAsyncRead;
 use serde::{Deserialize, Serialize};
 use storage_core::{MessageListFilter, StorageBundle};
 
+use crate::drivers::RemoteNodeStat;
 use crate::path::{derive_node_id, derive_space_id, normalize_relative_path};
 use crate::text_extract::{TextExtractConfig, extract_attachment_text_with_config};
 
@@ -164,28 +165,25 @@ impl MailAttachmentDrive {
         let now = Utc::now();
 
         match segments.as_slice() {
-            ["by-date"] => {
-                let years: BTreeSet<String> = visible
+            ["by-date"] => Ok(collect_virtual_dirs(
+                account_id,
+                space_id,
+                "/by-date",
+                visible
                     .iter()
-                    .map(|v| format!("{:04}", v.message.received_at.year()))
-                    .collect();
-                Ok(years
-                    .into_iter()
-                    .map(|y| make_virtual_dir(account_id, space_id, "/by-date", &y, now))
-                    .collect())
-            }
-            ["by-date", year] => {
-                let parent = format!("/by-date/{year}");
-                let months: BTreeSet<String> = visible
+                    .map(|v| format!("{:04}", v.message.received_at.year())),
+                now,
+            )),
+            ["by-date", year] => Ok(collect_virtual_dirs(
+                account_id,
+                space_id,
+                &format!("/by-date/{year}"),
+                visible
                     .iter()
                     .filter(|v| format!("{:04}", v.message.received_at.year()) == *year)
-                    .map(|v| format!("{:02}", v.message.received_at.month()))
-                    .collect();
-                Ok(months
-                    .into_iter()
-                    .map(|m| make_virtual_dir(account_id, space_id, &parent, &m, now))
-                    .collect())
-            }
+                    .map(|v| format!("{:02}", v.message.received_at.month())),
+                now,
+            )),
             ["by-date", year, month] => {
                 let parent = format!("/by-date/{year}/{month}");
                 Ok(visible
@@ -197,14 +195,13 @@ impl MailAttachmentDrive {
                     .map(|v| v.to_file_node(space_id, &parent))
                     .collect())
             }
-            ["by-sender"] => {
-                let domains: BTreeSet<String> =
-                    visible.iter().map(|v| v.sender_domain.clone()).collect();
-                Ok(domains
-                    .into_iter()
-                    .map(|d| make_virtual_dir(account_id, space_id, "/by-sender", &d, now))
-                    .collect())
-            }
+            ["by-sender"] => Ok(collect_virtual_dirs(
+                account_id,
+                space_id,
+                "/by-sender",
+                visible.iter().map(|v| v.sender_domain.clone()),
+                now,
+            )),
             ["by-sender", domain] => {
                 let parent = format!("/by-sender/{domain}");
                 let target = domain.to_ascii_lowercase();
@@ -214,16 +211,13 @@ impl MailAttachmentDrive {
                     .map(|v| v.to_file_node(space_id, &parent))
                     .collect())
             }
-            ["by-thread"] => {
-                let threads: BTreeSet<String> = visible
-                    .iter()
-                    .map(|v| v.message.thread_id.to_string())
-                    .collect();
-                Ok(threads
-                    .into_iter()
-                    .map(|t| make_virtual_dir(account_id, space_id, "/by-thread", &t, now))
-                    .collect())
-            }
+            ["by-thread"] => Ok(collect_virtual_dirs(
+                account_id,
+                space_id,
+                "/by-thread",
+                visible.iter().map(|v| v.message.thread_id.to_string()),
+                now,
+            )),
             ["by-thread", thread_str] => {
                 let parent = format!("/by-thread/{thread_str}");
                 Ok(visible
@@ -232,14 +226,13 @@ impl MailAttachmentDrive {
                     .map(|v| v.to_file_node(space_id, &parent))
                     .collect())
             }
-            ["by-type"] => {
-                let groups: BTreeSet<String> =
-                    visible.iter().map(|v| v.mime_group.to_owned()).collect();
-                Ok(groups
-                    .into_iter()
-                    .map(|g| make_virtual_dir(account_id, space_id, "/by-type", &g, now))
-                    .collect())
-            }
+            ["by-type"] => Ok(collect_virtual_dirs(
+                account_id,
+                space_id,
+                "/by-type",
+                visible.iter().map(|v| v.mime_group.to_owned()),
+                now,
+            )),
             ["by-type", group] => {
                 let parent = format!("/by-type/{group}");
                 let target = group.to_ascii_lowercase();
@@ -254,6 +247,51 @@ impl MailAttachmentDrive {
                 id: norm,
             }),
         }
+    }
+
+    /// Probes metadata for a virtual directory or attachment path under strict `ResourceScope`.
+    pub async fn stat_path(
+        &self,
+        principal: &Principal,
+        account_id: AccountId,
+        path: &str,
+    ) -> Result<Option<RemoteNodeStat>, CorvusError> {
+        ensure_account_visible(principal, account_id)?;
+        let norm = normalize_relative_path(path)?;
+        if norm == "/"
+            || VIRTUAL_TOP_LEVEL_DIRS
+                .iter()
+                .any(|d| norm == format!("/{d}"))
+        {
+            return Ok(Some(RemoteNodeStat {
+                full_path: norm,
+                kind: FileNodeKind::Directory,
+                size_bytes: 0,
+                etag: None,
+                mime_type: None,
+                modified_at: None,
+                locked_by: None,
+                lock_token: None,
+                privileges: None,
+            }));
+        }
+        let visible = self
+            .collect_visible_attachments(principal, account_id)
+            .await?;
+        if let Some(matched) = visible.into_iter().find(|v| v.matches_virtual_path(&norm)) {
+            return Ok(Some(RemoteNodeStat {
+                full_path: norm,
+                kind: FileNodeKind::File,
+                size_bytes: matched.meta.size_bytes,
+                etag: matched.meta.blob_sha256,
+                mime_type: Some(matched.meta.mime_type),
+                modified_at: Some(matched.message.received_at),
+                locked_by: None,
+                lock_token: None,
+                privileges: None,
+            }));
+        }
+        Ok(None)
     }
 
     /// Opens a streaming reader for a virtual attachment path (from `BlobCasStore`), enforcing
@@ -543,9 +581,10 @@ impl MailAttachmentDrive {
             };
             let page = self.storage.mail.list_messages(&filter).await?;
             for msg in page.items {
-                if !principal
-                    .scope
-                    .is_message_visible(&msg.container_ids, &virtual_ids)
+                if msg.account_id != account_id
+                    || !principal
+                        .scope
+                        .is_message_visible(&msg.container_ids, &virtual_ids)
                 {
                     continue;
                 }
@@ -555,6 +594,9 @@ impl MailAttachmentDrive {
                     .list_attachments_for_message(msg.id)
                     .await?;
                 for meta in atts {
+                    if meta.account_id != account_id {
+                        continue;
+                    }
                     visible.push(VisibleAttachment::new(msg.clone(), meta));
                 }
             }
@@ -639,6 +681,15 @@ impl VisibleAttachment {
 }
 
 fn ensure_account_visible(principal: &Principal, account_id: AccountId) -> Result<(), CorvusError> {
+    if !principal.is_active(Utc::now()) {
+        return Err(CorvusError::PolicyDenied {
+            layer: PolicyLayerKind::Principal,
+            code: "policy.principal_inactive".to_owned(),
+            required_capability: None,
+            detail: "caller principal is revoked or expired".to_owned(),
+            remediation: Some("Authenticate with an active principal token.".to_owned()),
+        });
+    }
     if !principal.scope.is_account_visible(account_id) {
         return Err(CorvusError::NotFound {
             resource: "account",
@@ -646,6 +697,20 @@ fn ensure_account_visible(principal: &Principal, account_id: AccountId) -> Resul
         });
     }
     Ok(())
+}
+
+fn collect_virtual_dirs(
+    account_id: AccountId,
+    space_id: FileSpaceId,
+    parent_path: &str,
+    names: impl IntoIterator<Item = String>,
+    now: DateTime<Utc>,
+) -> Vec<FileNode> {
+    let unique: BTreeSet<String> = names.into_iter().collect();
+    unique
+        .into_iter()
+        .map(|name| make_virtual_dir(account_id, space_id, parent_path, &name, now))
+        .collect()
 }
 
 fn make_virtual_dir(
@@ -703,7 +768,7 @@ fn sanitize_filename(name: &str) -> String {
     let clean: String = name
         .chars()
         .map(|c| {
-            if c == '/' || c == '\\' || c == '\0' || c.is_control() {
+            if matches!(c, '/' | '\\' | '\0' | '%') || c.is_control() {
                 '_'
             } else {
                 c
@@ -719,9 +784,16 @@ fn sanitize_filename(name: &str) -> String {
 }
 
 fn sanitize_segment(raw: &str) -> String {
-    raw.chars()
+    let filtered: String = raw
+        .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-        .collect()
+        .collect();
+    let trimmed = filtered.trim_matches('.');
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        String::new()
+    } else {
+        trimmed.to_owned()
+    }
 }
 
 /// Maps a MIME type into a human-friendly virtual `/by-type/<mime-group>/` directory.
@@ -777,7 +849,10 @@ fn build_snippet(text: &str, needle_lower: &str) -> String {
     while start > 0 && !text.is_char_boundary(start) {
         start -= 1;
     }
-    let mut end = (byte_pos + needle_lower.len() + 80).min(text.len());
+    let mut end = byte_pos
+        .saturating_add(needle_lower.len())
+        .saturating_add(80)
+        .min(text.len());
     while end < text.len() && !text.is_char_boundary(end) {
         end += 1;
     }

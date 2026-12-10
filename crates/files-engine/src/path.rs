@@ -30,6 +30,9 @@ const PATH_SEGMENT_ENCODE_SET: &AsciiSet = &CONTROLS
 /// Maximum permitted normalized path byte length.
 pub const MAX_PATH_BYTES: usize = 4096;
 
+/// Maximum iterative percent-decoding rounds checked for multi-encoded traversal smuggling.
+const MAX_PERCENT_DECODE_ROUNDS: usize = 8;
+
 /// Normalizes a [`core_model::FileSpace::root_path`] into canonical form (`"/"` or `"/a/b"`).
 ///
 /// Rejects NUL bytes, control characters, backslashes, `..`/`.` segments, and
@@ -70,6 +73,11 @@ fn normalize_path_inner(raw: &str, label: &str) -> DriverResult<String> {
                 detail: format!("{label} contains forbidden traversal segment '{segment}'"),
             });
         }
+        if clean_segments.is_empty() && is_windows_drive_prefix(segment) {
+            return Err(DriverError::InvalidInput {
+                detail: format!("{label} contains forbidden Windows drive prefix '{segment}'"),
+            });
+        }
         clean_segments.push(segment);
     }
 
@@ -106,33 +114,62 @@ fn reject_forbidden_raw_chars(raw: &str, label: &str) -> DriverResult<()> {
     Ok(())
 }
 
+fn is_windows_drive_prefix(segment: &str) -> bool {
+    let bytes = segment.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
 fn reject_encoded_traversal(raw: &str, label: &str) -> DriverResult<()> {
     if !raw.contains('%') {
         return Ok(());
     }
-    let lower = raw.to_ascii_lowercase();
-    for forbidden in ["%00", "%2f", "%5c", "%2e"] {
-        if lower.contains(forbidden) {
-            return Err(DriverError::InvalidInput {
-                detail: format!("{label} contains forbidden percent-encoded token '{forbidden}'"),
-            });
+    let mut current = raw.to_owned();
+    for _ in 0..MAX_PERCENT_DECODE_ROUNDS {
+        let lower = current.to_ascii_lowercase();
+        for forbidden in ["%00", "%2f", "%5c", "%2e"] {
+            if lower.contains(forbidden) {
+                return Err(DriverError::InvalidInput {
+                    detail: format!(
+                        "{label} contains forbidden percent-encoded token '{forbidden}'"
+                    ),
+                });
+            }
         }
-    }
-    let decoded =
-        percent_decode_str(raw)
+        if !current.contains('%') {
+            return Ok(());
+        }
+        let decoded = percent_decode_str(&current)
             .decode_utf8()
             .map_err(|err| DriverError::InvalidInput {
                 detail: format!("{label} contains invalid UTF-8 percent-encoding: {err}"),
-            })?;
-    reject_forbidden_raw_chars(&decoded, label)?;
-    for seg in decoded.split('/') {
-        if seg == "." || seg == ".." {
-            return Err(DriverError::InvalidInput {
-                detail: format!("{label} decodes to forbidden traversal segment '{seg}'"),
-            });
+            })?
+            .into_owned();
+        reject_forbidden_raw_chars(&decoded, label)?;
+        let mut first_non_empty = true;
+        for seg in decoded.split('/') {
+            if seg.is_empty() {
+                continue;
+            }
+            if seg == "." || seg == ".." {
+                return Err(DriverError::InvalidInput {
+                    detail: format!("{label} decodes to forbidden traversal segment '{seg}'"),
+                });
+            }
+            if first_non_empty && is_windows_drive_prefix(seg) {
+                return Err(DriverError::InvalidInput {
+                    detail: format!("{label} decodes to forbidden Windows drive prefix '{seg}'"),
+                });
+            }
+            first_non_empty = false;
         }
+        if decoded == current {
+            return Ok(());
+        }
+        current = decoded;
     }
-    Ok(())
+    Err(DriverError::InvalidInput {
+        detail: format!("{label} contains excessive nested percent-encoding"),
+    })
 }
 
 /// Joins a normalized `root_path` and `relative_path`, guaranteeing the resolved
@@ -225,6 +262,19 @@ pub fn encode_url_path(canonical_path: &str) -> String {
 
 /// Builds a target HTTP(S) URL by placing `canonical_server_path` onto `base_url`'s origin.
 pub fn build_origin_url(base_url: &Url, canonical_server_path: &str) -> DriverResult<Url> {
+    match base_url.scheme() {
+        "http" | "https" => {}
+        other => {
+            return Err(DriverError::InvalidInput {
+                detail: format!("base URL uses disallowed scheme '{other}'"),
+            });
+        }
+    }
+    if !base_url.username().is_empty() || base_url.password().is_some() {
+        return Err(DriverError::InvalidInput {
+            detail: "base URL must not contain embedded credentials".to_owned(),
+        });
+    }
     let mut out = base_url.clone();
     out.set_query(None);
     out.set_fragment(None);
@@ -331,8 +381,14 @@ pub fn basename(canonical_path: &str) -> &str {
 #[must_use]
 pub fn sha256_hex(data: &[u8]) -> String {
     let digest = Sha256::digest(data);
-    let mut out = String::with_capacity(64);
-    for b in digest {
+    hex_encode(&digest)
+}
+
+/// Encodes raw bytes as lowercase hexadecimal.
+#[must_use]
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
         let _ = write!(out, "{b:02x}");
     }
     out
@@ -401,10 +457,19 @@ mod tests {
             "/docs/./hidden",
             "/docs/%2e%2e/secret",
             "/docs/%2E%2e/secret",
+            "/docs/%252e%252e/secret",
+            "/docs/%25252e%25252e/secret",
+            "/docs/%252fsecret",
+            "/docs/%255csecret",
+            "/docs/%2500secret",
             "/docs/foo%2fbar",
             "/docs/foo\\bar",
             "/docs/nul\0byte",
             "/docs/ctrl\r\nheader",
+            "C:/Windows/System32",
+            "/C:/Windows/System32",
+            "c:secret.txt",
+            "/%43%3a/Windows",
         ] {
             assert!(
                 normalize_relative_path(bad).is_err(),
@@ -448,5 +513,13 @@ mod tests {
 
         let userinfo = Url::parse("https://user:pass@cloud.example.com/dav/alice/doc.txt").unwrap();
         assert!(validate_same_origin_destination(&base, &userinfo, "/dav/alice").is_err());
+
+        let double_encoded =
+            Url::parse("https://cloud.example.com/dav/alice/%252e%252e/bob/doc.txt").unwrap();
+        assert!(validate_same_origin_destination(&base, &double_encoded, "/dav/alice").is_err());
+
+        let triple_encoded =
+            Url::parse("https://cloud.example.com/dav/alice/%25252e%25252e/bob/doc.txt").unwrap();
+        assert!(validate_same_origin_destination(&base, &triple_encoded, "/dav/alice").is_err());
     }
 }

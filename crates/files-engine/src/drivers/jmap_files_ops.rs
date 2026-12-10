@@ -16,10 +16,15 @@ use engine::{
 };
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt as _;
+use url::Url;
 
-use crate::drivers::jmap_files::{CAPABILITY_FILENODE_SHARE, JmapFileNode, JmapFilesDriver};
+use crate::drivers::jmap_files::{
+    CAPABILITY_FILENODE_SHARE, FileNodeSetResp, JmapFileNode, JmapFilesDriver, check_set_errors,
+};
 use crate::drivers::webdav_ops::CappedAsyncRead;
-use crate::drivers::{ConditionalUpload, ExtendedFilesDriver, OverwritePolicy, RemoteNodeStat};
+use crate::drivers::{
+    ConditionalUpload, ExtendedFilesDriver, OverwritePolicy, RemoteNodeStat, validate_http_scheme,
+};
 use crate::path::{normalize_relative_path, sha256_hex, split_parent_and_name};
 
 #[async_trait]
@@ -76,12 +81,10 @@ impl FilesDriver for JmapFilesDriver {
             if node.name.is_empty() || node.name == "/" {
                 continue;
             }
-            if node.parent_id == target_parent_id {
-                let full_path = path_by_id
-                    .get(&node.id)
-                    .cloned()
-                    .unwrap_or_else(|| format!("/{}", node.name));
-                children.push(self.to_core_node(ctx.account_id, &jmap_acc, node, &full_path, None));
+            if node.parent_id == target_parent_id
+                && let Some(full_path) = path_by_id.get(&node.id)
+            {
+                children.push(self.to_core_node(ctx.account_id, &jmap_acc, node, full_path, None));
             }
         }
         Ok(children)
@@ -168,7 +171,7 @@ impl FilesDriver for JmapFilesDriver {
         let using = Self::using_caps(&session, &jmap_acc, true);
         let resp = self
             .client
-            .call_batch(
+            .call_batch_submission(
                 ctx,
                 using,
                 vec![Invocation::new(
@@ -188,10 +191,11 @@ impl FilesDriver for JmapFilesDriver {
                 )],
             )
             .await?;
-        let args: Value = resp.take_method_response("FileNodeShare/set", "sh0")?;
-        let created = args
-            .get("created")
-            .and_then(|c| c.get("s1"))
+        let parsed: FileNodeSetResp = resp.take_method_response("FileNodeShare/set", "sh0")?;
+        check_set_errors(&parsed)?;
+        let created = parsed
+            .created
+            .get("s1")
             .ok_or_else(|| DriverError::Transient {
                 detail: "FileNodeShare/set did not return created share object".to_owned(),
             })?;
@@ -207,6 +211,10 @@ impl FilesDriver for JmapFilesDriver {
                 detail: "FileNodeShare/set response missing share url".to_owned(),
             })?
             .to_owned();
+        let parsed_url = Url::parse(&url).map_err(|err| DriverError::InvalidInput {
+            detail: format!("FileNodeShare/set returned invalid share url '{url}': {err}"),
+        })?;
+        validate_http_scheme(&parsed_url)?;
 
         Ok(CloudShareLink {
             id: share_id,
@@ -235,9 +243,9 @@ impl FilesDriver for JmapFilesDriver {
             });
         }
         let using = Self::using_caps(&session, &jmap_acc, true);
-        let _ = self
+        let resp = self
             .client
-            .call_batch(
+            .call_batch_submission(
                 ctx,
                 using,
                 vec![Invocation::new(
@@ -250,6 +258,8 @@ impl FilesDriver for JmapFilesDriver {
                 )],
             )
             .await?;
+        let parsed: FileNodeSetResp = resp.take_method_response("FileNodeShare/set", "sh1")?;
+        check_set_errors(&parsed)?;
         Ok(())
     }
 }
@@ -357,6 +367,20 @@ impl ExtendedFilesDriver for JmapFilesDriver {
         body: Bytes,
         cond: &ConditionalUpload,
     ) -> DriverResult<FileNode> {
+        if (body.len() as u64) > self.max_upload_bytes {
+            return Err(DriverError::InvalidInput {
+                detail: format!(
+                    "JMAP upload size {} bytes exceeds cap ({})",
+                    body.len(),
+                    self.max_upload_bytes
+                ),
+            });
+        }
+        if cond.if_match_etag.is_some() && cond.if_none_match_any {
+            return Err(DriverError::InvalidInput {
+                detail: "if_match_etag and if_none_match_any are mutually exclusive".to_owned(),
+            });
+        }
         let norm = normalize_relative_path(path)?;
         let (parent_path, name) = split_parent_and_name(&norm)?;
         let (session, jmap_acc, nodes, path_by_id) = self.load_tree_index(ctx).await?;
@@ -489,6 +513,11 @@ impl ExtendedFilesDriver for JmapFilesDriver {
     ) -> DriverResult<FileNode> {
         let src_norm = normalize_relative_path(source_path)?;
         let dst_norm = normalize_relative_path(dest_path)?;
+        if src_norm == dst_norm {
+            return Err(DriverError::InvalidInput {
+                detail: format!("cannot move JMAP FileNode '{src_norm}' onto itself"),
+            });
+        }
         let (dst_parent_path, dst_name) = split_parent_and_name(&dst_norm)?;
 
         let (session, jmap_acc, nodes, path_by_id) = self.load_tree_index(ctx).await?;
@@ -547,6 +576,11 @@ impl ExtendedFilesDriver for JmapFilesDriver {
     ) -> DriverResult<FileNode> {
         let src_norm = normalize_relative_path(source_path)?;
         let dst_norm = normalize_relative_path(dest_path)?;
+        if src_norm == dst_norm {
+            return Err(DriverError::InvalidInput {
+                detail: format!("cannot copy JMAP FileNode '{src_norm}' onto itself"),
+            });
+        }
         let (dst_parent_path, dst_name) = split_parent_and_name(&dst_norm)?;
 
         let (session, jmap_acc, nodes, path_by_id) = self.load_tree_index(ctx).await?;
@@ -668,6 +702,19 @@ impl ExtendedFilesDriver for JmapFilesDriver {
         range: Option<(u64, u64)>,
         max_bytes: u64,
     ) -> DriverResult<BoxAsyncRead> {
+        if let Some((start, end)) = range {
+            if end < start {
+                return Err(DriverError::InvalidInput {
+                    detail: format!("invalid byte range {start}..={end}"),
+                });
+            }
+            let len = end.saturating_sub(start).saturating_add(1);
+            if len > max_bytes {
+                return Err(DriverError::InvalidInput {
+                    detail: format!("requested range ({len} bytes) exceeds cap ({max_bytes})"),
+                });
+            }
+        }
         let norm = normalize_relative_path(path)?;
         let (_session, jmap_acc, found, _) = self.find_node_by_path(ctx, &norm).await?;
         let node = found.ok_or_else(|| DriverError::NotFound {
@@ -692,35 +739,31 @@ impl ExtendedFilesDriver for JmapFilesDriver {
             .mime_type
             .as_deref()
             .unwrap_or("application/octet-stream");
-        let stream = self
+        let mut stream = self
             .client
             .download_blob_stream(ctx, &jmap_acc, blob_id, &node.name, content_type)
             .await?;
         if let Some((start, end)) = range {
-            if end < start {
-                return Err(DriverError::InvalidInput {
-                    detail: format!("invalid byte range {start}..={end}"),
-                });
-            }
             let len = end.saturating_sub(start).saturating_add(1);
-            if len > max_bytes {
-                return Err(DriverError::InvalidInput {
-                    detail: format!("requested range ({len} bytes) exceeds cap ({max_bytes})"),
-                });
+            // Discard the prefix without buffering it in memory so large offsets cannot OOM.
+            if start > 0 {
+                let mut prefix = stream.as_mut().take(start);
+                tokio::io::copy(&mut prefix, &mut tokio::io::sink())
+                    .await
+                    .map_err(|err| DriverError::Transport {
+                        detail: format!("failed skipping JMAP blob range prefix: {err}"),
+                    })?;
             }
-            let mut all = Vec::new();
-            let mut limited = stream.take(end.saturating_add(1));
-            limited
-                .read_to_end(&mut all)
+            let mut slice = Vec::new();
+            stream
+                .as_mut()
+                .take(len)
+                .read_to_end(&mut slice)
                 .await
                 .map_err(|err| DriverError::Transport {
                     detail: format!("failed to read JMAP blob range: {err}"),
                 })?;
-            let start_idx = usize::try_from(start).unwrap_or(all.len()).min(all.len());
-            let end_idx = usize::try_from(end.saturating_add(1))
-                .unwrap_or(all.len())
-                .min(all.len());
-            return Ok(Box::pin(io::Cursor::new(all[start_idx..end_idx].to_vec())));
+            return Ok(Box::pin(io::Cursor::new(slice)));
         }
         Ok(Box::pin(CappedAsyncRead::new(stream, max_bytes)))
     }

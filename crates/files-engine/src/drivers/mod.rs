@@ -17,6 +17,7 @@ use chrono::{DateTime, Utc};
 use core_model::{FileNode, FileNodeKind};
 use drivers_jmap::JmapTokenProvider;
 use engine::{BoxAsyncRead, DriverCtx, DriverError, DriverResult, FilesDriver};
+use futures_util::StreamExt as _;
 use reqwest::header::HeaderValue;
 use reqwest::{Method, StatusCode};
 use runtime_net::NetError;
@@ -185,6 +186,105 @@ pub(crate) fn validate_http_scheme(url: &Url) -> DriverResult<()> {
         });
     }
     Ok(())
+}
+
+/// Maximum bytes read from an upstream HTTP error response body for diagnostic snippets.
+const MAX_ERROR_BODY_BYTES: usize = 8 * 1024;
+
+/// Maximum permitted WebDAV lock token byte length.
+const MAX_LOCK_TOKEN_BYTES: usize = 1024;
+
+/// Streams an HTTP response body into memory while enforcing a strict `max_bytes` upper bound.
+pub(crate) async fn read_body_capped(
+    resp: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+) -> DriverResult<Bytes> {
+    if let Some(cl) = resp.content_length()
+        && cl > max_bytes as u64
+    {
+        return Err(DriverError::InvalidInput {
+            detail: format!("{label} Content-Length ({cl} bytes) exceeds cap ({max_bytes} bytes)"),
+        });
+    }
+    let mut stream = resp.bytes_stream();
+    let mut out = Vec::new();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res.map_err(|err| DriverError::Transport {
+            detail: format!("failed reading {label}: {err}"),
+        })?;
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(DriverError::InvalidInput {
+                detail: format!("{label} exceeded maximum size of {max_bytes} bytes"),
+            });
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(Bytes::from(out))
+}
+
+/// Reads at most 8 KiB of an HTTP error response body as a lossy UTF-8 diagnostic string.
+pub(crate) async fn read_error_snippet(resp: reqwest::Response) -> String {
+    let mut stream = resp.bytes_stream();
+    let mut out = Vec::new();
+    while let Some(Ok(chunk)) = stream.next().await {
+        let remaining = MAX_ERROR_BODY_BYTES.saturating_sub(out.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        out.extend_from_slice(&chunk[..take]);
+        if out.len() >= MAX_ERROR_BODY_BYTES {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Validates a non-empty HTTP header value, rejecting CR/LF/NUL/control bytes up front.
+pub(crate) fn validate_header_value(raw: &str, label: &str) -> DriverResult<HeaderValue> {
+    if raw.is_empty() {
+        return Err(DriverError::InvalidInput {
+            detail: format!("{label} header value must not be empty"),
+        });
+    }
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(DriverError::InvalidInput {
+            detail: format!("{label} header value contains forbidden control character"),
+        });
+    }
+    HeaderValue::from_str(raw).map_err(|err| DriverError::InvalidInput {
+        detail: format!("invalid {label} header value: {err}"),
+    })
+}
+
+/// Validates and normalizes an RFC 4918 WebDAV lock token, blocking header/clause injection
+/// (`<`, `>`, `(`, `)`, whitespace, CR/LF, and control characters).
+pub(crate) fn validate_lock_token(raw: &str) -> DriverResult<String> {
+    let trimmed = raw.trim();
+    let stripped = match trimmed.strip_prefix('<').and_then(|s| s.strip_suffix('>')) {
+        Some(inner) => inner.trim(),
+        None => trimmed,
+    };
+    if stripped.is_empty() {
+        return Err(DriverError::InvalidInput {
+            detail: "WebDAV lock token must not be empty".to_owned(),
+        });
+    }
+    if stripped.len() > MAX_LOCK_TOKEN_BYTES {
+        return Err(DriverError::InvalidInput {
+            detail: format!("WebDAV lock token exceeds {MAX_LOCK_TOKEN_BYTES} bytes"),
+        });
+    }
+    if stripped.bytes().any(|b| {
+        !(0x21..=0x7e).contains(&b) || matches!(b, b'<' | b'>' | b'(' | b')' | b'"' | b'\\')
+    }) {
+        return Err(DriverError::InvalidInput {
+            detail: "WebDAV lock token contains forbidden delimiter or control characters"
+                .to_owned(),
+        });
+    }
+    Ok(stripped.to_owned())
 }
 
 /// Overwrite behavior for `MOVE` / `COPY` file mutations.

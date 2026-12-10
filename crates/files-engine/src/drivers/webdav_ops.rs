@@ -19,11 +19,11 @@ use reqwest::header::{IF_MATCH, RANGE};
 use tokio::io::{AsyncRead, AsyncReadExt as _, ReadBuf};
 use tokio_util::io::StreamReader;
 
-use crate::drivers::webdav::{WebDavFilesDriver, WebDavLockGrant, format_if_lock_header};
+use crate::drivers::webdav::{WebDavFilesDriver, WebDavLockGrant, build_if_lock_header};
 use crate::drivers::webdav_xml::WebDavDepth;
 use crate::drivers::{
     ConditionalUpload, ExtendedFilesDriver, LockRequest, OverwritePolicy, RemoteNodeStat,
-    map_http_status,
+    map_http_status, read_error_snippet, validate_header_value,
 };
 use crate::path::normalize_relative_path;
 
@@ -287,14 +287,17 @@ impl ExtendedFilesDriver for WebDavFilesDriver {
                 detail: "refusing to DELETE file space root '/'".to_owned(),
             });
         }
-        let if_header = lock_token.map(format_if_lock_header);
+        let if_match_hdr = if_match_etag
+            .map(|etag| validate_header_value(etag, "If-Match"))
+            .transpose()?;
+        let if_header = lock_token.map(build_if_lock_header).transpose()?;
         let resp = self
             .send_with_auth(ctx, Method::DELETE, &url, |mut req| {
-                if let Some(etag) = if_match_etag {
-                    req = req.header(IF_MATCH, etag);
+                if let Some(ref etag_hdr) = if_match_hdr {
+                    req = req.header(IF_MATCH, etag_hdr.clone());
                 }
                 if let Some(ref if_val) = if_header {
-                    req = req.header("If", if_val.as_str());
+                    req = req.header("If", if_val.clone());
                 }
                 req
             })
@@ -302,7 +305,7 @@ impl ExtendedFilesDriver for WebDavFilesDriver {
 
         let status = resp.status();
         if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
+            let text = read_error_snippet(resp).await;
             return Err(map_http_status(status, "file_node", &rel, &text));
         }
         Ok(())
@@ -345,7 +348,7 @@ impl ExtendedFilesDriver for WebDavFilesDriver {
 
         let status = resp.status();
         if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
+            let text = read_error_snippet(resp).await;
             return Err(map_http_status(status, "file_node", &rel, &text));
         }
         if let Some(cl) = resp.content_length()
