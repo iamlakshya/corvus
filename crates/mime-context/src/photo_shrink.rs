@@ -8,7 +8,7 @@ use std::io::Cursor;
 
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
-use image::{ImageFormat, ImageReader};
+use image::{ImageFormat, ImageReader, Limits};
 use serde::{Deserialize, Serialize};
 
 use crate::MimeContextError;
@@ -18,6 +18,23 @@ pub const DEFAULT_MAX_PHOTO_EDGE: u32 = 1600;
 
 /// Default JPEG encoding quality (`1..=100`).
 pub const DEFAULT_JPEG_QUALITY: u8 = 85;
+
+/// Hard cap on raw encoded photo bytes accepted for decoding (16 MiB).
+pub const MAX_PHOTO_INPUT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Hard cap on decoded photo width or height (pixels) to defeat decompression bombs.
+pub const MAX_PHOTO_DIMENSION: u32 = 16_384;
+
+/// Hard cap on total decoder heap allocation (128 MiB) to defeat decompression bombs.
+pub const MAX_PHOTO_DECODE_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
+
+fn photo_decode_limits() -> Limits {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_PHOTO_DIMENSION);
+    limits.max_image_height = Some(MAX_PHOTO_DIMENSION);
+    limits.max_alloc = Some(MAX_PHOTO_DECODE_ALLOC_BYTES);
+    limits
+}
 
 /// Output of `shrink_jpeg_photo`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,13 +60,67 @@ pub fn shrink_jpeg_photo(
             "max_edge must be greater than zero".into(),
         ));
     }
+    if input_bytes.len() > MAX_PHOTO_INPUT_BYTES {
+        return Err(MimeContextError::SizeLimitExceeded {
+            limit: MAX_PHOTO_INPUT_BYTES,
+            actual: input_bytes.len(),
+        });
+    }
 
     let had_metadata = jpeg_contains_app_metadata(input_bytes);
-    let reader = ImageReader::with_format(Cursor::new(input_bytes), ImageFormat::Jpeg);
+    let mut reader = ImageReader::with_format(Cursor::new(input_bytes), ImageFormat::Jpeg);
+    reader.limits(photo_decode_limits());
     let img = reader
         .decode()
         .map_err(|e| MimeContextError::Image(format!("JPEG decode failed: {e}")))?;
 
+    reencode_rgb_jpeg(img, max_edge, quality, had_metadata)
+}
+
+/// Resize any supported contact photo (JPEG or PNG) to `<= 1600px` on its longest edge
+/// and re-encode fresh RGB8 pixels as an EXIF-stripped JPEG.
+///
+/// Enforces strict raw-byte (`16 MiB`), pixel-dimension (`16384px`), and decoder
+/// memory (`128 MiB`) caps against image decompression bombs.
+pub fn shrink_contact_photo(input_bytes: &[u8]) -> Result<ShrunkPhoto, MimeContextError> {
+    if input_bytes.len() > MAX_PHOTO_INPUT_BYTES {
+        return Err(MimeContextError::SizeLimitExceeded {
+            limit: MAX_PHOTO_INPUT_BYTES,
+            actual: input_bytes.len(),
+        });
+    }
+
+    let had_metadata = jpeg_contains_app_metadata(input_bytes);
+    let mut reader = ImageReader::new(Cursor::new(input_bytes))
+        .with_guessed_format()
+        .map_err(|e| MimeContextError::Image(format!("photo format probe failed: {e}")))?;
+    match reader.format() {
+        Some(ImageFormat::Jpeg | ImageFormat::Png) => {}
+        other => {
+            return Err(MimeContextError::Image(format!(
+                "unsupported contact photo format: {other:?}"
+            )));
+        }
+    }
+    reader.limits(photo_decode_limits());
+    let img = reader
+        .decode()
+        .map_err(|e| MimeContextError::Image(format!("contact photo decode failed: {e}")))?;
+
+    reencode_rgb_jpeg(
+        img,
+        DEFAULT_MAX_PHOTO_EDGE,
+        DEFAULT_JPEG_QUALITY,
+        had_metadata,
+    )
+}
+
+fn reencode_rgb_jpeg(
+    img: image::DynamicImage,
+    max_edge: u32,
+    quality: u8,
+    had_metadata: bool,
+) -> Result<ShrunkPhoto, MimeContextError> {
     let original_width = img.width();
     let original_height = img.height();
     let longest = original_width.max(original_height);
