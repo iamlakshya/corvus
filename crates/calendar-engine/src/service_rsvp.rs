@@ -2,7 +2,10 @@
 //! recording, and outbox event emission helpers for [`ScopedCalendar`].
 
 use chrono::Utc;
-use core_model::{AuditEntry, AuditId, CalendarId, CorvusError, EventSeqId, PermissionSet};
+use core_model::{
+    AuditEntry, AuditId, CalendarId, CorvusError, EventSeqId, PermissionSet, PolicyLayerKind,
+    SendMode,
+};
 use engine::{GuardrailGate, SchedulingPayload, SendMailRequest, SendOptions};
 use mime_context::outbound::OutboundAttachment;
 use storage_core::NewOutboxEvent;
@@ -43,15 +46,48 @@ impl ScopedCalendar {
 
         let driver = self.calendar_driver();
         let driver_caps = driver.as_ref().map(|d| d.capabilities());
-        let route = req.route_override.unwrap_or_else(|| {
-            resolve_answer_route(
-                invitation.answer_route,
-                driver_caps,
-                &self.effective,
-                self.workspace.principal().send_mode,
-                req.local_only,
+        let route = if req.local_only {
+            RsvpAnswerRoute::LocalOnly
+        } else {
+            req.route_override.unwrap_or_else(|| {
+                resolve_answer_route(
+                    invitation.answer_route,
+                    driver_caps,
+                    &self.effective,
+                    self.workspace.principal().send_mode,
+                    req.local_only,
+                )
+            })
+        };
+
+        // Verify caller-supplied calendar_id belongs to this scoped account (prevent IDOR).
+        if let Some(cal_id) = req.calendar_id {
+            let _ = self.require_owned_calendar(cal_id).await?;
+        }
+
+        // Preflight mail send authorization on NativeAndImip so a denied mail send never
+        // leaves a half-applied native RSVP dispatched upstream.
+        if route == RsvpAnswerRoute::NativeAndImip {
+            self.require(
+                PermissionSet::MAIL_SEND,
+                "calendar.invitation.respond.imip",
+                "invitation",
+                Some(&inv_id_str),
             )
-        });
+            .await?;
+            if self.workspace.principal().send_mode == SendMode::Disabled {
+                return Err(CorvusError::PolicyDenied {
+                    layer: PolicyLayerKind::Guardrail,
+                    code: "policy.send_disabled".to_owned(),
+                    required_capability: Some("mail:send".to_owned()),
+                    detail: "outbound iMIP RSVP blocked because principal send_mode is Disabled"
+                        .to_owned(),
+                    remediation: Some(
+                        "Use LocalOnly or enable send_mode for outbound iMIP replies.".to_owned(),
+                    ),
+                });
+            }
+        }
 
         let now = Utc::now();
         let reply = build_imip_reply(

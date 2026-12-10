@@ -24,18 +24,33 @@ use reqwest::{Method, StatusCode};
 use url::Url;
 
 use crate::drivers::{
-    HttpTransport, body_snippet, check_cancelled, deterministic_calendar_id,
-    deterministic_event_id, encode_path_segment, map_http_status, parse_base_url,
-    validate_same_origin,
+    HttpTransport, MAX_ERROR_BODY_BYTES, MAX_RESPONSE_BYTES, body_snippet, check_cancelled,
+    deterministic_calendar_id, deterministic_event_id, encode_path_segment, map_http_status,
+    parse_base_url, read_bounded_bytes, validate_caldav_href, validate_header_value,
+    validate_path_segment,
 };
 use crate::ical::{emit_ics_from_event, parse_ics, vevent_to_calendar_event};
 
 /// Authentication mode for [`CalDavDriver`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum CalDavAuth {
     Bearer(String),
     Basic { username: String, password: String },
     None,
+}
+
+impl std::fmt::Debug for CalDavAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Bearer(_) => f.write_str("CalDavAuth::Bearer([REDACTED])"),
+            Self::Basic { username, .. } => f
+                .debug_struct("CalDavAuth::Basic")
+                .field("username", username)
+                .field("password", &"[REDACTED]")
+                .finish(),
+            Self::None => f.write_str("CalDavAuth::None"),
+        }
+    }
 }
 
 /// Configuration for [`CalDavDriver`].
@@ -169,12 +184,21 @@ impl CalDavDriver {
             }
         }
 
-        if let Some(outbox) = &discovery.schedule_outbox_url {
+        // Validate every discovered href against same-origin + dot-segment + SSRF policy
+        // before returning or caching it.
+        if let Some(principal) = discovery.principal_href.as_deref() {
+            let _ = self.resolve_href(principal)?;
+        }
+        if let Some(home) = discovery.calendar_home_set.as_deref() {
+            let _ = self.resolve_href(home)?;
+        }
+        if let Some(outbox) = discovery.schedule_outbox_url.as_deref() {
+            let _ = self.resolve_href(outbox)?;
             let mut guard = self
                 .cached_outbox
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *guard = Some(outbox.clone());
+            *guard = Some(outbox.to_owned());
         }
 
         Ok(discovery)
@@ -270,6 +294,7 @@ impl CalDavDriver {
             .body(raw_ics.to_owned());
 
         if let Some(etag) = if_match_etag {
+            validate_header_value("If-Match", etag)?;
             req = req.header("If-Match", etag);
         } else {
             req = req.header("If-None-Match", "*");
@@ -288,7 +313,9 @@ impl CalDavDriver {
         if status.is_success() {
             return Ok(new_etag);
         }
-        let bytes = resp.bytes().await.unwrap_or_default();
+        let bytes = read_bounded_bytes(resp, MAX_ERROR_BODY_BYTES, "CalDAV PUT")
+            .await
+            .unwrap_or_default();
         if status == StatusCode::PRECONDITION_FAILED {
             return Err(DriverError::PreconditionFailed {
                 detail: format!(
@@ -346,9 +373,8 @@ impl CalDavDriver {
             detail: format!("CalDAV {method_name} transport error: {err}"),
         })?;
         let status = resp.status();
-        let bytes = resp.bytes().await.map_err(|err| DriverError::Transport {
-            detail: format!("CalDAV {method_name} body error: {err}"),
-        })?;
+        let bytes =
+            read_bounded_bytes(resp, MAX_RESPONSE_BYTES, &format!("CalDAV {method_name}")).await?;
         if status.is_success() || status == StatusCode::MULTI_STATUS {
             return Ok(String::from_utf8_lossy(&bytes).into_owned());
         }
@@ -378,14 +404,7 @@ impl CalDavDriver {
     }
 
     fn resolve_href(&self, href: &str) -> DriverResult<Url> {
-        let url = self
-            .base_url
-            .join(href)
-            .map_err(|err| DriverError::InvalidInput {
-                detail: format!("invalid CalDAV href '{href}': {err}"),
-            })?;
-        validate_same_origin(&self.base_url, &url)?;
-        Ok(url)
+        validate_caldav_href(&self.base_url, href)
     }
 }
 
@@ -471,6 +490,9 @@ impl CalendarDriver for CalDavDriver {
         calendar_remote_id: &str,
         event: &CalendarEvent,
     ) -> DriverResult<String> {
+        check_cancelled(ctx)?;
+        let _ = self.resolve_href(calendar_remote_id)?;
+        validate_path_segment("event UID", &event.series_uid)?;
         let base = calendar_remote_id.trim_end_matches('/');
         let file = format!("{}.ics", encode_path_segment(&event.series_uid));
         let event_href = format!("{base}/{file}");
@@ -490,7 +512,9 @@ impl CalendarDriver for CalDavDriver {
         if status.is_success() {
             return Ok(event_href);
         }
-        let bytes = resp.bytes().await.unwrap_or_default();
+        let bytes = read_bounded_bytes(resp, MAX_ERROR_BODY_BYTES, "CalDAV PUT")
+            .await
+            .unwrap_or_default();
         Err(map_http_status(
             status,
             format!("CalDAV PUT HTTP {status}: {}", body_snippet(&bytes)),
@@ -509,10 +533,12 @@ impl CalendarDriver for CalDavDriver {
         let href = if event_remote_id.starts_with('/') || event_remote_id.starts_with("http") {
             event_remote_id.to_owned()
         } else {
+            let _ = self.resolve_href(calendar_remote_id)?;
+            validate_path_segment("event remote ID", event_remote_id)?;
             format!(
                 "{}/{}",
                 calendar_remote_id.trim_end_matches('/'),
-                event_remote_id.trim_start_matches('/')
+                encode_path_segment(event_remote_id)
             )
         };
         let url = self.resolve_href(&href)?;
@@ -527,7 +553,9 @@ impl CalendarDriver for CalDavDriver {
         if status.is_success() || status == StatusCode::NOT_FOUND {
             return Ok(());
         }
-        let bytes = resp.bytes().await.unwrap_or_default();
+        let bytes = read_bounded_bytes(resp, MAX_ERROR_BODY_BYTES, "CalDAV DELETE")
+            .await
+            .unwrap_or_default();
         Err(map_http_status(
             status,
             format!("CalDAV DELETE HTTP {status}: {}", body_snippet(&bytes)),
@@ -562,6 +590,19 @@ impl CalendarDriver for CalDavDriver {
         };
         let outbox_url = self.resolve_href(&outbox_href)?;
         let payload = outbound.into_payload();
+        validate_header_value("scheduling method", &payload.method)?;
+        if !payload
+            .method
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(DriverError::InvalidInput {
+                detail: "invalid iTIP scheduling method token".to_owned(),
+            });
+        }
+        for recipient in &payload.recipients {
+            validate_header_value("Recipient", recipient)?;
+        }
 
         let mut req = self
             .prepare_authenticated(ctx, Method::POST, &outbox_url)?
@@ -581,7 +622,9 @@ impl CalendarDriver for CalDavDriver {
         if status.is_success() {
             return Ok(());
         }
-        let bytes = resp.bytes().await.unwrap_or_default();
+        let bytes = read_bounded_bytes(resp, MAX_ERROR_BODY_BYTES, "CalDAV schedule-outbox")
+            .await
+            .unwrap_or_default();
         Err(map_http_status(
             status,
             format!(
@@ -664,6 +707,15 @@ fn parse_multistatus_with_token(xml: &str) -> (Vec<DavResponse>, Option<String>)
             Ok(Event::CData(e)) => {
                 if let Ok(decoded) = e.decode() {
                     text_buf.push_str(&decoded);
+                }
+            }
+            Ok(Event::GeneralRef(e)) => {
+                if let Ok(Some(ch)) = e.resolve_char_ref() {
+                    text_buf.push(ch);
+                } else if let Ok(name) = e.decode()
+                    && let Some(resolved) = quick_xml::escape::resolve_xml_entity(&name)
+                {
+                    text_buf.push_str(resolved);
                 }
             }
             Ok(Event::End(e)) => {

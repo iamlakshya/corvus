@@ -8,6 +8,8 @@
 //!   configurable `sendUpdates=all|externalOnly|none`
 //! - `conferenceData.entryPoints` / `hangoutLink` join URL extraction
 
+use std::collections::HashSet;
+
 use async_trait::async_trait;
 use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
 use core_model::{
@@ -24,8 +26,9 @@ use serde_json::{Value, json};
 use url::Url;
 
 use crate::drivers::{
-    HttpTransport, body_snippet, check_cancelled, deterministic_calendar_id,
-    deterministic_event_id, encode_path_segment, map_http_status, parse_base_url,
+    HttpTransport, MAX_RESPONSE_BYTES, body_snippet, build_api_url, check_cancelled,
+    deterministic_calendar_id, deterministic_event_id, encode_path_segment, map_http_status,
+    parse_base_url, read_bounded_bytes, validate_path_segment,
 };
 use crate::edit_ics::build_google_event_patch;
 use crate::global_obj_id::normalize_series_uid;
@@ -55,12 +58,23 @@ impl GoogleSendUpdates {
 }
 
 /// Configuration for [`GoogleCalendarHybridDriver`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct GoogleCalendarConfig {
     pub base_url: String,
     pub access_token: String,
     pub send_updates: GoogleSendUpdates,
     pub transport: HttpTransport,
+}
+
+impl std::fmt::Debug for GoogleCalendarConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GoogleCalendarConfig")
+            .field("base_url", &self.base_url)
+            .field("access_token", &"[REDACTED]")
+            .field("send_updates", &self.send_updates)
+            .field("transport", &self.transport)
+            .finish()
+    }
 }
 
 impl GoogleCalendarConfig {
@@ -152,7 +166,10 @@ impl GoogleCalendarHybridDriver {
         edited: EditedFields,
     ) -> DriverResult<String> {
         check_cancelled(ctx)?;
-        let url = self.build_url(
+        validate_path_segment("Google calendar ID", calendar_remote_id)?;
+        validate_path_segment("Google event ID", event_remote_id)?;
+        let url = build_api_url(
+            &self.base_url,
             &format!(
                 "calendars/{}/events/{}",
                 encode_path_segment(calendar_remote_id),
@@ -185,8 +202,11 @@ impl GoogleCalendarHybridDriver {
         calendar_remote_id: &str,
         sync_token: Option<&str>,
     ) -> Result<GoogleCalendarSyncOutcome, EventsSyncError> {
+        validate_path_segment("Google calendar ID", calendar_remote_id)
+            .map_err(EventsSyncError::Driver)?;
         let cal_id = deterministic_calendar_id("google_cal", ctx.account_id, calendar_remote_id);
         let mut page_token: Option<String> = None;
+        let mut seen_tokens: HashSet<String> = HashSet::new();
         let mut next_sync_token: Option<String> = None;
         let mut upserted = Vec::new();
         let mut deleted_remote_ids = Vec::new();
@@ -205,15 +225,15 @@ impl GoogleCalendarHybridDriver {
             let query_refs: Vec<(&str, &str)> =
                 query.iter().map(|(k, v)| (*k, v.as_str())).collect();
 
-            let url = self
-                .build_url(
-                    &format!(
-                        "calendars/{}/events",
-                        encode_path_segment(calendar_remote_id)
-                    ),
-                    &query_refs,
-                )
-                .map_err(EventsSyncError::Driver)?;
+            let url = build_api_url(
+                &self.base_url,
+                &format!(
+                    "calendars/{}/events",
+                    encode_path_segment(calendar_remote_id)
+                ),
+                &query_refs,
+            )
+            .map_err(EventsSyncError::Driver)?;
 
             let resp = self
                 .config
@@ -230,11 +250,9 @@ impl GoogleCalendarHybridDriver {
                 })?;
 
             let status = resp.status();
-            let bytes = resp.bytes().await.map_err(|err| {
-                EventsSyncError::Driver(DriverError::Transport {
-                    detail: format!("Google Calendar events.list body failed: {err}"),
-                })
-            })?;
+            let bytes = read_bounded_bytes(resp, MAX_RESPONSE_BYTES, "Google Calendar events.list")
+                .await
+                .map_err(EventsSyncError::Driver)?;
 
             if status == StatusCode::GONE {
                 return Err(EventsSyncError::SyncTokenExpired);
@@ -270,9 +288,20 @@ impl GoogleCalendarHybridDriver {
                 next_sync_token = Some(tok);
             }
             page_token = page.next_page_token;
-            if page_token.is_none() {
-                break;
+            match page_token.as_deref() {
+                None => break,
+                Some(tok) if !seen_tokens.insert(tok.to_owned()) => {
+                    return Err(EventsSyncError::Driver(DriverError::Transport {
+                        detail: "Google Calendar events.list pagination cycle detected".to_owned(),
+                    }));
+                }
+                Some(_) => {}
             }
+        }
+        if page_token.is_some() {
+            return Err(EventsSyncError::Driver(DriverError::Transport {
+                detail: "Google Calendar events.list exceeded 200-page safety limit".to_owned(),
+            }));
         }
 
         Ok(GoogleCalendarSyncOutcome {
@@ -307,11 +336,9 @@ impl GoogleCalendarHybridDriver {
             detail: format!("Google Calendar HTTP error: {err}"),
         })?;
         let status = resp.status();
-        let bytes = resp.bytes().await.map_err(|err| DriverError::Transport {
-            detail: format!("Google Calendar body error: {err}"),
-        })?;
+        let bytes = read_bounded_bytes(resp, MAX_RESPONSE_BYTES, "Google Calendar").await?;
         if status.is_success() {
-            return Ok(bytes.to_vec());
+            return Ok(bytes);
         }
         Err(map_http_status(
             status,
@@ -319,21 +346,6 @@ impl GoogleCalendarHybridDriver {
             resource,
             id,
         ))
-    }
-
-    fn build_url(&self, rel: &str, query: &[(&str, &str)]) -> DriverResult<Url> {
-        let base = self.base_url.as_str().trim_end_matches('/');
-        let full = format!("{base}/{}", rel.trim_start_matches('/'));
-        let mut url = Url::parse(&full).map_err(|err| DriverError::InvalidInput {
-            detail: format!("invalid Google Calendar URL '{full}': {err}"),
-        })?;
-        if !query.is_empty() {
-            let mut pairs = url.query_pairs_mut();
-            for (k, v) in query {
-                pairs.append_pair(k, v);
-            }
-        }
-        Ok(url)
     }
 }
 
@@ -353,13 +365,15 @@ impl CalendarDriver for GoogleCalendarHybridDriver {
         let now = Utc::now();
         let mut calendars = Vec::new();
         let mut page_token: Option<String> = None;
+        let mut seen_tokens: HashSet<String> = HashSet::new();
 
         for _ in 0..50 {
+            check_cancelled(ctx)?;
             let query: Vec<(&str, &str)> = page_token
                 .as_deref()
                 .map(|pt| vec![("pageToken", pt)])
                 .unwrap_or_default();
-            let url = self.build_url("users/me/calendarList", &query)?;
+            let url = build_api_url(&self.base_url, "users/me/calendarList", &query)?;
             let bytes = self
                 .send_json(ctx, Method::GET, &url, None, "calendar", "calendarList")
                 .await?;
@@ -384,9 +398,20 @@ impl CalendarDriver for GoogleCalendarHybridDriver {
                 });
             }
             page_token = list.next_page_token;
-            if page_token.is_none() {
-                break;
+            match page_token.as_deref() {
+                None => break,
+                Some(tok) if !seen_tokens.insert(tok.to_owned()) => {
+                    return Err(DriverError::Transport {
+                        detail: "Google calendarList pagination cycle detected".to_owned(),
+                    });
+                }
+                Some(_) => {}
             }
+        }
+        if page_token.is_some() {
+            return Err(DriverError::Transport {
+                detail: "Google calendarList exceeded 50-page safety limit".to_owned(),
+            });
         }
         Ok(calendars)
     }
@@ -427,7 +452,9 @@ impl CalendarDriver for GoogleCalendarHybridDriver {
                 .await;
         }
 
-        let url = self.build_url(
+        validate_path_segment("Google calendar ID", calendar_remote_id)?;
+        let url = build_api_url(
+            &self.base_url,
             &format!(
                 "calendars/{}/events",
                 encode_path_segment(calendar_remote_id)
@@ -460,7 +487,10 @@ impl CalendarDriver for GoogleCalendarHybridDriver {
         event_remote_id: &str,
     ) -> DriverResult<()> {
         check_cancelled(ctx)?;
-        let url = self.build_url(
+        validate_path_segment("Google calendar ID", calendar_remote_id)?;
+        validate_path_segment("Google event ID", event_remote_id)?;
+        let url = build_api_url(
+            &self.base_url,
             &format!(
                 "calendars/{}/events/{}",
                 encode_path_segment(calendar_remote_id),
@@ -510,7 +540,9 @@ impl CalendarDriver for GoogleCalendarHybridDriver {
                 })
             })
             .collect();
-        let url = self.build_url(
+        validate_path_segment("Google event UID", &ev.series_uid)?;
+        let url = build_api_url(
+            &self.base_url,
             &format!(
                 "calendars/primary/events/{}",
                 encode_path_segment(&ev.series_uid)

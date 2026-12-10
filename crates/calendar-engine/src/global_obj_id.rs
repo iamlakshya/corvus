@@ -172,7 +172,10 @@ fn extract_vcal_uid(bytes: &[u8]) -> Option<String> {
         None => rest,
     };
     let s = std::str::from_utf8(trimmed).ok()?.trim();
-    (!s.is_empty()).then(|| s.to_owned())
+    if s.is_empty() || s.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    Some(s.to_owned())
 }
 
 fn decode_hex(input: &str) -> Option<Vec<u8>> {

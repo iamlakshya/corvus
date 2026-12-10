@@ -22,7 +22,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::{CalendarError, CalendarResult};
 use crate::ical::{
     ContentLine, escape_ical_text, format_ical_utc, format_part_stat, parse_content_line,
-    parse_ics, unfold_ical_lines, vevent_to_calendar_event,
+    parse_ics, render_content_lines, sanitize_ical_inline, unfold_ical_lines,
+    vevent_to_calendar_event,
 };
 
 /// Explicit RSVP transport route selected for answering an [`Invitation`].
@@ -266,7 +267,7 @@ pub fn build_imip_reply(
         ContentLine::new("CALSCALE", "GREGORIAN"),
         ContentLine::new("METHOD", "REPLY"),
         ContentLine::new("BEGIN", "VEVENT"),
-        ContentLine::new("UID", &invitation.series_uid),
+        ContentLine::new("UID", sanitize_ical_inline(&invitation.series_uid)),
         ContentLine::new("DTSTAMP", format_ical_utc(now)),
         ContentLine::new("SEQUENCE", next_sequence.to_string()),
         ContentLine::new("DTSTART", format_ical_utc(invitation.starts_at)),
@@ -275,19 +276,22 @@ pub fn build_imip_reply(
     ];
 
     if let Some(rec_id) = &invitation.recurrence_id {
-        lines.push(ContentLine::new("RECURRENCE-ID", rec_id));
+        lines.push(ContentLine::new(
+            "RECURRENCE-ID",
+            sanitize_ical_inline(rec_id),
+        ));
     }
 
-    let mut org_line = ContentLine::new(
-        "ORGANIZER",
-        format!("mailto:{}", invitation.organizer.address),
-    );
+    let clean_organizer = sanitize_header_value(&invitation.organizer.address);
+    let clean_responder = sanitize_header_value(&responder.email);
+
+    let mut org_line = ContentLine::new("ORGANIZER", format!("mailto:{clean_organizer}"));
     if let Some(name) = &invitation.organizer.name {
         org_line = org_line.with_param("CN", name);
     }
     lines.push(org_line);
 
-    let mut att_line = ContentLine::new("ATTENDEE", format!("mailto:{}", responder.email))
+    let mut att_line = ContentLine::new("ATTENDEE", format!("mailto:{clean_responder}"))
         .with_param("CUTYPE", "INDIVIDUAL")
         .with_param("PARTSTAT", format_part_stat(part_stat));
     if let Some(name) = &responder.name {
@@ -302,29 +306,24 @@ pub fn build_imip_reply(
     lines.push(ContentLine::new("END", "VEVENT"));
     lines.push(ContentLine::new("END", "VCALENDAR"));
 
-    let mut reply_ics = String::new();
-    for line in &lines {
-        reply_ics.push_str(&line.to_folded_line());
-        reply_ics.push_str("\r\n");
-    }
+    let reply_ics = render_content_lines(&lines);
 
-    let subject = format!("{stat_label}: {}", invitation.summary);
+    let clean_summary = sanitize_header_value(&invitation.summary);
+    let subject = format!("{stat_label}: {clean_summary}");
     let body_text = match comment.filter(|c| !c.trim().is_empty()) {
         Some(note) => format!(
-            "{} has responded '{}' to '{}'.\r\n\r\nComment: {note}\r\n",
-            responder.email, stat_label, invitation.summary
+            "{clean_responder} has responded '{stat_label}' to '{clean_summary}'.\r\n\r\nComment: {note}\r\n",
         ),
-        None => format!(
-            "{} has responded '{}' to '{}'.\r\n",
-            responder.email, stat_label, invitation.summary
-        ),
+        None => {
+            format!("{clean_responder} has responded '{stat_label}' to '{clean_summary}'.\r\n",)
+        }
     };
 
     let boundary = format!("corvus-imip-{}", uuid::Uuid::now_v7());
     let raw_mime = format!(
-        "From: {}\r\n\
-         To: {}\r\n\
-         Subject: {}\r\n\
+        "From: {clean_responder}\r\n\
+         To: {clean_organizer}\r\n\
+         Subject: {subject}\r\n\
          MIME-Version: 1.0\r\n\
          Content-Type: multipart/alternative; boundary=\"{boundary}\"\r\n\
          \r\n\
@@ -338,7 +337,6 @@ pub fn build_imip_reply(
          \r\n\
          {reply_ics}\
          --{boundary}--\r\n",
-        responder.email, invitation.organizer.address, subject
     );
 
     ImipReplyPayload {
@@ -349,6 +347,20 @@ pub fn build_imip_reply(
         raw_mime,
         sequence: next_sequence,
     }
+}
+
+/// Strips CR, LF, and NUL characters from RFC 5322 header values (`From`, `To`, `Subject`)
+/// to prevent MIME header injection from untrusted invitation summaries or addresses.
+fn sanitize_header_value(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\r' | '\n' => out.push(' '),
+            '\0' => {}
+            other => out.push(other),
+        }
+    }
+    out.trim().to_owned()
 }
 
 /// Parses an RFC 5546 iTIP `METHOD` token into [`InvitationMethod`].

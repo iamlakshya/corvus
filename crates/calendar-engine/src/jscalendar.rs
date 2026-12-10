@@ -14,6 +14,7 @@ use serde_json::{Map, Value};
 use crate::error::{CalendarError, CalendarResult};
 use crate::global_obj_id::normalize_series_uid;
 use crate::ical::{format_ical_duration, parse_ical_duration};
+use crate::ical_format::strip_mailto;
 
 /// RFC 8984 `Location` object.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -188,7 +189,12 @@ pub fn jscalendar_to_calendar_event(
         None if js.show_without_time => Duration::days(1),
         None => Duration::hours(1),
     };
-    let ends_at = starts_at + duration;
+    let ends_at =
+        starts_at
+            .checked_add_signed(duration)
+            .ok_or_else(|| CalendarError::InvalidJsCalendar {
+                detail: "JSCalendar start + duration overflows timestamp range".to_owned(),
+            })?;
 
     let location = js
         .locations
@@ -207,7 +213,7 @@ pub fn jscalendar_to_calendar_event(
         let email = part
             .email
             .clone()
-            .or_else(|| part.send_to.get("imip").map(|v| strip_mailto_prefix(v)))
+            .or_else(|| part.send_to.get("imip").map(|v| strip_mailto(v)))
             .unwrap_or_default();
         if email.is_empty() {
             continue;
@@ -438,15 +444,6 @@ const fn format_js_part_stat(stat: PartStat) -> &'static str {
         PartStat::Declined => "declined",
         PartStat::Tentative => "tentative",
         PartStat::Delegated => "delegated",
-    }
-}
-
-fn strip_mailto_prefix(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("mailto:") {
-        trimmed[7..].trim().to_owned()
-    } else {
-        trimmed.to_owned()
     }
 }
 

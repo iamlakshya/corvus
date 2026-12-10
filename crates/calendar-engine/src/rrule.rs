@@ -146,13 +146,19 @@ pub fn parse_rrule(raw: &str) -> CalendarResult<RRule> {
                 }
             }
             "COUNT" => {
-                count = Some(
-                    val.parse::<u32>()
-                        .map_err(|_| CalendarError::InvalidRRule {
-                            rule: raw.to_owned(),
-                            detail: format!("invalid COUNT '{val}'"),
-                        })?,
-                );
+                let parsed = val
+                    .parse::<u32>()
+                    .map_err(|_| CalendarError::InvalidRRule {
+                        rule: raw.to_owned(),
+                        detail: format!("invalid COUNT '{val}'"),
+                    })?;
+                if parsed == 0 {
+                    return Err(CalendarError::InvalidRRule {
+                        rule: raw.to_owned(),
+                        detail: "COUNT must be >= 1".to_owned(),
+                    });
+                }
+                count = Some(parsed);
             }
             "UNTIL" => {
                 let (dt, is_date) =
@@ -161,7 +167,8 @@ pub fn parse_rrule(raw: &str) -> CalendarResult<RRule> {
                         detail: format!("invalid UNTIL '{val}': {err}"),
                     })?;
                 until = Some(if is_date {
-                    dt + Duration::hours(23) + Duration::minutes(59) + Duration::seconds(59)
+                    dt.checked_add_signed(Duration::seconds(86_399))
+                        .unwrap_or(dt)
                 } else {
                     dt
                 });
@@ -280,6 +287,7 @@ pub fn expand_event_in_window(
 
     let mut occurrences = Vec::new();
     let mut consumed_overrides = BTreeSet::new();
+    let mut truncated = truncated;
 
     for start in all_starts {
         if is_excluded(start, event.all_day, &exdate_set, &exdate_dates) {
@@ -294,12 +302,14 @@ pub fn expand_event_in_window(
                 continue;
             }
             let eff_start = ov.starts_at.unwrap_or(start);
-            let eff_end = ov.ends_at.unwrap_or(eff_start + duration);
+            let eff_end = ov
+                .ends_at
+                .unwrap_or_else(|| eff_start.checked_add_signed(duration).unwrap_or(eff_start));
             if overlaps_window(eff_start, eff_end, window_start, window_end) {
                 occurrences.push(materialize_override(event, ov, rec_id, eff_start, eff_end));
             }
         } else {
-            let end = start + duration;
+            let end = start.checked_add_signed(duration).unwrap_or(start);
             if overlaps_window(start, end, window_start, window_end) {
                 occurrences.push(ExpandedOccurrence {
                     series_uid: event.series_uid.clone(),
@@ -328,11 +338,17 @@ pub fn expand_event_in_window(
         if consumed_overrides.contains(key) || ov.cancelled {
             continue;
         }
+        if occurrences.len() >= config.max_occurrences {
+            truncated = true;
+            break;
+        }
         let fallback_start = parse_ical_datetime(&ov.recurrence_id, None)
             .map(|(dt, _)| dt)
             .unwrap_or(event.starts_at);
         let eff_start = ov.starts_at.unwrap_or(fallback_start);
-        let eff_end = ov.ends_at.unwrap_or(eff_start + duration);
+        let eff_end = ov
+            .ends_at
+            .unwrap_or_else(|| eff_start.checked_add_signed(duration).unwrap_or(eff_start));
         if overlaps_window(eff_start, eff_end, window_start, window_end) {
             occurrences.push(materialize_override(
                 event,
@@ -366,7 +382,10 @@ fn generate_rrule_starts(
 
     let time_of_day = dtstart.time();
     let effective_end = rule.until.map_or(window_end, |u| u.min(window_end));
-    let mut period_index = 0i64;
+    let anchor_stop = effective_end
+        .checked_add_signed(Duration::days(366))
+        .unwrap_or(effective_end);
+    let mut period_index = initial_period_index(dtstart, duration, rule, window_start);
 
     loop {
         if iterations >= config.max_iterations {
@@ -385,7 +404,7 @@ fn generate_rrule_starts(
         let Some(period_anchor) = period_dates.anchor else {
             break;
         };
-        if date_time_utc(period_anchor, NaiveTime::MIN) > effective_end + Duration::days(366) {
+        if date_time_utc(period_anchor, NaiveTime::MIN) > anchor_stop {
             break;
         }
 
@@ -414,7 +433,8 @@ fn generate_rrule_starts(
                 break;
             }
 
-            if overlaps_window(candidate, candidate + duration, window_start, window_end) {
+            let candidate_end = candidate.checked_add_signed(duration).unwrap_or(candidate);
+            if overlaps_window(candidate, candidate_end, window_start, window_end) {
                 results.push(candidate);
                 if results.len() >= config.max_occurrences {
                     truncated = true;
@@ -433,6 +453,48 @@ fn generate_rrule_starts(
     (results, truncated)
 }
 
+/// Fast-forwards `period_index` directly to just before `window_start - duration` when no
+/// `COUNT` limit is present so ancient `DTSTART` values (e.g. `1900-01-01`) expand in O(1).
+fn initial_period_index(
+    dtstart: DateTime<Utc>,
+    duration: Duration,
+    rule: &RRule,
+    window_start: DateTime<Utc>,
+) -> i64 {
+    if rule.count.is_some() {
+        return 0;
+    }
+    let seek_target = window_start
+        .checked_sub_signed(duration)
+        .unwrap_or(window_start);
+    if seek_target <= dtstart {
+        return 0;
+    }
+    let interval = i64::from(rule.interval.max(1));
+    let start_date = dtstart.date_naive();
+    let target_date = seek_target.date_naive();
+    match rule.freq {
+        Frequency::Daily => {
+            let days = (target_date - start_date).num_days().saturating_sub(1);
+            (days / interval).max(0)
+        }
+        Frequency::Weekly => {
+            let weeks = ((target_date - start_date).num_days() / 7).saturating_sub(1);
+            (weeks / interval).max(0)
+        }
+        Frequency::Monthly => {
+            let months = (i64::from(target_date.year()) - i64::from(start_date.year())) * 12
+                + (i64::from(target_date.month()) - i64::from(start_date.month()))
+                - 1;
+            (months / interval).max(0)
+        }
+        Frequency::Yearly => {
+            let years = (i64::from(target_date.year()) - i64::from(start_date.year())) - 1;
+            (years / interval).max(0)
+        }
+    }
+}
+
 struct PeriodCandidates {
     anchor: Option<NaiveDate>,
     dates: Vec<NaiveDate>,
@@ -440,7 +502,13 @@ struct PeriodCandidates {
 
 fn daily_period(start: NaiveDate, idx: i64, rule: &RRule) -> PeriodCandidates {
     let offset = idx.saturating_mul(i64::from(rule.interval));
-    let Some(date) = start.checked_add_signed(Duration::days(offset)) else {
+    let Some(delta) = Duration::try_days(offset) else {
+        return PeriodCandidates {
+            anchor: None,
+            dates: Vec::new(),
+        };
+    };
+    let Some(date) = start.checked_add_signed(delta) else {
         return PeriodCandidates {
             anchor: None,
             dates: Vec::new(),
@@ -476,7 +544,13 @@ fn weekly_period(start: NaiveDate, idx: i64, rule: &RRule) -> PeriodCandidates {
     let offset_days = idx
         .saturating_mul(i64::from(rule.interval))
         .saturating_mul(7);
-    let Some(week_start) = base_week_start.checked_add_signed(Duration::days(offset_days)) else {
+    let Some(delta) = Duration::try_days(offset_days) else {
+        return PeriodCandidates {
+            anchor: None,
+            dates: Vec::new(),
+        };
+    };
+    let Some(week_start) = base_week_start.checked_add_signed(delta) else {
         return PeriodCandidates {
             anchor: None,
             dates: Vec::new(),
@@ -494,6 +568,11 @@ fn weekly_period(start: NaiveDate, idx: i64, rule: &RRule) -> PeriodCandidates {
         if let Some(date) = week_start.checked_add_signed(Duration::days(d))
             && target_weekdays.contains(&date.weekday())
             && (rule.by_month.is_empty() || rule.by_month.contains(&date.month()))
+            && (rule.by_month_day.is_empty()
+                || rule
+                    .by_month_day
+                    .iter()
+                    .any(|&md| matches_month_day(date, md)))
         {
             dates.push(date);
         }
@@ -505,9 +584,10 @@ fn weekly_period(start: NaiveDate, idx: i64, rule: &RRule) -> PeriodCandidates {
 }
 
 fn monthly_period(start: NaiveDate, idx: i64, rule: &RRule) -> PeriodCandidates {
-    let total_months = i64::from(start.year()) * 12
-        + i64::from(start.month() - 1)
-        + idx.saturating_mul(i64::from(rule.interval));
+    let base_months = i64::from(start.year())
+        .saturating_mul(12)
+        .saturating_add(i64::from(start.month() - 1));
+    let total_months = base_months.saturating_add(idx.saturating_mul(i64::from(rule.interval)));
     let year_i64 = total_months.div_euclid(12);
     let month_u32 = (total_months.rem_euclid(12) as u32) + 1;
     let Ok(year) = i32::try_from(year_i64) else {
@@ -555,7 +635,8 @@ fn monthly_period(start: NaiveDate, idx: i64, rule: &RRule) -> PeriodCandidates 
 }
 
 fn yearly_period(start: NaiveDate, idx: i64, rule: &RRule) -> PeriodCandidates {
-    let year_i64 = i64::from(start.year()) + idx.saturating_mul(i64::from(rule.interval));
+    let year_i64 =
+        i64::from(start.year()).saturating_add(idx.saturating_mul(i64::from(rule.interval)));
     let Ok(year) = i32::try_from(year_i64) else {
         return PeriodCandidates {
             anchor: None,
@@ -574,7 +655,14 @@ fn yearly_period(start: NaiveDate, idx: i64, rule: &RRule) -> PeriodCandidates {
         if !rule.by_day.is_empty() {
             for bd in &rule.by_day {
                 for date in matching_byday_in_month(year, month, *bd) {
-                    set.insert(date);
+                    if rule.by_month_day.is_empty()
+                        || rule
+                            .by_month_day
+                            .iter()
+                            .any(|&d| matches_month_day(date, d))
+                    {
+                        set.insert(date);
+                    }
                 }
             }
         } else if !rule.by_month_day.is_empty() {
@@ -640,7 +728,10 @@ fn matches_month_day(date: NaiveDate, md: i8) -> bool {
 
 fn days_in_month(year: i32, month: u32) -> u32 {
     let (next_year, next_month) = if month == 12 {
-        (year + 1, 1)
+        let Some(ny) = year.checked_add(1) else {
+            return 31;
+        };
+        (ny, 1)
     } else {
         (year, month + 1)
     };
@@ -667,7 +758,9 @@ fn overlaps_window(
     win_end: DateTime<Utc>,
 ) -> bool {
     let effective_end = if end <= start {
-        start + Duration::seconds(1)
+        start
+            .checked_add_signed(Duration::seconds(1))
+            .unwrap_or(start)
     } else {
         end
     };
@@ -712,7 +805,7 @@ fn materialize_override(
 
 fn parse_by_day(token: &str, rule: &str) -> CalendarResult<ByDay> {
     let trimmed = token.trim().to_ascii_uppercase();
-    if trimmed.len() < 2 {
+    if !trimmed.is_ascii() || trimmed.len() < 2 {
         return Err(CalendarError::InvalidRRule {
             rule: rule.to_owned(),
             detail: format!("invalid BYDAY token '{token}'"),

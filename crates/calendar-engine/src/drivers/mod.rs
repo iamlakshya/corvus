@@ -18,6 +18,12 @@ use sha2::{Digest, Sha256};
 use url::{Origin, Url};
 use uuid::Uuid;
 
+/// Maximum response body size (16 MiB) read from upstream calendar servers to prevent OOM DoS.
+pub const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum error response body size (64 KiB) read when formatting HTTP diagnostics.
+pub const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+
 pub use caldav::{
     CalDavAuth, CalDavConfig, CalDavDiscovery, CalDavDriver, CalDavEventRecord, CalDavSyncOutcome,
 };
@@ -157,6 +163,168 @@ pub fn validate_same_origin(base_url: &Url, candidate: &Url) -> DriverResult<()>
         });
     }
     Ok(())
+}
+
+/// Validates that a single URL path segment (calendar ID, event ID, shared mailbox) is
+/// non-empty and cannot cause path traversal or header/control-char injection.
+pub fn validate_path_segment(label: &str, segment: &str) -> DriverResult<()> {
+    if segment.trim().is_empty() {
+        return Err(DriverError::InvalidInput {
+            detail: format!("{label} must not be empty"),
+        });
+    }
+    if segment
+        .bytes()
+        .any(|b| b < 0x20 || b == 0x7f || b == b'/' || b == b'\\')
+    {
+        return Err(DriverError::InvalidInput {
+            detail: format!("{label} contains disallowed path or control characters"),
+        });
+    }
+    let decoded = percent_decode_ascii_lossy(segment);
+    if segment == "."
+        || segment == ".."
+        || decoded == "."
+        || decoded == ".."
+        || decoded.contains('/')
+        || decoded.contains('\\')
+    {
+        return Err(DriverError::InvalidInput {
+            detail: format!("refusing dot-segment or traversal in {label}"),
+        });
+    }
+    Ok(())
+}
+
+/// Validates and resolves a CalDAV href (relative path or same-origin absolute URL),
+/// rejecting dot-segments (raw or percent-encoded), backslashes, control characters,
+/// embedded userinfo, and cross-origin targets.
+pub fn validate_caldav_href(base_url: &Url, href: &str) -> DriverResult<Url> {
+    let trimmed = href.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f || b == b'\\') {
+        return Err(DriverError::InvalidInput {
+            detail: "invalid CalDAV href: empty or contains disallowed characters".to_owned(),
+        });
+    }
+    check_no_dot_segments_in_raw_path(trimmed)?;
+    let url = base_url
+        .join(trimmed)
+        .map_err(|err| DriverError::InvalidInput {
+            detail: format!("invalid CalDAV href '{trimmed}': {err}"),
+        })?;
+    validate_same_origin(base_url, &url)?;
+    Ok(url)
+}
+
+/// Builds a same-origin API URL from `base_url`, relative path `rel`, and `query` pairs.
+pub fn build_api_url(base_url: &Url, rel: &str, query: &[(&str, &str)]) -> DriverResult<Url> {
+    let base = base_url.as_str().trim_end_matches('/');
+    let full = format!("{base}/{}", rel.trim_start_matches('/'));
+    let mut url = Url::parse(&full).map_err(|err| DriverError::InvalidInput {
+        detail: format!("invalid API URL '{full}': {err}"),
+    })?;
+    if !query.is_empty() {
+        let mut pairs = url.query_pairs_mut();
+        for (k, v) in query {
+            pairs.append_pair(k, v);
+        }
+    }
+    validate_same_origin(base_url, &url)?;
+    Ok(url)
+}
+
+/// Validates that an outbound HTTP header value contains no CR, LF, or control characters.
+pub fn validate_header_value(label: &str, value: &str) -> DriverResult<()> {
+    if value.trim().is_empty() || value.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(DriverError::InvalidInput {
+            detail: format!("invalid {label} header value"),
+        });
+    }
+    Ok(())
+}
+
+/// Reads an HTTP response body up to `max_bytes`, aborting early if `Content-Length` or
+/// streamed chunk accumulation exceeds the bound (preventing OOM DoS).
+pub async fn read_bounded_bytes(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    context: &str,
+) -> DriverResult<Vec<u8>> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(DriverError::Transport {
+            detail: format!("{context} response exceeded {max_bytes}-byte limit ({len} bytes)"),
+        });
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|err| DriverError::Transport {
+        detail: format!("{context} body error: {err}"),
+    })? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(DriverError::Transport {
+                detail: format!("{context} response exceeded {max_bytes}-byte limit"),
+            });
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+fn check_no_dot_segments_in_raw_path(raw_href: &str) -> DriverResult<()> {
+    let before_query = raw_href.split(['?', '#']).next().unwrap_or(raw_href);
+    let raw_path = if let Some((_, after_scheme)) = before_query.split_once("://") {
+        after_scheme
+            .find('/')
+            .map_or("", |idx| &after_scheme[idx..])
+    } else {
+        before_query
+    };
+    for seg in raw_path.split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        if seg == "." || seg == ".." {
+            return Err(DriverError::InvalidInput {
+                detail: format!("refusing dot-segment in href '{raw_href}'"),
+            });
+        }
+        let decoded = percent_decode_ascii_lossy(seg);
+        if decoded == "." || decoded == ".." || decoded.contains('/') || decoded.contains('\\') {
+            return Err(DriverError::InvalidInput {
+                detail: format!("refusing encoded traversal segment in href '{raw_href}'"),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn percent_decode_ascii_lossy(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+const fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// Percent-encodes a single URL path segment (RFC 3986 unreserved set + dot-segment guard).

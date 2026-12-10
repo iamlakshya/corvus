@@ -10,6 +10,8 @@
 //! - `onlineMeeting.joinUrl` / `onlineMeetingUrl` extraction & `iCalUId` -> canonical
 //!   Exchange `GlobalObjectId` `series_uid` normalization
 
+use std::collections::HashSet;
+
 use async_trait::async_trait;
 use chrono::{Duration, Utc};
 use core_model::{Calendar, CalendarEvent, EditedFields, PartStat};
@@ -25,8 +27,9 @@ use crate::drivers::graph_models::{
     GraphCalendarsResponse, GraphDeltaResponse, graph_event_to_model,
 };
 use crate::drivers::{
-    HttpTransport, body_snippet, check_cancelled, deterministic_calendar_id, encode_path_segment,
-    map_http_status, parse_base_url, validate_same_origin,
+    HttpTransport, MAX_RESPONSE_BYTES, body_snippet, build_api_url, check_cancelled,
+    deterministic_calendar_id, encode_path_segment, map_http_status, parse_base_url,
+    read_bounded_bytes, validate_path_segment, validate_same_origin,
 };
 use crate::edit_ics::build_graph_event_patch;
 use crate::ical::parse_ics;
@@ -65,7 +68,7 @@ impl GraphRsvpAction {
 }
 
 /// Configuration for [`GraphCalendarDriver`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct GraphCalendarConfig {
     pub base_url: String,
     pub access_token: String,
@@ -75,6 +78,19 @@ pub struct GraphCalendarConfig {
     pub delta_window_days_back: i64,
     pub delta_window_days_ahead: i64,
     pub transport: HttpTransport,
+}
+
+impl std::fmt::Debug for GraphCalendarConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GraphCalendarConfig")
+            .field("base_url", &self.base_url)
+            .field("access_token", &"[REDACTED]")
+            .field("shared_mailbox", &self.shared_mailbox)
+            .field("delta_window_days_back", &self.delta_window_days_back)
+            .field("delta_window_days_ahead", &self.delta_window_days_ahead)
+            .field("transport", &self.transport)
+            .finish()
+    }
 }
 
 impl GraphCalendarConfig {
@@ -127,6 +143,9 @@ pub struct GraphCalendarDriver {
 impl GraphCalendarDriver {
     pub fn new(config: GraphCalendarConfig) -> DriverResult<Self> {
         let base_url = parse_base_url("Graph Calendar", &config.base_url)?;
+        if let Some(mbx) = config.shared_mailbox.as_deref() {
+            validate_path_segment("Graph shared mailbox", mbx)?;
+        }
         Ok(Self { base_url, config })
     }
 
@@ -166,7 +185,9 @@ impl GraphCalendarDriver {
         edited: EditedFields,
     ) -> DriverResult<String> {
         check_cancelled(ctx)?;
-        let url = self.build_url(
+        validate_path_segment("Graph event ID", event_remote_id)?;
+        let url = build_api_url(
+            &self.base_url,
             &format!(
                 "{}/events/{}",
                 self.mailbox_prefix(),
@@ -203,7 +224,9 @@ impl GraphCalendarDriver {
         send_response: bool,
     ) -> DriverResult<()> {
         check_cancelled(ctx)?;
-        let url = self.build_url(
+        validate_path_segment("Graph event ID", event_remote_id)?;
+        let url = build_api_url(
+            &self.base_url,
             &format!(
                 "{}/events/{}/{}",
                 self.mailbox_prefix(),
@@ -237,6 +260,8 @@ impl GraphCalendarDriver {
         calendar_remote_id: &str,
         saved_delta_link: Option<&str>,
     ) -> Result<GraphCalendarSyncOutcome, DeltaError> {
+        validate_path_segment("Graph calendar ID", calendar_remote_id)
+            .map_err(DeltaError::Driver)?;
         let cal_id = deterministic_calendar_id("graph_cal", ctx.account_id, calendar_remote_id);
         let mut next_url = if let Some(link) = saved_delta_link.filter(|s| !s.trim().is_empty()) {
             let parsed = Url::parse(link).map_err(|err| {
@@ -248,9 +273,14 @@ impl GraphCalendarDriver {
             parsed
         } else {
             let now = Utc::now();
-            let start = (now - Duration::days(self.config.delta_window_days_back)).to_rfc3339();
-            let end = (now + Duration::days(self.config.delta_window_days_ahead)).to_rfc3339();
-            self.build_url(
+            let back = Duration::try_days(self.config.delta_window_days_back.clamp(0, 3_650))
+                .unwrap_or_else(|| Duration::days(30));
+            let ahead = Duration::try_days(self.config.delta_window_days_ahead.clamp(1, 3_650))
+                .unwrap_or_else(|| Duration::days(365));
+            let start = now.checked_sub_signed(back).unwrap_or(now).to_rfc3339();
+            let end = now.checked_add_signed(ahead).unwrap_or(now).to_rfc3339();
+            build_api_url(
+                &self.base_url,
                 &format!(
                     "{}/calendars/{}/calendarView/delta",
                     self.mailbox_prefix(),
@@ -264,6 +294,8 @@ impl GraphCalendarDriver {
         let mut upserted = Vec::new();
         let mut deleted_remote_ids = Vec::new();
         let mut final_delta_link = None;
+        let mut seen_urls: HashSet<String> = HashSet::from([next_url.as_str().to_owned()]);
+        let mut finished = false;
 
         for _ in 0..200 {
             check_cancelled(ctx).map_err(DeltaError::Driver)?;
@@ -283,11 +315,9 @@ impl GraphCalendarDriver {
                 })?;
 
             let status = resp.status();
-            let bytes = resp.bytes().await.map_err(|err| {
-                DeltaError::Driver(DriverError::Transport {
-                    detail: format!("Graph calendarView/delta body failed: {err}"),
-                })
-            })?;
+            let bytes = read_bounded_bytes(resp, MAX_RESPONSE_BYTES, "Graph calendarView/delta")
+                .await
+                .map_err(DeltaError::Driver)?;
 
             if status == StatusCode::GONE || is_sync_state_not_found(status, &bytes) {
                 return Err(DeltaError::Expired);
@@ -322,6 +352,11 @@ impl GraphCalendarDriver {
                     })
                 })?;
                 validate_same_origin(&self.base_url, &parsed).map_err(DeltaError::Driver)?;
+                if !seen_urls.insert(parsed.as_str().to_owned()) {
+                    return Err(DeltaError::Driver(DriverError::Transport {
+                        detail: "Graph calendarView/delta pagination cycle detected".to_owned(),
+                    }));
+                }
                 next_url = parsed;
             } else {
                 if let Some(dl) = page.delta_link {
@@ -333,8 +368,14 @@ impl GraphCalendarDriver {
                     validate_same_origin(&self.base_url, &parsed).map_err(DeltaError::Driver)?;
                     final_delta_link = Some(dl);
                 }
+                finished = true;
                 break;
             }
+        }
+        if !finished {
+            return Err(DeltaError::Driver(DriverError::Transport {
+                detail: "Graph calendarView/delta exceeded 200-page safety limit".to_owned(),
+            }));
         }
 
         Ok(GraphCalendarSyncOutcome {
@@ -370,11 +411,9 @@ impl GraphCalendarDriver {
             detail: format!("Graph Calendar HTTP error: {err}"),
         })?;
         let status = resp.status();
-        let bytes = resp.bytes().await.map_err(|err| DriverError::Transport {
-            detail: format!("Graph Calendar body error: {err}"),
-        })?;
+        let bytes = read_bounded_bytes(resp, MAX_RESPONSE_BYTES, "Graph Calendar").await?;
         if status.is_success() {
-            return Ok(bytes.to_vec());
+            return Ok(bytes);
         }
         Err(map_http_status(
             status,
@@ -389,21 +428,6 @@ impl GraphCalendarDriver {
             Some(mbx) => format!("users/{}", encode_path_segment(mbx)),
             None => "me".to_owned(),
         }
-    }
-
-    fn build_url(&self, rel: &str, query: &[(&str, &str)]) -> DriverResult<Url> {
-        let base = self.base_url.as_str().trim_end_matches('/');
-        let full = format!("{base}/{}", rel.trim_start_matches('/'));
-        let mut url = Url::parse(&full).map_err(|err| DriverError::InvalidInput {
-            detail: format!("invalid Graph Calendar URL '{full}': {err}"),
-        })?;
-        if !query.is_empty() {
-            let mut pairs = url.query_pairs_mut();
-            for (k, v) in query {
-                pairs.append_pair(k, v);
-            }
-        }
-        Ok(url)
     }
 }
 
@@ -422,9 +446,16 @@ impl CalendarDriver for GraphCalendarDriver {
         check_cancelled(ctx)?;
         let now = Utc::now();
         let mut calendars = Vec::new();
-        let mut next_url = self.build_url(&format!("{}/calendars", self.mailbox_prefix()), &[])?;
+        let mut next_url = build_api_url(
+            &self.base_url,
+            &format!("{}/calendars", self.mailbox_prefix()),
+            &[],
+        )?;
+        let mut seen_urls: HashSet<String> = HashSet::from([next_url.as_str().to_owned()]);
+        let mut finished = false;
 
         for _ in 0..50 {
+            check_cancelled(ctx)?;
             let bytes = self
                 .send_json(ctx, Method::GET, &next_url, None, "calendar", "calendars")
                 .await?;
@@ -452,10 +483,21 @@ impl CalendarDriver for GraphCalendarDriver {
                     detail: format!("invalid Graph calendars @odata.nextLink: {err}"),
                 })?;
                 validate_same_origin(&self.base_url, &parsed)?;
+                if !seen_urls.insert(parsed.as_str().to_owned()) {
+                    return Err(DriverError::Transport {
+                        detail: "Graph calendars pagination cycle detected".to_owned(),
+                    });
+                }
                 next_url = parsed;
             } else {
+                finished = true;
                 break;
             }
+        }
+        if !finished {
+            return Err(DriverError::Transport {
+                detail: "Graph calendars exceeded 50-page safety limit".to_owned(),
+            });
         }
         Ok(calendars)
     }
@@ -489,7 +531,9 @@ impl CalendarDriver for GraphCalendarDriver {
                 .patch_event_surgical(ctx, &event.series_uid, event, event.edited_fields)
                 .await;
         }
-        let url = self.build_url(
+        validate_path_segment("Graph calendar ID", calendar_remote_id)?;
+        let url = build_api_url(
+            &self.base_url,
             &format!(
                 "{}/calendars/{}/events",
                 self.mailbox_prefix(),
@@ -523,7 +567,9 @@ impl CalendarDriver for GraphCalendarDriver {
         event_remote_id: &str,
     ) -> DriverResult<()> {
         check_cancelled(ctx)?;
-        let url = self.build_url(
+        validate_path_segment("Graph event ID", event_remote_id)?;
+        let url = build_api_url(
+            &self.base_url,
             &format!(
                 "{}/events/{}",
                 self.mailbox_prefix(),

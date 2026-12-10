@@ -446,3 +446,209 @@ fn rrule_expansion_ordinal_byday_exdate_rdate_overrides_and_dos_cap() {
         ]
     );
 }
+
+#[test]
+fn ical_crlf_line_smuggling_is_neutralized_across_all_fields() {
+    let mut ev = sample_event(utc(2026, 6, 1, 10, 0), utc(2026, 6, 1, 11, 0), None);
+    ev.series_uid =
+        "uid-1\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT1M\r\nEND:VALARM".to_owned();
+    ev.summary = "Standup\r\nATTENDEE:mailto:evil@attacker.test".to_owned();
+    ev.location = Some("Room 1\r\nBEGIN:VEVENT\r\nUID:smuggled".to_owned());
+    ev.description = Some("Notes\r\nBEGIN:VALARM\r\nTRIGGER:PT0S\r\nEND:VALARM".to_owned());
+    ev.join_url =
+        Some("https://meet.example.com/1\r\nATTENDEE:mailto:evil2@attacker.test".to_owned());
+    ev.organizer = Some(EmailAddress {
+        name: Some("Alice\r\nATTENDEE:mailto:evil3@attacker.test".to_owned()),
+        address: "alice@example.com\r\nATTENDEE:mailto:evil4@attacker.test".to_owned(),
+    });
+    ev.attendees = vec![Attendee {
+        email: "bob@example.com\r\nBEGIN:VALARM\r\nEND:VALARM".to_owned(),
+        name: Some("Bob\r\nX-EVIL:1".to_owned()),
+        part_stat: PartStat::NeedsAction,
+        is_organizer: false,
+        optional: false,
+    }];
+
+    let emitted = emit_ics_from_event(&ev, Some("REQUEST\r\nBEGIN:VEVENT"));
+    let parsed = parse_ics(&emitted).unwrap();
+    assert_eq!(parsed.events.len(), 1, "must not smuggle extra VEVENT");
+    assert!(
+        parsed.events[0].alarms.is_empty(),
+        "must not smuggle VALARM"
+    );
+    assert_eq!(
+        parsed.events[0].attendees.len(),
+        1,
+        "must not smuggle extra ATTENDEE"
+    );
+
+    // Direct fold_ical_line must also strip stray CR/LF bytes.
+    let folded = fold_ical_line("SUMMARY:ok\r\nBEGIN:VALARM");
+    assert!(!folded.contains("\r\nBEGIN:VALARM"));
+
+    // Multi-byte UTF-8 input near byte 7 in ORGANIZER/ATTENDEE (strip_mailto) must never panic.
+    let utf8_ics = concat!(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n",
+        "UID:utf8-mailto\r\nDTSTART:20260601T100000Z\r\nDTEND:20260601T110000Z\r\n",
+        "ORGANIZER:éééé@example.com\r\nATTENDEE:日本語@example.com\r\n",
+        "END:VEVENT\r\nEND:VCALENDAR\r\n"
+    );
+    let utf8_cal = parse_ics(utf8_ics).unwrap();
+    assert_eq!(
+        utf8_cal.events[0].organizer.as_ref().unwrap().address,
+        "éééé@example.com"
+    );
+    assert_eq!(utf8_cal.events[0].attendees[0].email, "日本語@example.com");
+}
+
+#[test]
+fn rrule_pathological_dos_overflow_and_ancient_dtstart_safety() {
+    // 1. Invalid rules rejected without panicking (including non-ASCII BYDAY & COUNT=0).
+    assert!(parse_rrule("FREQ=DAILY;INTERVAL=0").is_err());
+    assert!(parse_rrule("FREQ=DAILY;COUNT=0").is_err());
+    assert!(parse_rrule("FREQ=WEEKLY;BYDAY=€").is_err());
+    assert!(parse_rrule("FREQ=WEEKLY;BYDAY=日本語").is_err());
+    assert!(calendar_engine::parse_ical_duration("P999999999999999D").is_err());
+
+    // 2. Impossible calendar date (Feb 31) terminates cleanly with 0 occurrences.
+    let feb31 = sample_event(
+        utc(2026, 1, 1, 9, 0),
+        utc(2026, 1, 1, 10, 0),
+        Some("FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=31"),
+    );
+    let feb31_res = expand_event_in_window(
+        &feb31,
+        &[],
+        &[],
+        &[],
+        utc(2026, 1, 1, 0, 0),
+        utc(2035, 12, 31, 23, 59),
+        ExpansionConfig::default(),
+    )
+    .unwrap();
+    assert!(feb31_res.occurrences.is_empty());
+    assert!(!feb31_res.truncated);
+
+    // 3. COUNT=999999999 capped cleanly without excessive CPU.
+    let huge_count = sample_event(
+        utc(2026, 1, 1, 9, 0),
+        utc(2026, 1, 1, 10, 0),
+        Some("FREQ=DAILY;COUNT=999999999"),
+    );
+    let huge_res = expand_event_in_window(
+        &huge_count,
+        &[],
+        &[],
+        &[],
+        utc(2026, 1, 1, 0, 0),
+        utc(2100, 1, 1, 0, 0),
+        ExpansionConfig {
+            max_occurrences: 25,
+            max_iterations: 200,
+        },
+    )
+    .unwrap();
+    assert!(huge_res.truncated);
+    assert_eq!(huge_res.occurrences.len(), 25);
+
+    // 4. Ancient DTSTART=1900-01-01 with unbounded FREQ=DAILY expands a 2026 window in O(1)!
+    let ancient = sample_event(
+        utc(1900, 1, 1, 8, 0),
+        utc(1900, 1, 1, 8, 30),
+        Some("FREQ=DAILY"),
+    );
+    let ancient_res = expand_event_in_window(
+        &ancient,
+        &[],
+        &[],
+        &[],
+        utc(2026, 6, 1, 0, 0),
+        utc(2026, 6, 5, 23, 59),
+        ExpansionConfig {
+            max_occurrences: 100,
+            max_iterations: 50,
+        },
+    )
+    .unwrap();
+    assert!(!ancient_res.truncated);
+    assert_eq!(ancient_res.occurrences.len(), 5);
+    assert_eq!(ancient_res.occurrences[0].starts_at, utc(2026, 6, 1, 8, 0));
+    assert_eq!(ancient_res.occurrences[4].starts_at, utc(2026, 6, 5, 8, 0));
+
+    // 5. Extreme INTERVAL=u32::MAX never panics on Duration::days overflow.
+    let extreme_interval = sample_event(
+        utc(2026, 1, 1, 9, 0),
+        utc(2026, 1, 1, 10, 0),
+        Some("FREQ=DAILY;INTERVAL=4294967295"),
+    );
+    let ext_res = expand_event_in_window(
+        &extreme_interval,
+        &[],
+        &[],
+        &[],
+        utc(2026, 1, 1, 0, 0),
+        utc(2026, 12, 31, 23, 59),
+        ExpansionConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(ext_res.occurrences.len(), 1);
+}
+
+#[test]
+fn global_object_id_malformed_hex_base64_short_and_invalid_utf8_never_panic() {
+    let inputs = [
+        "",
+        "0400",
+        "040000008200E00074C5B7101A82E008", // only 16 bytes
+        "040000008200E00074C5B7101A82E0080000000000000000000000000000000000000000000000", // 39 bytes
+        "040000008200E00074C5B7101A82E008ZZZ", // invalid hex
+        "!!!not-base64!!!",
+        "éééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+    ];
+    for raw in inputs {
+        let info = inspect_series_uid(raw);
+        assert!(!info.was_exchange_goid);
+        assert_eq!(extract_goid_exception_date(raw), None);
+    }
+
+    // Valid Exchange GOID with vCal-Uid wrapper containing invalid UTF-8 -> falls back safely to native GOID.
+    let mut bad_utf8 = b"vCal-Uid\x01\x00\x00\x00".to_vec();
+    bad_utf8.extend_from_slice(&[0xFF, 0xFE, 0xFD, 0x00]);
+    let bad_utf8_hex = encode_exchange_goid_hex(&bad_utf8, None);
+    let info = inspect_series_uid(&bad_utf8_hex);
+    assert!(info.was_exchange_goid);
+    assert!(!info.unwrapped_third_party_uid);
+
+    // Crafted vCal-Uid with CRLF injection -> rejected from unwrapping.
+    let mut crlf_uid = b"vCal-Uid\x01\x00\x00\x00".to_vec();
+    crlf_uid.extend_from_slice(b"evil\r\nBEGIN:VALARM\0");
+    let crlf_hex = encode_exchange_goid_hex(&crlf_uid, None);
+    let crlf_info = inspect_series_uid(&crlf_hex);
+    assert!(crlf_info.was_exchange_goid);
+    assert!(!crlf_info.unwrapped_third_party_uid);
+
+    // Declared u32::MAX length in bytes 36..40 with truncated buffer -> safely clamped, no panic.
+    let mut truncated = calendar_engine::EXCHANGE_GOID_PREFIX.to_vec();
+    truncated.extend_from_slice(&[0u8; 20]); // date + time + rsv
+    truncated.extend_from_slice(&u32::MAX.to_le_bytes());
+    truncated.extend_from_slice(b"vCal-Uid\x01\x00\x00\x00abc");
+    let b64 = STANDARD.encode(&truncated);
+    assert_eq!(normalize_series_uid(&b64), "abc");
+}
+
+#[test]
+fn graph_6_bit_patch_empty_mask_and_utc_timezone_preservation() {
+    let mut ev = sample_event(utc(2026, 6, 1, 15, 0), utc(2026, 6, 1, 16, 0), None);
+    ev.timezone = Some("America/New_York".to_owned());
+
+    // Empty mask -> strictly empty JSON object.
+    let empty = build_graph_event_patch(&ev, EditedFields::empty());
+    assert!(empty.as_object().unwrap().is_empty());
+
+    // TIMES emits UTC timeZone so UTC instant is never shifted by a non-UTC display timezone.
+    let times = build_graph_event_patch(&ev, EditedFields::TIMES);
+    let obj = times.as_object().unwrap();
+    assert_eq!(obj.len(), 3);
+    assert_eq!(obj["start"]["timeZone"], "UTC");
+    assert_eq!(obj["end"]["timeZone"], "UTC");
+}

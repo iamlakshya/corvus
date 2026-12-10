@@ -121,7 +121,10 @@ pub fn parse_ical_duration(raw: &str) -> CalendarResult<Duration> {
         });
     }
 
-    Ok(Duration::seconds(total_secs.saturating_mul(sign)))
+    let signed_secs = total_secs.saturating_mul(sign);
+    Duration::try_seconds(signed_secs).ok_or_else(|| CalendarError::InvalidIcal {
+        detail: format!("DURATION '{raw}' out of supported range"),
+    })
 }
 
 /// Formats a [`Duration`] into an RFC 5545 DURATION string (e.g. `-PT15M`, `PT1H`).
@@ -156,7 +159,7 @@ pub fn format_ical_duration(dur: Duration) -> String {
     out
 }
 
-/// Escapes RFC 5545 TEXT values (`\`, `;`, `,`, newlines).
+/// Escapes RFC 5545 TEXT values (`\`, `;`, `,`, newlines) and strips CR/NUL.
 #[must_use]
 pub fn escape_ical_text(input: &str) -> String {
     let mut out = String::with_capacity(input.len() + 8);
@@ -166,11 +169,22 @@ pub fn escape_ical_text(input: &str) -> String {
             ';' => out.push_str("\\;"),
             ',' => out.push_str("\\,"),
             '\n' => out.push_str("\\n"),
-            '\r' => {}
+            '\r' | '\0' => {}
             other => out.push(other),
         }
     }
     out
+}
+
+/// Strips CR, LF, and NUL characters from non-TEXT RFC 5545 content-line fields
+/// (`UID`, `URL`, `ORGANIZER`, `ATTENDEE`, `RECURRENCE-ID`, `RRULE`, `METHOD`, etc.)
+/// so untrusted inputs can never smuggle raw iCalendar lines.
+#[must_use]
+pub fn sanitize_ical_inline(input: &str) -> String {
+    input
+        .chars()
+        .filter(|&c| c != '\r' && c != '\n' && c != '\0')
+        .collect()
 }
 
 /// Unescapes RFC 5545 TEXT values (`\\`, `\;`, `\,`, `\n`/`\N`).
@@ -243,7 +257,10 @@ pub const fn format_transparency(transp: EventTransparency) -> &'static str {
 
 pub(crate) fn strip_mailto(raw: &str) -> String {
     let trimmed = raw.trim();
-    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("mailto:") {
+    if trimmed
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("mailto:"))
+    {
         trimmed[7..].trim().to_owned()
     } else {
         trimmed.to_owned()
@@ -283,7 +300,7 @@ pub(crate) fn escape_param_value(s: &str) -> String {
             '^' => out.push_str("^^"),
             '"' => out.push_str("^'"),
             '\n' => out.push_str("^n"),
-            '\r' => {}
+            '\r' | '\0' => {}
             other => out.push(other),
         }
     }

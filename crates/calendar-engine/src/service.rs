@@ -175,8 +175,9 @@ impl ScopedCalendar {
                     self.account.id
                 ),
             })?;
-        let cals = driver.sync_calendars(&self.driver_ctx()).await?;
-        for cal in &cals {
+        let mut cals = driver.sync_calendars(&self.driver_ctx()).await?;
+        for cal in &mut cals {
+            cal.account_id = self.account.id;
             self.workspace
                 .storage()
                 .calendar
@@ -274,13 +275,6 @@ impl ScopedCalendar {
         mut event: CalendarEvent,
         calendar_remote_id: Option<&str>,
     ) -> Result<CalendarEvent, CorvusError> {
-        let cal = self.get_calendar(event.calendar_id).await?;
-        if cal.read_only {
-            return Err(CorvusError::Validation {
-                code: "calendar.read_only".to_owned(),
-                detail: format!("calendar '{}' is read-only", cal.id),
-            });
-        }
         let evt_id = event.id.to_string();
         self.require(
             PermissionSet::CALENDAR_WRITE,
@@ -289,6 +283,7 @@ impl ScopedCalendar {
             Some(&evt_id),
         )
         .await?;
+        let _ = self.require_writable_calendar(event.calendar_id).await?;
 
         event.account_id = self.account.id;
         if let (Some(driver), Some(remote_cal)) = (self.calendar_driver(), calendar_remote_id) {
@@ -347,6 +342,7 @@ impl ScopedCalendar {
                 resource: "calendar_event",
                 id: evt_id_str.clone(),
             })?;
+        let _ = self.require_writable_calendar(event.calendar_id).await?;
 
         let mut edited = EditedFields::empty();
         if let Some(summary) = patch.summary {
@@ -448,6 +444,7 @@ impl ScopedCalendar {
                 resource: "calendar_event",
                 id: evt_id_str.clone(),
             })?;
+        let _ = self.require_writable_calendar(existing.calendar_id).await?;
 
         if let (Some(driver), Some(cal_remote)) = (self.calendar_driver(), calendar_remote_id) {
             let remote_id = event_remote_id.unwrap_or(&existing.series_uid);
@@ -485,19 +482,18 @@ impl ScopedCalendar {
             Some(&id_str),
         )
         .await?;
-        let exists = self
+        let series = self
             .workspace
             .storage()
             .calendar
             .get_event(override_entry.series_event_id)
             .await?
-            .is_some_and(|e| e.account_id == self.account.id);
-        if !exists {
-            return Err(CorvusError::NotFound {
+            .filter(|e| e.account_id == self.account.id)
+            .ok_or(CorvusError::NotFound {
                 resource: "calendar_event",
                 id: id_str,
-            });
-        }
+            })?;
+        let _ = self.require_writable_calendar(series.calendar_id).await?;
         self.workspace
             .storage()
             .calendar
@@ -537,40 +533,13 @@ impl ScopedCalendar {
         reminder: EventReminder,
         snooze_until: DateTime<Utc>,
     ) -> Result<EventReminder, CorvusError> {
-        if reminder.account_id != self.account.id {
-            return Err(CorvusError::NotFound {
-                resource: "reminder",
-                id: reminder.id,
-            });
-        }
-        self.require(
-            PermissionSet::CALENDAR_WRITE,
+        self.mutate_reminder(
+            reminder,
             "calendar.reminder.snooze",
-            "reminder",
-            Some(&reminder.id),
+            ReminderState::Snoozed,
+            Some(snooze_until),
         )
-        .await?;
-        let now = Utc::now();
-        let updated = apply_reminder_snooze(reminder, snooze_until, now);
-        self.workspace
-            .storage()
-            .calendar
-            .upsert_reminder(&updated)
-            .await?;
-        let _ = self
-            .workspace
-            .storage()
-            .calendar
-            .update_reminder_state(&updated.id, ReminderState::Snoozed, Some(snooze_until), now)
-            .await?;
-        self.record_audit(
-            "calendar.reminder.snooze",
-            "reminder",
-            Some(&updated.id),
-            "calendar:write",
-        )
-        .await?;
-        Ok(updated)
+        .await
     }
 
     /// Dismisses/acknowledges a reminder (`CALENDAR_WRITE`).
@@ -578,21 +547,54 @@ impl ScopedCalendar {
         &self,
         reminder: EventReminder,
     ) -> Result<EventReminder, CorvusError> {
+        self.mutate_reminder(
+            reminder,
+            "calendar.reminder.dismiss",
+            ReminderState::Dismissed,
+            None,
+        )
+        .await
+    }
+
+    async fn mutate_reminder(
+        &self,
+        reminder: EventReminder,
+        operation: &str,
+        target_state: ReminderState,
+        snooze_until: Option<DateTime<Utc>>,
+    ) -> Result<EventReminder, CorvusError> {
+        self.require(
+            PermissionSet::CALENDAR_WRITE,
+            operation,
+            "reminder",
+            Some(&reminder.id),
+        )
+        .await?;
         if reminder.account_id != self.account.id {
             return Err(CorvusError::NotFound {
                 resource: "reminder",
                 id: reminder.id,
             });
         }
-        self.require(
-            PermissionSet::CALENDAR_WRITE,
-            "calendar.reminder.dismiss",
-            "reminder",
-            Some(&reminder.id),
-        )
-        .await?;
+        // Verify the referenced event is owned by this scoped account to prevent cross-account IDOR.
+        let owns_event = self
+            .workspace
+            .storage()
+            .calendar
+            .get_event(reminder.event_id)
+            .await?
+            .is_some_and(|e| e.account_id == self.account.id);
+        if !owns_event {
+            return Err(CorvusError::NotFound {
+                resource: "reminder",
+                id: reminder.id,
+            });
+        }
         let now = Utc::now();
-        let updated = apply_reminder_dismiss(reminder, now);
+        let updated = match snooze_until {
+            Some(until) => apply_reminder_snooze(reminder, until, now),
+            None => apply_reminder_dismiss(reminder, now),
+        };
         self.workspace
             .storage()
             .calendar
@@ -602,15 +604,40 @@ impl ScopedCalendar {
             .workspace
             .storage()
             .calendar
-            .update_reminder_state(&updated.id, ReminderState::Dismissed, None, now)
+            .update_reminder_state(&updated.id, target_state, snooze_until, now)
             .await?;
-        self.record_audit(
-            "calendar.reminder.dismiss",
-            "reminder",
-            Some(&updated.id),
-            "calendar:write",
-        )
-        .await?;
+        self.record_audit(operation, "reminder", Some(&updated.id), "calendar:write")
+            .await?;
         Ok(updated)
+    }
+
+    pub(crate) async fn require_owned_calendar(
+        &self,
+        calendar_id: CalendarId,
+    ) -> Result<Calendar, CorvusError> {
+        self.workspace
+            .storage()
+            .calendar
+            .get_calendar(calendar_id)
+            .await?
+            .filter(|c| c.account_id == self.account.id)
+            .ok_or_else(|| CorvusError::NotFound {
+                resource: "calendar",
+                id: calendar_id.to_string(),
+            })
+    }
+
+    async fn require_writable_calendar(
+        &self,
+        calendar_id: CalendarId,
+    ) -> Result<Calendar, CorvusError> {
+        let cal = self.require_owned_calendar(calendar_id).await?;
+        if cal.read_only {
+            return Err(CorvusError::Validation {
+                code: "calendar.read_only".to_owned(),
+                detail: format!("calendar '{}' is read-only", cal.id),
+            });
+        }
+        Ok(cal)
     }
 }

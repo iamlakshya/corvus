@@ -15,7 +15,7 @@ use serde_json::{Map, Value, json};
 use crate::error::{CalendarError, CalendarResult};
 use crate::ical::{
     ContentLine, escape_ical_text, format_attendee_line, format_ical_date, format_ical_utc,
-    parse_content_line, parse_ics, unfold_ical_lines,
+    parse_content_line, parse_ics, render_content_lines, sanitize_ical_inline, unfold_ical_lines,
 };
 
 /// Surgically patches `original_ics` in place, modifying **ONLY** the fields flagged in
@@ -79,6 +79,10 @@ pub fn patch_ics_surgically(
         }
     }
 
+    if let Some((_, unclosed)) = current_nested.take() {
+        nested_blocks.push(unclosed);
+    }
+
     apply_surgical_property_edits(&mut direct_props, updated, edited);
 
     out.extend(direct_props);
@@ -118,19 +122,20 @@ pub fn build_graph_event_patch(event: &CalendarEvent, edited: EditedFields) -> V
         );
     }
     if edited.contains(EditedFields::TIMES) {
-        let tz = event.timezone.as_deref().unwrap_or("UTC");
+        // `CalendarEvent::starts_at`/`ends_at` are normalized UTC instants, so emit `"UTC"`
+        // to avoid shifting the wall-clock time on Microsoft Graph.
         map.insert(
             "start".to_owned(),
             json!({
                 "dateTime": event.starts_at.format("%Y-%m-%dT%H:%M:%S").to_string(),
-                "timeZone": tz,
+                "timeZone": "UTC",
             }),
         );
         map.insert(
             "end".to_owned(),
             json!({
                 "dateTime": event.ends_at.format("%Y-%m-%dT%H:%M:%S").to_string(),
-                "timeZone": tz,
+                "timeZone": "UTC",
             }),
         );
         map.insert("isAllDay".to_owned(), Value::Bool(event.all_day));
@@ -254,8 +259,10 @@ pub fn try_rebase_partstat_conflict(
 
     let base_cal = parse_ics(base_ics)?;
     let fresh_cal = parse_ics(fresh_server_ics)?;
-    let (Some(base_ev), Some(fresh_ev)) = (base_cal.events.first(), fresh_cal.events.first())
-    else {
+    let (Some(base_ev), Some(fresh_ev)) = (
+        find_matching_vevent(&base_cal, local_event.recurrence_id.as_deref()),
+        find_matching_vevent(&fresh_cal, local_event.recurrence_id.as_deref()),
+    ) else {
         return Ok(None);
     };
 
@@ -263,10 +270,14 @@ pub fn try_rebase_partstat_conflict(
     if base_ev.summary != fresh_ev.summary
         || base_ev.description != fresh_ev.description
         || base_ev.location != fresh_ev.location
+        || base_ev.join_url != fresh_ev.join_url
         || base_ev.starts_at != fresh_ev.starts_at
         || base_ev.ends_at != fresh_ev.ends_at
+        || base_ev.all_day != fresh_ev.all_day
         || base_ev.rrule != fresh_ev.rrule
         || base_ev.status != fresh_ev.status
+        || base_ev.transparency != fresh_ev.transparency
+        || base_ev.organizer != fresh_ev.organizer
     {
         return Ok(None);
     }
@@ -287,9 +298,25 @@ pub fn try_rebase_partstat_conflict(
     }
 
     let mut rebased_event = local_event.clone();
-    rebased_event.sequence = fresh_ev.sequence.max(local_event.sequence) + 1;
+    rebased_event.sequence = fresh_ev
+        .sequence
+        .max(local_event.sequence)
+        .saturating_add(1);
     let patched = patch_ics_surgically(fresh_server_ics, &rebased_event, local_edited)?;
     Ok(Some(patched))
+}
+
+fn find_matching_vevent<'a>(
+    cal: &'a crate::ical::VCalendar,
+    recurrence_id: Option<&str>,
+) -> Option<&'a crate::ical::VEvent> {
+    cal.events
+        .iter()
+        .find(|ev| match (ev.recurrence_id.as_deref(), recurrence_id) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            (None, None) => true,
+            _ => false,
+        })
 }
 
 fn find_target_vevent_span(
@@ -407,7 +434,7 @@ fn apply_surgical_property_edits(
 
     if edited.contains(EditedFields::JOIN_URL) {
         if let Some(url) = &updated.join_url {
-            upsert_single_prop(props, ContentLine::new("URL", url));
+            upsert_single_prop(props, ContentLine::new("URL", sanitize_ical_inline(url)));
         } else {
             props.retain(|p| p.name != "URL");
         }
@@ -437,15 +464,6 @@ fn upsert_single_prop(props: &mut Vec<ContentLine>, replacement: ContentLine) {
     } else {
         props.push(replacement);
     }
-}
-
-fn render_content_lines(lines: &[ContentLine]) -> String {
-    let mut out = String::new();
-    for line in lines {
-        out.push_str(&line.to_folded_line());
-        out.push_str("\r\n");
-    }
-    out
 }
 
 fn graph_attendee_json(att: &Attendee) -> Value {

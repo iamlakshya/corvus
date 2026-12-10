@@ -16,7 +16,7 @@ use crate::global_obj_id::normalize_series_uid;
 pub use crate::ical_format::{
     escape_ical_text, format_event_status, format_ical_date, format_ical_duration, format_ical_utc,
     format_part_stat, format_transparency, parse_ical_datetime, parse_ical_duration,
-    parse_part_stat, unescape_ical_text,
+    parse_part_stat, sanitize_ical_inline, unescape_ical_text,
 };
 use crate::ical_format::{
     escape_param_value, param_needs_quoting, split_unquoted, strip_mailto, strip_outer_quotes,
@@ -66,13 +66,16 @@ impl ContentLine {
     }
 
     /// Formats this content line as an unfolded RFC 5545 logical line (without trailing CRLF).
+    ///
+    /// Strips any raw CR, LF, or NUL octets from property names, parameter keys, and values
+    /// as defense-in-depth against iCalendar line-smuggling injection.
     #[must_use]
     pub fn to_unfolded_line(&self) -> String {
         let mut out = String::with_capacity(self.name.len() + self.value.len() + 16);
-        out.push_str(&self.name);
+        out.push_str(&sanitize_ical_inline(&self.name));
         for (k, vals) in &self.params {
             out.push(';');
-            out.push_str(k);
+            out.push_str(&sanitize_ical_inline(k));
             out.push('=');
             for (idx, val) in vals.iter().enumerate() {
                 if idx > 0 {
@@ -89,7 +92,7 @@ impl ContentLine {
             }
         }
         out.push(':');
-        out.push_str(&self.value);
+        out.push_str(&sanitize_ical_inline(&self.value));
         out
     }
 
@@ -187,13 +190,23 @@ pub fn unfold_ical_lines(raw: &str) -> Vec<String> {
 
 /// Folds a single logical RFC 5545 content line so no physical line exceeds 75 octets,
 /// strictly preserving UTF-8 character boundaries (`\r\n ` continuation).
+///
+/// Any stray CR, LF, or NUL bytes inside the logical line are stripped so callers cannot
+/// smuggle additional iCalendar properties.
 #[must_use]
 pub fn fold_ical_line(line: &str) -> String {
-    if line.len() <= ICAL_MAX_LINE_OCTETS {
-        return line.to_owned();
+    let clean_owned;
+    let clean = if line.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
+        clean_owned = sanitize_ical_inline(line);
+        clean_owned.as_str()
+    } else {
+        line
+    };
+    if clean.len() <= ICAL_MAX_LINE_OCTETS {
+        return clean.to_owned();
     }
-    let mut out = String::with_capacity(line.len() + (line.len() / 70) * 3);
-    let mut remaining = line;
+    let mut out = String::with_capacity(clean.len() + (clean.len() / 70) * 3);
+    let mut remaining = clean;
     let mut first = true;
 
     while !remaining.is_empty() {
@@ -433,17 +446,26 @@ pub fn emit_ics_from_event(event: &CalendarEvent, method: Option<&str>) -> Strin
         ContentLine::new("CALSCALE", "GREGORIAN"),
     ];
     if let Some(m) = method {
-        lines.push(ContentLine::new("METHOD", m.to_ascii_uppercase()));
+        lines.push(ContentLine::new(
+            "METHOD",
+            sanitize_ical_inline(m).to_ascii_uppercase(),
+        ));
     }
 
     lines.push(ContentLine::new("BEGIN", "VEVENT"));
-    lines.push(ContentLine::new("UID", &event.series_uid));
+    lines.push(ContentLine::new(
+        "UID",
+        sanitize_ical_inline(&event.series_uid),
+    ));
     lines.push(ContentLine::new(
         "DTSTAMP",
         format_ical_utc(event.updated_at),
     ));
     if let Some(rec_id) = &event.recurrence_id {
-        lines.push(ContentLine::new("RECURRENCE-ID", rec_id));
+        lines.push(ContentLine::new(
+            "RECURRENCE-ID",
+            sanitize_ical_inline(rec_id),
+        ));
     }
     if event.all_day {
         lines.push(
@@ -461,7 +483,7 @@ pub fn emit_ics_from_event(event: &CalendarEvent, method: Option<&str>) -> Strin
         lines.push(ContentLine::new("DTEND", format_ical_utc(event.ends_at)));
     }
     if let Some(rrule) = &event.rrule {
-        lines.push(ContentLine::new("RRULE", rrule));
+        lines.push(ContentLine::new("RRULE", sanitize_ical_inline(rrule)));
     }
     lines.push(ContentLine::new(
         "SUMMARY",
@@ -474,7 +496,7 @@ pub fn emit_ics_from_event(event: &CalendarEvent, method: Option<&str>) -> Strin
         lines.push(ContentLine::new("LOCATION", escape_ical_text(loc)));
     }
     if let Some(url) = &event.join_url {
-        lines.push(ContentLine::new("URL", url));
+        lines.push(ContentLine::new("URL", sanitize_ical_inline(url)));
     }
     lines.push(ContentLine::new(
         "STATUS",
@@ -486,7 +508,10 @@ pub fn emit_ics_from_event(event: &CalendarEvent, method: Option<&str>) -> Strin
     ));
     lines.push(ContentLine::new("SEQUENCE", event.sequence.to_string()));
     if let Some(org) = &event.organizer {
-        let mut org_line = ContentLine::new("ORGANIZER", format!("mailto:{}", org.address));
+        let mut org_line = ContentLine::new(
+            "ORGANIZER",
+            format!("mailto:{}", sanitize_ical_inline(&org.address)),
+        );
         if let Some(name) = &org.name {
             org_line = org_line.with_param("CN", name);
         }
@@ -498,8 +523,14 @@ pub fn emit_ics_from_event(event: &CalendarEvent, method: Option<&str>) -> Strin
     lines.push(ContentLine::new("END", "VEVENT"));
     lines.push(ContentLine::new("END", "VCALENDAR"));
 
+    render_content_lines(&lines)
+}
+
+/// Renders a slice of [`ContentLine`]s into a CRLF-terminated, 75-octet UTF-8-safe `.ics` string.
+#[must_use]
+pub(crate) fn render_content_lines(lines: &[ContentLine]) -> String {
     let mut out = String::new();
-    for line in &lines {
+    for line in lines {
         out.push_str(&line.to_folded_line());
         out.push_str("\r\n");
     }
@@ -509,18 +540,21 @@ pub fn emit_ics_from_event(event: &CalendarEvent, method: Option<&str>) -> Strin
 /// Formats an [`Attendee`] into an RFC 5545 `ATTENDEE` [`ContentLine`].
 #[must_use]
 pub fn format_attendee_line(att: &Attendee) -> ContentLine {
-    let mut cl = ContentLine::new("ATTENDEE", format!("mailto:{}", att.email))
-        .with_param("CUTYPE", "INDIVIDUAL")
-        .with_param(
-            "ROLE",
-            if att.optional {
-                "OPT-PARTICIPANT"
-            } else {
-                "REQ-PARTICIPANT"
-            },
-        )
-        .with_param("PARTSTAT", format_part_stat(att.part_stat))
-        .with_param("RSVP", "TRUE");
+    let mut cl = ContentLine::new(
+        "ATTENDEE",
+        format!("mailto:{}", sanitize_ical_inline(&att.email)),
+    )
+    .with_param("CUTYPE", "INDIVIDUAL")
+    .with_param(
+        "ROLE",
+        if att.optional {
+            "OPT-PARTICIPANT"
+        } else {
+            "REQ-PARTICIPANT"
+        },
+    )
+    .with_param("PARTSTAT", format_part_stat(att.part_stat))
+    .with_param("RSVP", "TRUE");
     if let Some(name) = &att.name {
         cl = cl.with_param("CN", name);
     }
@@ -706,15 +740,23 @@ fn build_vevent(lines: Vec<ContentLine>, alarms: Vec<VAlarm>) -> CalendarResult<
     let start = starts_at.ok_or_else(|| CalendarError::InvalidIcal {
         detail: format!("VEVENT '{uid}' missing DTSTART"),
     })?;
-    let end = ends_at.unwrap_or_else(|| {
-        if let Some(d) = duration {
-            start + d
-        } else if all_day {
-            start + Duration::days(1)
-        } else {
-            start + Duration::hours(1)
+    let end = match ends_at {
+        Some(dt) => dt,
+        None => {
+            let delta = if let Some(d) = duration {
+                d
+            } else if all_day {
+                Duration::days(1)
+            } else {
+                Duration::hours(1)
+            };
+            start
+                .checked_add_signed(delta)
+                .ok_or_else(|| CalendarError::InvalidIcal {
+                    detail: format!("VEVENT '{uid}' DTSTART + DURATION overflows timestamp range"),
+                })?
         }
-    });
+    };
 
     if let Some(org) = &organizer {
         for att in &mut attendees {

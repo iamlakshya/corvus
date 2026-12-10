@@ -20,8 +20,8 @@ use serde_json::{Map, Value, json};
 use url::Url;
 
 use crate::drivers::{
-    HttpTransport, body_snippet, check_cancelled, deterministic_calendar_id,
-    deterministic_event_id, map_http_status, parse_base_url,
+    HttpTransport, MAX_RESPONSE_BYTES, body_snippet, check_cancelled, deterministic_calendar_id,
+    deterministic_event_id, map_http_status, parse_base_url, read_bounded_bytes,
 };
 use crate::ical::parse_ics;
 use crate::jscalendar::{
@@ -35,12 +35,23 @@ pub const JMAP_CORE_CAP: &str = "urn:ietf:params:jmap:core";
 pub const JMAP_CALENDARS_CAP: &str = "urn:ietf:params:jmap:calendars";
 
 /// Configuration for [`JmapCalendarDriver`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct JmapCalendarConfig {
     pub api_url: String,
     pub account_id: String,
     pub access_token: String,
     pub transport: HttpTransport,
+}
+
+impl std::fmt::Debug for JmapCalendarConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JmapCalendarConfig")
+            .field("api_url", &self.api_url)
+            .field("account_id", &self.account_id)
+            .field("access_token", &"[REDACTED]")
+            .field("transport", &self.transport)
+            .finish()
+    }
 }
 
 impl JmapCalendarConfig {
@@ -139,10 +150,13 @@ impl JmapCalendarDriver {
 
             let resp = self.invoke_jmap(ctx, &req_body).await?;
             if let Some((method_name, args)) = find_call(&resp, "c0") {
-                if method_name == "error"
-                    && args.get("type").and_then(Value::as_str) == Some("cannotCalculateChanges")
-                {
-                    return self.full_sync_events(ctx, calendar_remote_id, cal_id).await;
+                if method_name == "error" {
+                    if args.get("type").and_then(Value::as_str) == Some("cannotCalculateChanges") {
+                        return self.full_sync_events(ctx, calendar_remote_id, cal_id).await;
+                    }
+                    return Err(DriverError::Transport {
+                        detail: format!("JMAP CalendarEvent/changes error: {args}"),
+                    });
                 }
                 let changes: JmapChangesResponse =
                     serde_json::from_value(args.clone()).map_err(|err| DriverError::Transport {
@@ -229,9 +243,19 @@ impl JmapCalendarDriver {
             ]
         });
         let resp = self.invoke_jmap(ctx, &req_body).await?;
+        if let Some(("error", err_args)) = find_call(&resp, "q0") {
+            return Err(DriverError::Transport {
+                detail: format!("JMAP CalendarEvent/query error: {err_args}"),
+            });
+        }
         let mut upserted = Vec::new();
         let mut next_state = None;
-        if let Some(("CalendarEvent/get", get_args)) = find_call(&resp, "g0") {
+        if let Some((name, get_args)) = find_call(&resp, "g0") {
+            if name == "error" {
+                return Err(DriverError::Transport {
+                    detail: format!("JMAP CalendarEvent/get error: {get_args}"),
+                });
+            }
             next_state = get_args
                 .get("state")
                 .and_then(Value::as_str)
@@ -263,9 +287,7 @@ impl JmapCalendarDriver {
                 detail: format!("JMAP Calendar HTTP error: {err}"),
             })?;
         let status = resp.status();
-        let bytes = resp.bytes().await.map_err(|err| DriverError::Transport {
-            detail: format!("JMAP Calendar body error: {err}"),
-        })?;
+        let bytes = read_bounded_bytes(resp, MAX_RESPONSE_BYTES, "JMAP Calendar").await?;
         if !status.is_success() {
             return Err(map_http_status(
                 status,
@@ -302,9 +324,15 @@ impl CalendarDriver for JmapCalendarDriver {
             ]]
         });
         let resp = self.invoke_jmap(ctx, &req_body).await?;
-        let (_, args) = find_call(&resp, "cal0").ok_or_else(|| DriverError::Transport {
-            detail: "missing Calendar/get response in JMAP reply".to_owned(),
-        })?;
+        let (method_name, args) =
+            find_call(&resp, "cal0").ok_or_else(|| DriverError::Transport {
+                detail: "missing Calendar/get response in JMAP reply".to_owned(),
+            })?;
+        if method_name == "error" {
+            return Err(DriverError::Transport {
+                detail: format!("JMAP Calendar/get error: {args}"),
+            });
+        }
         let parsed: JmapCalendarGetResponse =
             serde_json::from_value(args.clone()).map_err(|err| DriverError::Transport {
                 detail: format!("invalid Calendar/get response: {err}"),

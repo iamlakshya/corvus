@@ -1,4 +1,4 @@
-#![allow(clippy::expect_used, clippy::unwrap_used, dead_code)]
+#![allow(clippy::expect_used, clippy::unwrap_used, dead_code, unused_imports)]
 
 pub mod stub_aux;
 pub mod stub_storage;
