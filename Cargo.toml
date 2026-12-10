@@ -49,17 +49,8 @@ storage-conformance = { path = "crates/storage-conformance", version = "0.1.0" }
 storage-sqlite = { path = "crates/storage-sqlite", version = "0.1.0" }
 storage-postgres = { path = "crates/storage-postgres", version = "0.1.0" }
 engine = { path = "crates/engine", version = "0.1.0" }
-drivers-cloud-mail = { path = "crates/drivers-cloud-mail", version = "0.1.0" }
 api-http = { path = "crates/api-http", version = "0.1.0" }
 drivers-jmap = { path = "crates/drivers-jmap", version = "0.1.0" }
-ai-translate = { path = "crates/ai-translate", version = "0.1.0" }
-api-mcp = { path = "crates/api-mcp", version = "0.1.0" }
-migration-snapshots = { path = "crates/migration-snapshots", version = "0.1.0" }
-drivers-mail = { path = "crates/drivers-mail", version = "0.1.0" }
-files-engine = { path = "crates/files-engine", version = "0.1.0" }
-contacts-engine = { path = "crates/contacts-engine", version = "0.1.0" }
-calendar-engine = { path = "crates/calendar-engine", version = "0.1.0" }
-rules-engine = { path = "crates/rules-engine", version = "0.1.0" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 uuid = { version = "1.11", features = ["v7", "serde"] }
