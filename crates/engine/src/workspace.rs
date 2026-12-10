@@ -24,6 +24,7 @@ use crate::drivers::{
 use crate::guardrails::policy_denied_error;
 use crate::mail::ScopedMail;
 use crate::mail::undo::{UndoPayload, execute_undo_payload};
+use crate::search::{EmbeddingProvider, ScopedSearch};
 use crate::workflows::{ScopedApprovals, ScopedWorkflows};
 
 /// Pre-resolved summary of a caller's effective capabilities and driver features
@@ -55,6 +56,7 @@ pub struct CorvusEngine {
     drivers: Arc<DriverRegistry>,
     runtime: Arc<EndpointRuntime>,
     instance_policy: Arc<RwLock<PolicyLayer>>,
+    embedding_provider: Arc<RwLock<Option<Arc<dyn EmbeddingProvider>>>>,
 }
 
 impl CorvusEngine {
@@ -82,7 +84,34 @@ impl CorvusEngine {
             drivers,
             runtime,
             instance_policy: Arc::new(RwLock::new(instance_policy)),
+            embedding_provider: Arc::new(RwLock::new(None)),
         }
+    }
+
+    /// Attaches an [`EmbeddingProvider`] to this engine in builder style.
+    #[must_use]
+    pub fn with_embedding_provider(self, provider: Arc<dyn EmbeddingProvider>) -> Self {
+        self.set_embedding_provider(Some(provider));
+        self
+    }
+
+    /// Live-reconfigures or clears the optional [`EmbeddingProvider`] used by
+    /// semantic/hybrid search and message indexing.
+    pub fn set_embedding_provider(&self, provider: Option<Arc<dyn EmbeddingProvider>>) {
+        let mut guard = self
+            .embedding_provider
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        *guard = provider;
+    }
+
+    /// Returns the currently configured [`EmbeddingProvider`], if any.
+    #[must_use]
+    pub fn embedding_provider(&self) -> Option<Arc<dyn EmbeddingProvider>> {
+        self.embedding_provider
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Returns a snapshot of the current L1 instance [`PolicyLayer`].
@@ -300,6 +329,12 @@ impl ScopedWorkspace {
             engine: self.engine.clone(),
             principal: self.principal.clone(),
         }
+    }
+
+    /// Opens the hybrid search and saved-search handle bound to this workspace.
+    #[must_use]
+    pub fn search(&self) -> ScopedSearch<'_> {
+        ScopedSearch::new(self)
     }
 }
 

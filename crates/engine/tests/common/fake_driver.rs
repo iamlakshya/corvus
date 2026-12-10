@@ -33,6 +33,8 @@ struct DriverState {
     purged: Vec<String>,
     draft_uploads: Vec<(Option<String>, Bytes)>,
     raw_messages: HashMap<String, Bytes>,
+    server_search_results: Vec<String>,
+    recorded_server_searches: Vec<SearchQueryAst>,
     next_send_error: Option<DriverError>,
     sync_calls: u32,
 }
@@ -83,6 +85,14 @@ impl RecordingMailDriver {
 
     pub fn draft_upload_count(&self) -> usize {
         self.state.lock().unwrap().draft_uploads.len()
+    }
+
+    pub fn seed_server_search_results(&self, remote_ids: Vec<String>) {
+        self.state.lock().unwrap().server_search_results = remote_ids;
+    }
+
+    pub fn recorded_server_searches(&self) -> Vec<SearchQueryAst> {
+        self.state.lock().unwrap().recorded_server_searches.clone()
     }
 }
 
@@ -282,8 +292,10 @@ impl MailDriver for RecordingMailDriver {
     async fn server_search(
         &self,
         _ctx: &DriverCtx,
-        _query: &SearchQueryAst,
+        query: &SearchQueryAst,
     ) -> DriverResult<Vec<String>> {
-        Ok(Vec::new())
+        let mut st = self.state.lock().unwrap();
+        st.recorded_server_searches.push(query.clone());
+        Ok(st.server_search_results.clone())
     }
 }
