@@ -16,6 +16,7 @@ bytes.workspace = true
 chrono.workspace = true
 core-model.workspace = true
 mime-context = { path = "../mime-context", version = "0.1.0" }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"] }
 runtime-net = { path = "../runtime-net", version = "0.1.0" }
 serde.workspace = true
 serde_json.workspace = true
@@ -25,7 +26,8 @@ thiserror.workspace = true
 tokio = { version = "1", features = ["io-util", "rt", "sync", "time"] }
 tokio-util = "0.7"
 tracing = "0.1"
+url = "2"
 uuid.workspace = true
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "time"] }

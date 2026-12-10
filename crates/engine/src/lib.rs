@@ -10,6 +10,7 @@ mod audit;
 pub mod drivers;
 pub mod guardrails;
 pub mod mail;
+pub mod search;
 pub mod sync_supervisor;
 pub mod threading;
 pub mod workflows;
@@ -30,6 +31,19 @@ pub use mail::{
     AutomaticCopies, DraftInput, DraftPatch, MarkAllReadReceipt, MarkAllReadScope, PreflightInput,
     ReplyMailRequest, ScopedMail, SendMailOutcome, SendMailRequest, SendOptions, ThreadContext,
     ThreadContextTurn, TransferRequest, TriageReceipt,
+};
+pub use search::{
+    CompiledServerPlan, CorvusResult, CreateSavedSearchInput, DiagnosticSeverity,
+    EmbeddingHttpResponse, EmbeddingHttpTransport, EmbeddingProvider, GraphQueryPlan,
+    HashDeterministicEmbedder, IndexMessageOutcome, LocalEvalContext, OpenAiCompatibleConfig,
+    OpenAiCompatibleEmbedder, ParseDiagnostic, ParsedSearchQuery, RichFilterField, RichSearchExpr,
+    RunSavedSearchOptions, RuntimeNetEmbeddingTransport, ScopedSearch, SearchHit, SearchMode,
+    SearchRequest, SearchResponse, ServerQueryPlan, compile_gmail_query, compile_gmail_query_rich,
+    compile_graph_query, compile_graph_query_rich, compile_imap_search, compile_imap_search_rich,
+    compile_jmap_filter, compile_jmap_filter_rich, compile_remote_ast_plan, eval_ast_locally,
+    eval_ast_locally_with_context, eval_rich_locally, eval_rich_structured_only, l2_normalize,
+    parse_byte_size, parse_date_or_duration, parse_relative_duration, parse_search_query,
+    parse_search_query_at, project_rich_to_core_expr,
 };
 pub use sync_supervisor::{SyncPassOutcome, SyncSupervisor};
 pub use threading::{

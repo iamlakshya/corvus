@@ -26,6 +26,7 @@ use storage_core::{
     WebhookDeliveryOutcome, WebhookSubscription, WorkflowAndLeaseStore,
 };
 
+use super::in_memory_search::{EmbeddingDoc, LexicalDoc};
 use super::in_memory_stubs::StubAuxiliaryStores;
 
 #[derive(Default)]
@@ -67,6 +68,10 @@ pub(super) struct State {
     pub webhooks: HashMap<WebhookId, WebhookSubscription>,
     pub deliveries: HashMap<String, WebhookDelivery>,
     pub blobs: HashMap<String, (Bytes, BlobMeta)>,
+
+    pub lexical_index: HashMap<MessageId, LexicalDoc>,
+    pub embeddings: HashMap<(MessageId, String), EmbeddingDoc>,
+    pub saved_searches: HashMap<String, core_model::SavedSearch>,
 }
 
 #[derive(Clone, Default)]
@@ -86,7 +91,7 @@ impl InMemoryStorage {
             capabilities: BackendCapabilities::default(),
             accounts: Arc::clone(&shared) as Arc<dyn AccountAndPrincipalStore>,
             mail: Arc::clone(&shared) as Arc<dyn MailStore>,
-            search: Arc::clone(&stubs) as Arc<dyn storage_core::SearchAndVectorStore>,
+            search: Arc::clone(&shared) as Arc<dyn storage_core::SearchAndVectorStore>,
             calendar: Arc::clone(&stubs) as Arc<dyn storage_core::CalendarStore>,
             contacts: Arc::clone(&stubs) as Arc<dyn storage_core::ContactsStore>,
             files: Arc::clone(&stubs) as Arc<dyn storage_core::FilesStore>,
