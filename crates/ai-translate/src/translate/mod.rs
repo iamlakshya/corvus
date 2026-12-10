@@ -10,6 +10,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
 use crate::AiTranslateError;
@@ -46,28 +47,18 @@ pub struct DefaultPiiRedactor;
 
 impl PiiRedactionHook for DefaultPiiRedactor {
     fn redact(&self, text: &str) -> PiiRedactionResult {
+        let prefix = unique_pii_prefix(text);
         let mut replacements = Vec::new();
         let mut out = String::with_capacity(text.len());
         let bytes = text.as_bytes();
         let mut i = 0usize;
 
         while i < bytes.len() {
-            if let Some(end) = match_ssn_at(text, i) {
-                let placeholder = format!("[[PII_{}]]", replacements.len());
-                replacements.push((placeholder.clone(), text[i..end].to_owned()));
-                out.push_str(&placeholder);
-                i = end;
-                continue;
-            }
-            if let Some(end) = match_api_token_at(text, i) {
-                let placeholder = format!("[[PII_{}]]", replacements.len());
-                replacements.push((placeholder.clone(), text[i..end].to_owned()));
-                out.push_str(&placeholder);
-                i = end;
-                continue;
-            }
-            if let Some(end) = match_card_number_at(text, i) {
-                let placeholder = format!("[[PII_{}]]", replacements.len());
+            if let Some(end) = match_ssn_at(text, i)
+                .or_else(|| match_api_token_at(text, i))
+                .or_else(|| match_card_number_at(text, i))
+            {
+                let placeholder = format!("{prefix}{}]]", replacements.len());
                 replacements.push((placeholder.clone(), text[i..end].to_owned()));
                 out.push_str(&placeholder);
                 i = end;
@@ -87,6 +78,46 @@ impl PiiRedactionHook for DefaultPiiRedactor {
             replacements,
         }
     }
+}
+
+/// Generates a per-call placeholder prefix guaranteed absent from `text` so
+/// attacker-supplied `[[PII_0]]` literals can never collide with redacted secrets.
+fn unique_pii_prefix(text: &str) -> String {
+    let mut nonce = [0u8; 4];
+    loop {
+        rand::rng().fill_bytes(&mut nonce);
+        let prefix = format!("[[PII_{}_", hex::encode(nonce));
+        if !text.contains(&prefix) {
+            return prefix;
+        }
+    }
+}
+
+/// Performs single-pass non-overlapping restoration of PII placeholders so
+/// restored values containing another placeholder string are never re-expanded.
+fn restore_pii_placeholders(text: &str, replacements: &[(String, String)]) -> String {
+    if replacements.is_empty() {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    while cursor < text.len() {
+        let rest = &text[cursor..];
+        let matched = replacements
+            .iter()
+            .filter(|(placeholder, _)| !placeholder.is_empty() && rest.starts_with(placeholder))
+            .max_by_key(|(placeholder, _)| placeholder.len());
+        if let Some((placeholder, original)) = matched {
+            out.push_str(original);
+            cursor += placeholder.len();
+        } else if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            cursor += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
 }
 
 fn match_ssn_at(text: &str, start: usize) -> Option<usize> {
@@ -247,12 +278,18 @@ impl TranslationPrivacyPolicy {
                 reason: "explicit opt-in approval is required before sending content to this translation provider".to_owned(),
             });
         }
-        if self.local_only && !provider.is_local() {
-            return Err(AiTranslateError::PrivacyPolicyDenied {
-                provider_id: id,
-                reason: "local_only privacy policy forbids non-local cloud translation providers"
-                    .to_owned(),
-            });
+        if self.local_only {
+            let endpoint_is_external = provider
+                .endpoint_url()
+                .is_some_and(|u| !providers::is_local_endpoint_url(u));
+            if !provider.is_local() || endpoint_is_external {
+                return Err(AiTranslateError::PrivacyPolicyDenied {
+                    provider_id: id,
+                    reason:
+                        "local_only privacy policy forbids non-local or external-host translation providers"
+                            .to_owned(),
+                });
+            }
         }
         Ok(())
     }
@@ -361,7 +398,15 @@ impl TranslationService {
 
         self.policy.verify_provider(provider.as_ref())?;
 
-        let cache_key = TranslationCacheKey::compute(&req.content, target_lang, &provider_key);
+        let cache_key = TranslationCacheKey::compute_for_request(
+            &req.content,
+            req.content_kind,
+            req.source_lang.as_deref(),
+            target_lang,
+            &provider_key,
+            self.policy.redact_pii,
+            self.policy.restore_pii_locally,
+        );
         if let Some(cached) = self.cache.get_at(&cache_key, now) {
             return Ok(TranslateResult {
                 translated_content: cached.translated_content,
@@ -420,10 +465,8 @@ impl TranslationService {
         let mut final_segments = batch.translations;
         if self.policy.restore_pii_locally {
             for (seg, reps) in final_segments.iter_mut().zip(segment_replacements.iter()) {
-                for (placeholder, original) in reps {
-                    if seg.contains(placeholder.as_str()) {
-                        *seg = seg.replace(placeholder.as_str(), original);
-                    }
+                if !reps.is_empty() {
+                    *seg = restore_pii_placeholders(seg, reps);
                 }
             }
         }

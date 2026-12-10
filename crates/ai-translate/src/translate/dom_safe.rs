@@ -22,10 +22,18 @@ pub enum ContentKind {
     Markdown,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EscapeMode {
+    None,
+    HtmlText,
+    MarkdownText,
+    MarkdownLinkLabel,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum OutputPiece {
     Literal(String),
-    Segment { index: usize, html_escape: bool },
+    Segment { index: usize, escape: EscapeMode },
 }
 
 /// Compiled DOM-safe translation plan holding exact structural literals and
@@ -47,7 +55,9 @@ impl DomSafePlan {
         };
 
         match kind {
-            ContentKind::PlainText => builder.push_text_preserving_entities(content, false),
+            ContentKind::PlainText => {
+                builder.push_text_preserving_entities(content, EscapeMode::None)
+            }
             ContentKind::Html => build_html_plan(content, &mut builder),
             ContentKind::Markdown => build_markdown_plan(content, &mut builder),
         }
@@ -85,16 +95,19 @@ impl DomSafePlan {
         for piece in &self.pieces {
             match piece {
                 OutputPiece::Literal(lit) => out.push_str(lit),
-                OutputPiece::Segment { index, html_escape } => {
+                OutputPiece::Segment { index, escape } => {
                     let seg = translated.get(*index).ok_or_else(|| {
                         AiTranslateError::InvalidResponse(format!(
                             "missing translated segment at index {index}"
                         ))
                     })?;
-                    if *html_escape {
-                        out.push_str(&escape_html_text(seg));
-                    } else {
-                        out.push_str(seg);
+                    match escape {
+                        EscapeMode::None => out.push_str(seg),
+                        EscapeMode::HtmlText => out.push_str(&escape_html_text(seg)),
+                        EscapeMode::MarkdownText => out.push_str(&escape_markdown_text(seg)),
+                        EscapeMode::MarkdownLinkLabel => {
+                            out.push_str(&escape_markdown_link_label(seg));
+                        }
                     }
                 }
             }
@@ -120,12 +133,13 @@ impl PlanBuilder {
         }
     }
 
-    fn push_segment(&mut self, text: &str, html_escape: bool) {
+    fn push_segment(&mut self, text: &str, escape: EscapeMode) {
         if text.is_empty() {
             return;
         }
+        let escape_literal = matches!(escape, EscapeMode::HtmlText);
         if !has_translatable_chars(text) {
-            if html_escape {
+            if escape_literal {
                 self.push_literal(&escape_html_text(text));
             } else {
                 self.push_literal(text);
@@ -142,7 +156,7 @@ impl PlanBuilder {
 
         if leading_len > 0 {
             let lead = &text[..leading_len];
-            if html_escape {
+            if escape_literal {
                 self.push_literal(&escape_html_text(lead));
             } else {
                 self.push_literal(lead);
@@ -151,14 +165,12 @@ impl PlanBuilder {
 
         let idx = self.segments.len();
         self.segments.push(trimmed.to_owned());
-        self.pieces.push(OutputPiece::Segment {
-            index: idx,
-            html_escape,
-        });
+        self.pieces
+            .push(OutputPiece::Segment { index: idx, escape });
 
         if trailing_start < text.len() {
             let trail = &text[trailing_start..];
-            if html_escape {
+            if escape_literal {
                 self.push_literal(&escape_html_text(trail));
             } else {
                 self.push_literal(trail);
@@ -168,20 +180,21 @@ impl PlanBuilder {
 
     /// Splits a plain text run around URLs and email addresses so links/addresses
     /// are never mutated by translation engines.
-    fn push_text_preserving_entities(&mut self, text: &str, html_escape: bool) {
+    fn push_text_preserving_entities(&mut self, text: &str, escape: EscapeMode) {
         let protected = find_protected_entity_spans(text);
         if protected.is_empty() {
-            self.push_segment(text, html_escape);
+            self.push_segment(text, escape);
             return;
         }
 
+        let escape_literal = matches!(escape, EscapeMode::HtmlText);
         let mut cursor = 0usize;
         for (start, end) in protected {
             if start > cursor {
-                self.push_segment(&text[cursor..start], html_escape);
+                self.push_segment(&text[cursor..start], escape);
             }
             let literal = &text[start..end];
-            if html_escape {
+            if escape_literal {
                 self.push_literal(&escape_html_text(literal));
             } else {
                 self.push_literal(literal);
@@ -189,7 +202,7 @@ impl PlanBuilder {
             cursor = end;
         }
         if cursor < text.len() {
-            self.push_segment(&text[cursor..], html_escape);
+            self.push_segment(&text[cursor..], escape);
         }
     }
 }
@@ -242,7 +255,7 @@ fn walk_html_children(
                 if inside_protected_tag {
                     builder.push_literal(&escape_html_text(raw));
                 } else {
-                    builder.push_text_preserving_entities(raw, true);
+                    builder.push_text_preserving_entities(raw, EscapeMode::HtmlText);
                 }
             }
             Node::Element(el) => {
@@ -388,7 +401,10 @@ fn process_markdown_inline(line: &str, builder: &mut PlanBuilder) {
             }
             if let Some(close_rel) = find_closing_backticks(&line[cursor + ticks..], ticks) {
                 if cursor > plain_start {
-                    builder.push_text_preserving_entities(&line[plain_start..cursor], false);
+                    builder.push_text_preserving_entities(
+                        &line[plain_start..cursor],
+                        EscapeMode::MarkdownText,
+                    );
                 }
                 let end = cursor + ticks + close_rel + ticks;
                 builder.push_literal(&line[cursor..end]);
@@ -403,10 +419,16 @@ fn process_markdown_inline(line: &str, builder: &mut PlanBuilder) {
             && let Some((label_end, link_end)) = parse_markdown_link(line, cursor)
         {
             if cursor > plain_start {
-                builder.push_text_preserving_entities(&line[plain_start..cursor], false);
+                builder.push_text_preserving_entities(
+                    &line[plain_start..cursor],
+                    EscapeMode::MarkdownText,
+                );
             }
             builder.push_literal("[");
-            builder.push_text_preserving_entities(&line[cursor + 1..label_end], false);
+            builder.push_text_preserving_entities(
+                &line[cursor + 1..label_end],
+                EscapeMode::MarkdownLinkLabel,
+            );
             builder.push_literal(&line[label_end..link_end]);
             cursor = link_end;
             plain_start = cursor;
@@ -418,7 +440,7 @@ fn process_markdown_inline(line: &str, builder: &mut PlanBuilder) {
     }
 
     if plain_start < bytes.len() {
-        builder.push_text_preserving_entities(&line[plain_start..], false);
+        builder.push_text_preserving_entities(&line[plain_start..], EscapeMode::MarkdownText);
     }
 }
 
@@ -442,16 +464,51 @@ fn find_closing_backticks(haystack: &str, ticks: usize) -> Option<usize> {
 }
 
 fn parse_markdown_link(line: &str, open_bracket: usize) -> Option<(usize, usize)> {
-    let rest = &line[open_bracket + 1..];
-    let close_bracket_rel = rest.find(']')?;
-    let close_bracket = open_bracket + 1 + close_bracket_rel;
-    let after_bracket = line.get(close_bracket + 1..)?;
-    if !after_bracket.starts_with('(') {
+    let bytes = line.as_bytes();
+    let mut i = open_bracket + 1;
+    let mut bracket_depth = 1usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'[' {
+            bracket_depth += 1;
+        } else if bytes[i] == b']' {
+            bracket_depth -= 1;
+            if bracket_depth == 0 {
+                break;
+            }
+        }
+        i += 1;
+    }
+    if bracket_depth != 0 {
         return None;
     }
-    let close_paren_rel = after_bracket.find(')')?;
-    let link_end = close_bracket + 1 + close_paren_rel + 1;
-    Some((close_bracket, link_end))
+    let close_bracket = i;
+    if bytes.get(close_bracket + 1) != Some(&b'(') {
+        return None;
+    }
+
+    // Track balanced parentheses inside `(url)` so Wikipedia-style URLs work cleanly.
+    let mut j = close_bracket + 2;
+    let mut paren_depth = 1usize;
+    while j < bytes.len() {
+        if bytes[j] == b'\\' && j + 1 < bytes.len() {
+            j += 2;
+            continue;
+        }
+        if bytes[j] == b'(' {
+            paren_depth += 1;
+        } else if bytes[j] == b')' {
+            paren_depth -= 1;
+            if paren_depth == 0 {
+                return Some((close_bracket, j + 1));
+            }
+        }
+        j += 1;
+    }
+    None
 }
 
 /// Finds non-overlapping byte spans `(start, end)` of URLs and email addresses
@@ -486,10 +543,10 @@ fn match_url_at(text: &str, start: usize) -> Option<usize> {
         }
     }
     let rest = &text[start..];
-    let lower_prefix = rest.get(..8).unwrap_or(rest).to_ascii_lowercase();
-    let has_scheme = lower_prefix.starts_with("https://")
-        || lower_prefix.starts_with("http://")
-        || lower_prefix.starts_with("mailto:");
+    let rest_bytes = rest.as_bytes();
+    let has_scheme = starts_with_ignore_ascii_case(rest_bytes, b"https://")
+        || starts_with_ignore_ascii_case(rest_bytes, b"http://")
+        || starts_with_ignore_ascii_case(rest_bytes, b"mailto:");
     if !has_scheme {
         return None;
     }
@@ -501,15 +558,33 @@ fn match_url_at(text: &str, start: usize) -> Option<usize> {
         }
         end = start + rel + ch.len_utf8();
     }
-    while end > start
-        && matches!(
-            text.as_bytes()[end - 1],
-            b'.' | b',' | b';' | b')' | b']' | b'!' | b'?'
-        )
-    {
-        end -= 1;
+    while end > start {
+        let last = text.as_bytes()[end - 1];
+        let strip = match last {
+            b'.' | b',' | b';' | b'!' | b'?' => true,
+            b')' => {
+                let slice = &text[start..end];
+                slice.bytes().filter(|&b| b == b')').count()
+                    > slice.bytes().filter(|&b| b == b'(').count()
+            }
+            b']' => {
+                let slice = &text[start..end];
+                slice.bytes().filter(|&b| b == b']').count()
+                    > slice.bytes().filter(|&b| b == b'[').count()
+            }
+            _ => false,
+        };
+        if strip {
+            end -= 1;
+        } else {
+            break;
+        }
     }
     (end > start + 7).then_some(end)
+}
+
+pub(crate) fn starts_with_ignore_ascii_case(haystack: &[u8], prefix: &[u8]) -> bool {
+    haystack.len() >= prefix.len() && haystack[..prefix.len()].eq_ignore_ascii_case(prefix)
 }
 
 fn match_email_at(text: &str, start: usize) -> Option<usize> {
@@ -574,6 +649,38 @@ fn escape_html_attr(input: &str) -> String {
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#x27;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Escapes raw HTML tag delimiters inside translated Markdown text so a
+/// compromised translation provider cannot inject `<script>` or HTML XSS.
+fn escape_markdown_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Escapes brackets, HTML tags, and newlines inside translated Markdown `[label](url)`
+/// segments so a provider cannot break out of the link syntax to inject `javascript:`.
+fn escape_markdown_link_label(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '[' => out.push_str("\\["),
+            ']' => out.push_str("\\]"),
+            '\r' | '\n' => out.push(' '),
             _ => out.push(ch),
         }
     }

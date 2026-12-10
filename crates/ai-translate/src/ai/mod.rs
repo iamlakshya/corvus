@@ -7,7 +7,7 @@ pub mod routing;
 
 use std::sync::Arc;
 
-use rand::RngCore;
+use rand::{RngCore, TryRngCore, rngs::OsRng};
 use serde::{Deserialize, Serialize};
 
 use crate::AiTranslateError;
@@ -22,6 +22,8 @@ pub use routing::{InboxRouter, InboxTier, RoutingDecision, RoutingInput, classif
 
 const OPEN_MARKER_PREFIX: &str = "<<<UNTRUSTED_EMAIL_DATA_";
 const CLOSE_MARKER_PREFIX: &str = "<<<END_UNTRUSTED_EMAIL_DATA_";
+const OPEN_MARKER_STEM: &str = "<<<UNTRUSTED_EMAIL_DATA";
+const CLOSE_MARKER_STEM: &str = "<<<END_UNTRUSTED_EMAIL_DATA";
 
 /// Untrusted email content wrapped in per-invocation 128-bit CSPRNG spotlighting delimiters.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,12 +35,14 @@ pub struct SpotlightedText {
     pub spoofed_markers_neutralized: usize,
 }
 
-/// Wraps untrusted email content in unique 128-bit CSPRNG spotlighting delimiters
-/// and neutralizes any embedded delimiter spoofing attempts.
+/// Wraps untrusted email content in unique 128-bit OS CSPRNG spotlighting delimiters
+/// and neutralizes any embedded delimiter spoofing or invisible-char obfuscation attempts.
 #[must_use]
 pub fn spotlight_untrusted_text(raw: &str) -> SpotlightedText {
     let mut nonce_bytes = [0u8; 16];
-    rand::rng().fill_bytes(&mut nonce_bytes);
+    if OsRng.try_fill_bytes(&mut nonce_bytes).is_err() {
+        rand::rng().fill_bytes(&mut nonce_bytes);
+    }
     let nonce = hex::encode(nonce_bytes);
     let open_delimiter = format!("{OPEN_MARKER_PREFIX}{nonce}>>>");
     let close_delimiter = format!("{CLOSE_MARKER_PREFIX}{nonce}>>>");
@@ -54,17 +58,88 @@ pub fn spotlight_untrusted_text(raw: &str) -> SpotlightedText {
     }
 }
 
+fn is_invisible_or_control(ch: char) -> bool {
+    if matches!(ch, '\n' | '\r' | '\t') {
+        return false;
+    }
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{00AD}'
+                | '\u{034F}'
+                | '\u{115F}'
+                | '\u{1160}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{2069}'
+                | '\u{3164}'
+                | '\u{FEFF}'
+                | '\u{FFA0}'
+                | '\u{E0000}'..='\u{E007F}'
+        )
+}
+
 fn neutralize_spoofed_delimiters(raw: &str) -> (String, usize) {
+    // Strip zero-width, BiDi override, and control characters first so obfuscated
+    // delimiter spoofs like `<<<\u{200B}END_UNTRUSTED_EMAIL_DATA_` cannot evade matching.
+    let mut cleaned: String = raw
+        .chars()
+        .filter(|&c| !is_invisible_or_control(c))
+        .collect();
     let mut count = 0usize;
-    let mut cleaned = raw.to_owned();
-    for marker in [OPEN_MARKER_PREFIX, CLOSE_MARKER_PREFIX] {
-        let occurrences = cleaned.matches(marker).count();
-        if occurrences > 0 {
-            count += occurrences;
-            cleaned = cleaned.replace(marker, "[NEUTRALIZED_DELIMITER_");
+
+    // Loop until fixed point so nested delimiter re-assembly attacks are impossible.
+    loop {
+        let mut pass_hits = 0usize;
+        for marker in [
+            CLOSE_MARKER_PREFIX,
+            OPEN_MARKER_PREFIX,
+            CLOSE_MARKER_STEM,
+            OPEN_MARKER_STEM,
+        ] {
+            let (next, hits) =
+                replace_ascii_case_insensitive(&cleaned, marker, "[NEUTRALIZED_DELIMITER_");
+            cleaned = next;
+            pass_hits = pass_hits.saturating_add(hits);
         }
+        if pass_hits == 0 {
+            break;
+        }
+        count = count.saturating_add(pass_hits);
     }
     (cleaned, count)
+}
+
+fn replace_ascii_case_insensitive(
+    haystack: &str,
+    needle: &str,
+    replacement: &str,
+) -> (String, usize) {
+    let needle_bytes = needle.as_bytes();
+    if needle_bytes.is_empty() || haystack.len() < needle_bytes.len() {
+        return (haystack.to_owned(), 0);
+    }
+    let bytes = haystack.as_bytes();
+    let mut out = String::with_capacity(haystack.len());
+    let mut count = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if i + needle_bytes.len() <= bytes.len()
+            && bytes[i..i + needle_bytes.len()].eq_ignore_ascii_case(needle_bytes)
+        {
+            out.push_str(replacement);
+            count += 1;
+            i += needle_bytes.len();
+        } else if let Some(ch) = haystack[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    (out, count)
 }
 
 /// Request to summarize an email thread with spotlighting and hallucination diffing.

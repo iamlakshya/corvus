@@ -2,7 +2,6 @@
 //! rejection and decompressed size / compression-ratio zip-bomb protection.
 
 use std::io::{Cursor, Read};
-use std::path::{Component, Path};
 
 use storage_core::StorageBundle;
 use zip::ZipArchive;
@@ -12,6 +11,7 @@ use crate::importers::clients::parse_emlx_bytes;
 use crate::importers::maildir::parse_maildir_flags;
 use crate::importers::mboxrd::import_mboxrd_reader;
 use crate::importers::{ImportOptions, ImportSummary, RawImportMessage, ingest_raw_message};
+use crate::safe_fs::validate_relative_path_str;
 
 /// Configurable safety caps enforced on every `.zip` archive import.
 #[derive(Debug, Clone, Copy)]
@@ -44,44 +44,7 @@ impl Default for ZipImportLimits {
 /// Validates a ZIP entry path against zip-slip traversal (`..`, absolute paths,
 /// Windows drive prefixes, backslashes escaping root, or NUL bytes).
 pub fn validate_zip_entry_path(raw_name: &str) -> Result<(), MigrationError> {
-    if raw_name.is_empty() || raw_name.contains('\0') {
-        return Err(MigrationError::PathTraversal {
-            path: raw_name.to_owned(),
-        });
-    }
-    if raw_name.starts_with('/') || raw_name.starts_with('\\') {
-        return Err(MigrationError::PathTraversal {
-            path: raw_name.to_owned(),
-        });
-    }
-    // Reject Windows drive prefixes like `C:\...` or `C:...` even on Unix hosts.
-    let bytes = raw_name.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        return Err(MigrationError::PathTraversal {
-            path: raw_name.to_owned(),
-        });
-    }
-
-    let normalized = raw_name.replace('\\', "/");
-    for segment in normalized.split('/') {
-        if segment == ".." {
-            return Err(MigrationError::PathTraversal {
-                path: raw_name.to_owned(),
-            });
-        }
-    }
-
-    for comp in Path::new(&normalized).components() {
-        match comp {
-            Component::Normal(_) | Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(MigrationError::PathTraversal {
-                    path: raw_name.to_owned(),
-                });
-            }
-        }
-    }
-    Ok(())
+    validate_relative_path_str(raw_name)
 }
 
 /// Imports `.eml`, `.emlx`, `.mbox`, and Maildir (`cur/`/`new/`) entries from a
@@ -120,6 +83,14 @@ pub async fn import_zip_archive(
             .map_err(|err| MigrationError::Zip(err.to_string()))?
             .into_owned();
         validate_zip_entry_path(&name)?;
+
+        // Strictly reject symbolic link entries (both zip crate flag & Unix S_IFLNK mode bits).
+        let is_unix_symlink = entry
+            .unix_mode()
+            .is_some_and(|mode| (mode & 0o170_000) == 0o120_000);
+        if entry.is_symlink() || is_unix_symlink {
+            return Err(MigrationError::PathTraversal { path: name });
+        }
 
         if entry.is_dir() {
             continue;

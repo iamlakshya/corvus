@@ -19,6 +19,15 @@ use crate::translate::providers::{join_openai_chat_url, truncate_error_body, val
 /// Default hard cap on streamed SSE response bytes read from an LLM endpoint (2 MiB).
 pub const MAX_AI_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
+/// Hard cap on any single SSE line buffered before a newline (256 KiB).
+pub const MAX_SSE_LINE_BYTES: usize = 256 * 1024;
+
+/// Hard cap on total SSE events accepted in a single completion stream.
+pub const MAX_SSE_EVENTS: usize = 100_000;
+
+/// Maximum upstream error response body bytes read before truncating.
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+
 /// Default maximum completion tokens requested per call.
 pub const DEFAULT_MAX_COMPLETION_TOKENS: u32 = 1_024;
 
@@ -177,7 +186,7 @@ impl ChatHttpTransport for RuntimeNetChatTransport {
         let body_bytes = serde_json::to_vec(payload)
             .map_err(|err| AiTranslateError::InvalidInput(format!("JSON encode failed: {err}")))?;
 
-        let resp = req
+        let mut resp = req
             .headers(hdrs)
             .body(body_bytes)
             .send()
@@ -186,7 +195,16 @@ impl ChatHttpTransport for RuntimeNetChatTransport {
 
         let status = resp.status().as_u16();
         if !(200..300).contains(&status) {
-            let err_body = resp.text().await.unwrap_or_default();
+            let mut err_buf = Vec::new();
+            while let Ok(Some(chunk)) = resp.chunk().await {
+                let remaining = MAX_ERROR_BODY_BYTES.saturating_sub(err_buf.len());
+                if remaining == 0 {
+                    break;
+                }
+                let take = chunk.len().min(remaining);
+                err_buf.extend_from_slice(&chunk[..take]);
+            }
+            let err_body = String::from_utf8_lossy(&err_buf);
             let secret = bearer_token.unwrap_or("");
             return Err(AiTranslateError::UpstreamStatus {
                 status,
@@ -277,8 +295,10 @@ impl OpenAiChatClient {
             .await?;
 
         let max_bytes = self.config.max_response_bytes.max(1);
+        let max_line_bytes = MAX_SSE_LINE_BYTES.min(max_bytes);
         let mut total_bytes = 0usize;
-        let mut line_buf = String::new();
+        let mut events_seen = 0usize;
+        let mut raw_line_buf: Vec<u8> = Vec::new();
         let mut assembled = String::new();
         let mut chunks = Vec::new();
         let mut finished = false;
@@ -290,40 +310,84 @@ impl OpenAiChatClient {
                 return Err(AiTranslateError::ResponseLimitExceeded { limit: max_bytes });
             }
 
-            let text = std::str::from_utf8(&bytes).map_err(|_| {
-                AiTranslateError::InvalidResponse("SSE chunk was not valid UTF-8".to_owned())
-            })?;
-            line_buf.push_str(text);
+            // Split on raw `\n` bytes BEFORE UTF-8 decoding so multi-byte UTF-8
+            // characters split across TCP/HTTP chunk boundaries decode cleanly.
+            let mut slice = bytes.as_slice();
+            while let Some(nl) = slice.iter().position(|&b| b == b'\n') {
+                let piece = &slice[..nl];
+                if raw_line_buf.len().saturating_add(piece.len()) > max_line_bytes {
+                    return Err(AiTranslateError::ResponseLimitExceeded {
+                        limit: max_line_bytes,
+                    });
+                }
+                raw_line_buf.extend_from_slice(piece);
+                slice = &slice[nl + 1..];
 
-            while let Some(newline_pos) = line_buf.find('\n') {
-                let raw_line = line_buf[..newline_pos].trim_end_matches('\r').to_owned();
-                line_buf.drain(..=newline_pos);
+                if raw_line_buf.last() == Some(&b'\r') {
+                    raw_line_buf.pop();
+                }
+                let raw_line = std::str::from_utf8(&raw_line_buf).map_err(|_| {
+                    AiTranslateError::InvalidResponse("SSE line was not valid UTF-8".to_owned())
+                })?;
 
-                if let Some(chunk) = parse_sse_data_line(&raw_line, &mut finished)? {
+                if let Some(chunk) = parse_sse_data_line(raw_line, &mut finished)? {
+                    events_seen += 1;
+                    if events_seen > MAX_SSE_EVENTS {
+                        return Err(AiTranslateError::ResponseLimitExceeded {
+                            limit: MAX_SSE_EVENTS,
+                        });
+                    }
                     if !chunk.delta.is_empty() {
+                        if assembled.len().saturating_add(chunk.delta.len()) > max_bytes {
+                            return Err(AiTranslateError::ResponseLimitExceeded {
+                                limit: max_bytes,
+                            });
+                        }
                         assembled.push_str(&chunk.delta);
                     }
                     chunks.push(chunk);
                 }
+                raw_line_buf.clear();
+
                 if finished {
                     break;
                 }
             }
+
             if finished {
                 break;
+            }
+            if !slice.is_empty() {
+                if raw_line_buf.len().saturating_add(slice.len()) > max_line_bytes {
+                    return Err(AiTranslateError::ResponseLimitExceeded {
+                        limit: max_line_bytes,
+                    });
+                }
+                raw_line_buf.extend_from_slice(slice);
             }
         }
 
         // Flush any trailing line without a terminating newline.
-        let trailing = line_buf.trim();
-        if !finished
-            && !trailing.is_empty()
-            && let Some(chunk) = parse_sse_data_line(trailing, &mut finished)?
-        {
-            if !chunk.delta.is_empty() {
-                assembled.push_str(&chunk.delta);
+        if !finished && !raw_line_buf.is_empty() {
+            if raw_line_buf.last() == Some(&b'\r') {
+                raw_line_buf.pop();
             }
-            chunks.push(chunk);
+            let trailing = std::str::from_utf8(&raw_line_buf)
+                .map_err(|_| {
+                    AiTranslateError::InvalidResponse("SSE line was not valid UTF-8".to_owned())
+                })?
+                .trim();
+            if !trailing.is_empty()
+                && let Some(chunk) = parse_sse_data_line(trailing, &mut finished)?
+            {
+                if !chunk.delta.is_empty() {
+                    if assembled.len().saturating_add(chunk.delta.len()) > max_bytes {
+                        return Err(AiTranslateError::ResponseLimitExceeded { limit: max_bytes });
+                    }
+                    assembled.push_str(&chunk.delta);
+                }
+                chunks.push(chunk);
+            }
         }
 
         Ok((assembled, chunks))

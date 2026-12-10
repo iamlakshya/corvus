@@ -1,7 +1,7 @@
 //! RFC 4155 `mboxrd` streaming parser with reversible `>From ` unescaping.
 
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
 use storage_core::StorageBundle;
@@ -92,8 +92,23 @@ impl<R: BufRead> MboxrdReader<R> {
             return Ok(Some(pending));
         }
         let mut buf = Vec::new();
-        let n = self.reader.read_until(b'\n', &mut buf)?;
-        if n == 0 { Ok(None) } else { Ok(Some(buf)) }
+        // Bound every single line read to prevent OOM on newline-less multi-GB files.
+        let line_cap = (self.max_message_bytes as u64).saturating_add(2);
+        let n = self
+            .reader
+            .by_ref()
+            .take(line_cap)
+            .read_until(b'\n', &mut buf)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        if buf.len() > self.max_message_bytes {
+            return Err(MigrationError::InvalidFormat(format!(
+                "mboxrd line exceeded maximum allowed message size of {} bytes",
+                self.max_message_bytes
+            )));
+        }
+        Ok(Some(buf))
     }
 }
 

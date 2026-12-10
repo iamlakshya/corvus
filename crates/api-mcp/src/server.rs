@@ -5,7 +5,7 @@ use std::sync::Arc;
 use axum::Router;
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
-use axum::http::header::AUTHORIZATION;
+use axum::http::header::{AUTHORIZATION, WWW_AUTHENTICATE};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use chrono::Utc;
@@ -115,7 +115,7 @@ impl CorvusMcpHandler {
         let now = Utc::now();
         if !principal.is_active(now) {
             return Err(McpError::invalid_request(
-                format!("principal '{}' is revoked or expired", principal.id),
+                "authenticated principal is revoked or expired",
                 None,
             ));
         }
@@ -250,11 +250,7 @@ async fn mcp_bearer_auth_middleware(
     let token = match extract_bearer_from_headers(req.headers()) {
         Some(t) => t,
         None => {
-            return (
-                StatusCode::UNAUTHORIZED,
-                "missing or malformed Authorization Bearer token",
-            )
-                .into_response();
+            return unauthorized_response("missing or malformed Authorization Bearer token");
         }
     };
 
@@ -263,37 +259,63 @@ async fn mcp_bearer_auth_middleware(
             req.extensions_mut().insert(principal);
             next.run(req).await
         }
-        Err(msg) => (StatusCode::UNAUTHORIZED, msg).into_response(),
+        Err(AuthFailure::Unauthorized(msg)) => unauthorized_response(msg),
+        Err(AuthFailure::BackendUnavailable) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "authentication backend temporarily unavailable",
+        )
+            .into_response(),
     }
+}
+
+fn unauthorized_response(msg: &'static str) -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        [(WWW_AUTHENTICATE, "Bearer realm=\"corvus-mcp\"")],
+        msg,
+    )
+        .into_response()
+}
+
+enum AuthFailure {
+    Unauthorized(&'static str),
+    BackendUnavailable,
 }
 
 async fn authenticate_from_parts(
     engine: &CorvusEngine,
     parts: &http::request::Parts,
-) -> Result<Principal, String> {
+) -> Result<Principal, &'static str> {
     let token = extract_bearer_from_headers(&parts.headers)
-        .ok_or_else(|| "missing or malformed Authorization Bearer token".to_owned())?;
-    authenticate_bearer_token(engine, &token).await
+        .ok_or("missing or malformed Authorization Bearer token")?;
+    authenticate_bearer_token(engine, &token)
+        .await
+        .map_err(|err| match err {
+            AuthFailure::Unauthorized(msg) => msg,
+            AuthFailure::BackendUnavailable => "authentication backend temporarily unavailable",
+        })
 }
 
 async fn authenticate_bearer_token(
     engine: &CorvusEngine,
     raw_token: &str,
-) -> Result<Principal, String> {
+) -> Result<Principal, AuthFailure> {
     let token_hash = hash_bearer_token(raw_token);
     let principal = engine
         .storage()
         .accounts
         .get_principal_by_token_hash(&token_hash)
         .await
-        .map_err(|err| format!("failed to look up principal: {err}"))?
-        .ok_or_else(|| "bearer token is not recognized".to_owned())?;
+        .map_err(|err| {
+            tracing::error!(error = %err, "MCP bearer token lookup failed");
+            AuthFailure::BackendUnavailable
+        })?
+        .ok_or(AuthFailure::Unauthorized("bearer token is not recognized"))?;
 
     let now = Utc::now();
     if !principal.is_active(now) {
-        return Err(format!(
-            "principal '{}' is revoked or expired",
-            principal.id
+        return Err(AuthFailure::Unauthorized(
+            "bearer token is revoked or expired",
         ));
     }
     Ok(principal)
@@ -307,7 +329,12 @@ pub fn hash_bearer_token(raw_token: &str) -> String {
 }
 
 fn extract_bearer_from_headers(headers: &http::HeaderMap) -> Option<String> {
-    let val = headers.get(AUTHORIZATION)?.to_str().ok()?;
+    let mut all = headers.get_all(AUTHORIZATION).iter();
+    let val = all.next()?.to_str().ok()?;
+    // Reject ambiguous duplicate Authorization headers.
+    if all.next().is_some() {
+        return None;
+    }
     let mut split = val.splitn(2, char::is_whitespace);
     let scheme = split.next()?;
     let creds = split.next()?.trim();

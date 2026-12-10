@@ -6,10 +6,8 @@ on:
       - "v*.*.*"
   workflow_dispatch:
 
-permissions:
-  contents: write
-  packages: write
-  id-token: write
+# Least-privilege default: deny all permissions unless explicitly granted per job.
+permissions: {}
 
 env:
   CARGO_TERM_COLOR: always
@@ -18,6 +16,8 @@ jobs:
   verify-gates:
     name: Release Pre-Flight Gates
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
 
@@ -46,6 +46,8 @@ jobs:
     name: Build Release Binaries (${{ matrix.target }})
     needs: verify-gates
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -103,6 +105,8 @@ jobs:
     name: Generate CycloneDX SBOM & Publish GitHub Release
     needs: build-binaries
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
 
@@ -145,6 +149,10 @@ jobs:
     name: Build & Push Multi-Arch Container Image
     needs: verify-gates
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
     steps:
       - uses: actions/checkout@v4
 

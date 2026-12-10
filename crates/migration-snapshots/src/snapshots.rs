@@ -8,7 +8,7 @@
 //! integrity verification before any restore mutation occurs.
 
 use std::collections::BTreeSet;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
@@ -21,6 +21,10 @@ use sha2::{Digest, Sha256};
 use storage_core::{LocatorRecord, MessageListFilter, StorageBundle, ThreadListFilter};
 
 use crate::MigrationError;
+use crate::safe_fs::{
+    MAX_WALK_DEPTH, ensure_within_canonical_root, read_bounded_file, reject_if_symlink,
+    resolve_safe_relative_path,
+};
 
 /// Snapshot container format version.
 pub const SNAPSHOT_FORMAT_VERSION: u32 = 1;
@@ -33,6 +37,18 @@ pub const MANIFEST_FILENAME: &str = "manifest.json";
 
 /// Filename of the logical JSONL database export inside the snapshot directory.
 pub const DB_EXPORT_FILENAME: &str = "db_export.jsonl";
+
+/// Maximum manifest.json file size accepted during verify/restore (16 MiB).
+pub const MAX_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum length of a single JSONL line inside `db_export.jsonl` (16 MiB).
+pub const MAX_SNAPSHOT_JSONL_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum `db_export.jsonl` total size accepted during verify/restore (256 MiB).
+pub const MAX_DB_EXPORT_BYTES: usize = 256 * 1024 * 1024;
+
+/// Maximum single CAS blob file size accepted during verify/restore (100 MiB).
+pub const MAX_SNAPSHOT_BLOB_BYTES: usize = 100 * 1024 * 1024;
 
 /// Manifest entry verifying a single content-addressed CAS blob in the snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -288,7 +304,7 @@ pub async fn export_snapshot_with_extra_blobs(
             });
         }
         let rel_path = format!("blobs/{}/{}/{}", &sha[0..2], &sha[2..4], sha);
-        let full_path = resolve_safe_snapshot_path(dest_dir, &rel_path)?;
+        let full_path = resolve_safe_relative_path(dest_dir, &rel_path)?;
         if let Some(parent) = full_path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
@@ -318,10 +334,30 @@ pub async fn export_snapshot_with_extra_blobs(
     Ok(manifest)
 }
 
-/// Verifies `manifest.json`, rejects any path traversal, and validates SHA-256
-/// checksums for `db_export.jsonl` and every CAS blob in `snapshot_dir`.
+/// Fully verified in-memory snapshot ready for atomic-order restore without
+/// risking partial-restore corruption from late JSONL parse/checksum errors.
+struct VerifiedSnapshot {
+    manifest: SnapshotManifest,
+    records: Vec<SnapshotRecord>,
+    blobs: Vec<(String, String, Bytes)>,
+}
+
+/// Verifies `manifest.json`, rejects path traversal, symlinks, extra/unlisted files,
+/// oversized JSONL lines, record/size mismatches, and validates SHA-256 checksums
+/// for `db_export.jsonl` and every CAS blob in `snapshot_dir`.
 pub async fn verify_snapshot(snapshot_dir: &Path) -> Result<SnapshotManifest, MigrationError> {
-    let manifest_bytes = tokio::fs::read(snapshot_dir.join(MANIFEST_FILENAME)).await?;
+    let verified = verify_and_load_snapshot(snapshot_dir, false).await?;
+    Ok(verified.manifest)
+}
+
+async fn verify_and_load_snapshot(
+    snapshot_dir: &Path,
+    retain_blobs: bool,
+) -> Result<VerifiedSnapshot, MigrationError> {
+    let root_canon = std::fs::canonicalize(snapshot_dir)?;
+    let manifest_path = snapshot_dir.join(MANIFEST_FILENAME);
+    let manifest_canon = ensure_within_canonical_root(&root_canon, &manifest_path)?;
+    let manifest_bytes = read_bounded_file(&manifest_path, MAX_MANIFEST_BYTES).await?;
     let manifest: SnapshotManifest = serde_json::from_slice(&manifest_bytes)?;
 
     if manifest.format_version != SNAPSHOT_FORMAT_VERSION {
@@ -329,9 +365,30 @@ pub async fn verify_snapshot(snapshot_dir: &Path) -> Result<SnapshotManifest, Mi
             version: manifest.format_version,
         });
     }
+    if manifest.schema_version != SNAPSHOT_SCHEMA_VERSION {
+        return Err(MigrationError::InvalidFormat(format!(
+            "unsupported snapshot schema version {}",
+            manifest.schema_version
+        )));
+    }
+    if !is_valid_sha256_hex(&manifest.db_export_sha256) {
+        return Err(MigrationError::InvalidFormat(
+            "invalid db_export_sha256 in manifest".to_owned(),
+        ));
+    }
 
-    let db_path = resolve_safe_snapshot_path(snapshot_dir, &manifest.db_export_file)?;
-    let db_bytes = tokio::fs::read(&db_path).await?;
+    let mut expected_files: BTreeSet<PathBuf> = BTreeSet::new();
+    expected_files.insert(manifest_canon);
+
+    let db_path = resolve_safe_relative_path(snapshot_dir, &manifest.db_export_file)?;
+    let db_canon = ensure_within_canonical_root(&root_canon, &db_path)?;
+    if !expected_files.insert(db_canon) {
+        return Err(MigrationError::InvalidFormat(
+            "db_export_file collides with manifest.json".to_owned(),
+        ));
+    }
+
+    let db_bytes = read_bounded_file(&db_path, MAX_DB_EXPORT_BYTES).await?;
     let actual_db_sha = sha256_hex(&db_bytes);
     if actual_db_sha != manifest.db_export_sha256 {
         return Err(MigrationError::ChecksumMismatch {
@@ -341,6 +398,43 @@ pub async fn verify_snapshot(snapshot_dir: &Path) -> Result<SnapshotManifest, Mi
         });
     }
 
+    // Parse and validate every JSONL line upfront (enforcing per-line size cap and
+    // exact record count so restore can never halt halfway on malformed JSONL!).
+    let db_text = String::from_utf8(db_bytes).map_err(|_| {
+        MigrationError::InvalidFormat("db_export.jsonl is not valid UTF-8".to_owned())
+    })?;
+    let mut records = Vec::with_capacity(manifest.total_records);
+    for (line_idx, raw_line) in db_text.split('\n').enumerate() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.len() > MAX_SNAPSHOT_JSONL_LINE_BYTES {
+            return Err(MigrationError::InvalidFormat(format!(
+                "db_export.jsonl line {} ({} bytes) exceeds cap of {MAX_SNAPSHOT_JSONL_LINE_BYTES} bytes",
+                line_idx + 1,
+                line.len()
+            )));
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let record: SnapshotRecord = serde_json::from_str(trimmed)?;
+        records.push(record);
+    }
+    if records.len() != manifest.total_records {
+        return Err(MigrationError::InvalidFormat(format!(
+            "db_export.jsonl contained {} records, but manifest declared {}",
+            records.len(),
+            manifest.total_records
+        )));
+    }
+
+    let mut total_blob_bytes = 0u64;
+    let mut verified_blobs = Vec::with_capacity(if retain_blobs {
+        manifest.blobs.len()
+    } else {
+        0
+    });
+
     for entry in &manifest.blobs {
         if !is_valid_sha256_hex(&entry.sha256) {
             return Err(MigrationError::InvalidFormat(format!(
@@ -348,8 +442,22 @@ pub async fn verify_snapshot(snapshot_dir: &Path) -> Result<SnapshotManifest, Mi
                 entry.sha256
             )));
         }
-        let blob_path = resolve_safe_snapshot_path(snapshot_dir, &entry.relative_path)?;
-        let blob_bytes = tokio::fs::read(&blob_path).await?;
+        let blob_path = resolve_safe_relative_path(snapshot_dir, &entry.relative_path)?;
+        let blob_canon = ensure_within_canonical_root(&root_canon, &blob_path)?;
+        if !expected_files.insert(blob_canon) {
+            return Err(MigrationError::InvalidFormat(format!(
+                "duplicate or colliding snapshot file path '{}'",
+                entry.relative_path
+            )));
+        }
+        let blob_bytes = read_bounded_file(&blob_path, MAX_SNAPSHOT_BLOB_BYTES).await?;
+        let actual_len = blob_bytes.len() as u64;
+        if actual_len != entry.size_bytes {
+            return Err(MigrationError::InvalidFormat(format!(
+                "blob '{}' size mismatch: manifest declared {}, actual {actual_len}",
+                entry.relative_path, entry.size_bytes
+            )));
+        }
         let actual_blob_sha = sha256_hex(&blob_bytes);
         if actual_blob_sha != entry.sha256 {
             return Err(MigrationError::ChecksumMismatch {
@@ -358,30 +466,89 @@ pub async fn verify_snapshot(snapshot_dir: &Path) -> Result<SnapshotManifest, Mi
                 actual: actual_blob_sha,
             });
         }
+        total_blob_bytes = total_blob_bytes.saturating_add(actual_len);
+        if retain_blobs {
+            verified_blobs.push((
+                entry.relative_path.clone(),
+                entry.sha256.clone(),
+                Bytes::from(blob_bytes),
+            ));
+        }
     }
 
-    Ok(manifest)
+    if total_blob_bytes != manifest.total_blob_bytes {
+        return Err(MigrationError::InvalidFormat(format!(
+            "total blob bytes mismatch: manifest declared {}, actual {total_blob_bytes}",
+            manifest.total_blob_bytes
+        )));
+    }
+
+    // Reject any extra/unlisted files or symlinks anywhere inside `snapshot_dir`.
+    let mut disk_files = BTreeSet::new();
+    collect_snapshot_disk_files(&root_canon, snapshot_dir, 0, &mut disk_files)?;
+    for found in &disk_files {
+        if !expected_files.contains(found) {
+            return Err(MigrationError::InvalidFormat(format!(
+                "unexpected unlisted file in snapshot directory: '{}'",
+                found.display()
+            )));
+        }
+    }
+
+    Ok(VerifiedSnapshot {
+        manifest,
+        records,
+        blobs: verified_blobs,
+    })
 }
 
-/// Verifies snapshot integrity fail-closed, then restores all CAS blobs and
-/// logical DB records into `storage`.
+fn collect_snapshot_disk_files(
+    root_canon: &Path,
+    dir: &Path,
+    depth: usize,
+    out: &mut BTreeSet<PathBuf>,
+) -> Result<(), MigrationError> {
+    if depth > MAX_WALK_DEPTH {
+        return Err(MigrationError::PathTraversal {
+            path: dir.display().to_string(),
+        });
+    }
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = reject_if_symlink(&path)?;
+        let canon = ensure_within_canonical_root(root_canon, &path)?;
+        if meta.file_type().is_dir() {
+            collect_snapshot_disk_files(root_canon, &path, depth + 1, out)?;
+        } else if meta.file_type().is_file() {
+            out.insert(canon);
+        } else {
+            return Err(MigrationError::InvalidFormat(format!(
+                "unsupported non-regular filesystem entry in snapshot: '{}'",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Verifies snapshot integrity fail-closed (manifest, checksums, JSONL syntax,
+/// extra files, symlinks) before applying any mutation to `storage`.
 pub async fn restore_snapshot(
     storage: &StorageBundle,
     snapshot_dir: &Path,
 ) -> Result<RestoreSummary, MigrationError> {
-    let manifest = verify_snapshot(snapshot_dir).await?;
+    let verified = verify_and_load_snapshot(snapshot_dir, true).await?;
     let mut summary = RestoreSummary::default();
 
-    // 1. Restore verified CAS blobs first so restored attachment/message references resolve immediately.
-    for entry in &manifest.blobs {
-        let blob_path = resolve_safe_snapshot_path(snapshot_dir, &entry.relative_path)?;
-        let bytes = tokio::fs::read(&blob_path).await?;
+    // 1. Restore pre-verified CAS blobs first so attachment/message references resolve immediately.
+    for (rel_path, expected_sha, bytes) in verified.blobs {
         let len = bytes.len() as u64;
-        let meta = storage.blobs.put_bytes(Bytes::from(bytes)).await?;
-        if meta.sha256 != entry.sha256 {
+        let meta = storage.blobs.put_bytes(bytes).await?;
+        if meta.sha256 != expected_sha {
             return Err(MigrationError::ChecksumMismatch {
-                target: entry.relative_path.clone(),
-                expected: entry.sha256.clone(),
+                target: rel_path,
+                expected: expected_sha,
                 actual: meta.sha256,
             });
         }
@@ -389,15 +556,8 @@ pub async fn restore_snapshot(
         summary.blob_bytes_restored = summary.blob_bytes_restored.saturating_add(len);
     }
 
-    // 2. Replay logical DB JSONL records.
-    let db_path = resolve_safe_snapshot_path(snapshot_dir, &manifest.db_export_file)?;
-    let db_text = tokio::fs::read_to_string(&db_path).await?;
-    for line in db_text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let record: SnapshotRecord = serde_json::from_str(trimmed)?;
+    // 2. Replay pre-parsed logical DB records in FK-safe order.
+    for record in verified.records {
         apply_snapshot_record(storage, record).await?;
         summary.records_restored += 1;
     }
@@ -437,33 +597,6 @@ async fn apply_snapshot_record(
         SnapshotRecord::Locator(l) => storage.mail.upsert_locator(&l).await?,
     }
     Ok(())
-}
-
-/// Validates `relative_path` against path traversal and resolves it inside `root`.
-fn resolve_safe_snapshot_path(root: &Path, relative_path: &str) -> Result<PathBuf, MigrationError> {
-    if relative_path.is_empty()
-        || relative_path.contains('\0')
-        || relative_path.starts_with('/')
-        || relative_path.starts_with('\\')
-    {
-        return Err(MigrationError::PathTraversal {
-            path: relative_path.to_owned(),
-        });
-    }
-    let normalized = relative_path.replace('\\', "/");
-    let mut joined = root.to_path_buf();
-    for comp in Path::new(&normalized).components() {
-        match comp {
-            Component::Normal(part) => joined.push(part),
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(MigrationError::PathTraversal {
-                    path: relative_path.to_owned(),
-                });
-            }
-        }
-    }
-    Ok(joined)
 }
 
 fn is_valid_sha256_hex(candidate: &str) -> bool {

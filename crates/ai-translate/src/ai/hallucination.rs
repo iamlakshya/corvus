@@ -9,6 +9,8 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
+use crate::translate::dom_safe::starts_with_ignore_ascii_case;
+
 /// Diff report comparing generated URLs, emails, and phone numbers against the
 /// verified source email thread.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -27,24 +29,38 @@ pub struct HallucinationReport {
 /// diffs them against the verified entities present in `source_thread_text`.
 #[must_use]
 pub fn check_hallucinations(source_thread_text: &str, generated_text: &str) -> HallucinationReport {
-    let source_urls: BTreeSet<String> = extract_urls(source_thread_text)
+    let source_scan = NormalizedScan::new(source_thread_text);
+    let gen_scan = NormalizedScan::new(generated_text);
+
+    let source_urls: BTreeSet<String> = extract_urls(&source_scan)
         .into_iter()
-        .map(|s| canonicalize_url(&s.raw))
+        .map(|s| canonicalize_url(&s.clean))
         .collect();
-    let source_emails: BTreeSet<String> = extract_emails(source_thread_text)
+    let source_emails: BTreeSet<String> = extract_emails(&source_scan)
         .into_iter()
-        .map(|s| s.raw.to_ascii_lowercase())
+        .map(|s| canonicalize_email(&s.clean))
         .collect();
-    let source_phones: BTreeSet<String> = extract_phones(source_thread_text)
+    let source_phones: BTreeSet<String> = extract_phones(&source_scan)
         .into_iter()
-        .map(|s| canonicalize_phone(&s.raw))
+        .map(|s| canonicalize_phone(&s.clean))
         .collect();
 
     let mut verified_urls = BTreeSet::new();
     let mut fabricated_urls = BTreeSet::new();
-    for url in extract_urls(generated_text) {
-        let canon = canonicalize_url(&url.raw);
-        if source_urls.contains(&canon) {
+    for url in extract_urls(&gen_scan) {
+        let canon = canonicalize_url(&url.clean);
+        let is_verified = if is_always_dangerous_scheme(&canon) {
+            false
+        } else if source_urls.contains(&canon) {
+            true
+        } else if let Some(addr) = canon.strip_prefix("mailto:") {
+            source_emails.contains(&canonicalize_email(addr.split('?').next().unwrap_or(addr)))
+        } else if let Some(num) = canon.strip_prefix("tel:") {
+            source_phones.contains(&canonicalize_phone(num))
+        } else {
+            false
+        };
+        if is_verified {
             verified_urls.insert(url.raw);
         } else {
             fabricated_urls.insert(url.raw);
@@ -53,8 +69,8 @@ pub fn check_hallucinations(source_thread_text: &str, generated_text: &str) -> H
 
     let mut verified_emails = BTreeSet::new();
     let mut fabricated_emails = BTreeSet::new();
-    for email in extract_emails(generated_text) {
-        let canon = email.raw.to_ascii_lowercase();
+    for email in extract_emails(&gen_scan) {
+        let canon = canonicalize_email(&email.clean);
         if source_emails.contains(&canon) {
             verified_emails.insert(email.raw);
         } else {
@@ -64,8 +80,8 @@ pub fn check_hallucinations(source_thread_text: &str, generated_text: &str) -> H
 
     let mut verified_phones = BTreeSet::new();
     let mut fabricated_phones = BTreeSet::new();
-    for phone in extract_phones(generated_text) {
-        let canon = canonicalize_phone(&phone.raw);
+    for phone in extract_phones(&gen_scan) {
+        let canon = canonicalize_phone(&phone.clean);
         if source_phones.contains(&canon) {
             verified_phones.insert(phone.raw);
         } else {
@@ -93,26 +109,104 @@ pub fn check_hallucinations(source_thread_text: &str, generated_text: &str) -> H
 #[must_use]
 pub fn strip_fabricated_entities(generated_text: &str, report: &HallucinationReport) -> String {
     let mut out = generated_text.to_owned();
-    for url in &report.fabricated_urls {
+    // Replace longest matches first so shorter prefixes never leave trailing fragments.
+    let mut urls: Vec<&str> = report.fabricated_urls.iter().map(String::as_str).collect();
+    urls.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    for url in urls {
         out = out.replace(url, "[REDACTED_UNVERIFIED_URL]");
     }
-    for email in &report.fabricated_emails {
+
+    let mut emails: Vec<&str> = report
+        .fabricated_emails
+        .iter()
+        .map(String::as_str)
+        .collect();
+    emails.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    for email in emails {
         out = out.replace(email, "[REDACTED_UNVERIFIED_EMAIL]");
     }
-    for phone in &report.fabricated_phones {
+
+    let mut phones: Vec<&str> = report
+        .fabricated_phones
+        .iter()
+        .map(String::as_str)
+        .collect();
+    phones.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    for phone in phones {
         out = out.replace(phone, "[REDACTED_UNVERIFIED_PHONE]");
     }
     out
 }
 
+/// Invisible-char-stripped view over `raw` preserving exact byte offsets back into `raw`
+/// so zero-width obfuscated phishing links (`https://phish\u{200B}.evil`) are still caught
+/// and redacted cleanly.
+struct NormalizedScan<'a> {
+    raw: &'a str,
+    clean: String,
+    /// Maps each byte offset in `clean` to its originating byte offset in `raw`.
+    byte_map: Vec<usize>,
+}
+
+impl<'a> NormalizedScan<'a> {
+    fn new(raw: &'a str) -> Self {
+        let mut clean = String::with_capacity(raw.len());
+        let mut byte_map = Vec::with_capacity(raw.len() + 1);
+        for (orig_idx, ch) in raw.char_indices() {
+            if is_obfuscation_invisible(ch) {
+                continue;
+            }
+            let mut buf = [0u8; 4];
+            let encoded = ch.encode_utf8(&mut buf);
+            for _ in 0..encoded.len() {
+                byte_map.push(orig_idx);
+            }
+            clean.push(ch);
+        }
+        byte_map.push(raw.len());
+        Self {
+            raw,
+            clean,
+            byte_map,
+        }
+    }
+
+    fn raw_slice(&self, clean_start: usize, clean_end: usize) -> &str {
+        let orig_start = self.byte_map.get(clean_start).copied().unwrap_or(0);
+        let orig_end = if clean_end >= self.clean.len() {
+            self.raw.len()
+        } else {
+            self.byte_map
+                .get(clean_end)
+                .copied()
+                .unwrap_or(self.raw.len())
+        };
+        self.raw.get(orig_start..orig_end).unwrap_or("")
+    }
+}
+
+fn is_obfuscation_invisible(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
 #[derive(Debug, Clone)]
 struct ExtractedEntity {
     raw: String,
+    clean: String,
     start: usize,
     end: usize,
 }
 
-fn extract_urls(text: &str) -> Vec<ExtractedEntity> {
+fn extract_urls(scan: &NormalizedScan<'_>) -> Vec<ExtractedEntity> {
+    let text = scan.clean.as_str();
     let mut results = Vec::new();
     let bytes = text.as_bytes();
     let mut i = 0usize;
@@ -120,7 +214,8 @@ fn extract_urls(text: &str) -> Vec<ExtractedEntity> {
     while i < bytes.len() {
         if let Some(end) = match_url_span(text, i) {
             results.push(ExtractedEntity {
-                raw: text[i..end].to_owned(),
+                raw: scan.raw_slice(i, end).to_owned(),
+                clean: text[i..end].to_owned(),
                 start: i,
                 end,
             });
@@ -133,17 +228,30 @@ fn extract_urls(text: &str) -> Vec<ExtractedEntity> {
     results
 }
 
+const URL_PREFIXES: &[&[u8]] = &[
+    b"https://",
+    b"http://",
+    b"hxxps://",
+    b"hxxp://",
+    b"ftp://",
+    b"ftps://",
+    b"www.",
+    b"javascript:",
+    b"vbscript:",
+    b"data:",
+    b"mailto:",
+    b"tel:",
+];
+
 fn match_url_span(text: &str, start: usize) -> Option<usize> {
     if start > 0 && text.as_bytes()[start - 1].is_ascii_alphanumeric() {
         return None;
     }
     let rest = &text[start..];
-    let head = rest.get(..8).unwrap_or(rest).to_ascii_lowercase();
-    let is_scheme =
-        head.starts_with("https://") || head.starts_with("http://") || head.starts_with("www.");
-    if !is_scheme {
-        return None;
-    }
+    let rest_bytes = rest.as_bytes();
+    let matched_prefix = URL_PREFIXES
+        .iter()
+        .find(|p| starts_with_ignore_ascii_case(rest_bytes, p))?;
 
     let mut end = start;
     for (rel, ch) in rest.char_indices() {
@@ -152,44 +260,142 @@ fn match_url_span(text: &str, start: usize) -> Option<usize> {
         }
         end = start + rel + ch.len_utf8();
     }
-    while end > start
-        && matches!(
-            text.as_bytes()[end - 1],
-            b'.' | b',' | b';' | b')' | b']' | b'!' | b'?' | b':'
-        )
-    {
-        end -= 1;
+    while end > start {
+        let last = text.as_bytes()[end - 1];
+        let strip = match last {
+            b'.' | b',' | b';' | b'!' | b'?' | b':' => true,
+            b')' => {
+                let slice = &text[start..end];
+                slice.bytes().filter(|&b| b == b')').count()
+                    > slice.bytes().filter(|&b| b == b'(').count()
+            }
+            b']' => {
+                let slice = &text[start..end];
+                slice.bytes().filter(|&b| b == b']').count()
+                    > slice.bytes().filter(|&b| b == b'[').count()
+            }
+            _ => false,
+        };
+        if strip {
+            end -= 1;
+        } else {
+            break;
+        }
     }
+
     let candidate = &text[start..end];
-    if candidate.len() < 8 {
+    if candidate.len() <= matched_prefix.len() {
         return None;
     }
-    if candidate.to_ascii_lowercase().starts_with("www.") && !candidate[4..].contains('.') {
+    if matched_prefix.eq_ignore_ascii_case(b"www.")
+        && (candidate.len() < 8 || !candidate[4..].contains('.'))
+    {
+        return None;
+    }
+    if matched_prefix.eq_ignore_ascii_case(b"mailto:") && !candidate.contains('@') {
+        return None;
+    }
+    if matched_prefix.eq_ignore_ascii_case(b"tel:")
+        && candidate[4..].chars().filter(char::is_ascii_digit).count() < 7
+    {
         return None;
     }
     Some(end)
 }
 
+fn is_always_dangerous_scheme(canonical_url: &str) -> bool {
+    canonical_url.starts_with("javascript:")
+        || canonical_url.starts_with("vbscript:")
+        || canonical_url.starts_with("data:")
+}
+
 fn canonicalize_url(raw: &str) -> String {
     let trimmed = raw.trim().trim_end_matches('/');
-    let with_scheme = if trimmed.to_ascii_lowercase().starts_with("www.") {
+    let trimmed_bytes = trimmed.as_bytes();
+    let normalized_scheme = if starts_with_ignore_ascii_case(trimmed_bytes, b"hxxps://") {
+        format!("https://{}", &trimmed[8..])
+    } else if starts_with_ignore_ascii_case(trimmed_bytes, b"hxxp://") {
+        format!("http://{}", &trimmed[7..])
+    } else if starts_with_ignore_ascii_case(trimmed_bytes, b"www.") {
         format!("https://{trimmed}")
     } else {
         trimmed.to_owned()
     };
-    if let Ok(mut parsed) = url::Url::parse(&with_scheme) {
+
+    if let Ok(mut parsed) = url::Url::parse(&normalized_scheme) {
         parsed.set_fragment(None);
+        // Normalize `http` and `https` together when comparing host+path so `www.` or
+        // protocol-upgraded references don't trigger false positives, while keeping
+        // non-HTTP schemes (`ftp`, `mailto`, `javascript`, `data`, etc.) distinct.
+        if parsed.scheme() == "http" {
+            let _ = parsed.set_scheme("https");
+        }
+        // `url::Url::parse` already lowercases scheme/host, converts IDN hosts to punycode,
+        // and strips default ports (:80 / :443). Normalize percent-encoding on path & query.
+        let norm_path = normalize_percent_encoding(parsed.path());
+        parsed.set_path(&norm_path);
+        if let Some(q) = parsed.query() {
+            let norm_q = normalize_percent_encoding(q);
+            parsed.set_query(Some(&norm_q));
+        }
         let mut normalized = parsed.to_string();
         while normalized.ends_with('/') {
             normalized.pop();
         }
         normalized
     } else {
-        with_scheme.to_ascii_lowercase()
+        normalize_percent_encoding(&normalized_scheme).to_ascii_lowercase()
     }
 }
 
-fn extract_emails(text: &str) -> Vec<ExtractedEntity> {
+/// Decodes percent-encoded RFC 3986 unreserved characters (`ALPHA / DIGIT / - . _ ~`)
+/// and normalizes remaining `%xx` hex digits to uppercase so `%64%6f%63` == `doc`
+/// and `%2f` == `%2F`.
+fn normalize_percent_encoding(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            let decoded = (hi << 4) | lo;
+            if decoded.is_ascii_alphanumeric() || matches!(decoded, b'-' | b'.' | b'_' | b'~') {
+                out.push(char::from(decoded));
+            } else {
+                out.push('%');
+                out.push(char::from(bytes[i + 1].to_ascii_uppercase()));
+                out.push(char::from(bytes[i + 2].to_ascii_uppercase()));
+            }
+            i += 3;
+            continue;
+        }
+        if let Some(ch) = input[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn canonicalize_email(raw: &str) -> String {
+    raw.trim().to_ascii_lowercase()
+}
+
+fn extract_emails(scan: &NormalizedScan<'_>) -> Vec<ExtractedEntity> {
+    let text = scan.clean.as_str();
     let mut results = Vec::new();
     let bytes = text.as_bytes();
     let mut i = 0usize;
@@ -197,7 +403,8 @@ fn extract_emails(text: &str) -> Vec<ExtractedEntity> {
     while i < bytes.len() {
         if let Some(end) = match_email_span(text, i) {
             results.push(ExtractedEntity {
-                raw: text[i..end].to_owned(),
+                raw: scan.raw_slice(i, end).to_owned(),
+                clean: text[i..end].to_owned(),
                 start: i,
                 end,
             });
@@ -249,9 +456,13 @@ fn is_email_local(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-')
 }
 
-fn extract_phones(text: &str) -> Vec<ExtractedEntity> {
-    // Exclude spans already inside URLs so long numeric URL IDs are never flagged as phones.
-    let url_spans = extract_urls(text);
+fn extract_phones(scan: &NormalizedScan<'_>) -> Vec<ExtractedEntity> {
+    // Exclude non-`tel:` URL spans so long numeric URL IDs are never flagged as phones.
+    let url_spans: Vec<ExtractedEntity> = extract_urls(scan)
+        .into_iter()
+        .filter(|u| !starts_with_ignore_ascii_case(u.clean.as_bytes(), b"tel:"))
+        .collect();
+    let text = scan.clean.as_str();
     let mut results = Vec::new();
     let bytes = text.as_bytes();
     let mut i = 0usize;
@@ -262,9 +473,14 @@ fn extract_phones(text: &str) -> Vec<ExtractedEntity> {
             continue;
         }
         if let Some(end) = match_phone_span(text, i) {
-            let raw = text[i..end].trim().to_owned();
-            if !looks_like_date(&raw) {
-                results.push(ExtractedEntity { raw, start: i, end });
+            let clean = text[i..end].trim().to_owned();
+            if !looks_like_date(&clean) {
+                results.push(ExtractedEntity {
+                    raw: scan.raw_slice(i, end).trim().to_owned(),
+                    clean,
+                    start: i,
+                    end,
+                });
             }
             i = end;
             continue;
@@ -273,6 +489,13 @@ fn extract_phones(text: &str) -> Vec<ExtractedEntity> {
         i += step;
     }
     results
+}
+
+fn is_phone_separator(ch: char) -> bool {
+    matches!(
+        ch,
+        '-' | ' ' | '.' | '\u{00A0}' | '\u{2010}'..='\u{2015}' | '\u{2212}'
+    )
 }
 
 fn match_phone_span(text: &str, start: usize) -> Option<usize> {
@@ -298,29 +521,29 @@ fn match_phone_span(text: &str, start: usize) -> Option<usize> {
     }
 
     while i < bytes.len() {
-        let b = bytes[i];
-        if b.is_ascii_digit() {
+        let Some(ch) = text[i..].chars().next() else {
+            break;
+        };
+        let ch_len = ch.len_utf8();
+        if ch.is_ascii_digit() {
             digit_count += 1;
-            i += 1;
-        } else if matches!(b, b'-' | b' ' | b'.') {
-            // Stop before double whitespace or trailing punctuation without following digits.
-            if bytes
-                .get(i + 1)
-                .is_some_and(|n| n.is_ascii_digit() || *n == b'(')
-            {
+            i += ch_len;
+        } else if is_phone_separator(ch) {
+            let next_ch = text[i + ch_len..].chars().next();
+            if next_ch.is_some_and(|n| n.is_ascii_digit() || n == '(') {
                 has_separator_or_plus = true;
-                i += 1;
+                i += ch_len;
             } else {
                 break;
             }
-        } else if b == b'(' && open_parens == 0 {
+        } else if ch == '(' && open_parens == 0 {
             open_parens += 1;
             has_separator_or_plus = true;
-            i += 1;
-        } else if b == b')' && open_parens == 1 {
+            i += ch_len;
+        } else if ch == ')' && open_parens == 1 {
             open_parens = 0;
             has_separator_or_plus = true;
-            i += 1;
+            i += ch_len;
         } else {
             break;
         }
@@ -329,14 +552,21 @@ fn match_phone_span(text: &str, start: usize) -> Option<usize> {
     if open_parens != 0 {
         return None;
     }
-    while i > start && matches!(bytes[i - 1], b'-' | b' ' | b'.') {
-        i -= 1;
+    while i > start {
+        let Some(last) = text[start..i].chars().next_back() else {
+            break;
+        };
+        if is_phone_separator(last) {
+            i -= last.len_utf8();
+        } else {
+            break;
+        }
     }
-    if bytes.get(i).is_some_and(|b| b.is_ascii_alphabetic()) {
+    if bytes.get(i).is_some_and(u8::is_ascii_alphabetic) {
         return None;
     }
 
-    // Require 7..=15 digits (ITU E.164) and at least one phone formatting cue (`+`, `-`, ` `, `.`, `()`).
+    // Require 7..=15 digits (ITU E.164) and at least one phone formatting cue.
     if !(7..=15).contains(&digit_count) || !has_separator_or_plus {
         return None;
     }
@@ -344,14 +574,23 @@ fn match_phone_span(text: &str, start: usize) -> Option<usize> {
 }
 
 fn looks_like_date(raw: &str) -> bool {
-    // Reject ISO dates like `2026-12-10` or `2026.12.10`.
     let parts: Vec<&str> = raw.split(['-', '.', '/']).collect();
-    if parts.len() == 3 {
-        let is_ymd = parts[0].len() == 4
-            && parts[1].len() == 2
-            && parts[2].len() == 2
-            && parts.iter().all(|p| p.bytes().all(|b| b.is_ascii_digit()));
-        if is_ymd {
+    if parts.len() != 3
+        || !parts
+            .iter()
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    // Reject ISO dates like `2026-12-10` or `2026.12.10`.
+    if parts[0].len() == 4 && parts[1].len() == 2 && parts[2].len() == 2 {
+        return true;
+    }
+    // Reject `DD-MM-YYYY` / `MM-DD-YYYY` dates like `10-12-2026`.
+    if parts[0].len() == 2 && parts[1].len() == 2 && parts[2].len() == 4 {
+        let p0 = parts[0].parse::<u32>().unwrap_or(99);
+        let p1 = parts[1].parse::<u32>().unwrap_or(99);
+        if (1..=31).contains(&p0) && (1..=31).contains(&p1) && (p0 <= 12 || p1 <= 12) {
             return true;
         }
     }
@@ -359,10 +598,15 @@ fn looks_like_date(raw: &str) -> bool {
 }
 
 fn canonicalize_phone(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let mut digits: String = trimmed.chars().filter(char::is_ascii_digit).collect();
+    // Strip optional UK/EU trunk `(0)` inserted after country code (e.g. `+44 (0) 20 7946 0958`).
+    let without_trunk = raw.trim().replace("(0)", "");
+    let mut digits: String = without_trunk.chars().filter(char::is_ascii_digit).collect();
+    // Normalize `00` international dialing prefix (e.g. `0044 20 7946 0958` -> `442079460958`).
+    if digits.len() > 10 && digits.starts_with("00") {
+        digits = digits[2..].to_owned();
+    }
+    // Normalize North American `+1-415-555-0199` vs `(415) 555-0199`.
     if digits.len() == 11 && digits.starts_with('1') {
-        // Normalize North American `+1-555-0100` vs `555-0100` / `1-800-555-0100`.
         digits = digits[1..].to_owned();
     }
     digits

@@ -9,6 +9,7 @@
 //! traits (`StorageBundle`, `MailStore`, `AccountAndPrincipalStore`, `BlobCasStore`).
 
 pub mod importers;
+mod safe_fs;
 pub mod snapshots;
 
 use thiserror::Error;

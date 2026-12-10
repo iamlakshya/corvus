@@ -7,6 +7,7 @@ use storage_core::StorageBundle;
 
 use crate::MigrationError;
 use crate::importers::{ImportOptions, ImportSummary, RawImportMessage, ingest_raw_message};
+use crate::safe_fs::{ensure_within_canonical_root, read_bounded_file};
 
 /// Parses standard Maildir filename info flags (`:2,DFPRST` or `;2,DFPRST` on Windows/NTFS).
 ///
@@ -48,24 +49,46 @@ pub fn parse_maildir_flags(filename: &str) -> Vec<Keyword> {
     keywords
 }
 
-/// Imports all messages from a Maildir root (`cur/` and `new/`, ignoring `tmp/`).
+/// Imports all messages from a Maildir root (`cur/` and `new/`, ignoring `tmp/`),
+/// strictly rejecting symlink escapes and oversized files.
 pub async fn import_maildir(
     storage: &StorageBundle,
     opts: &ImportOptions,
     maildir_root: &Path,
 ) -> Result<ImportSummary, MigrationError> {
     let mut summary = ImportSummary::new("maildir");
+    let root_canon = std::fs::canonicalize(maildir_root)?;
 
     let mut entries: Vec<PathBuf> = Vec::new();
     for subdir in ["cur", "new"] {
         let dir = maildir_root.join(subdir);
-        if !dir.is_dir() {
-            continue;
+        match std::fs::symlink_metadata(&dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(MigrationError::PathTraversal {
+                        path: dir.display().to_string(),
+                    });
+                }
+                if !meta.file_type().is_dir() {
+                    continue;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(MigrationError::Io(err)),
         }
+        ensure_within_canonical_root(&root_canon, &dir)?;
+
         let mut rd = tokio::fs::read_dir(&dir).await?;
         while let Some(entry) = rd.next_entry().await? {
             let path = entry.path();
-            if path.is_file() {
+            let ft = entry.file_type().await?;
+            if ft.is_symlink() {
+                return Err(MigrationError::PathTraversal {
+                    path: path.display().to_string(),
+                });
+            }
+            if ft.is_file() {
+                ensure_within_canonical_root(&root_canon, &path)?;
                 entries.push(path);
             }
         }
@@ -82,8 +105,9 @@ pub async fn import_maildir(
             continue;
         }
         let keywords = parse_maildir_flags(&filename);
-        let raw_mime = match tokio::fs::read(&path).await {
+        let raw_mime = match read_bounded_file(&path, opts.max_message_bytes).await {
             Ok(bytes) => bytes,
+            Err(err @ MigrationError::PathTraversal { .. }) => return Err(err),
             Err(err) => {
                 summary.errors.push(format!("{filename}: {err}"));
                 continue;

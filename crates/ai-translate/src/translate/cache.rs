@@ -8,13 +8,15 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::translate::dom_safe::ContentKind;
+
 /// Default cache retention period (15 days).
 pub const DEFAULT_TRANSLATION_CACHE_TTL_DAYS: i64 = 15;
 
 /// Default maximum number of cached translations kept in memory.
 pub const DEFAULT_TRANSLATION_CACHE_MAX_ENTRIES: usize = 10_000;
 
-/// Deterministic content-hashed cache key (`sha256(source_text + target_lang + provider_id)`).
+/// Deterministic content-hashed cache key (`sha256(source_text + target_lang + provider_id + options)`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TranslationCacheKey(String);
 
@@ -22,12 +24,47 @@ impl TranslationCacheKey {
     /// Computes the canonical SHA-256 hex digest for `(source_text, target_lang, provider_id)`.
     #[must_use]
     pub fn compute(source_text: &str, target_lang: &str, provider_id: &str) -> Self {
+        Self::compute_for_request(
+            source_text,
+            ContentKind::PlainText,
+            None,
+            target_lang,
+            provider_id,
+            true,
+            true,
+        )
+    }
+
+    /// Computes a collision-free length-prefixed SHA-256 cache key incorporating
+    /// `content_kind`, optional `source_lang`, and PII handling flags.
+    #[must_use]
+    pub fn compute_for_request(
+        source_text: &str,
+        content_kind: ContentKind,
+        source_lang: Option<&str>,
+        target_lang: &str,
+        provider_id: &str,
+        redact_pii: bool,
+        restore_pii_locally: bool,
+    ) -> Self {
         let mut hasher = Sha256::new();
-        hasher.update(source_text.as_bytes());
-        hasher.update([0x00]);
-        hasher.update(target_lang.trim().to_ascii_lowercase().as_bytes());
-        hasher.update([0x00]);
-        hasher.update(provider_id.trim().to_ascii_lowercase().as_bytes());
+        update_len_prefixed(&mut hasher, source_text.as_bytes());
+        let kind_tag: &[u8] = match content_kind {
+            ContentKind::PlainText => b"plain_text",
+            ContentKind::Html => b"html",
+            ContentKind::Markdown => b"markdown",
+        };
+        update_len_prefixed(&mut hasher, kind_tag);
+        let norm_src = source_lang
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty() && s != "auto")
+            .unwrap_or_default();
+        update_len_prefixed(&mut hasher, norm_src.as_bytes());
+        let norm_target = target_lang.trim().to_ascii_lowercase();
+        update_len_prefixed(&mut hasher, norm_target.as_bytes());
+        let norm_provider = provider_id.trim().to_ascii_lowercase();
+        update_len_prefixed(&mut hasher, norm_provider.as_bytes());
+        hasher.update([u8::from(redact_pii), u8::from(restore_pii_locally)]);
         Self(hex::encode(hasher.finalize()))
     }
 
@@ -35,6 +72,11 @@ impl TranslationCacheKey {
     pub fn as_hex(&self) -> &str {
         &self.0
     }
+}
+
+fn update_len_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
+    hasher.update((bytes.len() as u64).to_be_bytes());
+    hasher.update(bytes);
 }
 
 /// Cached translation payload stored alongside expiry metadata.

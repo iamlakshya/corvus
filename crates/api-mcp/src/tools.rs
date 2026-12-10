@@ -47,11 +47,27 @@ impl CallerEffectiveSummary {
         let accounts = workspace.accounts().list_accounts(None).await?;
 
         let union_permissions = if accounts.is_empty() {
-            workspace
+            // Only fall back to `L1 ∩ L4` when the instance genuinely has zero accounts
+            // enrolled AND the principal is not restricted to a disallowed/empty scope.
+            let any_account_exists = !workspace
                 .engine()
-                .instance_policy()
-                .resolve()
-                .intersection(principal.policy.resolve())
+                .storage()
+                .accounts
+                .list_accounts(None)
+                .await
+                .map_err(|err| CorvusError::Internal {
+                    detail: err.to_string(),
+                })?
+                .is_empty();
+            if any_account_exists || principal.scope.allowed_accounts.is_some() {
+                PermissionSet::empty()
+            } else {
+                workspace
+                    .engine()
+                    .instance_policy()
+                    .resolve()
+                    .intersection(principal.policy.resolve())
+            }
         } else {
             let mut acc_union = PermissionSet::empty();
             for acc in accounts {
@@ -232,7 +248,7 @@ async fn handle_mail_list_threads(
                 "account_id": t.account_id,
                 "subject": spotlight.wrap_opt(t.subject.as_deref()),
                 "snippet": spotlight.wrap_opt(t.snippet.as_deref()),
-                "participants": t.participants,
+                "participants": spotlight_addresses(&mut spotlight, &t.participants),
                 "message_count": t.message_count,
                 "unread_count": t.unread_count,
                 "has_attachments": t.has_attachments,
@@ -294,9 +310,9 @@ async fn handle_mail_read_thread_context(
                 .collect();
             json!({
                 "message_id": turn.message_id,
-                "from": turn.from,
-                "to": turn.to,
-                "cc": turn.cc,
+                "from": spotlight_addresses(&mut spotlight, &turn.from),
+                "to": spotlight_addresses(&mut spotlight, &turn.to),
+                "cc": spotlight_addresses(&mut spotlight, &turn.cc),
                 "sent_at": turn.sent_at,
                 "received_at": turn.received_at,
                 "keywords": turn.keywords,
@@ -311,7 +327,7 @@ async fn handle_mail_read_thread_context(
             "thread_id": ctx.thread_id,
             "account_id": ctx.account_id,
             "subject": subject,
-            "participants": ctx.participants,
+            "participants": spotlight_addresses(&mut spotlight, &ctx.participants),
             "message_count": ctx.message_count,
             "unread_count": ctx.unread_count,
             "latest_verification_code": ctx.latest_verification_code,
@@ -365,7 +381,7 @@ async fn handle_mail_search(
                 "thread_id": h.thread_id,
                 "subject": spotlight.wrap_opt(h.subject.as_deref()),
                 "snippet": spotlight.wrap(&h.snippet),
-                "from": h.from,
+                "from": spotlight_addresses(&mut spotlight, &h.from),
                 "received_at": h.received_at,
                 "score": h.score,
             })
@@ -635,10 +651,26 @@ where
         .map_err(|err| McpError::invalid_params(format!("invalid {field} '{raw}': {err}"), None))
 }
 
+fn spotlight_addresses(spotlight: &mut ResponseSpotlighter, addrs: &[EmailAddress]) -> Vec<Value> {
+    addrs
+        .iter()
+        .map(|a| {
+            json!({
+                "name": spotlight.wrap_opt(a.name.as_deref()),
+                "address": a.address,
+            })
+        })
+        .collect()
+}
+
 fn corvus_err_to_mcp(err: CorvusError) -> McpError {
     let problem = err.to_problem_detail();
     match problem.status {
         400 | 404 | 422 => McpError::invalid_params(
+            format!("{}: {}", problem.code, problem.detail),
+            Some(json!({ "code": problem.code, "status": problem.status })),
+        ),
+        401 | 403 => McpError::invalid_request(
             format!("{}: {}", problem.code, problem.detail),
             Some(json!({ "code": problem.code, "status": problem.status })),
         ),
