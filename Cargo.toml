@@ -21,6 +21,7 @@ members = [
     "crates/drivers-mail",
     "crates/files-engine",
     "crates/contacts-engine",
+    "crates/calendar-engine",
 ]
 
 [workspace.package]
@@ -56,6 +57,7 @@ migration-snapshots = { path = "crates/migration-snapshots", version = "0.1.0" }
 drivers-mail = { path = "crates/drivers-mail", version = "0.1.0" }
 files-engine = { path = "crates/files-engine", version = "0.1.0" }
 contacts-engine = { path = "crates/contacts-engine", version = "0.1.0" }
+calendar-engine = { path = "crates/calendar-engine", version = "0.1.0" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 uuid = { version = "1.11", features = ["v7", "serde"] }
