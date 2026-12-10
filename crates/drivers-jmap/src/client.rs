@@ -434,38 +434,38 @@ impl JmapClient {
         let resp = self
             .execute_response(ctx, method, url, payload, semantics)
             .await?;
-        tokio::select! {
+        let bytes_res = tokio::select! {
             biased;
             () = ctx.cancel.cancelled() => {
-                if semantics == DispatchSemantics::SubmissionOnce {
-                    Err(DriverError::AmbiguousSend {
-                        reason: "operation cancelled while reading EmailSubmission/set response".to_owned(),
-                    })
-                } else {
-                    Err(DriverError::Transient {
-                        detail: "JMAP request cancelled".to_owned(),
-                    })
-                }
-            }
-            bytes_res = resp.bytes() => {
-                match bytes_res {
-                    Ok(b) => Ok(b),
-                    Err(err) => {
-                        let breaker = ctx.runtime.circuit_breaker(&self.endpoint_key);
-                        breaker.record_failure();
-                        if semantics == DispatchSemantics::SubmissionOnce {
-                            Err(DriverError::AmbiguousSend {
-                                reason: format!("transport failed while reading EmailSubmission/set response: {err}"),
-                            })
-                        } else {
-                            Err(DriverError::Transport {
-                                detail: format!("failed reading JMAP HTTP response body: {err}"),
-                            })
-                        }
+                return Err(if semantics == DispatchSemantics::SubmissionOnce {
+                    DriverError::AmbiguousSend {
+                        reason: "operation cancelled while reading EmailSubmission/set response"
+                            .to_owned(),
                     }
+                } else {
+                    DriverError::Transient {
+                        detail: "JMAP request cancelled".to_owned(),
+                    }
+                });
+            }
+            res = resp.bytes() => res,
+        };
+        bytes_res.map_err(|err| {
+            ctx.runtime
+                .circuit_breaker(&self.endpoint_key)
+                .record_failure();
+            if semantics == DispatchSemantics::SubmissionOnce {
+                DriverError::AmbiguousSend {
+                    reason: format!(
+                        "transport failed while reading EmailSubmission/set response: {err}"
+                    ),
+                }
+            } else {
+                DriverError::Transport {
+                    detail: format!("failed reading JMAP HTTP response body: {err}"),
                 }
             }
-        }
+        })
     }
 
     async fn execute_response(
@@ -476,7 +476,6 @@ impl JmapClient {
         payload: RequestPayload<'_>,
         semantics: DispatchSemantics,
     ) -> DriverResult<reqwest::Response> {
-        // Validate Last-Event-ID upfront before touching network or auth.
         let validated_last_event_id = match &payload {
             RequestPayload::EventStream {
                 last_event_id: Some(eid),
@@ -565,17 +564,18 @@ impl JmapClient {
                     .chars()
                     .take(160)
                     .collect();
-                return Err(DriverError::AmbiguousSend {
-                    reason: format!(
-                        "server returned HTTP {} after EmailSubmission/set dispatch{}",
-                        status.as_u16(),
-                        if snippet.is_empty() {
-                            String::new()
-                        } else {
-                            format!(": {snippet}")
-                        }
-                    ),
-                });
+                let reason = if snippet.is_empty() {
+                    format!(
+                        "server returned HTTP {} after EmailSubmission/set dispatch",
+                        status.as_u16()
+                    )
+                } else {
+                    format!(
+                        "server returned HTTP {} after EmailSubmission/set dispatch: {snippet}",
+                        status.as_u16()
+                    )
+                };
+                return Err(DriverError::AmbiguousSend { reason });
             }
 
             if status == StatusCode::UNAUTHORIZED {

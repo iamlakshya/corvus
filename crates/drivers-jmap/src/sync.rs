@@ -123,29 +123,8 @@ pub async fn sync_changes(
         (mbx_resp, email_resp)
     };
 
-    let (new_mailbox_state, mailbox_changed) = if is_cannot_calculate_changes(&mbx_resp, "mbx_chg")
-    {
-        let (_, fresh_mbx_state) = fetch_mailboxes(client, ctx).await?;
-        (fresh_mbx_state, true)
-    } else {
-        let mbx_chg: ChangesResponse =
-            mbx_resp.take_method_response("Mailbox/changes", "mbx_chg")?;
-        if mbx_chg.has_more_changes {
-            let (_, fresh_mbx_state) = fetch_mailboxes(client, ctx).await?;
-            (fresh_mbx_state, true)
-        } else {
-            let changed = !mbx_chg.created.is_empty()
-                || !mbx_chg.updated.is_empty()
-                || !mbx_chg.destroyed.is_empty()
-                || mbx_chg.new_state != cp.mailbox_state;
-            let state = if mbx_chg.new_state.is_empty() {
-                cp.mailbox_state.clone()
-            } else {
-                mbx_chg.new_state
-            };
-            (state, changed)
-        }
-    };
+    let (new_mailbox_state, mailbox_changed) =
+        resolve_mailbox_changes(client, ctx, &mbx_resp, &cp.mailbox_state).await?;
 
     if is_cannot_calculate_changes(&email_resp, "eml_chg") {
         return full_resync(client, ctx, &account_id, max_in_get, max_calls).await;
@@ -166,7 +145,7 @@ pub async fn sync_changes(
     let mut fetch_ids = Vec::with_capacity(email_chg.created.len() + email_chg.updated.len());
     let mut seen = BTreeSet::new();
     for id in email_chg.created.iter().chain(email_chg.updated.iter()) {
-        if seen.insert(id.clone()) {
+        if seen.insert(id.as_str()) {
             fetch_ids.push(id.clone());
         }
     }
@@ -505,6 +484,33 @@ pub async fn fetch_attachment_stream(
     client
         .download_blob_stream(ctx, &account_id, &blob_id, &name, &content_type)
         .await
+}
+
+async fn resolve_mailbox_changes(
+    client: &JmapClient,
+    ctx: &DriverCtx,
+    mbx_resp: &JmapResponse,
+    previous_state: &str,
+) -> DriverResult<(String, bool)> {
+    if is_cannot_calculate_changes(mbx_resp, "mbx_chg") {
+        let (_, fresh_state) = fetch_mailboxes(client, ctx).await?;
+        return Ok((fresh_state, true));
+    }
+    let mbx_chg: ChangesResponse = mbx_resp.take_method_response("Mailbox/changes", "mbx_chg")?;
+    if mbx_chg.has_more_changes {
+        let (_, fresh_state) = fetch_mailboxes(client, ctx).await?;
+        return Ok((fresh_state, true));
+    }
+    let changed = !mbx_chg.created.is_empty()
+        || !mbx_chg.updated.is_empty()
+        || !mbx_chg.destroyed.is_empty()
+        || mbx_chg.new_state != previous_state;
+    let state = if mbx_chg.new_state.is_empty() {
+        previous_state.to_owned()
+    } else {
+        mbx_chg.new_state
+    };
+    Ok((state, changed))
 }
 
 fn is_cannot_calculate_changes(resp: &JmapResponse, call_id: &str) -> bool {

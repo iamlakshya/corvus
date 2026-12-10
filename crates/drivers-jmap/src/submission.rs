@@ -173,25 +173,20 @@ pub async fn send_raw(
         }
     })?;
 
-    let drafts_id = mailboxes
-        .iter()
-        .find(|m| {
-            m.role
-                .as_deref()
-                .is_some_and(|r| r.eq_ignore_ascii_case("drafts"))
-        })
-        .map(|m| m.id.clone());
-    let sent_id = mailboxes
-        .iter()
-        .find(|m| {
-            m.role
-                .as_deref()
-                .is_some_and(|r| r.eq_ignore_ascii_case("sent"))
-        })
-        .map(|m| m.id.clone());
+    let find_role = |role: &str| {
+        mailboxes
+            .iter()
+            .find(|m| {
+                m.role
+                    .as_deref()
+                    .is_some_and(|r| r.eq_ignore_ascii_case(role))
+            })
+            .map(|m| m.id.clone())
+    };
+    let drafts_id = find_role("drafts");
+    let sent_id = find_role("sent");
 
     let stage_mailbox_id = drafts_id
-        .clone()
         .or_else(|| sent_id.clone())
         .or_else(|| mailboxes.first().map(|m| m.id.clone()))
         .ok_or_else(|| DriverError::NotFound {
@@ -199,12 +194,10 @@ pub async fn send_raw(
             id: "drafts".to_owned(),
         })?;
 
-    // Step 1: Upload raw RFC 5322 blob before submission (pre-dispatch errors are safely retryable).
     let upload = client
         .upload_blob(ctx, &account_id, "message/rfc822", payload.raw_mime)
         .await?;
 
-    // Step 2: Clamp HOLDFOR delay to server's `maxDelayedSend`.
     let max_delayed = session.max_delayed_send(Some(&account_id));
     let hold_for = clamp_hold_for_secs(payload.hold_for_secs, max_delayed);
 
@@ -267,7 +260,6 @@ pub async fn send_raw(
             &envelope,
             on_success_field,
         );
-        // Step 3: Dispatch atomically with zero-retry crash-safe AmbiguousSend protection!
         let resp = client
             .call_batch_submission(
                 ctx,
@@ -281,22 +273,11 @@ pub async fn send_raw(
             .await?;
 
         let import_resp: EmailImportResponse = resp.take_method_response("Email/import", "imp0")?;
-        if let Some(err) = import_resp
-            .not_created
-            .as_ref()
-            .and_then(|m| m.get("draft0"))
-        {
-            return Err(map_set_error("message", "draft0", err));
-        }
-        let imported_id = import_resp
-            .created
-            .as_ref()
-            .and_then(|m| m.get("draft0"))
-            .map(|c| c.id.clone());
+        let imported_id = extract_imported_email_id(&import_resp)?;
         let parsed_submit = parse_submission_response(&resp, "sub0")?;
         (imported_id, parsed_submit)
     } else {
-        // Server enforces maxCallsInRequest == 1: import first (safe), then submit once.
+        // Server enforces maxCallsInRequest == 1: import first, then submit once.
         let imp_resp_env = client
             .call_batch(
                 ctx,
@@ -306,19 +287,8 @@ pub async fn send_raw(
             .await?;
         let import_resp: EmailImportResponse =
             imp_resp_env.take_method_response("Email/import", "imp0")?;
-        if let Some(err) = import_resp
-            .not_created
-            .as_ref()
-            .and_then(|m| m.get("draft0"))
-        {
-            return Err(map_set_error("message", "draft0", err));
-        }
-        let imported_id = import_resp
-            .created
-            .as_ref()
-            .and_then(|m| m.get("draft0"))
-            .map(|c| c.id.clone())
-            .ok_or_else(|| DriverError::Transient {
+        let imported_id =
+            extract_imported_email_id(&import_resp)?.ok_or_else(|| DriverError::Transient {
                 detail: "JMAP Email/import did not return created email id".to_owned(),
             })?;
 
@@ -361,24 +331,14 @@ pub async fn send_raw(
         .as_deref()
         .is_some_and(|s| s.eq_ignore_ascii_case("pending"));
 
-    let held_until = if let Some(secs) = hold_for {
-        if is_pending_hold {
-            Some(
-                created_sub
-                    .send_at
-                    .unwrap_or_else(|| Utc::now() + Duration::seconds(i64::from(secs))),
-            )
-        } else if created_sub.undo_status.is_none() {
+    let held_until = match (hold_for, is_pending_hold, created_sub.undo_status.is_none()) {
+        (Some(secs), true, _) | (Some(secs), _, true) => Some(
             created_sub
                 .send_at
-                .or_else(|| Some(Utc::now() + Duration::seconds(i64::from(secs))))
-        } else {
-            None
-        }
-    } else if is_pending_hold {
-        created_sub.send_at
-    } else {
-        None
+                .unwrap_or_else(|| Utc::now() + Duration::seconds(i64::from(secs))),
+        ),
+        (None, true, _) => created_sub.send_at,
+        _ => None,
     };
 
     Ok(SendResult {
@@ -387,6 +347,21 @@ pub async fn send_raw(
         held_until,
         sent_copy_filed,
     })
+}
+
+fn extract_imported_email_id(import_resp: &EmailImportResponse) -> DriverResult<Option<String>> {
+    if let Some(err) = import_resp
+        .not_created
+        .as_ref()
+        .and_then(|m| m.get("draft0"))
+    {
+        return Err(map_set_error("message", "draft0", err));
+    }
+    Ok(import_resp
+        .created
+        .as_ref()
+        .and_then(|m| m.get("draft0"))
+        .map(|c| c.id.clone()))
 }
 
 async fn fetch_identities_and_mailboxes(

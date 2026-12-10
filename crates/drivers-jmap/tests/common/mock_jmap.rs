@@ -516,12 +516,7 @@ async fn handle_connection(
             let (should_drop, fail_status) = {
                 let mut st = state.lock().unwrap();
                 st.submission_wire_received_count += 1;
-                let drop_flag = if st.drop_next_submission_wire {
-                    st.drop_next_submission_wire = false;
-                    true
-                } else {
-                    false
-                };
+                let drop_flag = std::mem::take(&mut st.drop_next_submission_wire);
                 let status_opt = st.fail_next_submission_status.take();
                 (drop_flag, status_opt)
             };

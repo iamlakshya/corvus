@@ -226,7 +226,7 @@ impl JmapEmail {
                     .and_then(|root| root.find_by_part_or_blob(part_id))
             })?;
 
-        let blob_id = candidate.blob_id.as_ref()?.clone();
+        let blob_id = candidate.blob_id.clone()?;
         let fallback_name = if part_id.is_empty() || part_id == "." || part_id == ".." {
             "attachment".to_owned()
         } else {

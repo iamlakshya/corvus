@@ -167,7 +167,7 @@ pub fn expand_uri_template(template: &str, vars: &[(&str, &str)]) -> DriverResul
                     output.push(if emitted { '&' } else { first_prefix });
                     output.push_str(key);
                     output.push('=');
-                    output.push_str(&utf8_percent_encode(val, RFC6570_ENCODE_SET).to_string());
+                    output.extend(utf8_percent_encode(val, RFC6570_ENCODE_SET));
                     emitted = true;
                 }
             }
@@ -185,7 +185,7 @@ pub fn expand_uri_template(template: &str, vars: &[(&str, &str)]) -> DriverResul
                 if !first {
                     output.push(',');
                 }
-                output.push_str(&utf8_percent_encode(val, RFC6570_ENCODE_SET).to_string());
+                output.extend(utf8_percent_encode(val, RFC6570_ENCODE_SET));
                 first = false;
             }
         }

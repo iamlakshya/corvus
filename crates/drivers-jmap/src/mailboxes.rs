@@ -316,16 +316,7 @@ pub async fn create_mailbox(
         })?
         .to_owned();
 
-    let (mailboxes, _) = fetch_mailboxes(client, ctx).await?;
-    let containers = map_mailboxes_to_containers(ctx.account_id, &mailboxes);
-    let target_id = derive_container_id(ctx.account_id, &created_id);
-    containers
-        .into_iter()
-        .find(|c| c.id == target_id)
-        .ok_or(DriverError::NotFound {
-            resource: "mailbox",
-            id: created_id,
-        })
+    fetch_container_by_remote_id(client, ctx, &created_id).await
 }
 
 /// Updates an existing remote JMAP mailbox via `Mailbox/set { update }`.
@@ -341,14 +332,10 @@ pub async fn update_mailbox(
         patch.insert("name".to_owned(), serde_json::json!(name));
     }
     if let Some(role_opt) = input.role_override {
-        match role_opt.and_then(standard_role_to_jmap) {
-            Some(r) => {
-                patch.insert("role".to_owned(), serde_json::json!(r));
-            }
-            None => {
-                patch.insert("role".to_owned(), serde_json::Value::Null);
-            }
-        }
+        let role_val = role_opt
+            .and_then(standard_role_to_jmap)
+            .map_or(serde_json::Value::Null, |r| serde_json::json!(r));
+        patch.insert("role".to_owned(), role_val);
     }
     if let Some(subscribed) = input.sync_enabled.or(input.visible) {
         patch.insert("isSubscribed".to_owned(), serde_json::json!(subscribed));
@@ -379,6 +366,14 @@ pub async fn update_mailbox(
         }
     }
 
+    fetch_container_by_remote_id(client, ctx, remote_id).await
+}
+
+async fn fetch_container_by_remote_id(
+    client: &JmapClient,
+    ctx: &DriverCtx,
+    remote_id: &str,
+) -> DriverResult<Container> {
     let (mailboxes, _) = fetch_mailboxes(client, ctx).await?;
     let containers = map_mailboxes_to_containers(ctx.account_id, &mailboxes);
     let target_id = derive_container_id(ctx.account_id, remote_id);

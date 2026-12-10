@@ -268,7 +268,7 @@ async fn email_changes_chunked_get_cannot_calculate_fallback_and_blob_downloads(
         max_objects_in_get: 2,
         ..MockJmapState::default()
     };
-    // Seed 5 emails so initial resync & delta changes MUST chunk by maxObjectsInGet=2!
+    // Seed 5 emails so initial resync and delta changes chunk by maxObjectsInGet=2.
     for i in 2..=5 {
         let id = format!("eml-{i}");
         state.emails.insert(
@@ -332,7 +332,7 @@ async fn email_changes_chunked_get_cannot_calculate_fallback_and_blob_downloads(
     assert_eq!(delta.destroyed_email_ids, vec!["eml-99"]);
     let cp2 = delta.batch.next_checkpoint.clone().unwrap();
 
-    // 3. `cannotCalculateChanges` gracefully falls back to full Email/query resync!
+    // `cannotCalculateChanges` falls back to full Email/query resync.
     {
         let mut st = server.state.lock().unwrap();
         st.force_cannot_calculate_email_changes = true;

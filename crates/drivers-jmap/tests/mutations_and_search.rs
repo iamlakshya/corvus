@@ -52,7 +52,6 @@ async fn upserts_rotates_deletes_drafts_and_purges_messages() {
     let driver = build_driver(&server.session_url(), "test-token");
     let ctx = make_ctx();
 
-    // Create initial draft.
     let first = driver
         .upsert_draft(
             &ctx,
@@ -69,7 +68,6 @@ async fn upserts_rotates_deletes_drafts_and_purges_messages() {
         assert_eq!(d1["keywords"]["$draft"], json!(true));
     }
 
-    // Rotate draft: creates new remote draft AND atomically destroys old draft ID.
     let second = driver
         .upsert_draft(
             &ctx,
@@ -85,7 +83,6 @@ async fn upserts_rotates_deletes_drafts_and_purges_messages() {
         assert!(st.emails.contains_key(&second.remote_id));
     }
 
-    // Delete draft.
     driver.delete_draft(&ctx, &second.remote_id).await.unwrap();
     assert!(
         !server
@@ -96,7 +93,6 @@ async fn upserts_rotates_deletes_drafts_and_purges_messages() {
             .contains_key(&second.remote_id)
     );
 
-    // Append raw message and then permanently purge it.
     let appended_id = driver
         .append_raw_message(
             &ctx,

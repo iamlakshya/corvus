@@ -124,7 +124,6 @@ pub fn match_identity(
     let (req_local, req_domain) = parse_concrete_address(requested_from)?;
     let normalized_from = format!("{req_local}@{req_domain}");
 
-    // Pass 1: exact match precedence.
     for identity in identities {
         if let Some((id_local, id_domain)) = parse_concrete_address(&identity.email)
             && id_local == req_local
@@ -138,7 +137,6 @@ pub fn match_identity(
         }
     }
 
-    // Pass 2: strict domain-boundary wildcard match (*@domain).
     for identity in identities {
         if let Some(id_domain) = wildcard_domain(&identity.email)
             && id_domain == req_domain

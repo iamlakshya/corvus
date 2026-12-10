@@ -42,7 +42,7 @@ async fn discovers_identities_with_exact_precedence_and_strict_wildcard_domain_c
     assert_eq!(wild.identity.id, "id-wild");
     assert_eq!(wild.match_kind, IdentityMatchKind::Wildcard);
 
-    // Strict domain boundary rejects lookalike & subdomain spoofs!
+    // Strict domain boundary rejects lookalike and subdomain spoofs.
     for spoof in [
         "alice@evil-example.com",
         "alice@sub.example.com",
@@ -111,7 +111,7 @@ async fn end_to_end_verified_outbound_send_wildcard_holdfor_cancel_and_ambiguous
         assert_eq!(eml["keywords"]["$seen"], json!(true));
     }
 
-    // 2. HOLDFOR delayed send with undo_send_secs=120 -> HeldOnServer + cancel_held_send!
+    // 2. HOLDFOR delayed send with undo_send_secs=120 -> HeldOnServer and cancel_held_send.
     let held = mail
         .send_message(SendMailRequest {
             from: Some(EmailAddress::with_name("Alice", "alice@example.com")),
@@ -152,7 +152,7 @@ async fn end_to_end_verified_outbound_send_wildcard_holdfor_cancel_and_ambiguous
     // Second cancel returns `cannotUnsend` -> Ok(false).
     assert!(!driver.cancel_held_send(&ctx, &held_sub_id).await.unwrap());
 
-    // 2b. Unprimed driver receiving hold_for_secs > maxDelayedSend clamps HOLDFOR on the wire to 300!
+    // 2b. Unprimed driver clamps hold_for_secs > maxDelayedSend to 300 on the wire.
     let unprimed_driver = Arc::new(build_driver(&server.session_url(), "test-token"));
     let (clamp_engine, clamp_account, clamp_principal) =
         build_engine_with_jmap(Arc::clone(&unprimed_driver)).await;
@@ -184,7 +184,7 @@ async fn end_to_end_verified_outbound_send_wildcard_holdfor_cancel_and_ambiguous
         Some(300)
     );
 
-    // 3. Crash-safe AmbiguousSend -> engine transitions to SendMailOutcome::MaybeSent!
+    // 3. Crash-safe AmbiguousSend -> engine transitions to SendMailOutcome::MaybeSent.
     {
         let mut st = server.state.lock().unwrap();
         st.drop_next_submission_wire = true;
@@ -269,7 +269,7 @@ async fn live_event_source_sse_streams_state_changes_and_reconnects_with_last_ev
         other => panic!("expected StateChange ev-1, got {other:?}"),
     }
 
-    // Stream transparently reconnects after connection #1 EOF and receives ev-2!
+    // Stream transparently reconnects after connection #1 EOF and receives ev-2.
     let ev2 = stream.next_event().await.unwrap().unwrap();
     match ev2 {
         PushEvent::StateChange(sc) => {

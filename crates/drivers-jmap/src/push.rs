@@ -256,7 +256,6 @@ impl SseParser {
             return Ok(self.dispatch_frame());
         }
         if line.starts_with(':') {
-            // Comment / heartbeat line; ignore.
             return Ok(None);
         }
 
@@ -493,9 +492,6 @@ impl JmapPushStream {
                     self.parser = SseParser::new();
                 }
                 None => {
-                    if let Some(frame) = self.parser.finish_eof()? {
-                        self.enqueue_frames(vec![frame])?;
-                    }
                     self.active_stream = None;
                     self.parser = SseParser::new();
                     if self.config.close_after == CloseAfter::State {
@@ -568,12 +564,9 @@ impl JmapPushStream {
                     self.active_stream = Some(Box::pin(resp.bytes_stream()));
                     return Ok(true);
                 }
-                Err(DriverError::AuthRequired { detail }) => {
-                    return Err(DriverError::AuthRequired { detail });
-                }
-                Err(DriverError::InvalidInput { detail }) => {
-                    return Err(DriverError::InvalidInput { detail });
-                }
+                Err(
+                    err @ (DriverError::AuthRequired { .. } | DriverError::InvalidInput { .. }),
+                ) => return Err(err),
                 Err(_transient) => {}
             }
         }

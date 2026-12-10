@@ -8,7 +8,9 @@ use core_model::Keyword;
 use engine::{DraftUploadResult, DriverCtx, DriverError, DriverResult, MessageMutation};
 use serde::Deserialize;
 
-use crate::client::{Invocation, JmapClient, SetError, escape_json_pointer_segment, map_set_error};
+use crate::client::{
+    Invocation, JmapClient, JmapResponse, SetError, escape_json_pointer_segment, map_set_error,
+};
 use crate::session::{CAPABILITY_CORE, CAPABILITY_MAIL};
 use crate::sync::find_mailbox_id_by_role;
 
@@ -70,15 +72,12 @@ pub fn build_email_patch(mutation: &MessageMutation) -> serde_json::Map<String, 
         patch.insert(key, serde_json::Value::Bool(true));
         if *kw == Keyword::Junk {
             patch.insert(
-                format!("keywords/{}", escape_json_pointer_segment(KEYWORD_NOT_JUNK)),
+                format!("keywords/{KEYWORD_NOT_JUNK}"),
                 serde_json::Value::Null,
             );
         } else if kw.as_str().eq_ignore_ascii_case(KEYWORD_NOT_JUNK) {
             patch.insert(
-                format!(
-                    "keywords/{}",
-                    escape_json_pointer_segment(Keyword::Junk.as_str())
-                ),
+                format!("keywords/{}", Keyword::Junk.as_str()),
                 serde_json::Value::Null,
             );
         }
@@ -276,33 +275,36 @@ pub async fn upsert_draft(
 
     let rotate_id = existing_remote_id.filter(|s| !s.is_empty());
     let max_calls = session.max_calls_in_request();
-
-    let (import_resp, del_state) = if let Some(old_id) = rotate_id
-        && max_calls >= 2
-    {
-        let del_call = Invocation::new(
+    let make_delete_old_call = |old_id: &str| {
+        Invocation::new(
             "Email/set",
             serde_json::json!({
                 "accountId": account_id,
                 "destroy": [old_id]
             }),
             "dft_del_old",
-        );
+        )
+    };
+    let extract_del_state = |resp: &JmapResponse| {
+        resp.take_method_response::<EmailSetResponse>("Email/set", "dft_del_old")
+            .ok()
+            .map(|r| r.new_state)
+            .filter(|s| !s.is_empty())
+    };
+
+    let (import_resp, del_state) = if let Some(old_id) = rotate_id
+        && max_calls >= 2
+    {
         let resp = client
             .call_batch(
                 ctx,
                 vec![CAPABILITY_CORE.to_owned(), CAPABILITY_MAIL.to_owned()],
-                vec![import_call, del_call],
+                vec![import_call, make_delete_old_call(old_id)],
             )
             .await?;
         let import_resp: EmailImportResponse =
             resp.take_method_response("Email/import", "dft_imp")?;
-        let del_state = resp
-            .take_method_response::<EmailSetResponse>("Email/set", "dft_del_old")
-            .ok()
-            .filter(|r| !r.new_state.is_empty())
-            .map(|r| r.new_state);
-        (import_resp, del_state)
+        (import_resp, extract_del_state(&resp))
     } else {
         let resp = client
             .call_batch(
@@ -314,28 +316,16 @@ pub async fn upsert_draft(
         let import_resp: EmailImportResponse =
             resp.take_method_response("Email/import", "dft_imp")?;
         let del_state = if let Some(old_id) = rotate_id {
-            let del_call = Invocation::new(
-                "Email/set",
-                serde_json::json!({
-                    "accountId": account_id,
-                    "destroy": [old_id]
-                }),
-                "dft_del_old",
-            );
             client
                 .call_batch(
                     ctx,
                     vec![CAPABILITY_CORE.to_owned(), CAPABILITY_MAIL.to_owned()],
-                    vec![del_call],
+                    vec![make_delete_old_call(old_id)],
                 )
                 .await
                 .ok()
-                .and_then(|r| {
-                    r.take_method_response::<EmailSetResponse>("Email/set", "dft_del_old")
-                        .ok()
-                })
-                .filter(|r| !r.new_state.is_empty())
-                .map(|r| r.new_state)
+                .as_ref()
+                .and_then(extract_del_state)
         } else {
             None
         };

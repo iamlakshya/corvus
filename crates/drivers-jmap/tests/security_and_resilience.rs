@@ -246,7 +246,7 @@ async fn handles_zero_max_objects_and_single_call_request_limits() {
 #[tokio::test]
 async fn sse_sends_accept_header_blocks_crlf_last_event_id_and_recovers_truncated_eof() {
     let mut state = MockJmapState::default();
-    // Connection #1 sends ev-1, then starts a truncated JSON event and drops TCP mid-frame!
+    // Connection #1 sends ev-1, then starts a truncated JSON event and drops TCP mid-frame.
     state.sse_scripts.push_back(SseScript {
         chunks: vec![
             b"event: state\nid: ev-1\ndata: {\"@type\":\"StateChange\",\"changed\":{\"u123\":{\"Email\":\"e2\"}}}\n\n".to_vec(),
@@ -281,7 +281,6 @@ async fn sse_sends_accept_header_blocks_crlf_last_event_id_and_recovers_truncate
         "expected InvalidInput for CR/LF Last-Event-ID injection"
     );
 
-    // Open clean stream and verify Accept: text/event-stream + mid-event EOF reconnect!
     let mut stream = driver
         .open_push_stream(
             &ctx,
@@ -299,7 +298,7 @@ async fn sse_sends_accept_header_blocks_crlf_last_event_id_and_recovers_truncate
     let ev1 = stream.next_event().await.unwrap().unwrap();
     assert!(matches!(ev1, PushEvent::StateChange(ref sc) if sc.email_state("u123") == Some("e2")));
 
-    // Truncated trailing frame on conn #1 is discarded per WHATWG SSE, triggering reconnect!
+    // Truncated trailing frame on conn #1 is discarded per WHATWG SSE, triggering reconnect.
     let ev2 = stream.next_event().await.unwrap().unwrap();
     assert!(matches!(ev2, PushEvent::StateChange(ref sc) if sc.email_state("u123") == Some("e3")));
 

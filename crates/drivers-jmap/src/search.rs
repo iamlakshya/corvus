@@ -557,7 +557,6 @@ mod tests {
             json["conditions"][0]["inMailboxOtherThan"],
             serde_json::json!(["mbx-trash"])
         );
-        // Inside AND: from, notKeyword:$seen, minSize:5242880; NOT(filename:...) collapsed safely to All!
         let inner = &json["conditions"][1]["conditions"];
         assert_eq!(inner.as_array().unwrap().len(), 3);
         assert_eq!(inner[0]["from"], "alice@example.com");
