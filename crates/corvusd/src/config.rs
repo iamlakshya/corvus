@@ -1,0 +1,235 @@
+//! Environment and runtime configuration for `corvusd` (role selection, `DATABASE_URL`
+//! backend detection, CAS backend selection, vault key configuration, and initial L1 policy).
+
+use std::env;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use blob_cas::S3CasConfig;
+use core_model::{PermissionPreset, PolicyLayer};
+use thiserror::Error;
+
+/// Execution role selected via `CORVUS_ROLE=all|server|worker|mcp`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CorvusRole {
+    /// Run HTTP/SSE/WS server + background worker loop in a single binary (homelab default).
+    #[default]
+    All,
+    /// Run only the stateless HTTP/SSE/WS API server (horizontally scalable behind Postgres).
+    Server,
+    /// Run only the background sync, snooze, reminder, and webhook delivery worker loop.
+    Worker,
+    /// Run MCP bridge mode (delegating stdio/HTTP MCP transport; reserves role slot for `api-mcp`).
+    Mcp,
+}
+
+impl CorvusRole {
+    /// Parses `CORVUS_ROLE` case-insensitively.
+    pub fn parse(raw: &str) -> Result<Self, ConfigError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "all" | "" => Ok(Self::All),
+            "server" => Ok(Self::Server),
+            "worker" => Ok(Self::Worker),
+            "mcp" => Ok(Self::Mcp),
+            other => Err(ConfigError::InvalidValue {
+                key: "CORVUS_ROLE",
+                detail: format!("unknown role '{other}'; expected one of all, server, worker, mcp"),
+            }),
+        }
+    }
+}
+
+/// Persistence adapter chosen strictly at runtime by inspecting `DATABASE_URL`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DatabaseKind {
+    Sqlite,
+    Postgres,
+}
+
+impl DatabaseKind {
+    /// Selects SQLite vs PostgreSQL solely from the `DATABASE_URL` scheme.
+    #[must_use]
+    pub fn from_database_url(url: &str) -> Self {
+        let lower = url.trim().to_ascii_lowercase();
+        if lower.starts_with("postgres://") || lower.starts_with("postgresql://") {
+            Self::Postgres
+        } else {
+            Self::Sqlite
+        }
+    }
+}
+
+/// Content-addressed blob storage backend configuration (`local` POSIX or S3-compatible).
+#[derive(Debug, Clone)]
+pub enum CasBackendConfig {
+    Local { root: PathBuf },
+    S3(S3CasConfig),
+}
+
+/// Configuration errors returned when parsing environment variables.
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("invalid configuration for {key}: {detail}")]
+    InvalidValue { key: &'static str, detail: String },
+}
+
+/// Complete composition-root runtime configuration for `corvusd`.
+#[derive(Debug, Clone)]
+pub struct CorvusConfig {
+    pub bind_addr: SocketAddr,
+    pub database_url: String,
+    pub data_dir: PathBuf,
+    pub role: CorvusRole,
+    pub cas: CasBackendConfig,
+    pub vault_key_id: String,
+    pub vault_key_hex: Option<String>,
+    pub vault_key_base64: Option<String>,
+    /// Initial L1 instance policy (defaults to [`PermissionPreset::Standard`]).
+    pub initial_policy: PolicyLayer,
+    /// Optional deterministic bootstrap admin token (`CORVUS_BOOTSTRAP_TOKEN`).
+    pub bootstrap_token: Option<String>,
+    /// Background worker poll interval.
+    pub worker_interval: Duration,
+    /// Unique worker node identifier for fenced leases & delivery claims.
+    pub worker_id: String,
+    /// Allowed CORS origins (`*` when empty).
+    pub cors_allowed_origins: Vec<String>,
+}
+
+impl CorvusConfig {
+    /// Loads configuration from environment variables with zero-ops homelab defaults.
+    pub fn from_env() -> Result<Self, ConfigError> {
+        let bind_raw = env::var("CORVUS_BIND_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".to_owned());
+        let bind_addr: SocketAddr = bind_raw.parse().map_err(|err| ConfigError::InvalidValue {
+            key: "CORVUS_BIND_ADDR",
+            detail: format!("invalid socket address '{bind_raw}': {err}"),
+        })?;
+
+        let data_dir = env::var("CORVUS_DATA_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("./data"));
+
+        let database_url = env::var("DATABASE_URL").unwrap_or_else(|_| {
+            let db_path = data_dir.join("corvus.db");
+            format!("sqlite://{}", db_path.display())
+        });
+
+        let role = match env::var("CORVUS_ROLE") {
+            Ok(raw) => CorvusRole::parse(&raw)?,
+            Err(_) => CorvusRole::All,
+        };
+
+        let cas_kind = env::var("CORVUS_CAS_BACKEND").unwrap_or_else(|_| "local".to_owned());
+        let cas = match cas_kind.trim().to_ascii_lowercase().as_str() {
+            "local" | "" => {
+                let root = env::var("CORVUS_CAS_DIR")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|_| data_dir.join("blobs"));
+                CasBackendConfig::Local { root }
+            }
+            "s3" => {
+                let bucket =
+                    env::var("CORVUS_S3_BUCKET").map_err(|_| ConfigError::InvalidValue {
+                        key: "CORVUS_S3_BUCKET",
+                        detail: "CORVUS_S3_BUCKET is required when CORVUS_CAS_BACKEND=s3"
+                            .to_owned(),
+                    })?;
+                let region =
+                    env::var("CORVUS_S3_REGION").unwrap_or_else(|_| "us-east-1".to_owned());
+                let endpoint = env::var("CORVUS_S3_ENDPOINT").ok();
+                let access_key_id = env::var("CORVUS_S3_ACCESS_KEY_ID").ok();
+                let secret_access_key =
+                    env::var("CORVUS_S3_SECRET_ACCESS_KEY").ok().map(Into::into);
+                let allow_http = env::var("CORVUS_S3_ALLOW_HTTP")
+                    .ok()
+                    .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes"));
+                let virtual_hosted_style_request = env::var("CORVUS_S3_VIRTUAL_HOSTED")
+                    .ok()
+                    .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes"));
+                let key_prefix = env::var("CORVUS_S3_PREFIX")
+                    .unwrap_or_else(|_| blob_cas::DEFAULT_OBJECT_PREFIX.to_owned());
+                CasBackendConfig::S3(S3CasConfig {
+                    bucket,
+                    region,
+                    endpoint,
+                    access_key_id,
+                    secret_access_key,
+                    allow_http,
+                    virtual_hosted_style_request,
+                    key_prefix,
+                })
+            }
+            other => {
+                return Err(ConfigError::InvalidValue {
+                    key: "CORVUS_CAS_BACKEND",
+                    detail: format!("unknown CAS backend '{other}'; expected local or s3"),
+                });
+            }
+        };
+
+        let vault_key_id = env::var("CORVUS_VAULT_KEY_ID").unwrap_or_else(|_| "k1".to_owned());
+        let vault_key_hex = env::var("CORVUS_VAULT_KEY_HEX").ok();
+        let vault_key_base64 = env::var("CORVUS_VAULT_KEY_BASE64").ok();
+
+        let initial_preset = match env::var("CORVUS_INITIAL_PRESET") {
+            Ok(raw) => parse_initial_preset(&raw)?,
+            Err(_) => PermissionPreset::Standard,
+        };
+
+        let worker_interval_ms = env::var("CORVUS_WORKER_INTERVAL_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(2_000)
+            .max(100);
+
+        let worker_id = env::var("CORVUS_WORKER_ID")
+            .unwrap_or_else(|_| format!("corvusd-{}", uuid::Uuid::now_v7()));
+
+        let cors_allowed_origins = env::var("CORVUS_CORS_ORIGINS")
+            .map(|raw| {
+                raw.split(',')
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        Ok(Self {
+            bind_addr,
+            database_url,
+            data_dir,
+            role,
+            cas,
+            vault_key_id,
+            vault_key_hex,
+            vault_key_base64,
+            initial_policy: PolicyLayer::from_preset(initial_preset),
+            bootstrap_token: env::var("CORVUS_BOOTSTRAP_TOKEN").ok(),
+            worker_interval: Duration::from_millis(worker_interval_ms),
+            worker_id,
+            cors_allowed_origins,
+        })
+    }
+
+    /// Detects the active database backend from `self.database_url`.
+    #[must_use]
+    pub fn database_kind(&self) -> DatabaseKind {
+        DatabaseKind::from_database_url(&self.database_url)
+    }
+}
+
+fn parse_initial_preset(raw: &str) -> Result<PermissionPreset, ConfigError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "full" => Ok(PermissionPreset::Full),
+        "standard" | "" => Ok(PermissionPreset::Standard),
+        "triage_and_draft" => Ok(PermissionPreset::TriageAndDraft),
+        "triage_only" => Ok(PermissionPreset::TriageOnly),
+        "read_only" => Ok(PermissionPreset::ReadOnly),
+        "custom" => Ok(PermissionPreset::Custom),
+        other => Err(ConfigError::InvalidValue {
+            key: "CORVUS_INITIAL_PRESET",
+            detail: format!("unknown preset '{other}'"),
+        }),
+    }
+}

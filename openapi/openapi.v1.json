@@ -1,0 +1,6166 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Corvus Unified Communications & Context Engine API",
+    "description": "Provider-agnostic, database-agnostic headless mail, workflows, real-time SSE/WebSocket, and Standard Webhooks v1 API with configurable 4-layer permissions and RFC 9457 Problem Details.",
+    "license": {
+      "name": "MIT OR Apache-2.0"
+    },
+    "version": "1.0.0"
+  },
+  "paths": {
+    "/healthz": {
+      "get": {
+        "tags": [
+          "System"
+        ],
+        "summary": "Unauthenticated liveness probe (`GET /healthz`).",
+        "operationId": "healthz",
+        "responses": {
+          "200": {
+            "description": "Service is alive",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthzResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/readyz": {
+      "get": {
+        "tags": [
+          "System"
+        ],
+        "summary": "Unauthenticated readiness probe verifying active storage backend health (`GET /readyz`).",
+        "operationId": "readyz",
+        "responses": {
+          "200": {
+            "description": "Storage backend is healthy and ready",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReadyzResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Storage backend unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/accounts": {
+      "get": {
+        "tags": [
+          "Accounts"
+        ],
+        "summary": "Lists connected accounts visible to the authenticated principal.",
+        "operationId": "list_accounts",
+        "parameters": [
+          {
+            "name": "profile_id",
+            "in": "query",
+            "description": "Optional profile identifier (`prf_...`) scoping returned accounts.",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Visible connected accounts",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/AccountDto"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "Accounts"
+        ],
+        "summary": "Creates a new connected account (defaults to `PermissionPreset::Standard`).",
+        "operationId": "create_account",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateAccountRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Connected account created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccountDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Validation error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Admin capability required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/accounts/{acc}/blocked-senders": {
+      "get": {
+        "tags": [
+          "Workflows"
+        ],
+        "summary": "Lists blocked sender email addresses for `acc`.",
+        "operationId": "list_blocked_senders",
+        "parameters": [
+          {
+            "name": "acc",
+            "in": "path",
+            "description": "Account ID (acc_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Blocked sender addresses",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "Workflows"
+        ],
+        "summary": "Blocks a sender email address on `acc` with 7-day reversible undo.",
+        "operationId": "block_sender",
+        "parameters": [
+          {
+            "name": "acc",
+            "in": "path",
+            "description": "Account ID (acc_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BlockSenderRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Sender blocked",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BlockSenderResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid email address",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/accounts/{acc}/blocked-senders/{address}": {
+      "delete": {
+        "tags": [
+          "Workflows"
+        ],
+        "summary": "Unblocks a sender email address on `acc`.",
+        "operationId": "unblock_sender",
+        "parameters": [
+          {
+            "name": "acc",
+            "in": "path",
+            "description": "Account ID (acc_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "address",
+            "in": "path",
+            "description": "Sender email address to unblock",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Sender unblocked",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeleteResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/accounts/{acc}/containers": {
+      "get": {
+        "tags": [
+          "Containers & Labels"
+        ],
+        "summary": "Lists mail containers for `acc` visible to the caller.",
+        "operationId": "list_containers",
+        "parameters": [
+          {
+            "name": "acc",
+            "in": "path",
+            "description": "Account ID (acc_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Visible mail containers",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ContainerDto"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing mail:read capability",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Account not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "Containers & Labels"
+        ],
+        "summary": "Creates a new mail container within `acc`.",
+        "operationId": "create_container",
+        "parameters": [
+          {
+            "name": "acc",
+            "in": "path",
+            "description": "Account ID (acc_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateContainerRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Container created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ContainerDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing mail:containers:write capability",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/accounts/{acc}/drafts": {
+      "get": {
+        "tags": [
+          "Drafts & Send"
+        ],
+        "summary": "Lists mutable drafts in `acc` visible to the caller.",
+        "operationId": "list_drafts",
+        "parameters": [
+          {
+            "name": "acc",
+            "in": "path",
+            "description": "Account ID (acc_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Visible drafts",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/DraftDto"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing mail:read capability",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "Drafts & Send"
+        ],
+        "summary": "Creates a new mutable draft owned by the authenticated principal.",
+        "operationId": "create_draft",
+        "parameters": [
+          {
+            "name": "acc",
+            "in": "path",
+            "description": "Account ID (acc_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateDraftRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Draft created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DraftDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing mail:draft capability",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/accounts/{acc}/drafts/{id}": {
+      "get": {
+        "tags": [
+          "Drafts & Send"
+        ],
+        "summary": "Retrieves a single draft by ID (`dft_...`).",
+        "operationId": "get_draft",
+        "parameters": [
+          {
+            "name": "acc",
+            "in": "path",
+            "description": "Account ID (acc_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Draft ID (dft_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Draft record",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DraftDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Draft not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "Drafts & Send"
+        ],
+        "summary": "Deletes an existing draft.",
+        "operationId": "delete_draft",
+        "parameters": [
+          {
+            "name": "acc",
+            "in": "path",
+            "description": "Account ID (acc_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Draft ID (dft_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Draft deleted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeleteResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing mail:draft capability",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Draft not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      },
+      "patch": {
+        "tags": [
+          "Drafts & Send"
+        ],
+        "summary": "Patches an existing draft with atomic CAS principal ownership handoff.",
+        "operationId": "patch_draft",
+        "parameters": [
+          {
+            "name": "acc",
+            "in": "path",
+            "description": "Account ID (acc_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Draft ID (dft_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PatchDraftRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Draft updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DraftDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing mail:draft capability",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Concurrent ownership CAS conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/accounts/{acc}/drafts/{id}/send": {
+      "post": {
+        "tags": [
+          "Drafts & Send"
+        ],
+        "summary": "Sends an existing draft through `GuardrailGate`, honoring `Idempotency-Key`.",
+        "operationId": "send_draft",
+        "parameters": [
+          {
+            "name": "acc",
+            "in": "path",
+            "description": "Account ID (acc_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Draft ID (dft_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "Optional deduplication key",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SendDraftRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Draft dispatched, scheduled, or queued for approval",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SendOutcomeDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Policy or guardrail denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Draft not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/accounts/{acc}/labels": {
+      "get": {
+        "tags": [
+          "Containers & Labels"
+        ],
+        "summary": "Lists labels for `acc` visible to the caller.",
+        "operationId": "list_labels",
+        "parameters": [
+          {
+            "name": "acc",
+            "in": "path",
+            "description": "Account ID (acc_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Visible user labels",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/LabelDto"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing mail:read capability",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "Containers & Labels"
+        ],
+        "summary": "Creates a new user label on `acc`.",
+        "operationId": "create_label",
+        "parameters": [
+          {
+            "name": "acc",
+            "in": "path",
+            "description": "Account ID (acc_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateLabelRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Label created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LabelDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing mail:label capability",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/accounts/{acc}/labels/{id}": {
+      "delete": {
+        "tags": [
+          "Containers & Labels"
+        ],
+        "summary": "Deletes a user label from `acc`.",
+        "operationId": "delete_label",
+        "parameters": [
+          {
+            "name": "acc",
+            "in": "path",
+            "description": "Account ID (acc_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Label ID (lbl_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Label deleted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeleteResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing mail:label capability",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Label not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/accounts/{acc}/messages": {
+      "get": {
+        "tags": [
+          "Mail"
+        ],
+        "summary": "Lists messages in `acc` visible to the caller.",
+        "operationId": "list_messages",
+        "parameters": [
+          {
+            "name": "acc",
+            "in": "path",
+            "description": "Account ID (acc_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "container_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "thread_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Paginated messages",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MessagePageDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing mail:read capability",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/accounts/{acc}/messages/mark-all-read": {
+      "post": {
+        "tags": [
+          "Mail"
+        ],
+        "summary": "Marks all unread messages (or an explicit `part` subset) in a container as read with 7-day undo.",
+        "operationId": "mark_all_read",
+        "parameters": [
+          {
+            "name": "acc",
+            "in": "path",
+            "description": "Account ID (acc_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MarkAllReadRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Unread messages marked read",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MarkAllReadReceiptDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing mail:mark capability",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/accounts/{acc}/messages/preflight": {
+      "post": {
+        "tags": [
+          "Drafts & Send"
+        ],
+        "summary": "Runs preflight checks (empty subject, unfilled template variables, forgotten attachment cues).",
+        "operationId": "preflight_message",
+        "parameters": [
+          {
+            "name": "acc",
+            "in": "path",
+            "description": "Account ID (acc_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PreflightRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Preflight report",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PreflightReportDto"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/accounts/{acc}/messages/send": {
+      "post": {
+        "tags": [
+          "Drafts & Send"
+        ],
+        "summary": "Composes and dispatches an outbound message through `GuardrailGate`, honoring `Idempotency-Key`.",
+        "operationId": "send_message",
+        "parameters": [
+          {
+            "name": "acc",
+            "in": "path",
+            "description": "Account ID (acc_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "Optional deduplication key for safe retries",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SendMessageRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Outbound message dispatched, scheduled, or queued for approval",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SendOutcomeDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Policy or guardrail denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Idempotency key payload mismatch",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Outbound send rate limit exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/accounts/{acc}/messages/{id}": {
+      "get": {
+        "tags": [
+          "Mail"
+        ],
+        "summary": "Retrieves a single canonical message by ID (`msg_...`).",
+        "operationId": "get_message",
+        "parameters": [
+          {
+            "name": "acc",
+            "in": "path",
+            "description": "Account ID (acc_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Message ID (msg_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Message record",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MessageDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Message not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/accounts/{acc}/messages/{id}/archive": {
+      "post": {
+        "tags": [
+          "Mail"
+        ],
+        "summary": "Archives a message (removes Inbox, adds Archive) with 7-day reversible undo.",
+        "operationId": "archive_message",
+        "parameters": [
+          {
+            "name": "acc",
+            "in": "path",
+            "description": "Account ID (acc_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Message ID (msg_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Message archived",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TriageReceiptDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing mail:move capability",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/accounts/{acc}/messages/{id}/containers": {
+      "post": {
+        "tags": [
+          "Mail"
+        ],
+        "summary": "Adds and/or removes container memberships on a message.",
+        "operationId": "modify_message_containers",
+        "parameters": [
+          {
+            "name": "acc",
+            "in": "path",
+            "description": "Account ID (acc_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Message ID (msg_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ModifyContainersRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Message containers updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TriageReceiptDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing mail:move capability",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/accounts/{acc}/messages/{id}/labels": {
+      "post": {
+        "tags": [
+          "Mail"
+        ],
+        "summary": "Adds and/or removes user labels on a message.",
+        "operationId": "modify_message_labels",
+        "parameters": [
+          {
+            "name": "acc",
+            "in": "path",
+            "description": "Account ID (acc_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Message ID (msg_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ModifyLabelsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Message labels updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TriageReceiptDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Must specify at least one label to add or remove",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing mail:label capability",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/accounts/{acc}/messages/{id}/purge": {
+      "delete": {
+        "tags": [
+          "Mail"
+        ],
+        "summary": "Permanently deletes a message (requires opt-in `mail:purge`, NOT undoable).",
+        "operationId": "purge_message",
+        "parameters": [
+          {
+            "name": "acc",
+            "in": "path",
+            "description": "Account ID (acc_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Message ID (msg_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Message permanently purged",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PurgeReceiptDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing opt-in mail:purge capability",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/accounts/{acc}/messages/{id}/read": {
+      "post": {
+        "tags": [
+          "Mail"
+        ],
+        "summary": "Marks a message read or unread with 7-day reversible undo.",
+        "operationId": "mark_message_read",
+        "parameters": [
+          {
+            "name": "acc",
+            "in": "path",
+            "description": "Account ID (acc_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Message ID (msg_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MarkReadRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Read status updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TriageReceiptDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing mail:mark capability",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/accounts/{acc}/messages/{id}/reminder": {
+      "post": {
+        "tags": [
+          "Workflows"
+        ],
+        "summary": "Arms a \"remind me if no reply\" timer on a message.",
+        "operationId": "arm_reminder",
+        "parameters": [
+          {
+            "name": "acc",
+            "in": "path",
+            "description": "Account ID (acc_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Message ID (msg_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ArmReminderRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Reply reminder armed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReplyReminderDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing workflows:write capability",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "Workflows"
+        ],
+        "summary": "Cancels an armed reply reminder on a message.",
+        "operationId": "cancel_reminder",
+        "parameters": [
+          {
+            "name": "acc",
+            "in": "path",
+            "description": "Account ID (acc_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Message ID (msg_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "reminder_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Reply reminder cancelled",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeleteResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No armed reminder found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/accounts/{acc}/messages/{id}/reply": {
+      "post": {
+        "tags": [
+          "Drafts & Send"
+        ],
+        "summary": "Composes and sends an RFC 5322 threaded reply to an existing message.",
+        "operationId": "reply_to_message",
+        "parameters": [
+          {
+            "name": "acc",
+            "in": "path",
+            "description": "Account ID (acc_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Parent message ID (msg_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "Optional deduplication key",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReplyMessageRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Reply dispatched, scheduled, or queued for approval",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SendOutcomeDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Policy or guardrail denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Parent message not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/accounts/{acc}/messages/{id}/spam": {
+      "post": {
+        "tags": [
+          "Mail"
+        ],
+        "summary": "Marks a message as spam/junk with 7-day reversible undo.",
+        "operationId": "spam_message",
+        "parameters": [
+          {
+            "name": "acc",
+            "in": "path",
+            "description": "Account ID (acc_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Message ID (msg_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Message marked as spam",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TriageReceiptDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing mail:move capability",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/accounts/{acc}/messages/{id}/star": {
+      "post": {
+        "tags": [
+          "Mail"
+        ],
+        "summary": "Stars or unstars a message (`$flagged`) with 7-day reversible undo.",
+        "operationId": "star_message",
+        "parameters": [
+          {
+            "name": "acc",
+            "in": "path",
+            "description": "Account ID (acc_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Message ID (msg_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StarRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Star status updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TriageReceiptDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing mail:mark capability",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/accounts/{acc}/messages/{id}/trash": {
+      "post": {
+        "tags": [
+          "Mail"
+        ],
+        "summary": "Moves a message to Trash with 7-day reversible undo.",
+        "operationId": "trash_message",
+        "parameters": [
+          {
+            "name": "acc",
+            "in": "path",
+            "description": "Account ID (acc_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Message ID (msg_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Message moved to Trash",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TriageReceiptDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing mail:trash capability",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/accounts/{acc}/threads": {
+      "get": {
+        "tags": [
+          "Mail"
+        ],
+        "summary": "Lists threads in `acc` visible to the caller.",
+        "operationId": "list_threads",
+        "parameters": [
+          {
+            "name": "acc",
+            "in": "path",
+            "description": "Account ID (acc_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "container_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "unread_only",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Paginated threads",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThreadPageDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing mail:read capability",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/accounts/{acc}/threads/{id}": {
+      "get": {
+        "tags": [
+          "Mail"
+        ],
+        "summary": "Retrieves a single thread summary by ID (`thd_...`).",
+        "operationId": "get_thread",
+        "parameters": [
+          {
+            "name": "acc",
+            "in": "path",
+            "description": "Account ID (acc_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Thread ID (thd_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Thread summary",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThreadDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Thread not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/accounts/{acc}/threads/{id}/context": {
+      "get": {
+        "tags": [
+          "Mail"
+        ],
+        "summary": "Builds a deduplicated, context-engineered [`ThreadContextDto`] for a thread.",
+        "operationId": "get_thread_context",
+        "parameters": [
+          {
+            "name": "acc",
+            "in": "path",
+            "description": "Account ID (acc_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Thread ID (thd_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Deduplicated thread context turns",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThreadContextDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Thread not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/accounts/{acc}/threads/{id}/snooze": {
+      "post": {
+        "tags": [
+          "Workflows"
+        ],
+        "summary": "Snoozes a thread until a future timestamp (`POST /v1/accounts/{acc}/threads/{id}/snooze`).",
+        "operationId": "snooze_thread",
+        "parameters": [
+          {
+            "name": "acc",
+            "in": "path",
+            "description": "Account ID (acc_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Thread ID (thd_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SnoozeThreadRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Thread snoozed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SnoozeDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing workflows:write capability",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "Workflows"
+        ],
+        "summary": "Manually unsnoozes a thread (`DELETE /v1/accounts/{acc}/threads/{id}/snooze`).",
+        "operationId": "unsnooze_thread",
+        "parameters": [
+          {
+            "name": "acc",
+            "in": "path",
+            "description": "Account ID (acc_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Thread ID (thd_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "snooze_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Thread unsnoozed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SnoozeDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No active snooze found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/accounts/{id}": {
+      "get": {
+        "tags": [
+          "Accounts"
+        ],
+        "summary": "Retrieves a single connected account by identifier (`acc_...`).",
+        "operationId": "get_account",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Account ID (acc_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Connected account",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccountDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Account not found or out of scope",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "Accounts"
+        ],
+        "summary": "Deletes a connected account (requires effective `admin` capability).",
+        "operationId": "delete_account",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Account ID (acc_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Account deleted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeleteResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Admin capability required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Account not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/approvals": {
+      "get": {
+        "tags": [
+          "Approvals & Audit"
+        ],
+        "summary": "Lists outbound send approval requests visible to the caller.",
+        "operationId": "list_approvals",
+        "parameters": [
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "account_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Paginated approval requests",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApprovalPageDto"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/approvals/{id}/approve": {
+      "post": {
+        "tags": [
+          "Approvals & Audit"
+        ],
+        "summary": "Approves a pending outbound send request and dispatches it immediately via `VerifiedOutbound`.",
+        "operationId": "approve_send",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Approval ID (apr_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApprovalReviewRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Outbound send approved and dispatched",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApprovedSendResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only human or admin principals may approve",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Approval no longer pending or expired",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/approvals/{id}/reject": {
+      "post": {
+        "tags": [
+          "Approvals & Audit"
+        ],
+        "summary": "Rejects a pending outbound send approval request.",
+        "operationId": "reject_send",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Approval ID (apr_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApprovalReviewRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Outbound send rejected",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApprovalDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only human or admin principals may reject",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/audit": {
+      "get": {
+        "tags": [
+          "Approvals & Audit"
+        ],
+        "summary": "Lists append-only audit log entries visible to the caller.",
+        "operationId": "list_audit",
+        "parameters": [
+          {
+            "name": "principal_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "account_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Paginated audit entries",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditPageDto"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/audit/{id}/undo": {
+      "post": {
+        "tags": [
+          "Approvals & Audit"
+        ],
+        "summary": "Reverses an undoable audit entry within its 7-day retention window (`POST /v1/audit/{id}/undo`).",
+        "operationId": "undo_audit",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Audit ID (aud_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Audit action reversed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditEntryDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not permitted to undo this entry",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Entry not undoable, already undone, or expired",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/capabilities": {
+      "get": {
+        "tags": [
+          "System"
+        ],
+        "summary": "Returns the caller's effective capabilities across visible accounts plus backend capabilities.",
+        "operationId": "get_capabilities",
+        "responses": {
+          "200": {
+            "description": "Caller effective permissions and backend capabilities",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CapabilitiesResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/events/stream": {
+      "get": {
+        "tags": [
+          "Events"
+        ],
+        "summary": "Server-Sent Events stream replaying from `Last-Event-ID` / `after_seq` and tailing live\noutbox events filtered by the caller's [`ResourceScope`].",
+        "operationId": "events_sse",
+        "parameters": [
+          {
+            "name": "after_seq",
+            "in": "query",
+            "description": "Optional starting sequence cursor (overridden by `Last-Event-ID` header when present).",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "account_id",
+            "in": "query",
+            "description": "Optional single account filter (`acc_...`).",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "event_types",
+            "in": "query",
+            "description": "Optional comma-separated list of event types to include (e.g. `message.sent,approval.requested`).",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "access_token",
+            "in": "query",
+            "description": "Optional browser fallback token (extracted in `AuthContext` only on streaming routes).",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Text/event-stream of monotonic outbox events",
+            "content": {
+              "text/event-stream": {}
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing events:read capability",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/policy": {
+      "get": {
+        "tags": [
+          "System"
+        ],
+        "summary": "Returns the active L1 instance policy (defaults to `PermissionPreset::Standard`).",
+        "operationId": "get_policy",
+        "responses": {
+          "200": {
+            "description": "Current L1 instance policy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PolicyLayerDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "System"
+        ],
+        "summary": "Live-reconfigures the L1 instance policy without restarting `corvusd`.",
+        "operationId": "update_policy",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdatePolicyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated L1 instance policy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PolicyLayerDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid preset or capability name",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Admin capability required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/principals": {
+      "get": {
+        "tags": [
+          "Principals"
+        ],
+        "summary": "Lists all registered principals (requires `admin`).",
+        "operationId": "list_principals",
+        "responses": {
+          "200": {
+            "description": "Registered principals",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/PrincipalDto"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Admin capability required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "Principals"
+        ],
+        "summary": "Creates a new scoped principal and returns its plaintext Bearer token once (requires `admin`).",
+        "operationId": "create_principal",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreatePrincipalRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Principal created with one-time Bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreatePrincipalResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Validation error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Admin capability required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/principals/{id}/revoke": {
+      "post": {
+        "tags": [
+          "Principals"
+        ],
+        "summary": "Revokes a principal immediately so its Bearer token is rejected (requires `admin`).",
+        "operationId": "revoke_principal",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Principal ID (tok_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Principal revoked",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PrincipalDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Admin capability required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Principal not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/profiles": {
+      "get": {
+        "tags": [
+          "Profiles"
+        ],
+        "summary": "Lists profiles visible to the authenticated principal.",
+        "operationId": "list_profiles",
+        "responses": {
+          "200": {
+            "description": "Visible profiles",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ProfileDto"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "Profiles"
+        ],
+        "summary": "Creates a new named profile grouping connected accounts.",
+        "operationId": "create_profile",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateProfileRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Profile created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProfileDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Admin capability required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/webhooks": {
+      "get": {
+        "tags": [
+          "Webhooks"
+        ],
+        "summary": "Lists registered Standard Webhooks v1 subscriptions.",
+        "operationId": "list_webhooks",
+        "responses": {
+          "200": {
+            "description": "Registered webhook subscriptions",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/WebhookDto"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing webhooks:manage capability",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "Webhooks"
+        ],
+        "summary": "Creates a new Standard Webhooks v1 subscription and returns its one-time signing secret.",
+        "operationId": "create_webhook",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateWebhookRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Webhook created with signing secret",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WebhookWithSecretResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid webhook URL or parameters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing webhooks:manage or webhooks:write:context",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/webhooks/{id}": {
+      "delete": {
+        "tags": [
+          "Webhooks"
+        ],
+        "summary": "Deletes a webhook subscription (`DELETE /v1/webhooks/{id}`).",
+        "operationId": "delete_webhook",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Webhook ID (whk_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Webhook deleted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeleteResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing webhooks:manage capability",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Webhook not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      },
+      "patch": {
+        "tags": [
+          "Webhooks"
+        ],
+        "summary": "Updates an existing webhook subscription (`PATCH /v1/webhooks/{id}`).",
+        "operationId": "patch_webhook",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Webhook ID (whk_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PatchWebhookRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Webhook updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WebhookDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing webhooks:manage capability",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Webhook not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/webhooks/{id}/rotate-secret": {
+      "post": {
+        "tags": [
+          "Webhooks"
+        ],
+        "summary": "Rotates a webhook's signing secret, retaining the prior secret as `previous_secret_ref`\nso deliveries sign with BOTH secrets simultaneously during zero-downtime consumer rollover.",
+        "operationId": "rotate_webhook_secret",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Webhook ID (whk_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "New primary signing secret minted (previous secret retained for dual-signature grace period)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WebhookWithSecretResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing webhooks:manage capability",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Webhook not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/ws": {
+      "get": {
+        "tags": [
+          "Events"
+        ],
+        "summary": "Authenticated WebSocket bidirectional event subscription stream (`GET /v1/ws`).",
+        "operationId": "events_ws",
+        "responses": {
+          "101": {
+            "description": "WebSocket upgrade established"
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing events:read capability",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "AccountCapabilityDto": {
+        "type": "object",
+        "description": "Per-account effective capability summary returned inside `GET /v1/capabilities`.",
+        "required": [
+          "account_id",
+          "capabilities",
+          "send_mode",
+          "has_mail_driver",
+          "has_calendar_driver",
+          "has_contacts_driver",
+          "has_files_driver",
+          "has_server_rules_driver"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "string"
+          },
+          "capabilities": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "has_calendar_driver": {
+            "type": "boolean"
+          },
+          "has_contacts_driver": {
+            "type": "boolean"
+          },
+          "has_files_driver": {
+            "type": "boolean"
+          },
+          "has_mail_driver": {
+            "type": "boolean"
+          },
+          "has_server_rules_driver": {
+            "type": "boolean"
+          },
+          "send_mode": {
+            "type": "string"
+          }
+        }
+      },
+      "AccountDto": {
+        "type": "object",
+        "description": "Connected account wire representation.",
+        "required": [
+          "id",
+          "display_name",
+          "primary_email",
+          "status",
+          "policy",
+          "grant_ceiling",
+          "profile_ids",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "display_name": {
+            "type": "string"
+          },
+          "grant_ceiling": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "id": {
+            "type": "string"
+          },
+          "policy": {
+            "$ref": "#/components/schemas/PolicyLayerDto"
+          },
+          "primary_email": {
+            "type": "string"
+          },
+          "profile_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "provider_hint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "ApprovalDto": {
+        "type": "object",
+        "description": "Outbound approval request wire representation.",
+        "required": [
+          "id",
+          "account_id",
+          "requested_by",
+          "recipients",
+          "subject",
+          "payload_sha256",
+          "status",
+          "created_at"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "draft_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "id": {
+            "type": "string"
+          },
+          "payload_sha256": {
+            "type": "string"
+          },
+          "recipients": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "requested_by": {
+            "type": "string"
+          },
+          "review_note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reviewed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "reviewed_by": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          }
+        }
+      },
+      "ApprovalPageDto": {
+        "type": "object",
+        "description": "Paginated list of outbound approval requests.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ApprovalDto"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total_estimate": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "ApprovalReviewRequest": {
+        "type": "object",
+        "description": "Review payload for approving or rejecting an outbound send request.",
+        "properties": {
+          "review_note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "ApprovedSendResponse": {
+        "type": "object",
+        "description": "Outcome returned by `POST /v1/approvals/{id}/approve`.",
+        "required": [
+          "approval",
+          "audit_id",
+          "sent_copy_filed"
+        ],
+        "properties": {
+          "approval": {
+            "$ref": "#/components/schemas/ApprovalDto"
+          },
+          "audit_id": {
+            "type": "string"
+          },
+          "remote_message_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "remote_submission_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sent_copy_filed": {
+            "type": "boolean"
+          }
+        }
+      },
+      "ArmReminderRequest": {
+        "type": "object",
+        "description": "Request payload for `POST /v1/accounts/{acc}/messages/{id}/reminder`.",
+        "required": [
+          "remind_at"
+        ],
+        "properties": {
+          "remind_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "AuditEntryDto": {
+        "type": "object",
+        "description": "Append-only audit log entry wire representation.",
+        "required": [
+          "id",
+          "principal_id",
+          "actor_kind",
+          "operation",
+          "resource_kind",
+          "allowed",
+          "undoable",
+          "occurred_at"
+        ],
+        "properties": {
+          "account_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "actor_kind": {
+            "type": "string"
+          },
+          "allowed": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "occurred_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "operation": {
+            "type": "string"
+          },
+          "principal_id": {
+            "type": "string"
+          },
+          "required_capability": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "resource_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "resource_kind": {
+            "type": "string"
+          },
+          "undoable": {
+            "type": "boolean"
+          },
+          "undone_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "violated_layer": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "AuditPageDto": {
+        "type": "object",
+        "description": "Paginated list of audit entries.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AuditEntryDto"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total_estimate": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "BackendCapabilitiesDto": {
+        "type": "object",
+        "description": "Storage backend capability flags advertised by the active persistence adapter.",
+        "required": [
+          "native_vector_index",
+          "cross_process_notify",
+          "multi_writer_leases"
+        ],
+        "properties": {
+          "cross_process_notify": {
+            "type": "boolean"
+          },
+          "multi_writer_leases": {
+            "type": "boolean"
+          },
+          "native_vector_index": {
+            "type": "boolean"
+          }
+        }
+      },
+      "BlockSenderRequest": {
+        "type": "object",
+        "description": "Request payload for `POST /v1/accounts/{acc}/blocked-senders`.",
+        "required": [
+          "address"
+        ],
+        "properties": {
+          "address": {
+            "type": "string"
+          }
+        }
+      },
+      "BlockSenderResponse": {
+        "type": "object",
+        "description": "Response returned when blocking a sender (includes 7-day undoable `audit_id`).",
+        "required": [
+          "audit_id",
+          "address"
+        ],
+        "properties": {
+          "address": {
+            "type": "string"
+          },
+          "audit_id": {
+            "type": "string"
+          }
+        }
+      },
+      "CapabilitiesResponse": {
+        "type": "object",
+        "description": "Caller's effective permissions, active instance policy, and backend capabilities.",
+        "required": [
+          "principal_id",
+          "principal_name",
+          "actor_kind",
+          "send_mode",
+          "instance_policy",
+          "principal_capabilities",
+          "backend",
+          "accounts"
+        ],
+        "properties": {
+          "accounts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AccountCapabilityDto"
+            }
+          },
+          "actor_kind": {
+            "type": "string"
+          },
+          "backend": {
+            "$ref": "#/components/schemas/BackendCapabilitiesDto"
+          },
+          "instance_policy": {
+            "$ref": "#/components/schemas/PolicyLayerDto"
+          },
+          "principal_capabilities": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "principal_id": {
+            "type": "string"
+          },
+          "principal_name": {
+            "type": "string"
+          },
+          "send_mode": {
+            "type": "string"
+          }
+        }
+      },
+      "ContainerDto": {
+        "type": "object",
+        "description": "Mail container (folder, provider label, or virtual view) wire representation.",
+        "required": [
+          "id",
+          "account_id",
+          "name",
+          "full_path",
+          "kind",
+          "is_exclusive",
+          "is_selectable",
+          "sync_enabled",
+          "visible",
+          "oldest_first",
+          "total_messages",
+          "unread_messages"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "string"
+          },
+          "color": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "full_path": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "is_exclusive": {
+            "type": "boolean"
+          },
+          "is_selectable": {
+            "type": "boolean"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "oldest_first": {
+            "type": "boolean"
+          },
+          "parent_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "role": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sync_enabled": {
+            "type": "boolean"
+          },
+          "total_messages": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "unread_messages": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "visible": {
+            "type": "boolean"
+          }
+        }
+      },
+      "CreateAccountRequest": {
+        "type": "object",
+        "description": "Request payload for `POST /v1/accounts`.",
+        "required": [
+          "display_name",
+          "primary_email"
+        ],
+        "properties": {
+          "display_name": {
+            "type": "string"
+          },
+          "grant_ceiling": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Optional L3 verified provider grant capabilities (defaults to all capabilities)."
+          },
+          "policy": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PolicyLayerDto",
+                "description": "Optional L2 account policy (defaults to `PermissionPreset::Standard`)."
+              }
+            ]
+          },
+          "primary_email": {
+            "type": "string"
+          },
+          "profile_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "provider_hint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "CreateContainerRequest": {
+        "type": "object",
+        "description": "Request payload for `POST /v1/accounts/{acc}/containers`.",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "color": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "parent_remote_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "role": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "CreateDraftRequest": {
+        "type": "object",
+        "description": "Request payload for `POST /v1/accounts/{acc}/drafts`.",
+        "properties": {
+          "bcc": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EmailAddressDto"
+            }
+          },
+          "body_html": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "body_markdown": {
+            "type": "string"
+          },
+          "cc": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EmailAddressDto"
+            }
+          },
+          "from": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/EmailAddressDto"
+              }
+            ]
+          },
+          "in_reply_to_message_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "subject": {
+            "type": "string"
+          },
+          "thread_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "to": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EmailAddressDto"
+            }
+          }
+        }
+      },
+      "CreateLabelRequest": {
+        "type": "object",
+        "description": "Request payload for `POST /v1/accounts/{acc}/labels`.",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "color": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "container_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
+      "CreatePrincipalRequest": {
+        "type": "object",
+        "description": "Request payload for `POST /v1/principals`.",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "actor_kind": {
+            "type": "string"
+          },
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "guardrails": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/GuardrailConfigDto"
+              }
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "policy": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PolicyLayerDto"
+              }
+            ]
+          },
+          "scope": {
+            "$ref": "#/components/schemas/ResourceScopeDto"
+          },
+          "send_mode": {
+            "type": "string"
+          }
+        }
+      },
+      "CreatePrincipalResponse": {
+        "type": "object",
+        "description": "Response returned once when creating a principal, including its plaintext Bearer token.",
+        "required": [
+          "principal",
+          "bearer_token"
+        ],
+        "properties": {
+          "bearer_token": {
+            "type": "string",
+            "description": "Plaintext Bearer token (`cvk_...`), shown ONLY upon creation."
+          },
+          "principal": {
+            "$ref": "#/components/schemas/PrincipalDto"
+          }
+        }
+      },
+      "CreateProfileRequest": {
+        "type": "object",
+        "description": "Request payload for `POST /v1/profiles`.",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "account_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "color": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "is_default": {
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
+      "CreateWebhookRequest": {
+        "type": "object",
+        "description": "Request payload for `POST /v1/webhooks`.",
+        "required": [
+          "url"
+        ],
+        "properties": {
+          "account_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "event_types": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "filter_expr": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "payload_mode": {
+            "type": "string",
+            "description": "`thin` (default) or `context` (hydrated payload; requires `webhooks:write:context`)."
+          },
+          "url": {
+            "type": "string"
+          }
+        }
+      },
+      "DeleteResponse": {
+        "type": "object",
+        "description": "Generic delete confirmation envelope.",
+        "required": [
+          "deleted",
+          "id"
+        ],
+        "properties": {
+          "deleted": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          }
+        }
+      },
+      "DraftDto": {
+        "type": "object",
+        "description": "Draft wire representation.",
+        "required": [
+          "id",
+          "account_id",
+          "version",
+          "to",
+          "cc",
+          "bcc",
+          "subject",
+          "body_markdown",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "string"
+          },
+          "bcc": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EmailAddressDto"
+            }
+          },
+          "body_html": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "body_markdown": {
+            "type": "string"
+          },
+          "cc": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EmailAddressDto"
+            }
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "from": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/EmailAddressDto"
+              }
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "in_reply_to_message_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "owner_principal": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "subject": {
+            "type": "string"
+          },
+          "thread_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "to": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EmailAddressDto"
+            }
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "EmailAddressDto": {
+        "type": "object",
+        "description": "Structured RFC 5322 email address.",
+        "required": [
+          "address"
+        ],
+        "properties": {
+          "address": {
+            "type": "string"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "GuardrailConfigDto": {
+        "type": "object",
+        "description": "Outbound guardrail configuration wire representation.",
+        "properties": {
+          "allow_auto_reply_override": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "max_recipients": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "max_sends_per_day": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "max_sends_per_hour": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "recipient_domain_allowlist": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "recipient_domain_blocklist": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "require_idempotency_key": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "undo_send_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "HealthzResponse": {
+        "type": "object",
+        "description": "Liveness probe response (`GET /healthz`).",
+        "required": [
+          "status",
+          "service",
+          "version",
+          "uptime_secs"
+        ],
+        "properties": {
+          "service": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "uptime_secs": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "version": {
+            "type": "string"
+          }
+        }
+      },
+      "LabelDto": {
+        "type": "object",
+        "description": "User label wire representation.",
+        "required": [
+          "id",
+          "account_id",
+          "name"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "string"
+          },
+          "color": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "container_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
+      "MarkAllReadReceiptDto": {
+        "type": "object",
+        "description": "Receipt returned by `mark-all-read`.",
+        "required": [
+          "audit_id",
+          "container_id",
+          "updated_count",
+          "updated_message_ids"
+        ],
+        "properties": {
+          "audit_id": {
+            "type": "string"
+          },
+          "container_id": {
+            "type": "string"
+          },
+          "updated_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "updated_message_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "MarkAllReadRequest": {
+        "type": "object",
+        "description": "Request payload for `POST .../messages/mark-all-read`.",
+        "required": [
+          "container_id"
+        ],
+        "properties": {
+          "container_id": {
+            "type": "string"
+          },
+          "message_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "mode": {
+            "type": "string",
+            "description": "`whole` (default) or `part`."
+          }
+        }
+      },
+      "MarkReadRequest": {
+        "type": "object",
+        "description": "Request payload for `POST .../messages/{id}/read`.",
+        "required": [
+          "read"
+        ],
+        "properties": {
+          "read": {
+            "type": "boolean"
+          }
+        }
+      },
+      "MessageDto": {
+        "type": "object",
+        "description": "Canonical mail message wire representation.",
+        "required": [
+          "id",
+          "account_id",
+          "thread_id",
+          "from",
+          "to",
+          "cc",
+          "container_ids",
+          "keywords",
+          "size_bytes",
+          "has_attachments",
+          "received_at",
+          "version"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "string"
+          },
+          "cc": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EmailAddressDto"
+            }
+          },
+          "container_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "from": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EmailAddressDto"
+            }
+          },
+          "has_attachments": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "keywords": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "received_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "rfc_message_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sent_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "size_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "snippet": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "subject": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "thread_id": {
+            "type": "string"
+          },
+          "to": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EmailAddressDto"
+            }
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "MessagePageDto": {
+        "type": "object",
+        "description": "Paginated list of messages.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MessageDto"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total_estimate": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "ModifyContainersRequest": {
+        "type": "object",
+        "description": "Request payload for `POST .../messages/{id}/containers`.",
+        "properties": {
+          "add": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "remove": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "ModifyLabelsRequest": {
+        "type": "object",
+        "description": "Request payload for `POST .../messages/{id}/labels`.",
+        "properties": {
+          "add": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "remove": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "OutboxEventDto": {
+        "type": "object",
+        "description": "Real-time outbox event envelope delivered over SSE (`GET /v1/events/stream`) and WebSocket (`GET /v1/ws`).",
+        "required": [
+          "seq",
+          "id",
+          "event_type",
+          "schema_version",
+          "resource_kind",
+          "resource_id",
+          "payload",
+          "occurred_at"
+        ],
+        "properties": {
+          "account_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "event_type": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "occurred_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "payload": {},
+          "resource_id": {
+            "type": "string"
+          },
+          "resource_kind": {
+            "type": "string"
+          },
+          "schema_version": {
+            "type": "string"
+          },
+          "seq": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "PatchDraftRequest": {
+        "type": "object",
+        "description": "Request payload for `PATCH /v1/accounts/{acc}/drafts/{id}`.",
+        "properties": {
+          "bcc": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/EmailAddressDto"
+            }
+          },
+          "body_html": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "body_markdown": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cc": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/EmailAddressDto"
+            }
+          },
+          "from": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/EmailAddressDto"
+              }
+            ]
+          },
+          "subject": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "to": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/EmailAddressDto"
+            }
+          }
+        }
+      },
+      "PatchWebhookRequest": {
+        "type": "object",
+        "description": "Request payload for `PATCH /v1/webhooks/{id}`.",
+        "properties": {
+          "account_ids": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "event_types": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "filter_expr": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "payload_mode": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "PolicyLayerDto": {
+        "type": "object",
+        "description": "Policy layer payload configuring `(preset | allow_extra) & !forbid` by capability names.",
+        "required": [
+          "preset"
+        ],
+        "properties": {
+          "allow_extra": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Additional capability names to enable beyond `preset` (e.g. `[\"mail:purge\"]`)."
+          },
+          "forbid": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Capability names explicitly forbidden (always wins over `preset` and `allow_extra`)."
+          },
+          "preset": {
+            "type": "string",
+            "description": "Named preset (`full`, `standard`, `triage_and_draft`, `triage_only`, `read_only`, `custom`)."
+          },
+          "resolved_capabilities": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Resolved effective capability names for this single policy layer (output-only)."
+          }
+        }
+      },
+      "PreflightReportDto": {
+        "type": "object",
+        "description": "Preflight check report returned by `POST /v1/accounts/{acc}/messages/preflight`.",
+        "required": [
+          "ok",
+          "warnings"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PreflightWarningDto"
+            }
+          }
+        }
+      },
+      "PreflightRequest": {
+        "type": "object",
+        "description": "Request payload for `POST /v1/accounts/{acc}/messages/preflight`.",
+        "required": [
+          "subject",
+          "body_text"
+        ],
+        "properties": {
+          "attachment_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "body_text": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          }
+        }
+      },
+      "PreflightWarningDto": {
+        "type": "object",
+        "description": "Single preflight warning item.",
+        "required": [
+          "kind",
+          "detail"
+        ],
+        "properties": {
+          "detail": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          }
+        }
+      },
+      "PrincipalDto": {
+        "type": "object",
+        "description": "Authenticated principal wire representation (never exposes raw token or hash).",
+        "required": [
+          "id",
+          "name",
+          "actor_kind",
+          "policy",
+          "scope",
+          "send_mode",
+          "revoked",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "actor_kind": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "policy": {
+            "$ref": "#/components/schemas/PolicyLayerDto"
+          },
+          "revoked": {
+            "type": "boolean"
+          },
+          "scope": {
+            "$ref": "#/components/schemas/ResourceScopeDto"
+          },
+          "send_mode": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "ProblemDetails": {
+        "type": "object",
+        "description": "RFC 9457 Problem Details object returned for every non-2xx HTTP response.",
+        "required": [
+          "type",
+          "title",
+          "status",
+          "detail",
+          "error_code",
+          "retryable"
+        ],
+        "properties": {
+          "detail": {
+            "type": "string",
+            "description": "Human-readable explanation specific to this occurrence."
+          },
+          "error_code": {
+            "type": "string",
+            "description": "Stable machine-readable Corvus error code (e.g. `resource.not_found`, `policy.denied`)."
+          },
+          "instance": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "URI reference identifying the specific occurrence (typically the request path)."
+          },
+          "remediation": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Actionable remediation hint for operators or clients."
+          },
+          "request_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Server-assigned correlation identifier matching the `x-request-id` header."
+          },
+          "required_capability": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Capability required to complete the rejected operation, when applicable."
+          },
+          "retry_after_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Optional suggested wait interval in seconds (also mirrored in `Retry-After`).",
+            "minimum": 0
+          },
+          "retryable": {
+            "type": "boolean",
+            "description": "Whether the caller may safely retry the request after backoff."
+          },
+          "status": {
+            "type": "integer",
+            "format": "int32",
+            "description": "HTTP status code generated for this occurrence.",
+            "minimum": 0
+          },
+          "title": {
+            "type": "string",
+            "description": "Short, human-readable summary of the problem type."
+          },
+          "type": {
+            "type": "string",
+            "description": "URI reference identifying the problem type."
+          },
+          "violated_layer": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Policy layer that rejected the request, when applicable."
+          }
+        }
+      },
+      "ProfileDto": {
+        "type": "object",
+        "description": "Profile grouping wire representation.",
+        "required": [
+          "id",
+          "name",
+          "account_ids",
+          "is_default",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "account_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "color": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "id": {
+            "type": "string"
+          },
+          "is_default": {
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "PurgeReceiptDto": {
+        "type": "object",
+        "description": "Receipt returned by irreversible `DELETE .../messages/{id}/purge`.",
+        "required": [
+          "audit_id",
+          "message_id",
+          "purged"
+        ],
+        "properties": {
+          "audit_id": {
+            "type": "string"
+          },
+          "message_id": {
+            "type": "string"
+          },
+          "purged": {
+            "type": "boolean"
+          }
+        }
+      },
+      "ReadyzResponse": {
+        "type": "object",
+        "description": "Readiness probe response (`GET /readyz`).",
+        "required": [
+          "status",
+          "backend_name",
+          "schema_version",
+          "capabilities"
+        ],
+        "properties": {
+          "backend_name": {
+            "type": "string"
+          },
+          "capabilities": {
+            "$ref": "#/components/schemas/BackendCapabilitiesDto"
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "schema_version": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "status": {
+            "type": "string"
+          }
+        }
+      },
+      "ReplyMessageRequest": {
+        "type": "object",
+        "description": "Request payload for `POST /v1/accounts/{acc}/messages/{id}/reply`.",
+        "required": [
+          "body_markdown"
+        ],
+        "properties": {
+          "bcc": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EmailAddressDto"
+            }
+          },
+          "body_html": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "body_markdown": {
+            "type": "string"
+          },
+          "extra_cc": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EmailAddressDto"
+            }
+          },
+          "extra_to": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EmailAddressDto"
+            }
+          },
+          "from": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/EmailAddressDto"
+              }
+            ]
+          },
+          "override_auto_reply_block": {
+            "type": "boolean"
+          },
+          "reply_all": {
+            "type": "boolean"
+          },
+          "send_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "subject_override": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "undo_send_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "ReplyReminderDto": {
+        "type": "object",
+        "description": "Reply reminder wire representation.",
+        "required": [
+          "id",
+          "account_id",
+          "message_id",
+          "thread_id",
+          "remind_at",
+          "state",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "id": {
+            "type": "string"
+          },
+          "message_id": {
+            "type": "string"
+          },
+          "remind_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "state": {
+            "type": "string"
+          },
+          "thread_id": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "ResourceScopeDto": {
+        "type": "object",
+        "description": "Account/container visibility scope attached to a [`Principal`].",
+        "properties": {
+          "allowed_accounts": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "allowed_containers": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "denied_accounts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "denied_containers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "SendDraftRequest": {
+        "type": "object",
+        "description": "Optional options for `POST /v1/accounts/{acc}/drafts/{id}/send`.",
+        "properties": {
+          "override_auto_reply_block": {
+            "type": "boolean"
+          },
+          "send_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "undo_send_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "SendMessageRequest": {
+        "type": "object",
+        "description": "Request payload for `POST /v1/accounts/{acc}/messages/send`.",
+        "required": [
+          "to",
+          "subject",
+          "body_markdown"
+        ],
+        "properties": {
+          "bcc": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EmailAddressDto"
+            }
+          },
+          "body_html": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "body_markdown": {
+            "type": "string"
+          },
+          "cc": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EmailAddressDto"
+            }
+          },
+          "from": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/EmailAddressDto"
+              }
+            ]
+          },
+          "override_auto_reply_block": {
+            "type": "boolean"
+          },
+          "reply_to": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EmailAddressDto"
+            }
+          },
+          "send_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "to": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EmailAddressDto"
+            }
+          },
+          "undo_send_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "SendOutcomeDto": {
+        "type": "object",
+        "description": "Unified outbound send outcome across immediate, server-held, scheduled, approval, and ambiguous states.",
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "approval_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "audit_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "automation_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "held_until": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "message_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "remote_message_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "remote_submission_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "run_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "sent_copy_filed": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "status": {
+            "type": "string"
+          }
+        }
+      },
+      "SnoozeDto": {
+        "type": "object",
+        "description": "Snooze record wire representation.",
+        "required": [
+          "id",
+          "account_id",
+          "thread_id",
+          "snooze_until",
+          "unsnooze_on_reply",
+          "state",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "id": {
+            "type": "string"
+          },
+          "snooze_until": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "state": {
+            "type": "string"
+          },
+          "thread_id": {
+            "type": "string"
+          },
+          "unsnooze_on_reply": {
+            "type": "boolean"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "SnoozeThreadRequest": {
+        "type": "object",
+        "description": "Request payload for `POST /v1/accounts/{acc}/threads/{id}/snooze`.",
+        "required": [
+          "snooze_until"
+        ],
+        "properties": {
+          "snooze_until": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "unsnooze_on_reply": {
+            "type": "boolean"
+          }
+        }
+      },
+      "StarRequest": {
+        "type": "object",
+        "description": "Request payload for `POST .../messages/{id}/star`.",
+        "required": [
+          "starred"
+        ],
+        "properties": {
+          "starred": {
+            "type": "boolean"
+          }
+        }
+      },
+      "ThreadContextDto": {
+        "type": "object",
+        "description": "Deduplicated, context-engineered conversation view (`GET .../threads/{id}/context`).",
+        "required": [
+          "thread_id",
+          "account_id",
+          "participants",
+          "turns",
+          "message_count",
+          "unread_count"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "string"
+          },
+          "latest_verification_code": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "participants": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EmailAddressDto"
+            }
+          },
+          "subject": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "thread_id": {
+            "type": "string"
+          },
+          "turns": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ThreadContextTurnDto"
+            }
+          },
+          "unread_count": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "ThreadContextTurnDto": {
+        "type": "object",
+        "description": "Single chronological turn in a deduplicated [`ThreadContextDto`].",
+        "required": [
+          "message_id",
+          "from",
+          "to",
+          "cc",
+          "received_at",
+          "keywords",
+          "latest_markdown",
+          "attachment_count"
+        ],
+        "properties": {
+          "attachment_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "cc": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EmailAddressDto"
+            }
+          },
+          "from": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EmailAddressDto"
+            }
+          },
+          "keywords": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "latest_markdown": {
+            "type": "string"
+          },
+          "message_id": {
+            "type": "string"
+          },
+          "received_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "sent_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "to": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EmailAddressDto"
+            }
+          }
+        }
+      },
+      "ThreadDto": {
+        "type": "object",
+        "description": "Thread summary wire representation.",
+        "required": [
+          "id",
+          "account_id",
+          "participants",
+          "message_ids",
+          "draft_ids",
+          "container_ids",
+          "unread_count",
+          "has_attachments",
+          "last_message_at"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "string"
+          },
+          "container_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "draft_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "has_attachments": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "last_message_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "message_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "participants": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EmailAddressDto"
+            }
+          },
+          "snippet": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "subject": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "unread_count": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "ThreadPageDto": {
+        "type": "object",
+        "description": "Paginated list of threads.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ThreadDto"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total_estimate": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "TriageReceiptDto": {
+        "type": "object",
+        "description": "Receipt returned by reversible triage mutations.",
+        "required": [
+          "audit_id",
+          "message",
+          "undoable"
+        ],
+        "properties": {
+          "audit_id": {
+            "type": "string"
+          },
+          "message": {
+            "$ref": "#/components/schemas/MessageDto"
+          },
+          "undoable": {
+            "type": "boolean"
+          }
+        }
+      },
+      "UpdatePolicyRequest": {
+        "type": "object",
+        "description": "Request payload for `PUT /v1/policy` to live-reconfigure the L1 instance policy.",
+        "required": [
+          "preset"
+        ],
+        "properties": {
+          "allow_extra": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "forbid": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "preset": {
+            "type": "string"
+          }
+        }
+      },
+      "WebhookDto": {
+        "type": "object",
+        "description": "Webhook subscription wire representation (never exposes sealed ciphertext or plaintext secret).",
+        "required": [
+          "id",
+          "url",
+          "has_previous_secret",
+          "event_types",
+          "account_ids",
+          "payload_mode",
+          "enabled",
+          "consecutive_failures",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "account_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "consecutive_failures": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "event_types": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "filter_expr": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "has_previous_secret": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "payload_mode": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "url": {
+            "type": "string"
+          }
+        }
+      },
+      "WebhookWithSecretResponse": {
+        "type": "object",
+        "description": "Response returned on webhook creation or secret rotation containing the plaintext Standard Webhooks v1 secret.",
+        "required": [
+          "webhook",
+          "signing_secret"
+        ],
+        "properties": {
+          "signing_secret": {
+            "type": "string",
+            "description": "Standard Webhooks v1 signing secret (`whsec_<base64>`), shown ONLY on create/rotate."
+          },
+          "webhook": {
+            "$ref": "#/components/schemas/WebhookDto"
+          }
+        }
+      }
+    },
+    "securitySchemes": {
+      "bearer_auth": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "cvk_<hex>",
+        "description": "Scoped Corvus Principal Bearer token (`Authorization: Bearer cvk_...`)."
+      }
+    }
+  },
+  "tags": [
+    {
+      "name": "System",
+      "description": "Liveness, readiness, caller capabilities, and live L1 instance policy"
+    },
+    {
+      "name": "Accounts",
+      "description": "Connected account management"
+    },
+    {
+      "name": "Profiles",
+      "description": "Named account profile groupings"
+    },
+    {
+      "name": "Principals",
+      "description": "Scoped Bearer token principals and revocation"
+    },
+    {
+      "name": "Containers & Labels",
+      "description": "Mail folders, provider labels, and user labels"
+    },
+    {
+      "name": "Mail",
+      "description": "Threads, deduplicated context turns, messages, and reversible triage"
+    },
+    {
+      "name": "Drafts & Send",
+      "description": "Mutable drafts, preflight validation, and guarded outbound send/reply"
+    },
+    {
+      "name": "Workflows",
+      "description": "Thread snooze, reply reminders, and blocked senders"
+    },
+    {
+      "name": "Approvals & Audit",
+      "description": "Headless send approval queue and 7-day reversible audit undo"
+    },
+    {
+      "name": "Webhooks",
+      "description": "Standard Webhooks v1 subscriptions and dual-secret rotation"
+    },
+    {
+      "name": "Events",
+      "description": "Real-time SSE (`Last-Event-ID`) and authenticated WebSocket event streams"
+    }
+  ]
+}

@@ -1,0 +1,43 @@
+[package]
+name = "corvusd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "Corvus composition-root daemon: runtime SQLite/PostgreSQL backend selection, CAS/Vault wiring, role dispatch, background worker, and HTTP/SSE/WS server."
+
+[lints]
+workspace = true
+
+[dependencies]
+api-http.workspace = true
+axum = { version = "0.8", features = ["ws"] }
+blob-cas.workspace = true
+chrono.workspace = true
+core-model.workspace = true
+engine.workspace = true
+rand = "0.9"
+runtime-net.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+storage-core.workspace = true
+storage-postgres.workspace = true
+storage-sqlite.workspace = true
+thiserror.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "net", "fs"] }
+tokio-util = "0.7"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+uuid.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+futures = "0.3"
+http = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "json", "stream"] }
+tempfile = "3"
+tokio-tungstenite = "0.29"
+tower = { version = "0.5", features = ["util"] }
+url = "2"

@@ -1,0 +1,172 @@
+//! Route composition wiring all v1 REST, SSE, and WebSocket endpoints onto an Axum [`Router`].
+
+pub mod accounts;
+pub mod containers;
+pub mod drafts_send;
+pub mod mail;
+pub mod system;
+pub mod webhooks_routes;
+pub mod workflows;
+
+use axum::Router;
+use axum::routing::{delete, get, patch, post};
+
+use crate::sse_ws::{events_sse, events_ws};
+use crate::state::AppState;
+
+/// Builds the complete v1 API router (without OpenAPI UI / middleware layers).
+pub fn api_routes() -> Router<AppState> {
+    Router::new()
+        // Health, meta & live L1 policy
+        .route("/healthz", get(system::healthz))
+        .route("/readyz", get(system::readyz))
+        .route("/v1/capabilities", get(system::get_capabilities))
+        .route(
+            "/v1/policy",
+            get(system::get_policy).put(system::update_policy),
+        )
+        // Accounts, profiles & principals
+        .route(
+            "/v1/accounts",
+            get(accounts::list_accounts).post(accounts::create_account),
+        )
+        .route(
+            "/v1/accounts/{id}",
+            get(accounts::get_account).delete(accounts::delete_account),
+        )
+        .route(
+            "/v1/profiles",
+            get(accounts::list_profiles).post(accounts::create_profile),
+        )
+        .route(
+            "/v1/principals",
+            get(accounts::list_principals).post(accounts::create_principal),
+        )
+        .route(
+            "/v1/principals/{id}/revoke",
+            post(accounts::revoke_principal),
+        )
+        // Containers & labels
+        .route(
+            "/v1/accounts/{acc}/containers",
+            get(containers::list_containers).post(containers::create_container),
+        )
+        .route(
+            "/v1/accounts/{acc}/labels",
+            get(containers::list_labels).post(containers::create_label),
+        )
+        .route(
+            "/v1/accounts/{acc}/labels/{id}",
+            delete(containers::delete_label),
+        )
+        // Threads, messages & triage
+        .route("/v1/accounts/{acc}/threads", get(mail::list_threads))
+        .route("/v1/accounts/{acc}/threads/{id}", get(mail::get_thread))
+        .route(
+            "/v1/accounts/{acc}/threads/{id}/context",
+            get(mail::get_thread_context),
+        )
+        .route("/v1/accounts/{acc}/messages", get(mail::list_messages))
+        .route("/v1/accounts/{acc}/messages/{id}", get(mail::get_message))
+        .route(
+            "/v1/accounts/{acc}/messages/{id}/read",
+            post(mail::mark_message_read),
+        )
+        .route(
+            "/v1/accounts/{acc}/messages/{id}/star",
+            post(mail::star_message),
+        )
+        .route(
+            "/v1/accounts/{acc}/messages/{id}/archive",
+            post(mail::archive_message),
+        )
+        .route(
+            "/v1/accounts/{acc}/messages/{id}/trash",
+            post(mail::trash_message),
+        )
+        .route(
+            "/v1/accounts/{acc}/messages/{id}/spam",
+            post(mail::spam_message),
+        )
+        .route(
+            "/v1/accounts/{acc}/messages/{id}/labels",
+            post(mail::modify_message_labels),
+        )
+        .route(
+            "/v1/accounts/{acc}/messages/{id}/containers",
+            post(mail::modify_message_containers),
+        )
+        .route(
+            "/v1/accounts/{acc}/messages/mark-all-read",
+            post(mail::mark_all_read),
+        )
+        .route(
+            "/v1/accounts/{acc}/messages/{id}/purge",
+            delete(mail::purge_message),
+        )
+        // Drafts, preflight & outbound send
+        .route(
+            "/v1/accounts/{acc}/drafts",
+            get(drafts_send::list_drafts).post(drafts_send::create_draft),
+        )
+        .route(
+            "/v1/accounts/{acc}/drafts/{id}",
+            get(drafts_send::get_draft)
+                .patch(drafts_send::patch_draft)
+                .delete(drafts_send::delete_draft),
+        )
+        .route(
+            "/v1/accounts/{acc}/messages/preflight",
+            post(drafts_send::preflight_message),
+        )
+        .route(
+            "/v1/accounts/{acc}/messages/send",
+            post(drafts_send::send_message),
+        )
+        .route(
+            "/v1/accounts/{acc}/messages/{id}/reply",
+            post(drafts_send::reply_to_message),
+        )
+        .route(
+            "/v1/accounts/{acc}/drafts/{id}/send",
+            post(drafts_send::send_draft),
+        )
+        // Workflows, approvals & audit undo
+        .route(
+            "/v1/accounts/{acc}/threads/{id}/snooze",
+            post(workflows::snooze_thread).delete(workflows::unsnooze_thread),
+        )
+        .route(
+            "/v1/accounts/{acc}/messages/{id}/reminder",
+            post(workflows::arm_reminder).delete(workflows::cancel_reminder),
+        )
+        .route(
+            "/v1/accounts/{acc}/blocked-senders",
+            get(workflows::list_blocked_senders).post(workflows::block_sender),
+        )
+        .route(
+            "/v1/accounts/{acc}/blocked-senders/{address}",
+            delete(workflows::unblock_sender),
+        )
+        .route("/v1/approvals", get(workflows::list_approvals))
+        .route("/v1/approvals/{id}/approve", post(workflows::approve_send))
+        .route("/v1/approvals/{id}/reject", post(workflows::reject_send))
+        .route("/v1/audit", get(workflows::list_audit))
+        .route("/v1/audit/{id}/undo", post(workflows::undo_audit))
+        // Standard Webhooks v1 CRUD & rotation
+        .route(
+            "/v1/webhooks",
+            get(webhooks_routes::list_webhooks).post(webhooks_routes::create_webhook),
+        )
+        .route(
+            "/v1/webhooks/{id}",
+            patch(webhooks_routes::patch_webhook).delete(webhooks_routes::delete_webhook),
+        )
+        .route(
+            "/v1/webhooks/{id}/rotate-secret",
+            post(webhooks_routes::rotate_webhook_secret),
+        )
+        // Real-time streams (SSE + WebSocket)
+        .route("/v1/events/stream", get(events_sse))
+        .route("/v1/ws", get(events_ws))
+}

@@ -1,0 +1,211 @@
+//! Deterministic OpenAPI 3.1.0 specification generator (`utoipa 5`) backing `/openapi.json`,
+//! interactive Scalar UI (`/docs`), and the committed `openapi/openapi.v1.json` zero-drift contract.
+
+use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
+use utoipa::{Modify, OpenApi};
+
+use crate::dto::{
+    AccountCapabilityDto, AccountDto, ApprovalDto, ApprovalPageDto, ApprovalReviewRequest,
+    ApprovedSendResponse, ArmReminderRequest, AuditEntryDto, AuditPageDto, BackendCapabilitiesDto,
+    BlockSenderRequest, BlockSenderResponse, CapabilitiesResponse, ContainerDto,
+    CreateAccountRequest, CreateContainerRequest, CreateDraftRequest, CreateLabelRequest,
+    CreatePrincipalRequest, CreatePrincipalResponse, CreateProfileRequest, CreateWebhookRequest,
+    DeleteResponse, DraftDto, EmailAddressDto, GuardrailConfigDto, HealthzResponse, LabelDto,
+    MarkAllReadReceiptDto, MarkAllReadRequest, MarkReadRequest, MessageDto, MessagePageDto,
+    ModifyContainersRequest, ModifyLabelsRequest, OutboxEventDto, PatchDraftRequest,
+    PatchWebhookRequest, PolicyLayerDto, PreflightReportDto, PreflightRequest, PreflightWarningDto,
+    PrincipalDto, ProfileDto, PurgeReceiptDto, ReadyzResponse, ReplyMessageRequest,
+    ReplyReminderDto, ResourceScopeDto, SendDraftRequest, SendMessageRequest, SendOutcomeDto,
+    SnoozeDto, SnoozeThreadRequest, StarRequest, ThreadContextDto, ThreadContextTurnDto, ThreadDto,
+    ThreadPageDto, TriageReceiptDto, UpdatePolicyRequest, WebhookDto, WebhookWithSecretResponse,
+};
+use crate::problem::ProblemDetails;
+
+struct BearerSecurityAddon;
+
+impl Modify for BearerSecurityAddon {
+    fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
+        let components = openapi.components.get_or_insert_with(Default::default);
+        components.add_security_scheme(
+            "bearer_auth",
+            SecurityScheme::Http(
+                HttpBuilder::new()
+                    .scheme(HttpAuthScheme::Bearer)
+                    .bearer_format("cvk_<hex>")
+                    .description(Some(
+                        "Scoped Corvus Principal Bearer token (`Authorization: Bearer cvk_...`).",
+                    ))
+                    .build(),
+            ),
+        );
+    }
+}
+
+/// Complete OpenAPI 3.1.0 contract for Corvus HTTP API v1.
+#[derive(OpenApi)]
+#[openapi(
+    info(
+        title = "Corvus Unified Communications & Context Engine API",
+        version = "1.0.0",
+        description = "Provider-agnostic, database-agnostic headless mail, workflows, real-time SSE/WebSocket, and Standard Webhooks v1 API with configurable 4-layer permissions and RFC 9457 Problem Details.",
+        license(name = "MIT OR Apache-2.0")
+    ),
+    modifiers(&BearerSecurityAddon),
+    tags(
+        (name = "System", description = "Liveness, readiness, caller capabilities, and live L1 instance policy"),
+        (name = "Accounts", description = "Connected account management"),
+        (name = "Profiles", description = "Named account profile groupings"),
+        (name = "Principals", description = "Scoped Bearer token principals and revocation"),
+        (name = "Containers & Labels", description = "Mail folders, provider labels, and user labels"),
+        (name = "Mail", description = "Threads, deduplicated context turns, messages, and reversible triage"),
+        (name = "Drafts & Send", description = "Mutable drafts, preflight validation, and guarded outbound send/reply"),
+        (name = "Workflows", description = "Thread snooze, reply reminders, and blocked senders"),
+        (name = "Approvals & Audit", description = "Headless send approval queue and 7-day reversible audit undo"),
+        (name = "Webhooks", description = "Standard Webhooks v1 subscriptions and dual-secret rotation"),
+        (name = "Events", description = "Real-time SSE (`Last-Event-ID`) and authenticated WebSocket event streams")
+    ),
+    paths(
+        crate::routes::system::healthz,
+        crate::routes::system::readyz,
+        crate::routes::system::get_capabilities,
+        crate::routes::system::get_policy,
+        crate::routes::system::update_policy,
+        crate::routes::accounts::list_accounts,
+        crate::routes::accounts::create_account,
+        crate::routes::accounts::get_account,
+        crate::routes::accounts::delete_account,
+        crate::routes::accounts::list_profiles,
+        crate::routes::accounts::create_profile,
+        crate::routes::accounts::list_principals,
+        crate::routes::accounts::create_principal,
+        crate::routes::accounts::revoke_principal,
+        crate::routes::containers::list_containers,
+        crate::routes::containers::create_container,
+        crate::routes::containers::list_labels,
+        crate::routes::containers::create_label,
+        crate::routes::containers::delete_label,
+        crate::routes::mail::list_threads,
+        crate::routes::mail::get_thread,
+        crate::routes::mail::get_thread_context,
+        crate::routes::mail::list_messages,
+        crate::routes::mail::get_message,
+        crate::routes::mail::mark_message_read,
+        crate::routes::mail::star_message,
+        crate::routes::mail::archive_message,
+        crate::routes::mail::trash_message,
+        crate::routes::mail::spam_message,
+        crate::routes::mail::modify_message_labels,
+        crate::routes::mail::modify_message_containers,
+        crate::routes::mail::mark_all_read,
+        crate::routes::mail::purge_message,
+        crate::routes::drafts_send::list_drafts,
+        crate::routes::drafts_send::create_draft,
+        crate::routes::drafts_send::get_draft,
+        crate::routes::drafts_send::patch_draft,
+        crate::routes::drafts_send::delete_draft,
+        crate::routes::drafts_send::preflight_message,
+        crate::routes::drafts_send::send_message,
+        crate::routes::drafts_send::reply_to_message,
+        crate::routes::drafts_send::send_draft,
+        crate::routes::workflows::snooze_thread,
+        crate::routes::workflows::unsnooze_thread,
+        crate::routes::workflows::arm_reminder,
+        crate::routes::workflows::cancel_reminder,
+        crate::routes::workflows::list_blocked_senders,
+        crate::routes::workflows::block_sender,
+        crate::routes::workflows::unblock_sender,
+        crate::routes::workflows::list_approvals,
+        crate::routes::workflows::approve_send,
+        crate::routes::workflows::reject_send,
+        crate::routes::workflows::list_audit,
+        crate::routes::workflows::undo_audit,
+        crate::routes::webhooks_routes::list_webhooks,
+        crate::routes::webhooks_routes::create_webhook,
+        crate::routes::webhooks_routes::patch_webhook,
+        crate::routes::webhooks_routes::delete_webhook,
+        crate::routes::webhooks_routes::rotate_webhook_secret,
+        crate::sse_ws::events_sse,
+        crate::sse_ws::events_ws
+    ),
+    components(schemas(
+        ProblemDetails,
+        PolicyLayerDto,
+        DeleteResponse,
+        HealthzResponse,
+        ReadyzResponse,
+        BackendCapabilitiesDto,
+        AccountCapabilityDto,
+        CapabilitiesResponse,
+        UpdatePolicyRequest,
+        AccountDto,
+        CreateAccountRequest,
+        ProfileDto,
+        CreateProfileRequest,
+        ResourceScopeDto,
+        GuardrailConfigDto,
+        PrincipalDto,
+        CreatePrincipalRequest,
+        CreatePrincipalResponse,
+        EmailAddressDto,
+        ContainerDto,
+        CreateContainerRequest,
+        LabelDto,
+        CreateLabelRequest,
+        ThreadDto,
+        ThreadPageDto,
+        ThreadContextTurnDto,
+        ThreadContextDto,
+        MessageDto,
+        MessagePageDto,
+        MarkReadRequest,
+        StarRequest,
+        ModifyLabelsRequest,
+        ModifyContainersRequest,
+        MarkAllReadRequest,
+        TriageReceiptDto,
+        MarkAllReadReceiptDto,
+        PurgeReceiptDto,
+        DraftDto,
+        CreateDraftRequest,
+        PatchDraftRequest,
+        PreflightRequest,
+        PreflightWarningDto,
+        PreflightReportDto,
+        SendMessageRequest,
+        ReplyMessageRequest,
+        SendDraftRequest,
+        SendOutcomeDto,
+        SnoozeThreadRequest,
+        SnoozeDto,
+        ArmReminderRequest,
+        ReplyReminderDto,
+        BlockSenderRequest,
+        BlockSenderResponse,
+        ApprovalDto,
+        ApprovalPageDto,
+        ApprovalReviewRequest,
+        ApprovedSendResponse,
+        AuditEntryDto,
+        AuditPageDto,
+        OutboxEventDto,
+        WebhookDto,
+        CreateWebhookRequest,
+        PatchWebhookRequest,
+        WebhookWithSecretResponse
+    ))
+)]
+pub struct ApiDoc;
+
+/// Builds the live OpenAPI 3.1.0 specification object.
+#[must_use]
+pub fn openapi_spec() -> utoipa::openapi::OpenApi {
+    ApiDoc::openapi()
+}
+
+/// Serializes the live OpenAPI 3.1.0 specification into deterministic pretty-printed JSON
+/// (trailing newline included) for zero-drift comparison with `openapi/openapi.v1.json`.
+pub fn openapi_json_pretty() -> Result<String, serde_json::Error> {
+    let mut rendered = serde_json::to_string_pretty(&openapi_spec())?;
+    rendered.push('\n');
+    Ok(rendered)
+}
