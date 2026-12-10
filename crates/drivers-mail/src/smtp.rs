@@ -249,10 +249,6 @@ impl SmtpClient {
             expect_code(&data_reply, &[354])?;
         }
 
-        // Phase 1 & 2: Crash-safe `data_dot_sent` fence.
-        // Errors while writing the dot-stuffed body (`data_dot_sent == false`) are safe
-        // to retry; any transport/timeout error once we begin transmitting the final `.\r\n`
-        // terminator (`data_dot_sent == true`) MUST return `DriverError::AmbiguousSend`.
         let stuffed_body = dot_stuff_rfc5322(&payload.raw_mime);
         let final_reply = transmit_data_with_dot_fence(&mut stream, &stuffed_body).await?;
 
@@ -396,13 +392,8 @@ pub fn dot_stuff_rfc5322(raw: &[u8]) -> Vec<u8> {
             out.push(b'.');
         }
         if b == b'\r' {
-            if raw.get(i + 1) == Some(&b'\n') {
-                out.extend_from_slice(b"\r\n");
-                i += 2;
-            } else {
-                out.extend_from_slice(b"\r\n");
-                i += 1;
-            }
+            out.extend_from_slice(b"\r\n");
+            i += if raw.get(i + 1) == Some(&b'\n') { 2 } else { 1 };
             at_line_start = true;
             continue;
         }
@@ -451,17 +442,16 @@ pub fn parse_ehlo_capabilities(lines: &[String]) -> SmtpCapabilities {
                     caps.auth_mechanisms.insert(mech.to_ascii_uppercase());
                 }
             }
-            other if other.starts_with("AUTH=") => {
+            other => {
                 if let Some(rest) = other.strip_prefix("AUTH=") {
-                    for mech in rest.split_ascii_whitespace() {
-                        caps.auth_mechanisms.insert(mech.to_owned());
+                    if !rest.is_empty() {
+                        caps.auth_mechanisms.insert(rest.to_owned());
+                    }
+                    for mech in parts {
+                        caps.auth_mechanisms.insert(mech.to_ascii_uppercase());
                     }
                 }
-                for mech in parts {
-                    caps.auth_mechanisms.insert(mech.to_ascii_uppercase());
-                }
             }
-            _ => {}
         }
     }
     caps
@@ -619,10 +609,11 @@ fn extract_queue_id(reply: &SmtpReply) -> Option<String> {
     for marker in ["queued as ", "id=", "ok "] {
         if let Some(idx) = lower.find(marker) {
             let tail = &first[idx + marker.len()..];
-            if let Some(tok) = tail.split_ascii_whitespace().next()
-                && !tok.is_empty()
-            {
-                return Some(tok.trim_matches(|c| c == ';' || c == ',').to_owned());
+            if let Some(tok) = tail.split_ascii_whitespace().next() {
+                let cleaned = tok.trim_matches(|c| c == ';' || c == ',');
+                if !cleaned.is_empty() {
+                    return Some(cleaned.to_owned());
+                }
             }
         }
     }

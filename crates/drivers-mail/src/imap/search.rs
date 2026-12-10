@@ -6,7 +6,7 @@ use chrono::{DateTime, NaiveDate};
 use core_model::{SearchExpr, SearchFilterField, SearchQueryAst};
 use engine::{DriverError, DriverResult};
 
-use crate::imap::parse::{quote_imap_string, validate_imap_flag};
+use crate::imap::parse::{quote_imap_string, reject_crlf_nul, validate_imap_flag};
 use crate::quirks::DetectedQuirkProfile;
 
 /// Compiled IMAP `UID SEARCH` criterion payload.
@@ -31,7 +31,7 @@ pub fn compile_imap_search(
     let criteria = if let Some(expr) = &query.expr {
         compile_expr(expr, profile, &mut target_container)?
     } else if !query.raw_query.is_empty() {
-        validate_search_text(&query.raw_query)?;
+        reject_crlf_nul(&query.raw_query, "IMAP search criterion")?;
         let raw = query.raw_query.trim();
         if raw.is_empty() {
             "ALL".to_owned()
@@ -73,9 +73,6 @@ fn compile_expr(
             }
         }
         SearchExpr::Or { children } => {
-            if children.is_empty() {
-                return Ok("ALL".to_owned());
-            }
             let mut compiled_children = Vec::with_capacity(children.len());
             for child in children {
                 compiled_children.push(compile_expr(child, profile, target_container)?);
@@ -109,7 +106,7 @@ fn compile_filter(
     profile: &DetectedQuirkProfile,
     target_container: &mut Option<String>,
 ) -> DriverResult<String> {
-    validate_search_text(value)?;
+    reject_crlf_nul(value, "IMAP search criterion")?;
     let trimmed = value.trim();
 
     match field {
@@ -165,12 +162,12 @@ fn compile_filter(
             Ok(format!("SMALLER {bytes}"))
         }
         SearchFilterField::HasAttachment => {
-            if profile.supports_gmail_extensions && is_truthy(trimmed) {
-                Ok("X-GM-RAW \"has:attachment\"".to_owned())
-            } else if is_truthy(trimmed) {
-                Ok("HEADER Content-Type \"multipart/mixed\"".to_owned())
-            } else {
+            if !is_truthy(trimmed) {
                 Ok("NOT (HEADER Content-Type \"multipart/mixed\")".to_owned())
+            } else if profile.supports_gmail_extensions {
+                Ok("X-GM-RAW \"has:attachment\"".to_owned())
+            } else {
+                Ok("HEADER Content-Type \"multipart/mixed\"".to_owned())
             }
         }
         SearchFilterField::Filename => {
@@ -191,15 +188,6 @@ fn compile_filter(
         }
         SearchFilterField::Account | SearchFilterField::Profile => Ok("ALL".to_owned()),
     }
-}
-
-fn validate_search_text(value: &str) -> DriverResult<()> {
-    if value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
-        return Err(DriverError::InvalidInput {
-            detail: "IMAP search criterion contains forbidden CR, LF, or NUL byte".to_owned(),
-        });
-    }
-    Ok(())
 }
 
 fn is_truthy(value: &str) -> bool {

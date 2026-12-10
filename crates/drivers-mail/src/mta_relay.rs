@@ -279,6 +279,27 @@ impl HttpMtaRelay {
         Self { config, transport }
     }
 
+    fn insert_auth_header(&self, headers: &mut BTreeMap<String, String>) {
+        match self.config.provider {
+            HttpMtaProvider::Resend | HttpMtaProvider::SesCompatible => {
+                headers.insert(
+                    "Authorization".to_owned(),
+                    format!("Bearer {}", self.config.api_key),
+                );
+            }
+            HttpMtaProvider::Postmark => {
+                headers.insert(
+                    "X-Postmark-Server-Token".to_owned(),
+                    self.config.api_key.clone(),
+                );
+            }
+            HttpMtaProvider::Mailgun => {
+                let basic = BASE64_STANDARD.encode(format!("api:{}", self.config.api_key));
+                headers.insert("Authorization".to_owned(), format!("Basic {basic}"));
+            }
+        }
+    }
+
     fn build_send_request(
         &self,
         payload: &RawMimePayload,
@@ -298,22 +319,18 @@ impl HttpMtaRelay {
 
         let base = self.config.base_url.trim_end_matches('/');
         let mut headers = BTreeMap::new();
-        let raw_b64 = BASE64_STANDARD.encode(&payload.raw_mime);
-        let parsed = mime_context::inbound::parse_raw_mime(&payload.raw_mime).ok();
-        let text_body = parsed
-            .as_ref()
-            .and_then(|p| p.text_body.clone())
-            .unwrap_or_default();
-        let html_body = parsed.as_ref().and_then(|p| p.html_body.clone());
+        self.insert_auth_header(&mut headers);
         let include_auto_submitted =
             stamp_auto_submitted || has_auto_submitted_header(&payload.raw_mime);
 
         let (endpoint, content_type, body) = match self.config.provider {
             HttpMtaProvider::Resend => {
-                headers.insert(
-                    "Authorization".to_owned(),
-                    format!("Bearer {}", self.config.api_key),
-                );
+                let parsed = mime_context::inbound::parse_raw_mime(&payload.raw_mime).ok();
+                let text_body = parsed
+                    .as_ref()
+                    .and_then(|p| p.text_body.clone())
+                    .unwrap_or_default();
+                let html_body = parsed.and_then(|p| p.html_body);
                 let mut custom_headers = serde_json::Map::new();
                 custom_headers.insert(
                     "Message-ID".to_owned(),
@@ -346,11 +363,13 @@ impl HttpMtaRelay {
                 )
             }
             HttpMtaProvider::Postmark => {
-                headers.insert(
-                    "X-Postmark-Server-Token".to_owned(),
-                    self.config.api_key.clone(),
-                );
                 headers.insert("Accept".to_owned(), "application/json".to_owned());
+                let parsed = mime_context::inbound::parse_raw_mime(&payload.raw_mime).ok();
+                let text_body = parsed
+                    .as_ref()
+                    .and_then(|p| p.text_body.clone())
+                    .unwrap_or_default();
+                let html_body = parsed.and_then(|p| p.html_body);
                 let mut pm_headers =
                     vec![serde_json::json!({ "Name": "Message-ID", "Value": payload.message_id })];
                 if include_auto_submitted {
@@ -388,8 +407,7 @@ impl HttpMtaRelay {
                                 .to_owned(),
                         })?;
                 let domain = validate_mailgun_domain(domain)?;
-                let basic = BASE64_STANDARD.encode(format!("api:{}", self.config.api_key));
-                headers.insert("Authorization".to_owned(), format!("Basic {basic}"));
+                let raw_b64 = BASE64_STANDARD.encode(&payload.raw_mime);
                 let json_obj = serde_json::json!({
                     "to": payload.envelope_recipients,
                     "message_id": payload.message_id,
@@ -406,10 +424,7 @@ impl HttpMtaRelay {
                 )
             }
             HttpMtaProvider::SesCompatible => {
-                headers.insert(
-                    "Authorization".to_owned(),
-                    format!("Bearer {}", self.config.api_key),
-                );
+                let raw_b64 = BASE64_STANDARD.encode(&payload.raw_mime);
                 let json_obj = serde_json::json!({
                     "FromEmailAddress": payload.from.address,
                     "Destination": {
@@ -450,33 +465,12 @@ impl HttpMtaRelay {
         validate_http_api_key(&self.config.api_key)?;
         let base = self.config.base_url.trim_end_matches('/');
         let mut headers = BTreeMap::new();
+        self.insert_auth_header(&mut headers);
         let endpoint = match self.config.provider {
-            HttpMtaProvider::Resend => {
-                headers.insert(
-                    "Authorization".to_owned(),
-                    format!("Bearer {}", self.config.api_key),
-                );
-                format!("{base}/domains")
-            }
-            HttpMtaProvider::Postmark => {
-                headers.insert(
-                    "X-Postmark-Server-Token".to_owned(),
-                    self.config.api_key.clone(),
-                );
-                format!("{base}/server")
-            }
-            HttpMtaProvider::Mailgun => {
-                let basic = BASE64_STANDARD.encode(format!("api:{}", self.config.api_key));
-                headers.insert("Authorization".to_owned(), format!("Basic {basic}"));
-                format!("{base}/v3/domains")
-            }
-            HttpMtaProvider::SesCompatible => {
-                headers.insert(
-                    "Authorization".to_owned(),
-                    format!("Bearer {}", self.config.api_key),
-                );
-                format!("{base}/v2/email/account")
-            }
+            HttpMtaProvider::Resend => format!("{base}/domains"),
+            HttpMtaProvider::Postmark => format!("{base}/server"),
+            HttpMtaProvider::Mailgun => format!("{base}/v3/domains"),
+            HttpMtaProvider::SesCompatible => format!("{base}/v2/email/account"),
         };
         let url = Url::parse(&endpoint).map_err(|err| DriverError::InvalidInput {
             detail: format!("invalid HTTP MTA health URL '{endpoint}': {err}"),

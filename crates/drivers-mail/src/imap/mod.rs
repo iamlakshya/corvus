@@ -25,7 +25,7 @@ use tokio::sync::mpsc;
 
 use crate::imap::idle::{IdleConfig, IdleEvent, run_idle_loop};
 use crate::imap::parse::{keyword_to_imap_flag, validate_imap_part_id};
-use crate::imap::protocol::{ImapAuth, ImapEndpointConfig, ImapSession};
+use crate::imap::protocol::{ImapEndpointConfig, ImapSession};
 use crate::imap::search::compile_imap_search;
 use crate::imap::sync::{
     ImapMessageLocator, ImapMessageSink, NoopImapSink, mailbox_to_container,
@@ -49,8 +49,7 @@ impl ImapSmtpMailDriver {
     /// Builds a new [`ImapSmtpMailDriver`] using the production `EndpointRuntime` connector.
     #[must_use]
     pub fn new(imap_config: ImapEndpointConfig, smtp_config: Option<SmtpConfig>) -> Self {
-        let connector = default_connector();
-        Self::with_connector(imap_config, smtp_config, connector)
+        Self::with_connector(imap_config, smtp_config, default_connector())
     }
 
     /// Builds a new [`ImapSmtpMailDriver`] with an injectable [`MailConnector`].
@@ -209,23 +208,17 @@ impl MailDriver for ImapSmtpMailDriver {
         let mailboxes = session.list_mailboxes().await?;
         let _ = session.logout().await;
 
-        if let Some(found) = mailboxes.iter().find(|m| m.name == full_path) {
-            let mut container = mailbox_to_container(ctx.account_id, found);
-            if container.role.is_none() {
-                container.role = input.role;
-            }
-            container.color.clone_from(&input.color);
-            return Ok(container);
-        }
-
-        let synthetic = parse::ImapMailboxInfo {
-            name: full_path,
-            delimiter: Some("/".to_owned()),
-            attributes: Vec::new(),
-            total_messages: 0,
-            unread_messages: 0,
-        };
-        let mut container = mailbox_to_container(ctx.account_id, &synthetic);
+        let info = mailboxes
+            .into_iter()
+            .find(|m| m.name == full_path)
+            .unwrap_or(parse::ImapMailboxInfo {
+                name: full_path,
+                delimiter: Some("/".to_owned()),
+                attributes: Vec::new(),
+                total_messages: 0,
+                unread_messages: 0,
+            });
+        let mut container = mailbox_to_container(ctx.account_id, &info);
         if container.role.is_none() {
             container.role = input.role;
         }
@@ -596,6 +589,3 @@ impl MailDriver for ImapSmtpMailDriver {
         Ok(remote_ids)
     }
 }
-
-/// Re-exported IMAP authentication helper alias.
-pub type ImapCredentials = ImapAuth;

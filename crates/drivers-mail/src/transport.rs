@@ -244,6 +244,19 @@ impl DirectTcpConnector {
         self.connect_timeout = connect_timeout;
         self
     }
+
+    async fn connect_plain_tcp(&self, host: &str, port: u16) -> DriverResult<TcpStream> {
+        let tcp = timeout(self.connect_timeout, TcpStream::connect((host, port)))
+            .await
+            .map_err(|_| DriverError::Transient {
+                detail: format!("TCP connect to {host}:{port} timed out"),
+            })?
+            .map_err(|err| DriverError::Transport {
+                detail: format!("TCP connect to {host}:{port} failed: {err}"),
+            })?;
+        let _ = tcp.set_nodelay(true);
+        Ok(tcp)
+    }
 }
 
 #[async_trait]
@@ -254,16 +267,7 @@ impl MailConnector for DirectTcpConnector {
         host: &str,
         port: u16,
     ) -> DriverResult<MailStream> {
-        let tcp = timeout(self.connect_timeout, TcpStream::connect((host, port)))
-            .await
-            .map_err(|_| DriverError::Transient {
-                detail: format!("TCP connect to {host}:{port} timed out"),
-            })?
-            .map_err(|err| DriverError::Transport {
-                detail: format!("TCP connect to {host}:{port} failed: {err}"),
-            })?;
-        let _ = tcp.set_nodelay(true);
-        Ok(MailStream::Plain(tcp))
+        Ok(MailStream::Plain(self.connect_plain_tcp(host, port).await?))
     }
 
     async fn connect_tls(
@@ -272,12 +276,7 @@ impl MailConnector for DirectTcpConnector {
         host: &str,
         port: u16,
     ) -> DriverResult<MailStream> {
-        let stream = self.connect_tcp(ctx, host, port).await?;
-        let MailStream::Plain(tcp) = stream else {
-            return Err(DriverError::Transport {
-                detail: "unexpected TLS stream during implicit TLS setup".to_owned(),
-            });
-        };
+        let tcp = self.connect_plain_tcp(host, port).await?;
         let connector = self
             .tls_connector
             .as_ref()

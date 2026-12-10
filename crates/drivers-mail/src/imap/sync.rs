@@ -352,16 +352,12 @@ pub async fn run_incremental_sync(
                 }
                 MailboxSyncState {
                     uid_validity: selected.uid_validity,
-                    highest_modseq: None,
-                    last_uid: 0,
-                    known_uids: BTreeSet::new(),
+                    ..MailboxSyncState::default()
                 }
             }
             None => MailboxSyncState {
                 uid_validity: selected.uid_validity,
-                highest_modseq: None,
-                last_uid: 0,
-                known_uids: BTreeSet::new(),
+                ..MailboxSyncState::default()
             },
         };
 

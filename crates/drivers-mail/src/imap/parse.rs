@@ -74,13 +74,19 @@ pub fn keyword_to_imap_flag(keyword: &Keyword) -> String {
     }
 }
 
-/// Safely quotes an IMAP string (`"..."`), rejecting embedded CR/LF/NUL control characters.
-pub fn quote_imap_string(value: &str) -> DriverResult<String> {
+/// Rejects CR, LF, or NUL bytes in IMAP protocol text arguments.
+pub(crate) fn reject_crlf_nul(value: &str, label: &str) -> DriverResult<()> {
     if value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
         return Err(DriverError::InvalidInput {
-            detail: "IMAP string argument contains forbidden CR, LF, or NUL byte".to_owned(),
+            detail: format!("{label} contains forbidden CR, LF, or NUL byte"),
         });
     }
+    Ok(())
+}
+
+/// Safely quotes an IMAP string (`"..."`), rejecting embedded CR/LF/NUL control characters.
+pub fn quote_imap_string(value: &str) -> DriverResult<String> {
+    reject_crlf_nul(value, "IMAP string argument")?;
     let mut out = String::with_capacity(value.len() + 2);
     out.push('"');
     for ch in value.chars() {
@@ -186,21 +192,13 @@ pub fn validate_imap_part_id(part_id: &str) -> DriverResult<()> {
 pub fn extract_capabilities(line: &str, out: &mut BTreeSet<String>) {
     let upper = line.to_ascii_uppercase();
     if let Some(rest) = upper.strip_prefix("* CAPABILITY ") {
-        for tok in rest.split_ascii_whitespace() {
-            if !tok.is_empty() {
-                out.insert(tok.to_owned());
-            }
-        }
+        out.extend(rest.split_ascii_whitespace().map(ToOwned::to_owned));
         return;
     }
     if let Some(start) = upper.find("[CAPABILITY ") {
         let after = &upper[start + "[CAPABILITY ".len()..];
         let body = after.split(']').next().unwrap_or(after);
-        for tok in body.split_ascii_whitespace() {
-            if !tok.is_empty() {
-                out.insert(tok.to_owned());
-            }
-        }
+        out.extend(body.split_ascii_whitespace().map(ToOwned::to_owned));
     }
 }
 

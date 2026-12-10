@@ -21,7 +21,7 @@ pub const DEFAULT_IDLE_RENEWAL_SECS: u64 = 14 * 60;
 /// Maximum untagged lines tolerated while waiting for `+ idling` continuation.
 const MAX_IDLE_PRE_CONTINUATION_LINES: usize = 1024;
 
-/// Push-wakeup events emitted by [`ImapIdleLoop`].
+/// Push-wakeup events emitted by [`run_idle_loop`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IdleEvent {
     /// Mailbox message count changed (`* <n> EXISTS`).
@@ -36,7 +36,7 @@ pub enum IdleEvent {
     ServerBye(String),
 }
 
-/// Configuration for [`ImapIdleLoop`].
+/// Configuration for [`run_idle_loop`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IdleConfig {
     /// How long to hold each `IDLE` command before issuing `DONE` and re-entering `IDLE`.
@@ -113,7 +113,6 @@ pub async fn run_idle_loop(
         tokio::pin!(renewal_timer);
 
         let mut should_exit = false;
-        let mut server_closed = false;
 
         loop {
             tokio::select! {
@@ -133,9 +132,7 @@ pub async fn run_idle_loop(
                         let is_bye = matches!(ev, IdleEvent::ServerBye(_));
                         let receiver_closed = events_tx.send(ev).await.is_err();
                         if is_bye {
-                            server_closed = true;
-                            should_exit = true;
-                            break;
+                            return Ok(());
                         }
                         if receiver_closed {
                             should_exit = true;
@@ -144,10 +141,6 @@ pub async fn run_idle_loop(
                     }
                 }
             }
-        }
-
-        if server_closed {
-            return Ok(());
         }
 
         // Terminate current IDLE cycle cleanly via `DONE` and consume its tagged OK.

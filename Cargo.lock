@@ -1262,11 +1262,9 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "storage-core",
- "thiserror",
  "tokio",
  "tokio-rustls",
  "tokio-util",
- "tracing",
  "url",
  "uuid",
 ]

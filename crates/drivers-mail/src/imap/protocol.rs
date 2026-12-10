@@ -16,8 +16,8 @@ use crate::imap::parse::{
     ImapFetchItem, ImapMailboxInfo, SelectedMailbox, apply_select_untagged, extract_capabilities,
     extract_literal_section_key, parse_appenduid, parse_copyuid_first_dest, parse_fetch_response,
     parse_id_response, parse_list_line, parse_search_line, parse_status_line, quote_imap_string,
-    strip_prefix_ci, trailing_literal_len, validate_imap_flag, validate_imap_store_action,
-    validate_imap_uid_set,
+    reject_crlf_nul, strip_prefix_ci, trailing_literal_len, validate_imap_flag,
+    validate_imap_store_action, validate_imap_uid_set,
 };
 use crate::quirks::{
     DelegatedMailboxAuthMode, DetectedQuirkProfile, QuirkDetector,
@@ -726,15 +726,6 @@ impl ImapSession {
             untagged.push(line);
         }
     }
-}
-
-fn reject_crlf_nul(value: &str, label: &str) -> DriverResult<()> {
-    if value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
-        return Err(DriverError::InvalidInput {
-            detail: format!("{label} contains forbidden CR, LF, or NUL byte"),
-        });
-    }
-    Ok(())
 }
 
 enum TaggedStatus<'a> {
