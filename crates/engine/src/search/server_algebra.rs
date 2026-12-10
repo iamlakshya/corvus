@@ -154,20 +154,9 @@ impl<F> CompiledServerPlan<F> {
         C: FnOnce(F, F) -> (ServerQueryPlan<F>, bool),
     {
         match (self.plan, other.plan) {
-            (ServerQueryPlan::All, _) => {
-                if self.exact {
-                    Self::all_exact()
-                } else {
-                    Self::unknown()
-                }
-            }
-            (_, ServerQueryPlan::All) => {
-                if other.exact {
-                    Self::all_exact()
-                } else {
-                    Self::unknown()
-                }
-            }
+            (ServerQueryPlan::All, _) if self.exact => Self::all_exact(),
+            (_, ServerQueryPlan::All) if other.exact => Self::all_exact(),
+            (ServerQueryPlan::All, _) | (_, ServerQueryPlan::All) => Self::unknown(),
             (ServerQueryPlan::Nothing, rhs) => Self {
                 plan: rhs,
                 exact: other.exact,
@@ -246,6 +235,13 @@ pub(super) enum NnfExpr {
     Or(Vec<NnfExpr>),
 }
 
+pub(super) fn is_empty_atom(atom: &NnfAtom) -> bool {
+    match atom {
+        NnfAtom::Term(v) => v.is_empty(),
+        NnfAtom::Phrase(v) | NnfAtom::Filter(_, v) => v.trim().is_empty(),
+    }
+}
+
 pub(super) fn to_nnf(expr: &RichSearchExpr, negated: bool, depth: usize) -> Option<NnfExpr> {
     if depth > MAX_DEPTH {
         return None;
@@ -262,7 +258,12 @@ pub(super) fn to_nnf(expr: &RichSearchExpr, negated: bool, depth: usize) -> Opti
             }
             let mut converted = Vec::with_capacity(children.len());
             for child in children {
-                converted.push(to_nnf(child, negated, depth + 1)?);
+                let sub = to_nnf(child, negated, depth + 1)?;
+                match (negated, sub) {
+                    (false, NnfExpr::And(mut nested)) => converted.append(&mut nested),
+                    (true, NnfExpr::Or(mut nested)) => converted.append(&mut nested),
+                    (_, other) => converted.push(other),
+                }
             }
             Some(if negated {
                 NnfExpr::Or(converted)
@@ -280,7 +281,12 @@ pub(super) fn to_nnf(expr: &RichSearchExpr, negated: bool, depth: usize) -> Opti
             }
             let mut converted = Vec::with_capacity(children.len());
             for child in children {
-                converted.push(to_nnf(child, negated, depth + 1)?);
+                let sub = to_nnf(child, negated, depth + 1)?;
+                match (negated, sub) {
+                    (false, NnfExpr::Or(mut nested)) => converted.append(&mut nested),
+                    (true, NnfExpr::And(mut nested)) => converted.append(&mut nested),
+                    (_, other) => converted.push(other),
+                }
             }
             Some(if negated {
                 NnfExpr::And(converted)
@@ -337,6 +343,8 @@ fn atoms_contradict(a1: &NnfAtom, n1: bool, a2: &NnfAtom, n2: bool) -> bool {
     }
     if let (NnfAtom::Filter(f1, v1), NnfAtom::Filter(f2, v2)) = (a1, a2)
         && f1 == f2
+        && !v1.trim().is_empty()
+        && !v2.trim().is_empty()
         && matches!(
             f1,
             RichFilterField::IsUnread
@@ -403,9 +411,17 @@ pub fn compile_remote_ast_plan(expr: &RichSearchExpr) -> CompiledServerPlan<Sear
     eval_nnf(
         &nnf,
         &|atom, negated| {
+            if is_empty_atom(atom) {
+                return if negated {
+                    CompiledServerPlan::nothing()
+                } else {
+                    CompiledServerPlan::all_exact()
+                };
+            }
             let Some(core_leaf) = (match atom {
                 NnfAtom::Term(v) => Some(SearchExpr::Term { value: v.clone() }),
                 NnfAtom::Phrase(v) => Some(SearchExpr::Phrase { value: v.clone() }),
+                NnfAtom::Filter(RichFilterField::Account | RichFilterField::Profile, _) => None,
                 NnfAtom::Filter(field, v) => field.to_core_field().map(|cf| SearchExpr::Filter {
                     field: cf,
                     value: v.clone(),

@@ -1,10 +1,13 @@
 //! Saved Search CRUD and scoped execution with strict tenant/principal
-//! visibility isolation and audit logging.
+//! visibility isolation, workspace & per-account `MAIL_READ` enforcement,
+//! and audit logging.
 
 use std::collections::BTreeSet;
 
 use chrono::Utc;
-use core_model::{AccountId, CorvusError, PageCursor, PermissionSet, ProfileId, SavedSearch};
+use core_model::{
+    AccountId, CorvusError, PageCursor, PermissionSet, PolicyLayerKind, ProfileId, SavedSearch,
+};
 use serde::{Deserialize, Serialize};
 use storage_core::RrfConfig;
 use uuid::Uuid;
@@ -12,8 +15,9 @@ use uuid::Uuid;
 use crate::audit::{
     AuditRecord, append_audit, emit_outbox_event, ensure_active_principal, require_capability,
 };
+use crate::guardrails::policy_denied_error;
 use crate::search::embeddings::CorvusResult;
-use crate::search::parser::{DiagnosticSeverity, parse_search_query};
+use crate::search::parser::parse_search_query;
 use crate::search::{ScopedSearch, SearchMode, SearchRequest, SearchResponse};
 
 /// Input payload for creating a persistent [`SavedSearch`].
@@ -53,7 +57,8 @@ impl ScopedSearch<'_> {
         input: CreateSavedSearchInput,
     ) -> CorvusResult<SavedSearch> {
         let principal = self.workspace.principal();
-        ensure_active_principal(principal)?;
+        self.require_workspace_mail_read("search.saved.create", None)
+            .await?;
 
         let name = input.name.trim();
         if name.is_empty() || name.chars().count() > 120 {
@@ -71,11 +76,7 @@ impl ScopedSearch<'_> {
         }
 
         let parsed = parse_search_query(query);
-        if let Some(err_diag) = parsed
-            .diagnostics
-            .iter()
-            .find(|d| d.severity == DiagnosticSeverity::Error)
-        {
+        if let Some(err_diag) = parsed.first_error() {
             return Err(CorvusError::Validation {
                 code: err_diag.code.clone(),
                 detail: err_diag.message.clone(),
@@ -147,7 +148,8 @@ impl ScopedSearch<'_> {
 
     /// Loads a single [`SavedSearch`] if it exists and is strictly within the caller's scope.
     pub async fn get_saved_search(&self, id: &str) -> CorvusResult<SavedSearch> {
-        ensure_active_principal(self.workspace.principal())?;
+        self.require_workspace_mail_read("search.saved.get", Some(id))
+            .await?;
         let saved = self
             .workspace
             .storage()
@@ -173,7 +175,8 @@ impl ScopedSearch<'_> {
         &self,
         profile_id: Option<ProfileId>,
     ) -> CorvusResult<Vec<SavedSearch>> {
-        ensure_active_principal(self.workspace.principal())?;
+        self.require_workspace_mail_read("search.saved.list", None)
+            .await?;
         let raw = self
             .workspace
             .storage()
@@ -195,21 +198,75 @@ impl ScopedSearch<'_> {
     /// to another tenant/account scope.
     pub async fn delete_saved_search(&self, id: &str) -> CorvusResult<bool> {
         let principal = self.workspace.principal();
+        self.require_workspace_mail_read("search.saved.delete", Some(id))
+            .await?;
         let saved = self.get_saved_search(id).await?;
 
-        for &aid in &saved.account_ids {
-            let (_, effective) = self.workspace.resolve_account_permissions(aid).await?;
-            require_capability(
-                self.workspace.storage(),
-                principal,
-                aid,
-                &effective,
-                PermissionSet::MAIL_READ,
-                "search.saved.delete",
-                "saved_search",
-                Some(id),
-            )
-            .await?;
+        if !saved.account_ids.is_empty() {
+            for &aid in &saved.account_ids {
+                let (_, effective) = self.workspace.resolve_account_permissions(aid).await?;
+                require_capability(
+                    self.workspace.storage(),
+                    principal,
+                    aid,
+                    &effective,
+                    PermissionSet::MAIL_READ,
+                    "search.saved.delete",
+                    "saved_search",
+                    Some(id),
+                )
+                .await?;
+            }
+        } else {
+            let scoped = self
+                .workspace
+                .accounts()
+                .list_accounts(saved.profile_id)
+                .await?;
+            if saved.profile_id.is_some() {
+                for acc in &scoped {
+                    let (_, effective) = self.workspace.resolve_account_permissions(acc.id).await?;
+                    require_capability(
+                        self.workspace.storage(),
+                        principal,
+                        acc.id,
+                        &effective,
+                        PermissionSet::MAIL_READ,
+                        "search.saved.delete",
+                        "saved_search",
+                        Some(id),
+                    )
+                    .await?;
+                }
+            } else if !scoped.is_empty() {
+                let mut any_allowed = false;
+                let mut first_denial = None;
+                for acc in &scoped {
+                    let (_, effective) = self.workspace.resolve_account_permissions(acc.id).await?;
+                    match require_capability(
+                        self.workspace.storage(),
+                        principal,
+                        acc.id,
+                        &effective,
+                        PermissionSet::MAIL_READ,
+                        "search.saved.delete",
+                        "saved_search",
+                        Some(id),
+                    )
+                    .await
+                    {
+                        Ok(()) => {
+                            any_allowed = true;
+                            break;
+                        }
+                        Err(err) if first_denial.is_none() => first_denial = Some(err),
+                        Err(_) => {}
+                    }
+                }
+                if !any_allowed && let Some(err) = first_denial {
+                    return Err(err);
+                }
+            }
         }
 
         let deleted = self
@@ -271,6 +328,67 @@ impl ScopedSearch<'_> {
         self.search(request).await
     }
 
+    async fn require_workspace_mail_read(
+        &self,
+        operation: &'static str,
+        resource_id: Option<&str>,
+    ) -> CorvusResult<()> {
+        let principal = self.workspace.principal();
+        ensure_active_principal(principal)?;
+
+        let l1 = self.workspace.engine().instance_policy().resolve();
+        if !l1.contains(PermissionSet::MAIL_READ) {
+            let _ = append_audit(
+                self.workspace.storage(),
+                AuditRecord {
+                    principal,
+                    account_id: None,
+                    operation,
+                    resource_kind: "saved_search",
+                    resource_id,
+                    allowed: false,
+                    violated_layer: Some(PolicyLayerKind::Instance),
+                    required_capability: Some("mail:read"),
+                    undo_op: None,
+                    occurred_at: Utc::now(),
+                },
+            )
+            .await?;
+            return Err(policy_denied_error(
+                PolicyLayerKind::Instance,
+                PermissionSet::MAIL_READ,
+                format!("operation '{operation}' denied by instance policy"),
+            ));
+        }
+
+        let l4 = principal.policy.resolve();
+        if !l4.contains(PermissionSet::MAIL_READ) {
+            let _ = append_audit(
+                self.workspace.storage(),
+                AuditRecord {
+                    principal,
+                    account_id: None,
+                    operation,
+                    resource_kind: "saved_search",
+                    resource_id,
+                    allowed: false,
+                    violated_layer: Some(PolicyLayerKind::Principal),
+                    required_capability: Some("mail:read"),
+                    undo_op: None,
+                    occurred_at: Utc::now(),
+                },
+            )
+            .await?;
+            return Err(policy_denied_error(
+                PolicyLayerKind::Principal,
+                PermissionSet::MAIL_READ,
+                format!("operation '{operation}' requires mail:read capability"),
+            ));
+        }
+
+        Ok(())
+    }
+
     async fn authorize_saved_search_accounts(
         &self,
         requested_accounts: &[AccountId],
@@ -278,10 +396,21 @@ impl ScopedSearch<'_> {
         operation: &str,
     ) -> CorvusResult<Vec<AccountId>> {
         let principal = self.workspace.principal();
-        let is_restricted = principal.scope.allowed_accounts.is_some()
-            || !principal.scope.denied_accounts.is_empty();
+        let is_restricted = is_account_restricted(principal);
 
         if !requested_accounts.is_empty() {
+            let profile_set: Option<BTreeSet<AccountId>> = match profile_id {
+                Some(pid) => Some(
+                    self.workspace
+                        .accounts()
+                        .list_accounts(Some(pid))
+                        .await?
+                        .into_iter()
+                        .map(|a| a.id)
+                        .collect(),
+                ),
+                None => None,
+            };
             let mut dedup = BTreeSet::new();
             for &aid in requested_accounts {
                 let (_, effective) = self.workspace.resolve_account_permissions(aid).await?;
@@ -296,6 +425,14 @@ impl ScopedSearch<'_> {
                     None,
                 )
                 .await?;
+                if let Some(ref pset) = profile_set
+                    && !pset.contains(&aid)
+                {
+                    return Err(CorvusError::Validation {
+                        code: "saved_search.account_profile_mismatch".to_owned(),
+                        detail: format!("account '{aid}' does not belong to the requested profile"),
+                    });
+                }
                 dedup.insert(aid);
             }
             return Ok(dedup.into_iter().collect());
@@ -333,8 +470,15 @@ impl ScopedSearch<'_> {
         }
 
         // Pin restricted principals to their concrete visible accounts so cross-tenant
-        // callers never observe or execute another tenant's saved searches.
+        // callers never create unscoped global saved searches or observe another tenant's.
         if is_restricted {
+            if permitted.is_empty() {
+                return Err(CorvusError::Validation {
+                    code: "saved_search.no_accessible_accounts".to_owned(),
+                    detail: "restricted principal has no accessible accounts for this saved search"
+                        .to_owned(),
+                });
+            }
             permitted.sort_unstable();
             permitted.dedup();
             Ok(permitted)
@@ -352,8 +496,7 @@ impl ScopedSearch<'_> {
                 .all(|&aid| principal.scope.is_account_visible(aid)));
         }
 
-        let is_restricted = principal.scope.allowed_accounts.is_some()
-            || !principal.scope.denied_accounts.is_empty();
+        let restricted = is_account_restricted(principal);
         if let Some(pid) = saved.profile_id {
             let profile_accounts = self
                 .workspace
@@ -362,13 +505,17 @@ impl ScopedSearch<'_> {
                 .list_accounts(Some(pid))
                 .await?;
             if profile_accounts.is_empty() {
-                return Ok(!is_restricted || self.workspace.engine().is_effective_admin(principal));
+                return Ok(!restricted);
             }
             return Ok(profile_accounts
                 .iter()
                 .all(|a| principal.scope.is_account_visible(a.id)));
         }
 
-        Ok(!is_restricted || self.workspace.engine().is_effective_admin(principal))
+        Ok(!restricted)
     }
+}
+
+fn is_account_restricted(principal: &core_model::Principal) -> bool {
+    principal.scope.allowed_accounts.is_some() || !principal.scope.denied_accounts.is_empty()
 }

@@ -51,12 +51,14 @@ pub fn eval_rich_locally(
     body: Option<&MessageBody>,
     ctx: &LocalEvalContext<'_>,
 ) -> bool {
-    eval_rich_inner(expr, message, body, ctx, false, 0)
+    eval_rich_polarity(expr, message, body, ctx, false, false, 0)
 }
 
 /// Evaluates only structured predicates (treating positive `Term`/`Phrase` nodes
-/// as satisfied) so semantic-only vector hits in `Hybrid` / `Semantic` modes are
-/// still filtered strictly by `from:`, `after:`, `has:attachment`, `is:unread`, etc.
+/// as satisfied while keeping negated text exclusions active via polarity-aware
+/// De Morgan pushdown) so semantic-only vector hits in `Hybrid` / `Semantic`
+/// modes are still filtered strictly by `from:`, `after:`, `has:attachment`,
+/// `is:unread`, and `-excluded_term`.
 #[must_use]
 pub fn eval_rich_structured_only(
     expr: &RichSearchExpr,
@@ -64,67 +66,70 @@ pub fn eval_rich_structured_only(
     body: Option<&MessageBody>,
     ctx: &LocalEvalContext<'_>,
 ) -> bool {
-    eval_rich_inner(expr, message, body, ctx, true, 0)
+    eval_rich_polarity(expr, message, body, ctx, true, false, 0)
 }
 
-fn eval_rich_inner(
+fn eval_rich_polarity(
     expr: &RichSearchExpr,
     message: &Message,
     body: Option<&MessageBody>,
     ctx: &LocalEvalContext<'_>,
     structured_only: bool,
+    negated: bool,
     depth: usize,
 ) -> bool {
     if depth > MAX_DEPTH {
         return false;
     }
     match expr {
-        RichSearchExpr::And { children } => children
-            .iter()
-            .all(|c| eval_rich_inner(c, message, body, ctx, structured_only, depth + 1)),
-        RichSearchExpr::Or { children } => children
-            .iter()
-            .any(|c| eval_rich_inner(c, message, body, ctx, structured_only, depth + 1)),
-        RichSearchExpr::Not { child } => {
-            if structured_only && contains_only_free_text(child, 0) {
-                // Keep negated text exclusions active even in hybrid semantic mode!
-                !eval_rich_inner(child, message, body, ctx, false, depth + 1)
+        RichSearchExpr::Not { child } => eval_rich_polarity(
+            child,
+            message,
+            body,
+            ctx,
+            structured_only,
+            !negated,
+            depth + 1,
+        ),
+        RichSearchExpr::And { children } => {
+            if negated {
+                children.iter().any(|c| {
+                    eval_rich_polarity(c, message, body, ctx, structured_only, true, depth + 1)
+                })
             } else {
-                !eval_rich_inner(child, message, body, ctx, structured_only, depth + 1)
+                children.iter().all(|c| {
+                    eval_rich_polarity(c, message, body, ctx, structured_only, false, depth + 1)
+                })
+            }
+        }
+        RichSearchExpr::Or { children } => {
+            if negated {
+                children.iter().all(|c| {
+                    eval_rich_polarity(c, message, body, ctx, structured_only, true, depth + 1)
+                })
+            } else {
+                children.iter().any(|c| {
+                    eval_rich_polarity(c, message, body, ctx, structured_only, false, depth + 1)
+                })
             }
         }
         RichSearchExpr::Term { value } => {
-            if structured_only {
+            if structured_only && !negated {
                 true
             } else {
-                matches_free_text(value, message, body)
+                matches_free_text(value, message, body) ^ negated
             }
         }
         RichSearchExpr::Phrase { value } => {
-            if structured_only {
+            if structured_only && !negated {
                 true
             } else {
-                matches_phrase(value, message, body)
+                matches_phrase(value, message, body) ^ negated
             }
         }
-        RichSearchExpr::Filter { field, value } => eval_filter(*field, value, message, ctx),
-    }
-}
-
-fn contains_only_free_text(expr: &RichSearchExpr, depth: usize) -> bool {
-    if depth > MAX_DEPTH {
-        return false;
-    }
-    match expr {
-        RichSearchExpr::Term { .. } | RichSearchExpr::Phrase { .. } => true,
-        RichSearchExpr::And { children } | RichSearchExpr::Or { children } => {
-            !children.is_empty()
-                && children
-                    .iter()
-                    .all(|c| contains_only_free_text(c, depth + 1))
+        RichSearchExpr::Filter { field, value } => {
+            eval_filter(*field, value, message, ctx) ^ negated
         }
-        RichSearchExpr::Not { child } => contains_only_free_text(child, depth + 1),
-        RichSearchExpr::Filter { .. } => false,
     }
 }
 
@@ -139,13 +144,7 @@ fn eval_filter(
         return true;
     }
     match field {
-        RichFilterField::From => {
-            matches_address_list(&message.from, trimmed)
-                || message
-                    .sender
-                    .as_ref()
-                    .is_some_and(|s| matches_email(s, trimmed))
-        }
+        RichFilterField::From => matches_address_list(&message.from, trimmed),
         RichFilterField::To => matches_address_list(&message.to, trimmed),
         RichFilterField::Cc => matches_address_list(&message.cc, trimmed),
         RichFilterField::Bcc => matches_address_list(&message.bcc, trimmed),
@@ -277,9 +276,11 @@ fn matches_label(message: &Message, ctx: &LocalEvalContext<'_>, needle: &str) ->
 fn matches_filename(message: &Message, ctx: &LocalEvalContext<'_>, needle: &str) -> bool {
     if !ctx.attachments.is_empty() {
         return ctx.attachments.iter().any(|att| {
-            att.filename
-                .as_deref()
-                .is_some_and(|name| contains_case_insensitive(name, needle))
+            att.message_id.is_none_or(|mid| mid == message.id)
+                && att
+                    .filename
+                    .as_deref()
+                    .is_some_and(|name| contains_case_insensitive(name, needle))
         });
     }
     if !message.has_attachments {
@@ -307,11 +308,7 @@ fn matches_free_text(needle: &str, message: &Message, body: Option<&MessageBody>
     {
         return true;
     }
-    if matches_address_list(&message.from, needle)
-        || matches_address_list(&message.to, needle)
-        || matches_address_list(&message.cc, needle)
-        || matches_address_list(&message.bcc, needle)
-    {
+    if all_participants(message).any(|addr| matches_email(addr, needle)) {
         return true;
     }
     if let Some(b) = body
@@ -339,6 +336,11 @@ fn matches_phrase(phrase: &str, message: &Message, body: Option<&MessageBody>) -
     if message.snippet.as_deref().is_some_and(check) {
         return true;
     }
+    if all_participants(message)
+        .any(|addr| check(&addr.address) || addr.name.as_deref().is_some_and(check))
+    {
+        return true;
+    }
     if let Some(b) = body
         && (check(&b.latest_text)
             || check(&b.latest_markdown)
@@ -347,6 +349,16 @@ fn matches_phrase(phrase: &str, message: &Message, body: Option<&MessageBody>) -
         return true;
     }
     false
+}
+
+fn all_participants(message: &Message) -> impl Iterator<Item = &EmailAddress> {
+    message
+        .from
+        .iter()
+        .chain(message.sender.iter())
+        .chain(message.to.iter())
+        .chain(message.cc.iter())
+        .chain(message.bcc.iter())
 }
 
 fn normalize_whitespace_lower(input: &str) -> String {

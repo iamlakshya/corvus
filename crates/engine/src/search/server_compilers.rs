@@ -10,8 +10,9 @@ use serde_json::{Map, Value};
 use crate::search::local_eval::{parse_bool_str, parse_filter_timestamp};
 use crate::search::parser::{RichFilterField, RichSearchExpr, parse_byte_size};
 use crate::search::server_algebra::{
-    CompiledServerPlan, NnfAtom, ServerQueryPlan, eval_nnf, to_nnf,
+    CompiledServerPlan, NnfAtom, ServerQueryPlan, eval_nnf, is_empty_atom, to_nnf,
 };
+use crate::threading::normalize_rfc_message_id;
 
 /// Microsoft Graph search plan separating OData `$filter` and KQL `$search`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -20,6 +21,18 @@ pub struct GraphQueryPlan {
     pub filter: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub search: Option<String>,
+}
+
+const fn empty_atom_plan<F>(negated: bool) -> CompiledServerPlan<F> {
+    if negated {
+        CompiledServerPlan::nothing()
+    } else {
+        CompiledServerPlan::all_exact()
+    }
+}
+
+fn contains_unsafe_wire_chars(raw: &str) -> bool {
+    raw.chars().any(|ch| matches!(ch, '\r' | '\n' | '\0'))
 }
 
 // ---------------------------------------------------------------------------
@@ -47,28 +60,22 @@ pub fn compile_imap_search_rich(expr: &RichSearchExpr) -> CompiledServerPlan<Str
 }
 
 fn compile_imap_lit(atom: &NnfAtom, negated: bool) -> CompiledServerPlan<String> {
+    if is_empty_atom(atom) {
+        return empty_atom_plan(negated);
+    }
+
     let compiled = match atom {
-        NnfAtom::Term(v) | NnfAtom::Phrase(v) => {
-            CompiledServerPlan::exact_filter(format!("TEXT {}", imap_quote(v)))
-        }
+        NnfAtom::Term(v) => imap_quoted_plan("TEXT", v, true),
+        NnfAtom::Phrase(v) => imap_quoted_plan("TEXT", v, false),
         NnfAtom::Filter(field, v) => match field {
-            RichFilterField::From => {
-                CompiledServerPlan::exact_filter(format!("FROM {}", imap_quote(v)))
-            }
-            RichFilterField::To => {
-                CompiledServerPlan::exact_filter(format!("TO {}", imap_quote(v)))
-            }
-            RichFilterField::Cc => {
-                CompiledServerPlan::exact_filter(format!("CC {}", imap_quote(v)))
-            }
-            RichFilterField::Bcc => {
-                CompiledServerPlan::exact_filter(format!("BCC {}", imap_quote(v)))
-            }
-            RichFilterField::Subject => {
-                CompiledServerPlan::exact_filter(format!("SUBJECT {}", imap_quote(v)))
-            }
+            RichFilterField::From => imap_quoted_plan("FROM", v, true),
+            RichFilterField::To => imap_quoted_plan("TO", v, true),
+            RichFilterField::Cc => imap_quoted_plan("CC", v, true),
+            RichFilterField::Bcc => imap_quoted_plan("BCC", v, true),
+            RichFilterField::Subject => imap_quoted_plan("SUBJECT", v, true),
             RichFilterField::RfcMessageId => {
-                CompiledServerPlan::exact_filter(format!("HEADER Message-ID {}", imap_quote(v)))
+                let norm = normalize_rfc_message_id(v).unwrap_or_else(|| v.trim().to_owned());
+                imap_quoted_plan("HEADER Message-ID", &norm, false)
             }
             RichFilterField::IsUnread => {
                 let want_unread = parse_bool_str(v) ^ negated;
@@ -86,16 +93,32 @@ fn compile_imap_lit(atom: &NnfAtom, negated: bool) -> CompiledServerPlan<String>
                     "UNFLAGGED".to_owned()
                 });
             }
-            RichFilterField::LargerThan => match parse_byte_size(v) {
-                Some(bytes) => CompiledServerPlan::exact_filter(format!("LARGER {bytes}")),
-                None => CompiledServerPlan::unknown(),
-            },
-            RichFilterField::SmallerThan => match parse_byte_size(v) {
-                Some(bytes) => CompiledServerPlan::exact_filter(format!("SMALLER {bytes}")),
-                None => CompiledServerPlan::unknown(),
-            },
-            RichFilterField::After => compile_imap_after(v),
-            RichFilterField::Before => compile_imap_before(v),
+            RichFilterField::LargerThan => {
+                match parse_byte_size(v).and_then(|b| u32::try_from(b).ok()) {
+                    Some(bytes) => CompiledServerPlan::exact_filter(format!("LARGER {bytes}")),
+                    None => CompiledServerPlan::unknown(),
+                }
+            }
+            RichFilterField::SmallerThan => {
+                match parse_byte_size(v).and_then(|b| u32::try_from(b).ok()) {
+                    Some(bytes) => CompiledServerPlan::exact_filter(format!("SMALLER {bytes}")),
+                    None => CompiledServerPlan::unknown(),
+                }
+            }
+            RichFilterField::After => {
+                return if negated {
+                    compile_imap_before(v)
+                } else {
+                    compile_imap_after(v)
+                };
+            }
+            RichFilterField::Before => {
+                return if negated {
+                    compile_imap_after(v)
+                } else {
+                    compile_imap_before(v)
+                };
+            }
             RichFilterField::HasAttachment
             | RichFilterField::Filename
             | RichFilterField::Container
@@ -114,30 +137,39 @@ fn compile_imap_lit(atom: &NnfAtom, negated: bool) -> CompiledServerPlan<String>
     }
 }
 
-fn compile_imap_after(raw: &str) -> CompiledServerPlan<String> {
-    let Some(dt) = parse_filter_timestamp(raw) else {
+fn imap_quoted_plan(prefix: &str, raw: &str, exact: bool) -> CompiledServerPlan<String> {
+    if contains_unsafe_wire_chars(raw) {
         return CompiledServerPlan::unknown();
-    };
-    let criterion = format!("SINCE {}", format_imap_date(dt));
-    if is_utc_midnight(dt) {
+    }
+    let criterion = format!("{prefix} {}", imap_quote(raw));
+    if exact {
         CompiledServerPlan::exact_filter(criterion)
     } else {
         CompiledServerPlan::approx_filter(criterion)
     }
 }
 
+fn compile_imap_after(raw: &str) -> CompiledServerPlan<String> {
+    let Some(dt) = parse_filter_timestamp(raw) else {
+        return CompiledServerPlan::unknown();
+    };
+    // Widen by 1 day to absorb non-UTC server INTERNALDATE timezone offsets (UTC-12..UTC+14).
+    let Some(safe_day) = dt.checked_sub_signed(Duration::days(1)) else {
+        return CompiledServerPlan::unknown();
+    };
+    CompiledServerPlan::approx_filter(format!("SINCE {}", format_imap_date(safe_day)))
+}
+
 fn compile_imap_before(raw: &str) -> CompiledServerPlan<String> {
     let Some(dt) = parse_filter_timestamp(raw) else {
         return CompiledServerPlan::unknown();
     };
-    if is_utc_midnight(dt) {
-        CompiledServerPlan::exact_filter(format!("BEFORE {}", format_imap_date(dt)))
-    } else {
-        let Some(next_day) = dt.checked_add_signed(Duration::days(1)) else {
-            return CompiledServerPlan::unknown();
-        };
-        CompiledServerPlan::approx_filter(format!("BEFORE {}", format_imap_date(next_day)))
-    }
+    // Widen by 1 day (UTC midnight) or 2 days (sub-day timestamp) for non-UTC server timezones.
+    let margin_days = if is_utc_midnight(dt) { 1 } else { 2 };
+    let Some(safe_day) = dt.checked_add_signed(Duration::days(margin_days)) else {
+        return CompiledServerPlan::unknown();
+    };
+    CompiledServerPlan::approx_filter(format!("BEFORE {}", format_imap_date(safe_day)))
 }
 
 fn is_utc_midnight(dt: DateTime<Utc>) -> bool {
@@ -157,7 +189,6 @@ fn imap_quote(raw: &str) -> String {
     escaped.push('"');
     for ch in raw.chars() {
         match ch {
-            '\r' | '\n' | '\0' => escaped.push(' '),
             '\\' => escaped.push_str("\\\\"),
             '"' => escaped.push_str("\\\""),
             other => escaped.push(other),
@@ -222,9 +253,17 @@ fn jmap_cond(key: &str, val: Value) -> Value {
 }
 
 fn compile_jmap_lit(atom: &NnfAtom, negated: bool) -> CompiledServerPlan<Value> {
+    if is_empty_atom(atom) {
+        return empty_atom_plan(negated);
+    }
+
     let compiled = match atom {
-        NnfAtom::Term(v) | NnfAtom::Phrase(v) => {
+        NnfAtom::Term(v) => {
             CompiledServerPlan::exact_filter(jmap_cond("text", Value::String(v.clone())))
+        }
+        NnfAtom::Phrase(v) => {
+            // JMAP `text` matches non-contiguous tokens; mark approx so `NOT phrase` widens to All.
+            CompiledServerPlan::approx_filter(jmap_cond("text", Value::String(v.clone())))
         }
         NnfAtom::Filter(field, v) => match field {
             RichFilterField::From => {
@@ -286,10 +325,19 @@ fn compile_jmap_lit(atom: &NnfAtom, negated: bool) -> CompiledServerPlan<Value> 
                 None => CompiledServerPlan::unknown(),
             },
             RichFilterField::LargerThan => match parse_byte_size(v) {
-                Some(bytes) => CompiledServerPlan::exact_filter(jmap_cond(
-                    "minSize",
-                    Value::from(bytes.saturating_add(1)),
-                )),
+                Some(bytes) => match bytes.checked_add(1) {
+                    Some(min_size) => CompiledServerPlan::exact_filter(jmap_cond(
+                        "minSize",
+                        Value::from(min_size),
+                    )),
+                    None => {
+                        return if negated {
+                            CompiledServerPlan::all_exact()
+                        } else {
+                            CompiledServerPlan::nothing()
+                        };
+                    }
+                },
                 None => CompiledServerPlan::unknown(),
             },
             RichFilterField::SmallerThan => match parse_byte_size(v) {
@@ -298,13 +346,17 @@ fn compile_jmap_lit(atom: &NnfAtom, negated: bool) -> CompiledServerPlan<Value> 
                 }
                 None => CompiledServerPlan::unknown(),
             },
-            RichFilterField::RfcMessageId => CompiledServerPlan::exact_filter(jmap_cond(
-                "header",
-                Value::Array(vec![
-                    Value::String("Message-ID".to_owned()),
-                    Value::String(v.clone()),
-                ]),
-            )),
+            RichFilterField::RfcMessageId => {
+                let norm = normalize_rfc_message_id(v).unwrap_or_else(|| v.trim().to_owned());
+                // RFC 8621 header match is substring-based; mark approx so `NOT` widens to All.
+                CompiledServerPlan::approx_filter(jmap_cond(
+                    "header",
+                    Value::Array(vec![
+                        Value::String("Message-ID".to_owned()),
+                        Value::String(norm),
+                    ]),
+                ))
+            }
             RichFilterField::Filename
             | RichFilterField::Container
             | RichFilterField::Label
@@ -352,30 +404,23 @@ pub fn compile_gmail_query_rich(expr: &RichSearchExpr) -> CompiledServerPlan<Str
 }
 
 fn compile_gmail_lit(atom: &NnfAtom, negated: bool) -> CompiledServerPlan<String> {
+    if is_empty_atom(atom) {
+        return empty_atom_plan(negated);
+    }
+
     let compiled = match atom {
-        NnfAtom::Term(v) => CompiledServerPlan::exact_filter(gmail_term(v)),
-        NnfAtom::Phrase(v) => CompiledServerPlan::exact_filter(gmail_quote(v)),
+        NnfAtom::Term(v) => gmail_value_plan(None, v, false),
+        NnfAtom::Phrase(v) => gmail_value_plan(None, v, true),
         NnfAtom::Filter(field, v) => match field {
-            RichFilterField::From => {
-                CompiledServerPlan::exact_filter(format!("from:{}", gmail_term(v)))
-            }
-            RichFilterField::To => {
-                CompiledServerPlan::exact_filter(format!("to:{}", gmail_term(v)))
-            }
-            RichFilterField::Cc => {
-                CompiledServerPlan::exact_filter(format!("cc:{}", gmail_term(v)))
-            }
-            RichFilterField::Bcc => {
-                CompiledServerPlan::exact_filter(format!("bcc:{}", gmail_term(v)))
-            }
-            RichFilterField::Subject => {
-                CompiledServerPlan::exact_filter(format!("subject:{}", gmail_quote(v)))
-            }
-            RichFilterField::Filename => {
-                CompiledServerPlan::exact_filter(format!("filename:{}", gmail_quote(v)))
-            }
+            RichFilterField::From => gmail_value_plan(Some("from"), v, false),
+            RichFilterField::To => gmail_value_plan(Some("to"), v, false),
+            RichFilterField::Cc => gmail_value_plan(Some("cc"), v, false),
+            RichFilterField::Bcc => gmail_value_plan(Some("bcc"), v, false),
+            RichFilterField::Subject => gmail_value_plan(Some("subject"), v, true),
+            RichFilterField::Filename => gmail_value_plan(Some("filename"), v, true),
             RichFilterField::RfcMessageId => {
-                CompiledServerPlan::exact_filter(format!("rfc822msgid:{}", gmail_term(v)))
+                let norm = normalize_rfc_message_id(v).unwrap_or_else(|| v.trim().to_owned());
+                gmail_value_plan(Some("rfc822msgid"), &norm, false)
             }
             RichFilterField::HasAttachment => {
                 return CompiledServerPlan::exact_filter(if parse_bool_str(v) ^ negated {
@@ -405,14 +450,8 @@ fn compile_gmail_lit(atom: &NnfAtom, negated: bool) -> CompiledServerPlan<String
                     "-is:important".to_owned()
                 });
             }
-            RichFilterField::After => match parse_filter_timestamp(v) {
-                Some(dt) => CompiledServerPlan::exact_filter(format!("after:{}", dt.timestamp())),
-                None => CompiledServerPlan::unknown(),
-            },
-            RichFilterField::Before => match parse_filter_timestamp(v) {
-                Some(dt) => CompiledServerPlan::exact_filter(format!("before:{}", dt.timestamp())),
-                None => CompiledServerPlan::unknown(),
-            },
+            RichFilterField::After => compile_gmail_timestamp("after", v, false),
+            RichFilterField::Before => compile_gmail_timestamp("before", v, true),
             RichFilterField::LargerThan => match parse_byte_size(v) {
                 Some(bytes) => CompiledServerPlan::exact_filter(format!("larger:{bytes}")),
                 None => CompiledServerPlan::unknown(),
@@ -436,16 +475,68 @@ fn compile_gmail_lit(atom: &NnfAtom, negated: bool) -> CompiledServerPlan<String
     }
 }
 
-fn gmail_term(raw: &str) -> String {
-    let clean = raw.replace(['\r', '\n', '\0'], " ");
-    if clean.is_empty()
-        || clean
-            .chars()
-            .any(|c| c.is_whitespace() || matches!(c, '"' | '(' | ')' | '{' | '}'))
-    {
-        gmail_quote(&clean)
+fn compile_gmail_timestamp(
+    op: &str,
+    raw: &str,
+    round_up_subsec: bool,
+) -> CompiledServerPlan<String> {
+    let Some(dt) = parse_filter_timestamp(raw) else {
+        return CompiledServerPlan::unknown();
+    };
+    let ts = dt.timestamp();
+    if ts < 0 {
+        return CompiledServerPlan::unknown();
+    }
+    if dt.nanosecond() == 0 {
+        CompiledServerPlan::exact_filter(format!("{op}:{ts}"))
     } else {
-        clean
+        let adjusted = if round_up_subsec {
+            let Some(next) = ts.checked_add(1) else {
+                return CompiledServerPlan::unknown();
+            };
+            next
+        } else {
+            ts
+        };
+        CompiledServerPlan::approx_filter(format!("{op}:{adjusted}"))
+    }
+}
+
+fn gmail_value_plan(
+    prefix: Option<&str>,
+    raw: &str,
+    always_quote: bool,
+) -> CompiledServerPlan<String> {
+    if contains_unsafe_wire_chars(raw) {
+        return CompiledServerPlan::unknown();
+    }
+    let rendered = if always_quote {
+        gmail_quote(raw)
+    } else {
+        gmail_term(raw)
+    };
+    let criterion = match prefix {
+        Some(op) => format!("{op}:{rendered}"),
+        None => rendered,
+    };
+    CompiledServerPlan::exact_filter(criterion)
+}
+
+fn gmail_term(raw: &str) -> String {
+    let needs_quote = raw.is_empty()
+        || raw.starts_with('-')
+        || raw.starts_with('+')
+        || raw.eq_ignore_ascii_case("AND")
+        || raw.eq_ignore_ascii_case("OR")
+        || raw.eq_ignore_ascii_case("NOT")
+        || raw.eq_ignore_ascii_case("AROUND")
+        || raw
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '"' | '\\' | '(' | ')' | '{' | '}' | ':'));
+    if needs_quote {
+        gmail_quote(raw)
+    } else {
+        raw.to_owned()
     }
 }
 
@@ -454,7 +545,6 @@ fn gmail_quote(raw: &str) -> String {
     out.push('"');
     for ch in raw.chars() {
         match ch {
-            '\r' | '\n' | '\0' => out.push(' '),
             '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
             other => out.push(other),
@@ -555,7 +645,14 @@ fn graph_filter(expr: String) -> CompiledServerPlan<GraphQueryPlan> {
     })
 }
 
-fn graph_search(expr: String) -> CompiledServerPlan<GraphQueryPlan> {
+fn graph_kql_plan(prefix: Option<&str>, raw: &str) -> CompiledServerPlan<GraphQueryPlan> {
+    let Some(quoted) = kql_safe_quote(raw) else {
+        return CompiledServerPlan::unknown();
+    };
+    let expr = match prefix {
+        Some(op) => format!("{op}:{quoted}"),
+        None => quoted,
+    };
     CompiledServerPlan::exact_filter(GraphQueryPlan {
         filter: None,
         search: Some(expr),
@@ -563,13 +660,17 @@ fn graph_search(expr: String) -> CompiledServerPlan<GraphQueryPlan> {
 }
 
 fn compile_graph_lit(atom: &NnfAtom, negated: bool) -> CompiledServerPlan<GraphQueryPlan> {
+    if is_empty_atom(atom) {
+        return empty_atom_plan(negated);
+    }
+
     let compiled = match atom {
-        NnfAtom::Term(v) | NnfAtom::Phrase(v) => graph_search(kql_quote(v)),
+        NnfAtom::Term(v) | NnfAtom::Phrase(v) => graph_kql_plan(None, v),
         NnfAtom::Filter(field, v) => match field {
-            RichFilterField::From => graph_search(format!("from:{}", kql_quote(v))),
-            RichFilterField::To => graph_search(format!("to:{}", kql_quote(v))),
-            RichFilterField::Cc => graph_search(format!("cc:{}", kql_quote(v))),
-            RichFilterField::Subject => graph_search(format!("subject:{}", kql_quote(v))),
+            RichFilterField::From => graph_kql_plan(Some("from"), v),
+            RichFilterField::To => graph_kql_plan(Some("to"), v),
+            RichFilterField::Cc => graph_kql_plan(Some("cc"), v),
+            RichFilterField::Subject => graph_kql_plan(Some("subject"), v),
             RichFilterField::HasAttachment => {
                 let want = parse_bool_str(v) ^ negated;
                 return graph_filter(format!("hasAttachments eq {want}"));
@@ -608,14 +709,8 @@ fn compile_graph_lit(atom: &NnfAtom, negated: bool) -> CompiledServerPlan<GraphQ
                 }
                 None => CompiledServerPlan::unknown(),
             },
-            RichFilterField::RfcMessageId => {
-                let op = if negated { "ne" } else { "eq" };
-                return graph_filter(format!(
-                    "internetMessageId {op} '{}'",
-                    odata_escape_single_quotes(v)
-                ));
-            }
-            RichFilterField::Bcc
+            RichFilterField::RfcMessageId
+            | RichFilterField::Bcc
             | RichFilterField::LargerThan
             | RichFilterField::SmallerThan
             | RichFilterField::Filename
@@ -640,19 +735,12 @@ fn compile_graph_lit(atom: &NnfAtom, negated: bool) -> CompiledServerPlan<GraphQ
     }
 }
 
-fn kql_quote(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len() + 2);
-    out.push('"');
-    for ch in raw.chars() {
-        match ch {
-            '\r' | '\n' | '\0' | '\\' | '"' => out.push(' '),
-            other => out.push(other),
-        }
+fn kql_safe_quote(raw: &str) -> Option<String> {
+    if raw
+        .chars()
+        .any(|ch| matches!(ch, '\r' | '\n' | '\0' | '\\' | '"'))
+    {
+        return None;
     }
-    out.push('"');
-    out
-}
-
-fn odata_escape_single_quotes(raw: &str) -> String {
-    raw.replace(['\r', '\n', '\0'], " ").replace('\'', "''")
+    Some(format!("\"{raw}\""))
 }

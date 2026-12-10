@@ -17,6 +17,7 @@ use crate::search::{RawCandidate, SearchHit};
 use crate::workspace::ScopedWorkspace;
 
 const SNIPPET_WINDOW_CHARS: usize = 160;
+const MAX_EMBEDDING_DOC_CHARS: usize = 16_000;
 
 pub(super) struct AccountSearchContext {
     pub containers: Vec<Container>,
@@ -231,7 +232,12 @@ pub(super) fn build_embedding_document(
     if !body_text.trim().is_empty() {
         sections.push(body_text.trim());
     }
-    sections.join("\n")
+    let joined = sections.join("\n");
+    if joined.chars().count() <= MAX_EMBEDDING_DOC_CHARS {
+        joined
+    } else {
+        joined.chars().take(MAX_EMBEDDING_DOC_CHARS).collect()
+    }
 }
 
 fn build_snippet_and_highlights(

@@ -3,7 +3,7 @@
 
 use chrono::{DateTime, Duration, Months, NaiveDate, Utc};
 
-use crate::search::parser::{DiagnosticSeverity, ParseDiagnostic};
+use crate::search::ast::{DiagnosticSeverity, MAX_QUERY_TOKENS, ParseDiagnostic};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum TokenKind {
@@ -64,6 +64,15 @@ pub(super) fn tokenize(input: &str, diagnostics: &mut Vec<ParseDiagnostic>) -> V
             i += 1;
         }
         if i >= len {
+            break;
+        }
+        if out.len() >= MAX_QUERY_TOKENS {
+            diagnostics.push(ParseDiagnostic {
+                code: "search.too_many_terms".to_owned(),
+                message: format!("query exceeded maximum token limit ({MAX_QUERY_TOKENS})"),
+                span: Some((i, len)),
+                severity: DiagnosticSeverity::Error,
+            });
             break;
         }
 
@@ -239,7 +248,7 @@ pub fn parse_byte_size(raw: &str) -> Option<u64> {
         return None;
     }
     let scaled = (float_val * mult).round();
-    if !scaled.is_finite() || scaled < 0.0 || scaled > (u64::MAX as f64) {
+    if !scaled.is_finite() || scaled < 0.0 || scaled >= (u64::MAX as f64) {
         return None;
     }
     Some(scaled as u64)
@@ -272,6 +281,9 @@ pub fn parse_relative_duration(raw: &str, now: DateTime<Utc>) -> Option<DateTime
         return None;
     }
     let last_byte = trimmed.as_bytes()[trimmed.len() - 1];
+    if !last_byte.is_ascii_alphabetic() {
+        return None;
+    }
     let unit = (last_byte as char).to_ascii_lowercase();
     let num_str = &trimmed[..trimmed.len() - 1];
     if num_str.is_empty() || !num_str.bytes().all(|b| b.is_ascii_digit()) {
