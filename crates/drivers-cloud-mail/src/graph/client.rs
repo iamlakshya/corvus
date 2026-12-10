@@ -67,7 +67,7 @@ impl<B: TokenRefreshBackend> GraphClient<B> {
     ) -> DriverResult<Self> {
         let base_url = parse_api_base_url("Microsoft Graph", &config.base_url)?;
         if let GraphMailboxTarget::SharedMailbox(ref mailbox) = config.mailbox {
-            let _ = require_non_empty_segment("Microsoft Graph shared mailbox", mailbox)?;
+            require_non_empty_segment("Microsoft Graph shared mailbox", mailbox)?;
         }
         let endpoint_key = format!("graph:{}", base_url.host_str().unwrap_or("graph"));
 
@@ -199,8 +199,7 @@ impl<B: TokenRefreshBackend> GraphClient<B> {
         resource_kind: &'static str,
         resource_id: &str,
     ) -> DriverResult<()> {
-        let _ = self
-            .execute_raw(ctx, method, url, body, opts, resource_kind, resource_id)
+        self.execute_raw(ctx, method, url, body, opts, resource_kind, resource_id)
             .await?;
         Ok(())
     }
@@ -222,8 +221,7 @@ impl<B: TokenRefreshBackend> GraphClient<B> {
             headers.push(("Content-Type", ct));
         }
 
-        let _ = self
-            .http
+        self.http
             .execute_send(
                 ctx,
                 url,
@@ -280,7 +278,6 @@ impl<B: TokenRefreshBackend> GraphClient<B> {
         detect_delta_expiry: bool,
     ) -> DriverResult<GraphRequestOutcome<Bytes>> {
         let prefer_value = build_prefer_header(opts.max_page_size);
-        // Mandatory on EVERY Microsoft Graph mail request!
         let mut headers: Vec<(&str, &str)> = vec![("Prefer", prefer_value.as_str())];
         if let Some(ct) = opts.content_type {
             headers.push(("Content-Type", ct));
@@ -332,8 +329,12 @@ pub fn is_graph_delta_expired(status: StatusCode, body: &[u8]) -> bool {
         return true;
     }
     let (code, _) = extract_graph_error(body);
+    is_delta_expired_code(code.as_deref())
+}
+
+fn is_delta_expired_code(code: Option<&str>) -> bool {
     matches!(
-        code.as_deref().map(str::to_ascii_lowercase).as_deref(),
+        code.map(str::to_ascii_lowercase).as_deref(),
         Some("syncstatenotfound" | "syncstateinvalid" | "resyncrequired" | "errorinvalidwatermark")
     )
 }
@@ -351,7 +352,8 @@ fn classify_graph_error(
         (None, None) => format!("Microsoft Graph API returned HTTP {status}"),
     };
 
-    if detect_delta_expiry && is_graph_delta_expired(status, body) {
+    if detect_delta_expiry && (status == StatusCode::GONE || is_delta_expired_code(code.as_deref()))
+    {
         return NonSuccessDisposition::DeltaSyncExpired { detail };
     }
 

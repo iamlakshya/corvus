@@ -305,7 +305,6 @@ async fn send_large_via_draft_session<B: TokenRefreshBackend>(
     ctx: &DriverCtx,
     payload: &RawMimePayload,
 ) -> DriverResult<SendResult> {
-    // Step 1: Create draft shell with envelope recipients and subject.
     let to_recipients: Vec<serde_json::Value> = payload
         .envelope_recipients
         .iter()
@@ -341,14 +340,12 @@ async fn send_large_via_draft_session<B: TokenRefreshBackend>(
         .await?;
 
     let draft_id = require_non_empty_segment("Microsoft Graph draft", &draft.id)?;
-    // Steps 2 & 3: Open upload session and stream chunks; clean up orphaned draft if pre-send fails.
     if let Err(err) = upload_large_draft_attachment(client, ctx, draft_id, &payload.raw_mime).await
     {
         let _ = delete_draft(client, ctx, draft_id).await;
         return Err(err);
     }
 
-    // Step 4: Dispatch draft via POST /messages/{draft_id}/send (non-idempotent -> AmbiguousSend safe).
     let send_path = format!("messages/{}/send", encode_path_segment(draft_id));
     let send_url = client.mailbox_url(&send_path, &[])?;
     client.execute_send(ctx, &send_url, None, None).await?;

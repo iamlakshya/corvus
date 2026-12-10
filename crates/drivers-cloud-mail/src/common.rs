@@ -370,8 +370,16 @@ pub fn ensure_auto_submitted_header(raw_mime: Bytes) -> Bytes {
 /// Computes a bounded exponential backoff delay for transient `5xx` retries.
 #[must_use]
 pub fn transient_backoff_delay(base: Duration, attempt: u32, cap: Duration) -> Duration {
-    let multiplier = 1u32.checked_shl(attempt.min(6)).unwrap_or(64);
+    let multiplier = 1u32 << attempt.min(6);
     base.saturating_mul(multiplier).min(cap)
+}
+
+/// Strips NUL and CR/LF control characters from search query fragments.
+#[must_use]
+pub(crate) fn strip_control_chars(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !matches!(c, '\0' | '\r' | '\n'))
+        .collect()
 }
 
 /// Returns `true` when a string flag value represents a boolean false (`false`, `0`, `no`, `off`).

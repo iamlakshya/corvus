@@ -83,8 +83,6 @@ struct GmailHistoryListResponse {
 
 #[derive(Debug, Deserialize)]
 struct GmailRawMessageResponse {
-    #[allow(dead_code)]
-    id: String,
     #[serde(default)]
     raw: Option<String>,
 }
@@ -463,8 +461,8 @@ async fn run_incremental_history<B: TokenRefreshBackend>(
         }
 
         let url = client.user_url("history", &query)?;
-        let resp: Result<GmailHistoryListResponse, DriverError> = client
-            .request_json(
+        let page = match client
+            .request_json::<GmailHistoryListResponse>(
                 ctx,
                 Method::GET,
                 &url,
@@ -474,32 +472,10 @@ async fn run_incremental_history<B: TokenRefreshBackend>(
                 "history",
                 &cursor.history_id,
             )
-            .await;
-
-        match resp {
-            Ok(page) => {
-                if let Some(hid) = page.history_id
-                    && !hid.trim().is_empty()
-                {
-                    latest_history_id = hid;
-                }
-                all_records.extend(page.history);
-                if let Some(next) = page.next_page_token.filter(|t| !t.trim().is_empty()) {
-                    if !seen_tokens.insert(next.clone()) {
-                        return Err(DriverError::Transient {
-                            detail: format!(
-                                "Gmail history.list pagination cycle detected on pageToken '{next}'"
-                            ),
-                        });
-                    }
-                    page_token = Some(next);
-                } else {
-                    break;
-                }
-            }
+            .await
+        {
+            Ok(page) => page,
             Err(DriverError::NotFound { .. }) => {
-                // Gmail returns 404 when startHistoryId is too old/expired.
-                // Trigger automatic full-reconciliation cursor reset cleanly.
                 warn!(
                     expired_history_id = %cursor.history_id,
                     "Gmail history.list returned 404 (expired startHistoryId); resetting to full reconciliation"
@@ -507,7 +483,25 @@ async fn run_incremental_history<B: TokenRefreshBackend>(
                 return run_full_reconcile(client, ctx, None, None, true).await;
             }
             Err(err) => return Err(err),
+        };
+
+        if let Some(hid) = page.history_id
+            && !hid.trim().is_empty()
+        {
+            latest_history_id = hid;
         }
+        all_records.extend(page.history);
+        let Some(next) = page.next_page_token.filter(|t| !t.trim().is_empty()) else {
+            break;
+        };
+        if !seen_tokens.insert(next.clone()) {
+            return Err(DriverError::Transient {
+                detail: format!(
+                    "Gmail history.list pagination cycle detected on pageToken '{next}'"
+                ),
+            });
+        }
+        page_token = Some(next);
     }
 
     let delta = coalesce_history_records(&all_records);
@@ -561,8 +555,8 @@ async fn fetch_message_metadata_tolerant<B: TokenRefreshBackend>(
     let msg_id = require_non_empty_segment("Gmail message", remote_id)?;
     let path = format!("messages/{}", encode_path_segment(msg_id));
     let url = client.user_url(&path, &[("format", "metadata")])?;
-    let res: Result<serde_json::Value, DriverError> = client
-        .request_json(
+    match client
+        .request_json::<serde_json::Value>(
             ctx,
             Method::GET,
             &url,
@@ -572,8 +566,8 @@ async fn fetch_message_metadata_tolerant<B: TokenRefreshBackend>(
             "message",
             msg_id,
         )
-        .await;
-    match res {
+        .await
+    {
         Ok(_) => Ok(FetchOutcome::Present),
         Err(DriverError::NotFound { .. }) => Ok(FetchOutcome::Vanished404),
         Err(err) => Err(err),

@@ -28,8 +28,6 @@ struct GoogleErrorEnvelope {
 
 #[derive(Debug, Deserialize)]
 struct GoogleErrorBody {
-    #[allow(dead_code)]
-    code: Option<u16>,
     message: Option<String>,
     status: Option<String>,
     #[serde(default)]
@@ -39,8 +37,6 @@ struct GoogleErrorBody {
 #[derive(Debug, Deserialize)]
 struct GoogleErrorItem {
     reason: Option<String>,
-    #[allow(dead_code)]
-    domain: Option<String>,
 }
 
 /// Gmail REST API v1 HTTP client backing [`crate::gmail::GmailRestDriver`].
@@ -58,7 +54,7 @@ impl<B: TokenRefreshBackend> GmailClient<B> {
         transport: HttpTransport,
     ) -> DriverResult<Self> {
         let base_url = parse_api_base_url("Gmail", &config.base_url)?;
-        let _ = require_non_empty_segment("Gmail user_id", &config.user_id)?;
+        require_non_empty_segment("Gmail user_id", &config.user_id)?;
         let endpoint_key = format!("gmail:{}", base_url.host_str().unwrap_or("gmail"));
 
         let http = CloudAuthClient {
@@ -146,18 +142,17 @@ impl<B: TokenRefreshBackend> GmailClient<B> {
         resource_kind: &'static str,
         resource_id: &str,
     ) -> DriverResult<()> {
-        let _ = self
-            .execute_with_retry(
-                ctx,
-                method,
-                url,
-                json_body,
-                quota_units,
-                is_background,
-                resource_kind,
-                resource_id,
-            )
-            .await?;
+        self.execute_with_retry(
+            ctx,
+            method,
+            url,
+            json_body,
+            quota_units,
+            is_background,
+            resource_kind,
+            resource_id,
+        )
+        .await?;
         Ok(())
     }
 

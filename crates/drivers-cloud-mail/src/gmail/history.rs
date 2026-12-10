@@ -32,22 +32,22 @@ impl GmailSyncCursor {
     /// Parses a serialized JSON [`GmailSyncCursor`] or a bare numeric `historyId` string.
     pub fn parse(raw: &str) -> DriverResult<Self> {
         let trimmed = raw.trim();
-        if trimmed.starts_with('{') {
-            serde_json::from_str(trimmed).map_err(|err| DriverError::InvalidInput {
-                detail: format!("invalid Gmail sync cursor JSON: {err}"),
-            })
-        } else if !trimmed.is_empty() {
-            Ok(Self {
-                mode: GmailSyncMode::Incremental,
-                history_id: trimmed.to_owned(),
-                page_token: None,
-                reset_from_expired_history: false,
-            })
-        } else {
-            Err(DriverError::InvalidInput {
+        if trimmed.is_empty() {
+            return Err(DriverError::InvalidInput {
                 detail: "Gmail sync cursor must not be empty".to_owned(),
-            })
+            });
         }
+        if trimmed.starts_with('{') {
+            return serde_json::from_str(trimmed).map_err(|err| DriverError::InvalidInput {
+                detail: format!("invalid Gmail sync cursor JSON: {err}"),
+            });
+        }
+        Ok(Self {
+            mode: GmailSyncMode::Incremental,
+            history_id: trimmed.to_owned(),
+            page_token: None,
+            reset_from_expired_history: false,
+        })
     }
 
     /// Serializes the cursor into compact JSON for persistence in `SyncCheckpoint`.

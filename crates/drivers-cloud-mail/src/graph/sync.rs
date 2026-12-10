@@ -140,10 +140,7 @@ struct GraphDeltaItem {
 }
 
 #[derive(Debug, Deserialize)]
-struct GraphRemovedInfo {
-    #[allow(dead_code)]
-    reason: Option<String>,
-}
+struct GraphRemovedInfo {}
 
 #[derive(Debug, Deserialize)]
 struct GraphDeltaResponse {
@@ -196,11 +193,10 @@ pub async fn sync_containers<B: TokenRefreshBackend>(
         by_id.insert(folder.id.clone(), folder);
     }
 
-    let mut containers = Vec::with_capacity(raw_folders.len());
-    for folder in &raw_folders {
-        containers.push(folder_to_container(ctx.account_id, folder, &by_id));
-    }
-    Ok(containers)
+    Ok(raw_folders
+        .iter()
+        .map(|folder| folder_to_container(ctx.account_id, folder, &by_id))
+        .collect())
 }
 
 async fn fetch_all_folders_recursive<B: TokenRefreshBackend>(
@@ -213,8 +209,9 @@ async fn fetch_all_folders_recursive<B: TokenRefreshBackend>(
     let mut seen_ids: HashSet<String> = HashSet::with_capacity(initial.len());
     let mut all = Vec::with_capacity(initial.len());
     for folder in initial {
-        let id = folder.id.trim();
-        if !id.is_empty() && id != "." && id != ".." && seen_ids.insert(folder.id.clone()) {
+        if require_non_empty_segment("folder", &folder.id).is_ok()
+            && seen_ids.insert(folder.id.clone())
+        {
             all.push(folder);
         }
     }
@@ -226,19 +223,20 @@ async fn fetch_all_folders_recursive<B: TokenRefreshBackend>(
         let child_count = all[cursor].child_folder_count;
         cursor = cursor.saturating_add(1);
 
-        if child_count > 0 {
-            let child_path = format!(
-                "mailFolders/{}/childFolders",
-                encode_path_segment(&folder_id)
-            );
-            let child_url = client.mailbox_url(&child_path, &[("$top", "100")])?;
-            let children = fetch_folder_pages(client, ctx, child_url).await?;
-            for child in children {
-                let cid = child.id.trim();
-                if !cid.is_empty() && cid != "." && cid != ".." && seen_ids.insert(child.id.clone())
-                {
-                    all.push(child);
-                }
+        if child_count == 0 {
+            continue;
+        }
+        let child_path = format!(
+            "mailFolders/{}/childFolders",
+            encode_path_segment(&folder_id)
+        );
+        let child_url = client.mailbox_url(&child_path, &[("$top", "100")])?;
+        let children = fetch_folder_pages(client, ctx, child_url).await?;
+        for child in children {
+            if require_non_empty_segment("folder", &child.id).is_ok()
+                && seen_ids.insert(child.id.clone())
+            {
+                all.push(child);
             }
         }
     }
@@ -280,25 +278,23 @@ async fn fetch_folder_pages<B: TokenRefreshBackend>(
             )
             .await?;
         out.extend(page.value);
-        match page
+        let Some(next) = page
             .next_link
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-        {
-            Some(next) => {
-                let next_url = client.parse_odata_link(next)?;
-                if !visited_urls.insert(next_url.as_str().to_owned()) {
-                    return Err(DriverError::Transient {
-                        detail: format!(
-                            "Graph mailFolders pagination cycle detected on @odata.nextLink '{next_url}'"
-                        ),
-                    });
-                }
-                current_url = next_url;
-            }
-            None => break,
+        else {
+            break;
+        };
+        let next_url = client.parse_odata_link(next)?;
+        if !visited_urls.insert(next_url.as_str().to_owned()) {
+            return Err(DriverError::Transient {
+                detail: format!(
+                    "Graph mailFolders pagination cycle detected on @odata.nextLink '{next_url}'"
+                ),
+            });
         }
+        current_url = next_url;
     }
 
     Ok(out)
@@ -402,9 +398,11 @@ pub async fn create_container<B: TokenRefreshBackend>(
         )
         .await?;
 
-    let mut by_id = HashMap::new();
-    by_id.insert(created.id.clone(), &created);
-    Ok(folder_to_container(ctx.account_id, &created, &by_id))
+    Ok(folder_to_container(
+        ctx.account_id,
+        &created,
+        &HashMap::new(),
+    ))
 }
 
 /// Updates an existing Microsoft Graph mail folder (`PATCH /mailFolders/{id}`).
@@ -448,9 +446,11 @@ pub async fn update_container<B: TokenRefreshBackend>(
         )
         .await?;
 
-    let mut by_id = HashMap::new();
-    by_id.insert(updated.id.clone(), &updated);
-    Ok(folder_to_container(ctx.account_id, &updated, &by_id))
+    Ok(folder_to_container(
+        ctx.account_id,
+        &updated,
+        &HashMap::new(),
+    ))
 }
 
 /// Deletes a Microsoft Graph mail folder (`DELETE /mailFolders/{id}`).
@@ -566,73 +566,11 @@ pub async fn sync_single_folder_delta<B: TokenRefreshBackend>(
         }
         pages_fetched = pages_fetched.saturating_add(1);
 
-        match client
+        let page = match client
             .request_delta_json::<GraphDeltaResponse>(ctx, &current_url, folder_id)
             .await?
         {
-            GraphRequestOutcome::Ok(page) => {
-                for item in page.value {
-                    let id = item.id.trim();
-                    if id.is_empty() {
-                        continue;
-                    }
-                    net_items.insert(id.to_owned(), item.removed.is_some());
-                }
-                if let Some(next_link) = page
-                    .next_link
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    let next_url = client.parse_odata_link(next_link)?;
-                    if !visited_urls.insert(next_url.as_str().to_owned()) {
-                        return Err(DriverError::Transient {
-                            detail: format!(
-                                "Graph delta pagination cycle detected on @odata.nextLink '{next_url}' for folder '{folder_id}'"
-                            ),
-                        });
-                    }
-                    current_url = next_url;
-                } else {
-                    let validated_delta_link = match page
-                        .delta_link
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        Some(dl) => Some(client.parse_odata_link(dl)?.into()),
-                        None => None,
-                    };
-
-                    let mut upserted_ids = Vec::new();
-                    let mut removed_ids = Vec::new();
-                    for (id, is_removed) in net_items {
-                        if is_removed {
-                            removed_ids.push(id);
-                        } else {
-                            upserted_ids.push(id);
-                        }
-                    }
-
-                    debug!(
-                        folder_id = %folder_id,
-                        upserted = upserted_ids.len(),
-                        removed = removed_ids.len(),
-                        recovered_from_410,
-                        "completed Graph folder delta pass"
-                    );
-                    return Ok(GraphDeltaPage {
-                        folder_id: folder_id.to_owned(),
-                        upserted_ids,
-                        removed_ids,
-                        next_cursor: GraphFolderCursor {
-                            delta_link: validated_delta_link,
-                            next_link: None,
-                        },
-                        recovered_from_410,
-                    });
-                }
-            }
+            GraphRequestOutcome::Ok(page) => page,
             GraphRequestOutcome::DeltaSyncExpired { detail } if !retried_full_resync => {
                 warn!(
                     folder_id = %folder_id,
@@ -646,6 +584,7 @@ pub async fn sync_single_folder_delta<B: TokenRefreshBackend>(
                 current_url = fresh_url.clone();
                 visited_urls.clear();
                 visited_urls.insert(current_url.as_str().to_owned());
+                continue;
             }
             GraphRequestOutcome::DeltaSyncExpired { detail } => {
                 return Err(DriverError::PreconditionFailed {
@@ -654,7 +593,70 @@ pub async fn sync_single_folder_delta<B: TokenRefreshBackend>(
                     ),
                 });
             }
+        };
+
+        for item in page.value {
+            let id = item.id.trim();
+            if !id.is_empty() {
+                net_items.insert(id.to_owned(), item.removed.is_some());
+            }
         }
+
+        if let Some(next_link) = page
+            .next_link
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let next_url = client.parse_odata_link(next_link)?;
+            if !visited_urls.insert(next_url.as_str().to_owned()) {
+                return Err(DriverError::Transient {
+                    detail: format!(
+                        "Graph delta pagination cycle detected on @odata.nextLink '{next_url}' for folder '{folder_id}'"
+                    ),
+                });
+            }
+            current_url = next_url;
+            continue;
+        }
+
+        let validated_delta_link = match page
+            .delta_link
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(dl) => Some(client.parse_odata_link(dl)?.into()),
+            None => None,
+        };
+
+        let mut upserted_ids = Vec::new();
+        let mut removed_ids = Vec::new();
+        for (id, is_removed) in net_items {
+            if is_removed {
+                removed_ids.push(id);
+            } else {
+                upserted_ids.push(id);
+            }
+        }
+
+        debug!(
+            folder_id = %folder_id,
+            upserted = upserted_ids.len(),
+            removed = removed_ids.len(),
+            recovered_from_410,
+            "completed Graph folder delta pass"
+        );
+        return Ok(GraphDeltaPage {
+            folder_id: folder_id.to_owned(),
+            upserted_ids,
+            removed_ids,
+            next_cursor: GraphFolderCursor {
+                delta_link: validated_delta_link,
+                next_link: None,
+            },
+            recovered_from_410,
+        });
     }
 }
 

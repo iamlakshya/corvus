@@ -17,15 +17,13 @@ use serde::Deserialize;
 
 use crate::common::{
     encode_path_segment, ensure_auto_submitted_header, is_falsy_flag, require_non_empty_segment,
+    strip_control_chars,
 };
 use crate::gmail::{GmailClient, GmailQuotaCost};
 
 #[derive(Debug, Deserialize)]
 struct GmailMessageIdResponse {
     id: String,
-    #[serde(rename = "threadId", default)]
-    #[allow(dead_code)]
-    thread_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -116,10 +114,7 @@ pub async fn mutate_message<B: TokenRefreshBackend>(
         }
     }
 
-    // Avoid sending contradictory add+remove of the same label ID.
-    for id in add_labels.clone() {
-        remove_labels.remove(&id);
-    }
+    remove_labels.retain(|id| !add_labels.contains(id));
 
     if add_labels.is_empty() && remove_labels.is_empty() {
         return Ok(());
@@ -253,8 +248,8 @@ pub async fn upsert_draft<B: TokenRefreshBackend>(
         let draft_id = require_non_empty_segment("Gmail draft", raw_id)?;
         let path = format!("drafts/{}", encode_path_segment(draft_id));
         let url = client.user_url(&path, &[])?;
-        let res: Result<GmailDraftResponse, DriverError> = client
-            .request_json(
+        match client
+            .request_json::<GmailDraftResponse>(
                 ctx,
                 Method::PUT,
                 &url,
@@ -264,17 +259,15 @@ pub async fn upsert_draft<B: TokenRefreshBackend>(
                 "draft",
                 draft_id,
             )
-            .await;
-        match res {
+            .await
+        {
             Ok(updated) => {
                 return Ok(DraftUploadResult {
                     remote_id: updated.id,
                     etag_or_modseq: updated.message.and_then(|m| m.id),
                 });
             }
-            Err(DriverError::NotFound { .. }) => {
-                // Fall through to create a fresh draft.
-            }
+            Err(DriverError::NotFound { .. }) => {}
             Err(err) => return Err(err),
         }
     }
@@ -343,25 +336,10 @@ pub async fn send_raw<B: TokenRefreshBackend>(
 pub(crate) async fn send_payload<B: TokenRefreshBackend>(
     client: &GmailClient<B>,
     ctx: &DriverCtx,
-    mut payload: RawMimePayload,
+    payload: RawMimePayload,
     stamp_auto_submitted: bool,
 ) -> DriverResult<SendResult> {
-    if stamp_auto_submitted {
-        payload.raw_mime = ensure_auto_submitted_header(payload.raw_mime);
-    }
-
-    let mut body = serde_json::json!({
-        "raw": URL_SAFE_NO_PAD.encode(&payload.raw_mime),
-    });
-    if let Some(thread_id) = payload
-        .thread_hint
-        .as_deref()
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-    {
-        body["threadId"] = serde_json::Value::String(thread_id.to_owned());
-    }
-
+    let body = build_raw_send_message(payload, stamp_auto_submitted);
     let url = client.user_url("messages/send", &[])?;
     let resp: GmailMessageIdResponse = client
         .execute_send(ctx, &url, &body, GmailQuotaCost::MESSAGES_SEND)
@@ -387,22 +365,7 @@ pub async fn send_draft<B: TokenRefreshBackend>(
 ) -> DriverResult<SendResult> {
     let draft_id = require_non_empty_segment("Gmail draft", draft_id)?;
     let stamp = outbound.stamp_auto_submitted();
-    let mut payload = outbound.into_payload();
-    if stamp {
-        payload.raw_mime = ensure_auto_submitted_header(payload.raw_mime);
-    }
-
-    let mut msg = serde_json::json!({
-        "raw": URL_SAFE_NO_PAD.encode(&payload.raw_mime),
-    });
-    if let Some(thread_id) = payload
-        .thread_hint
-        .as_deref()
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-    {
-        msg["threadId"] = serde_json::Value::String(thread_id.to_owned());
-    }
+    let msg = build_raw_send_message(outbound.into_payload(), stamp);
 
     let body = serde_json::json!({
         "id": draft_id,
@@ -419,6 +382,28 @@ pub async fn send_draft<B: TokenRefreshBackend>(
         held_until: None,
         sent_copy_filed: true,
     })
+}
+
+fn build_raw_send_message(
+    mut payload: RawMimePayload,
+    stamp_auto_submitted: bool,
+) -> serde_json::Value {
+    if stamp_auto_submitted {
+        payload.raw_mime = ensure_auto_submitted_header(payload.raw_mime);
+    }
+
+    let mut msg = serde_json::json!({
+        "raw": URL_SAFE_NO_PAD.encode(&payload.raw_mime),
+    });
+    if let Some(thread_id) = payload
+        .thread_hint
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        msg["threadId"] = serde_json::Value::String(thread_id.to_owned());
+    }
+    msg
 }
 
 /// Executes a remote server search via Gmail `users.messages.list?q=...` (5 quota units).
@@ -464,7 +449,7 @@ pub fn translate_gmail_search_query(query: &SearchQueryAst) -> String {
             return translated;
         }
     }
-    sanitize_query_chars(query.raw_query.trim())
+    strip_control_chars(query.raw_query.trim())
 }
 
 fn translate_expr(expr: &SearchExpr) -> String {
@@ -555,14 +540,8 @@ fn format_gmail_field(prefix: &str, value: &str) -> String {
     }
 }
 
-fn sanitize_query_chars(raw: &str) -> String {
-    raw.chars()
-        .filter(|c| !matches!(c, '\0' | '\r' | '\n'))
-        .collect()
-}
-
 fn format_gmail_token(raw: &str) -> String {
-    let cleaned = sanitize_query_chars(raw.trim());
+    let cleaned = strip_control_chars(raw.trim());
     if cleaned.is_empty() {
         return String::new();
     }
@@ -577,7 +556,7 @@ fn format_gmail_token(raw: &str) -> String {
 }
 
 fn format_gmail_phrase(raw: &str) -> String {
-    let cleaned = sanitize_query_chars(raw.trim());
+    let cleaned = strip_control_chars(raw.trim());
     if cleaned.is_empty() {
         return String::new();
     }

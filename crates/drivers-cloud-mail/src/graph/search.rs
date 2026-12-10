@@ -8,7 +8,9 @@ use reqwest::Method;
 use runtime_net::TokenRefreshBackend;
 use serde::Deserialize;
 
-use crate::common::{encode_path_segment, is_falsy_flag, require_non_empty_segment};
+use crate::common::{
+    encode_path_segment, is_falsy_flag, require_non_empty_segment, strip_control_chars,
+};
 use crate::graph::client::{GraphClient, GraphRequestOptions};
 
 #[derive(Debug, Deserialize)]
@@ -313,12 +315,6 @@ fn build_kql(expr: &SearchExpr, folder_scope: &mut Option<String>) -> String {
             }
         }
     }
-}
-
-fn strip_control_chars(raw: &str) -> String {
-    raw.chars()
-        .filter(|c| !matches!(c, '\0' | '\r' | '\n'))
-        .collect()
 }
 
 fn escape_odata_str(raw: &str) -> String {

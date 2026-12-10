@@ -37,6 +37,16 @@ pub(crate) enum NonSuccessDisposition {
     Error { detail: String },
 }
 
+impl NonSuccessDisposition {
+    fn into_detail(self) -> String {
+        match self {
+            Self::RateLimited { detail }
+            | Self::DeltaSyncExpired { detail }
+            | Self::Error { detail } => detail,
+        }
+    }
+}
+
 /// Outcome returned by [`CloudAuthClient::execute_idempotent`].
 pub(crate) enum IdempotentOutcome {
     Ok(Bytes),
@@ -89,35 +99,18 @@ impl<B: TokenRefreshBackend> CloudAuthClient<B> {
             check_cancelled(ctx)?;
             pre_attempt().await?;
 
-            let token = self
-                .token_broker
-                .get_token(&self.account_key, &self.audience_key)
-                .await
-                .map_err(map_net_error)?;
-
-            let mut req = self
-                .transport
-                .prepare_request(ctx, method.clone(), url)?
-                .bearer_auth(&token.access_token);
-            for (name, value) in headers {
-                req = req.header(*name, *value);
-            }
-            if let Some(ref payload) = body {
-                req = req.body(payload.clone());
-            }
+            let (access_token, req) = self
+                .build_authenticated_request(ctx, method.clone(), url, body.as_ref(), headers)
+                .await?;
 
             let resp = match req.send().await {
                 Ok(resp) => resp,
                 Err(err) => {
                     breaker.record_failure();
-                    if retry_attempt < self.retry_policy.max_retries {
-                        let delay = transient_backoff_delay(
-                            self.retry_policy.transient_base_delay,
-                            retry_attempt,
-                            self.retry_policy.max_inline_sleep,
-                        );
-                        retry_attempt = retry_attempt.saturating_add(1);
-                        sleep_cancellable(ctx, delay).await?;
+                    if self
+                        .maybe_backoff_transient(ctx, &mut retry_attempt)
+                        .await?
+                    {
                         continue;
                     }
                     return Err(DriverError::Transport {
@@ -136,8 +129,7 @@ impl<B: TokenRefreshBackend> CloudAuthClient<B> {
                     account = %self.account_key,
                     "upstream returned 401; performing single-flight OAuth refresh"
                 );
-                self.refresh_after_401(&breaker, &token.access_token)
-                    .await?;
+                self.refresh_after_401(&breaker, &access_token).await?;
                 continue;
             }
 
@@ -158,12 +150,9 @@ impl<B: TokenRefreshBackend> CloudAuthClient<B> {
 
             if status == StatusCode::UNAUTHORIZED {
                 let _ = breaker.record_auth_refusal();
-                let detail = match classify_non_success(status, &resp_body) {
-                    NonSuccessDisposition::Error { detail }
-                    | NonSuccessDisposition::RateLimited { detail }
-                    | NonSuccessDisposition::DeltaSyncExpired { detail } => detail,
-                };
-                return Err(DriverError::AuthRequired { detail });
+                return Err(DriverError::AuthRequired {
+                    detail: classify_non_success(status, &resp_body).into_detail(),
+                });
             }
 
             match classify_non_success(status, &resp_body) {
@@ -191,14 +180,10 @@ impl<B: TokenRefreshBackend> CloudAuthClient<B> {
                 NonSuccessDisposition::Error { detail } => {
                     if status.is_server_error() {
                         breaker.record_failure();
-                        if retry_attempt < self.retry_policy.max_retries {
-                            let delay = transient_backoff_delay(
-                                self.retry_policy.transient_base_delay,
-                                retry_attempt,
-                                self.retry_policy.max_inline_sleep,
-                            );
-                            retry_attempt = retry_attempt.saturating_add(1);
-                            sleep_cancellable(ctx, delay).await?;
+                        if self
+                            .maybe_backoff_transient(ctx, &mut retry_attempt)
+                            .await?
+                        {
                             continue;
                         }
                     }
@@ -222,7 +207,6 @@ impl<B: TokenRefreshBackend> CloudAuthClient<B> {
     /// - NEVER blindly retries after request transmission begins.
     /// - Maps EVERY post-dispatch transport error, timeout, response body read failure,
     ///   and `5xx` server error strictly to [`DriverError::AmbiguousSend`].
-    #[allow(clippy::too_many_arguments)]
     pub async fn execute_send<FPre, FutPre, FClassify>(
         &self,
         ctx: &DriverCtx,
@@ -248,22 +232,9 @@ impl<B: TokenRefreshBackend> CloudAuthClient<B> {
             check_cancelled(ctx)?;
             pre_attempt().await?;
 
-            let token = self
-                .token_broker
-                .get_token(&self.account_key, &self.audience_key)
-                .await
-                .map_err(map_net_error)?;
-
-            let mut req = self
-                .transport
-                .prepare_request(ctx, Method::POST, url)?
-                .bearer_auth(&token.access_token);
-            for (name, value) in headers {
-                req = req.header(*name, *value);
-            }
-            if let Some(ref payload) = body {
-                req = req.body(payload.clone());
-            }
+            let (access_token, req) = self
+                .build_authenticated_request(ctx, Method::POST, url, body.as_ref(), headers)
+                .await?;
 
             let resp = match req.send().await {
                 Ok(resp) => resp,
@@ -278,23 +249,19 @@ impl<B: TokenRefreshBackend> CloudAuthClient<B> {
 
             if status == StatusCode::UNAUTHORIZED && !refreshed_after_401 {
                 refreshed_after_401 = true;
-                self.refresh_after_401(&breaker, &token.access_token)
-                    .await?;
+                self.refresh_after_401(&breaker, &access_token).await?;
                 continue;
             }
 
-            let resp_body = match resp.bytes().await {
-                Ok(b) => b,
-                Err(err) => {
-                    breaker.record_failure();
-                    return Err(DriverError::AmbiguousSend {
-                        reason: format!(
-                            "failed reading {} send response body after status {status}: {err}",
-                            self.provider_name
-                        ),
-                    });
+            let resp_body = resp.bytes().await.map_err(|err| {
+                breaker.record_failure();
+                DriverError::AmbiguousSend {
+                    reason: format!(
+                        "failed reading {} send response body after status {status}: {err}",
+                        self.provider_name
+                    ),
                 }
-            };
+            })?;
 
             if status.is_success() {
                 breaker.record_success();
@@ -305,11 +272,7 @@ impl<B: TokenRefreshBackend> CloudAuthClient<B> {
             // already enqueued delivery before failing to respond -> ALWAYS AmbiguousSend.
             if status.is_server_error() {
                 breaker.record_failure();
-                let detail = match classify_non_success(status, &resp_body) {
-                    NonSuccessDisposition::Error { detail }
-                    | NonSuccessDisposition::RateLimited { detail }
-                    | NonSuccessDisposition::DeltaSyncExpired { detail } => detail,
-                };
+                let detail = classify_non_success(status, &resp_body).into_detail();
                 return Err(DriverError::AmbiguousSend {
                     reason: format!(
                         "{} send returned HTTP {status} after dispatch: {detail}",
@@ -340,6 +303,51 @@ impl<B: TokenRefreshBackend> CloudAuthClient<B> {
                 }
             };
         }
+    }
+
+    async fn build_authenticated_request(
+        &self,
+        ctx: &DriverCtx,
+        method: Method,
+        url: &Url,
+        body: Option<&Bytes>,
+        headers: &[(&str, &str)],
+    ) -> DriverResult<(String, reqwest::RequestBuilder)> {
+        let token = self
+            .token_broker
+            .get_token(&self.account_key, &self.audience_key)
+            .await
+            .map_err(map_net_error)?;
+
+        let mut req = self
+            .transport
+            .prepare_request(ctx, method, url)?
+            .bearer_auth(&token.access_token);
+        for (name, value) in headers {
+            req = req.header(*name, *value);
+        }
+        if let Some(payload) = body {
+            req = req.body(payload.clone());
+        }
+        Ok((token.access_token, req))
+    }
+
+    async fn maybe_backoff_transient(
+        &self,
+        ctx: &DriverCtx,
+        retry_attempt: &mut u32,
+    ) -> DriverResult<bool> {
+        if *retry_attempt >= self.retry_policy.max_retries {
+            return Ok(false);
+        }
+        let delay = transient_backoff_delay(
+            self.retry_policy.transient_base_delay,
+            *retry_attempt,
+            self.retry_policy.max_inline_sleep,
+        );
+        *retry_attempt = retry_attempt.saturating_add(1);
+        sleep_cancellable(ctx, delay).await?;
+        Ok(true)
     }
 
     async fn refresh_after_401(

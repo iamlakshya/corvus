@@ -258,7 +258,6 @@ async fn handle_connection(
 
     match handler(&req) {
         MockResponse::DropAfterReceive => {
-            // Immediately drop TCP stream without writing response bytes.
             drop(stream);
             Ok(())
         }

@@ -245,7 +245,7 @@ pub async fn dispatch_pubsub_wakeup(
     account_id: AccountId,
     envelope: &PubSubPushEnvelope,
 ) -> Result<(GmailWakeupTrigger, u64), CorvusError> {
-    let notif = decode_pubsub_notification(envelope).map_err(CorvusError::from)?;
+    let notif = decode_pubsub_notification(envelope)?;
     let trigger = GmailWakeupTrigger::from_notification(
         account_id,
         notif,
