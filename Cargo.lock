@@ -3842,6 +3842,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "rules-engine"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "bytes",
+ "chrono",
+ "core-model",
+ "engine",
+ "percent-encoding",
+ "rcgen",
+ "regex",
+ "reqwest 0.12.28",
+ "runtime-net",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "storage-core",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "runtime-net"
 version = "0.1.0"
 dependencies = [
