@@ -1,11 +1,16 @@
-//! RFC 8620 JMAP Session discovery, capability parsing, and RFC 6570 URI template expansion.
+//! RFC 8620 JMAP Session discovery, capability parsing, endpoint validation,
+//! and RFC 6570 URI template expansion.
 
 use std::collections::BTreeMap;
 
 use engine::{DriverError, DriverResult, MailDriverCapabilities, ServerQuirkProfile};
-use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 use url::Url;
+
+use crate::uri::validate_template_segment;
+pub use crate::uri::{
+    expand_uri_template, resolve_session_url, validate_endpoint_url, validate_http_url,
+};
 
 /// RFC 8620 Core capability URN.
 pub const CAPABILITY_CORE: &str = "urn:ietf:params:jmap:core";
@@ -31,38 +36,11 @@ pub const DEFAULT_MAX_CALLS_IN_REQUEST: usize = 16;
 /// Default conservative upload size cap (50 MiB) when `maxSizeUpload` is omitted.
 pub const DEFAULT_MAX_SIZE_UPLOAD: u64 = 50 * 1024 * 1024;
 
-/// RFC 6570 unreserved characters are ALPHA / DIGIT / `-` / `.` / `_` / `~`.
-/// Everything else is percent-encoded during simple `{var}` expansion.
-const RFC6570_ENCODE_SET: &AsciiSet = &CONTROLS
-    .add(b' ')
-    .add(b'!')
-    .add(b'"')
-    .add(b'#')
-    .add(b'$')
-    .add(b'%')
-    .add(b'&')
-    .add(b'\'')
-    .add(b'(')
-    .add(b')')
-    .add(b'*')
-    .add(b'+')
-    .add(b',')
-    .add(b'/')
-    .add(b':')
-    .add(b';')
-    .add(b'<')
-    .add(b'=')
-    .add(b'>')
-    .add(b'?')
-    .add(b'@')
-    .add(b'[')
-    .add(b'\\')
-    .add(b']')
-    .add(b'^')
-    .add(b'`')
-    .add(b'{')
-    .add(b'|')
-    .add(b'}');
+/// Upper bound on `maxObjectsInGet` to guard against absurdly large server-advertised values.
+const MAX_OBJECTS_IN_GET_CAP: usize = 10_000;
+
+/// Upper bound on `maxCallsInRequest` to guard against absurdly large server-advertised values.
+const MAX_CALLS_IN_REQUEST_CAP: usize = 256;
 
 /// RFC 8620 Section 2 Session resource returned by `/.well-known/jmap` or a configured session URL.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -209,27 +187,6 @@ const fn default_true() -> bool {
     true
 }
 
-/// Resolves a configured JMAP base origin or explicit session URL to the RFC 8620
-/// discovery URL.
-///
-/// If the URL has an empty or root (`/`) path, appends `/.well-known/jmap` per
-/// RFC 8620 Section 2.2. Otherwise preserves the explicit session URL path.
-pub fn resolve_session_url(raw_url: &str) -> DriverResult<Url> {
-    let trimmed = raw_url.trim();
-    if trimmed.is_empty() {
-        return Err(DriverError::InvalidInput {
-            detail: "JMAP session URL must not be empty".to_owned(),
-        });
-    }
-    let mut parsed = Url::parse(trimmed).map_err(|err| DriverError::InvalidInput {
-        detail: format!("invalid JMAP session URL '{trimmed}': {err}"),
-    })?;
-    if parsed.path().is_empty() || parsed.path() == "/" {
-        parsed.set_path("/.well-known/jmap");
-    }
-    Ok(parsed)
-}
-
 impl JmapSession {
     /// Returns `true` if the server advertises capability `urn` at session level.
     #[must_use]
@@ -246,6 +203,18 @@ impl JmapSession {
             || self.has_capability(urn)
     }
 
+    fn parse_account_capability<T: for<'de> Deserialize<'de>>(
+        &self,
+        account_id: Option<&str>,
+        urn: &str,
+    ) -> Option<T> {
+        account_id
+            .and_then(|id| self.accounts.get(id))
+            .and_then(|acc| acc.account_capabilities.get(urn))
+            .or_else(|| self.capabilities.get(urn))
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+    }
+
     /// Parses the RFC 8620 core capability object, falling back to safe defaults.
     #[must_use]
     pub fn core_capabilities(&self) -> CoreCapabilities {
@@ -258,36 +227,47 @@ impl JmapSession {
     /// Parses the RFC 8621 mail capability for `account_id` (falling back to session capability).
     #[must_use]
     pub fn mail_capabilities(&self, account_id: Option<&str>) -> MailCapabilities {
-        let account_val = account_id
-            .and_then(|id| self.accounts.get(id))
-            .and_then(|acc| acc.account_capabilities.get(CAPABILITY_MAIL));
-        account_val
-            .or_else(|| self.capabilities.get(CAPABILITY_MAIL))
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
+        self.parse_account_capability(account_id, CAPABILITY_MAIL)
             .unwrap_or_default()
     }
 
     /// Parses the RFC 8621 submission capability for `account_id` (falling back to session capability).
     #[must_use]
     pub fn submission_capabilities(&self, account_id: Option<&str>) -> SubmissionCapabilities {
-        let account_val = account_id
-            .and_then(|id| self.accounts.get(id))
-            .and_then(|acc| acc.account_capabilities.get(CAPABILITY_SUBMISSION));
-        account_val
-            .or_else(|| self.capabilities.get(CAPABILITY_SUBMISSION))
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
+        self.parse_account_capability(account_id, CAPABILITY_SUBMISSION)
             .unwrap_or_default()
     }
 
     /// Parses the RFC 9404 blob capability if advertised by the server or account.
     #[must_use]
     pub fn blob_capabilities(&self, account_id: Option<&str>) -> Option<BlobCapabilities> {
-        let account_val = account_id
-            .and_then(|id| self.accounts.get(id))
-            .and_then(|acc| acc.account_capabilities.get(CAPABILITY_BLOB));
-        account_val
-            .or_else(|| self.capabilities.get(CAPABILITY_BLOB))
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
+        self.parse_account_capability(account_id, CAPABILITY_BLOB)
+    }
+
+    fn resolve_account_for_capability(
+        &self,
+        override_account_id: Option<&str>,
+        urn: &str,
+    ) -> DriverResult<Option<String>> {
+        if let Some(explicit) = override_account_id
+            && !explicit.is_empty()
+        {
+            if self.accounts.contains_key(explicit) {
+                return Ok(Some(explicit.to_owned()));
+            }
+            return Err(DriverError::NotFound {
+                resource: "jmap_account",
+                id: explicit.to_owned(),
+            });
+        }
+        if let Some(primary) = self.primary_accounts.get(urn) {
+            return Ok(Some(primary.clone()));
+        }
+        Ok(self
+            .accounts
+            .iter()
+            .find(|(_, info)| info.account_capabilities.contains_key(urn))
+            .map(|(id, _)| id.clone()))
     }
 
     /// Resolves the primary JMAP account ID for `urn:ietf:params:jmap:mail`,
@@ -296,30 +276,10 @@ impl JmapSession {
         &self,
         override_account_id: Option<&str>,
     ) -> DriverResult<String> {
-        if let Some(explicit) = override_account_id
-            && !explicit.is_empty()
-        {
-            if self.accounts.contains_key(explicit) {
-                return Ok(explicit.to_owned());
-            }
-            return Err(DriverError::NotFound {
-                resource: "jmap_account",
-                id: explicit.to_owned(),
-            });
-        }
-        if let Some(primary) = self.primary_accounts.get(CAPABILITY_MAIL) {
-            return Ok(primary.clone());
-        }
-        if let Some((id, _)) = self
-            .accounts
-            .iter()
-            .find(|(_, info)| info.account_capabilities.contains_key(CAPABILITY_MAIL))
-        {
-            return Ok(id.clone());
-        }
-        Err(DriverError::NotSupported {
-            detail: "JMAP session does not advertise a mail-capable account".to_owned(),
-        })
+        self.resolve_account_for_capability(override_account_id, CAPABILITY_MAIL)?
+            .ok_or_else(|| DriverError::NotSupported {
+                detail: "JMAP session does not advertise a mail-capable account".to_owned(),
+            })
     }
 
     /// Resolves the primary JMAP account ID for `urn:ietf:params:jmap:submission`.
@@ -327,30 +287,15 @@ impl JmapSession {
         &self,
         override_account_id: Option<&str>,
     ) -> DriverResult<String> {
-        if let Some(explicit) = override_account_id
-            && !explicit.is_empty()
+        if let Some(found) =
+            self.resolve_account_for_capability(override_account_id, CAPABILITY_SUBMISSION)?
         {
-            if self.accounts.contains_key(explicit) {
-                return Ok(explicit.to_owned());
-            }
-            return Err(DriverError::NotFound {
-                resource: "jmap_account",
-                id: explicit.to_owned(),
-            });
-        }
-        if let Some(primary) = self.primary_accounts.get(CAPABILITY_SUBMISSION) {
-            return Ok(primary.clone());
-        }
-        if let Some((id, _)) = self.accounts.iter().find(|(_, info)| {
-            info.account_capabilities
-                .contains_key(CAPABILITY_SUBMISSION)
-        }) {
-            return Ok(id.clone());
+            return Ok(found);
         }
         self.resolve_mail_account_id(None)
     }
 
-    /// Maximum objects permitted per `*/get` call (`>= 1`).
+    /// Maximum objects permitted per `*/get` call (`1..=10_000`, defaulting to `500` when `0`).
     #[must_use]
     pub fn max_objects_in_get(&self) -> usize {
         let raw = self.core_capabilities().max_objects_in_get;
@@ -359,11 +304,11 @@ impl JmapSession {
         } else {
             usize::try_from(raw)
                 .unwrap_or(DEFAULT_MAX_OBJECTS_IN_GET)
-                .max(1)
+                .clamp(1, MAX_OBJECTS_IN_GET_CAP)
         }
     }
 
-    /// Maximum method calls permitted in a single JMAP request (`>= 1`).
+    /// Maximum method calls permitted in a single JMAP request (`1..=256`, defaulting to `16` when `0`).
     #[must_use]
     pub fn max_calls_in_request(&self) -> usize {
         let raw = self.core_capabilities().max_calls_in_request;
@@ -372,7 +317,7 @@ impl JmapSession {
         } else {
             usize::try_from(raw)
                 .unwrap_or(DEFAULT_MAX_CALLS_IN_REQUEST)
-                .max(1)
+                .clamp(1, MAX_CALLS_IN_REQUEST_CAP)
         }
     }
 
@@ -383,14 +328,60 @@ impl JmapSession {
         u32::try_from(raw).unwrap_or(u32::MAX)
     }
 
-    /// Parses [`Self::api_url`] as a validated [`Url`].
+    /// Parses [`Self::api_url`] as a validated HTTP(S) [`Url`].
     pub fn parsed_api_url(&self) -> DriverResult<Url> {
-        Url::parse(&self.api_url).map_err(|err| DriverError::InvalidInput {
+        let parsed = Url::parse(&self.api_url).map_err(|err| DriverError::InvalidInput {
             detail: format!("invalid JMAP apiUrl '{}': {err}", self.api_url),
-        })
+        })?;
+        validate_http_url(&parsed, "apiUrl")?;
+        Ok(parsed)
+    }
+
+    /// Validates all session endpoints (`apiUrl`, `uploadUrl`, `downloadUrl`, and optional
+    /// `eventSourceUrl`) against `session_url` and `allowed_endpoint_hosts`, returning the
+    /// resolved URLs for transport/SSRF verification.
+    pub fn validate_endpoints(
+        &self,
+        session_url: &Url,
+        allowed_endpoint_hosts: &[String],
+    ) -> DriverResult<Vec<Url>> {
+        let api_url = self.parsed_api_url()?;
+        validate_endpoint_url(session_url, &api_url, "apiUrl", allowed_endpoint_hosts)?;
+
+        let upload_probe = self.expand_upload_url("probe-account")?;
+        validate_endpoint_url(
+            session_url,
+            &upload_probe,
+            "uploadUrl",
+            allowed_endpoint_hosts,
+        )?;
+
+        let download_probe =
+            self.expand_download_url("probe-account", "probe-blob", "probe.eml", "message/rfc822")?;
+        validate_endpoint_url(
+            session_url,
+            &download_probe,
+            "downloadUrl",
+            allowed_endpoint_hosts,
+        )?;
+
+        let mut urls = vec![api_url, upload_probe, download_probe];
+        if !self.event_source_url.trim().is_empty() {
+            let sse_probe = self.expand_event_source_url("Email", "no", 60)?;
+            validate_endpoint_url(
+                session_url,
+                &sse_probe,
+                "eventSourceUrl",
+                allowed_endpoint_hosts,
+            )?;
+            urls.push(sse_probe);
+        }
+        Ok(urls)
     }
 
     /// Expands the RFC 8620 `downloadUrl` URI template (`{accountId}`, `{blobId}`, `{name}`, `{type}`).
+    ///
+    /// Rejects empty values and RFC 3986 dot-segments (`"."`, `".."`) to prevent path traversal.
     pub fn expand_download_url(
         &self,
         account_id: &str,
@@ -398,6 +389,10 @@ impl JmapSession {
         name: &str,
         content_type: &str,
     ) -> DriverResult<Url> {
+        validate_template_segment("accountId", account_id)?;
+        validate_template_segment("blobId", blob_id)?;
+        validate_template_segment("name", name)?;
+        validate_template_segment("type", content_type)?;
         let vars = [
             ("accountId", account_id),
             ("blobId", blob_id),
@@ -408,7 +403,10 @@ impl JmapSession {
     }
 
     /// Expands the RFC 8620 `uploadUrl` URI template (`{accountId}`).
+    ///
+    /// Rejects empty values and RFC 3986 dot-segments (`"."`, `".."`) to prevent path traversal.
     pub fn expand_upload_url(&self, account_id: &str) -> DriverResult<Url> {
+        validate_template_segment("accountId", account_id)?;
         let vars = [("accountId", account_id)];
         expand_uri_template(&self.upload_url, &vars)
     }
@@ -426,6 +424,8 @@ impl JmapSession {
                 detail: "JMAP session does not advertise an eventSourceUrl for SSE push".to_owned(),
             });
         }
+        validate_template_segment("types", types)?;
+        validate_template_segment("closeafter", close_after)?;
         let ping_str = ping_secs.to_string();
         let vars = [
             ("types", types),
@@ -464,82 +464,13 @@ impl JmapSession {
     }
 }
 
-/// Expands RFC 6570 Level 1 `{var}` as well as query `{?a,b}` / `{&a,b}` URI templates
-/// with strict RFC 6570 unreserved percent-encoding.
-pub fn expand_uri_template(template: &str, vars: &[(&str, &str)]) -> DriverResult<Url> {
-    let mut output = String::with_capacity(template.len() + 64);
-    let mut rest = template;
-
-    while let Some(open) = rest.find('{') {
-        output.push_str(&rest[..open]);
-        let after_open = &rest[open + 1..];
-        let Some(close) = after_open.find('}') else {
-            return Err(DriverError::InvalidInput {
-                detail: format!("unclosed '{{' in JMAP URI template '{template}'"),
-            });
-        };
-        let expr = &after_open[..close];
-        rest = &after_open[close + 1..];
-
-        if let Some(query_vars) = expr.strip_prefix('?').or_else(|| expr.strip_prefix('&')) {
-            let first_prefix = if expr.starts_with('?') { '?' } else { '&' };
-            let mut emitted = false;
-            for name in query_vars.split(',') {
-                let key = name.trim();
-                if let Some((_, val)) = vars.iter().find(|(k, _)| *k == key) {
-                    output.push(if emitted { '&' } else { first_prefix });
-                    output.push_str(key);
-                    output.push('=');
-                    output.push_str(&utf8_percent_encode(val, RFC6570_ENCODE_SET).to_string());
-                    emitted = true;
-                }
-            }
-        } else {
-            let mut first = true;
-            for name in expr.split(',') {
-                let key = name.trim();
-                let Some((_, val)) = vars.iter().find(|(k, _)| *k == key) else {
-                    return Err(DriverError::InvalidInput {
-                        detail: format!(
-                            "unknown variable '{{{key}}}' in JMAP URI template '{template}'"
-                        ),
-                    });
-                };
-                if !first {
-                    output.push(',');
-                }
-                output.push_str(&utf8_percent_encode(val, RFC6570_ENCODE_SET).to_string());
-                first = false;
-            }
-        }
-    }
-    output.push_str(rest);
-
-    Url::parse(&output).map_err(|err| DriverError::InvalidInput {
-        detail: format!("expanded JMAP URI '{output}' is invalid: {err}"),
-    })
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn resolve_session_url_appends_well_known_only_for_root() {
-        let root = resolve_session_url("https://api.fastmail.com").unwrap();
-        assert_eq!(root.as_str(), "https://api.fastmail.com/.well-known/jmap");
-
-        let slash = resolve_session_url("https://jmap.example.org/").unwrap();
-        assert_eq!(slash.as_str(), "https://jmap.example.org/.well-known/jmap");
-
-        let explicit = resolve_session_url("https://jmap.example.org/jmap/session").unwrap();
-        assert_eq!(explicit.as_str(), "https://jmap.example.org/jmap/session");
-    }
-
-    #[test]
-    fn expands_download_upload_and_event_source_templates() {
-        let session = JmapSession {
+    fn sample_session() -> JmapSession {
+        JmapSession {
             capabilities: BTreeMap::new(),
             accounts: BTreeMap::new(),
             primary_accounts: BTreeMap::new(),
@@ -553,7 +484,12 @@ mod tests {
                 "https://jmap.example.com/events/?types={types}&closeafter={closeafter}&ping={ping}"
                     .to_owned(),
             state: "s1".to_owned(),
-        };
+        }
+    }
+
+    #[test]
+    fn expands_download_upload_and_event_source_templates_and_blocks_dot_segments() {
+        let session = sample_session();
 
         let dl = session
             .expand_download_url("u123", "B-42", "my report.pdf", "application/pdf")
@@ -573,22 +509,82 @@ mod tests {
             sse.as_str(),
             "https://jmap.example.com/events/?types=Email%2CMailbox%2CEmailSubmission&closeafter=no&ping=60"
         );
+
+        for bad in ["", ".", ".."] {
+            assert!(session.expand_upload_url(bad).is_err());
+            assert!(
+                session
+                    .expand_download_url(bad, "b1", "a.txt", "text/plain")
+                    .is_err()
+            );
+            assert!(
+                session
+                    .expand_download_url("u1", bad, "a.txt", "text/plain")
+                    .is_err()
+            );
+            assert!(
+                session
+                    .expand_download_url("u1", "b1", bad, "text/plain")
+                    .is_err()
+            );
+            assert!(
+                session
+                    .expand_download_url("u1", "b1", "a.txt", bad)
+                    .is_err()
+            );
+        }
     }
 
     #[test]
-    fn expands_rfc6570_query_operator_template() {
-        let expanded = expand_uri_template(
-            "https://jmap.example.com/events{?types,closeafter,ping}",
-            &[
-                ("types", "Email,Mailbox"),
-                ("closeafter", "no"),
-                ("ping", "60"),
-            ],
-        )
-        .unwrap();
-        assert_eq!(
-            expanded.as_str(),
-            "https://jmap.example.com/events?types=Email%2CMailbox&closeafter=no&ping=60"
+    fn validate_endpoints_blocks_exfiltration_downgrade_and_userinfo() {
+        let session_url = resolve_session_url("https://jmap.example.com").unwrap();
+        let valid = sample_session();
+        assert!(valid.validate_endpoints(&session_url, &[]).is_ok());
+
+        let mut sub = sample_session();
+        sub.download_url =
+            "https://blob.jmap.example.com/dl/{accountId}/{blobId}/{name}?type={type}".to_owned();
+        assert!(sub.validate_endpoints(&session_url, &[]).is_ok());
+
+        let mut exfil = sample_session();
+        exfil.api_url = "https://attacker.evil/steal".to_owned();
+        assert!(exfil.validate_endpoints(&session_url, &[]).is_err());
+
+        let mut lookalike = sample_session();
+        lookalike.upload_url = "https://evil-jmap.example.com/upload/{accountId}".to_owned();
+        assert!(lookalike.validate_endpoints(&session_url, &[]).is_err());
+
+        let mut downgrade = sample_session();
+        downgrade.api_url = "http://jmap.example.com/api/".to_owned();
+        assert!(downgrade.validate_endpoints(&session_url, &[]).is_err());
+
+        let mut userinfo = sample_session();
+        userinfo.event_source_url =
+            "https://jmap.example.com@attacker.evil/events?types={types}&closeafter={closeafter}&ping={ping}".to_owned();
+        assert!(userinfo.validate_endpoints(&session_url, &[]).is_err());
+
+        let mut cdn = sample_session();
+        cdn.download_url =
+            "https://www.fastmailusercontent.com/dl/{accountId}/{blobId}/{name}?type={type}"
+                .to_owned();
+        assert!(cdn.validate_endpoints(&session_url, &[]).is_err());
+        assert!(
+            cdn.validate_endpoints(&session_url, &["*.fastmailusercontent.com".to_owned()])
+                .is_ok()
         );
+    }
+
+    #[test]
+    fn zero_server_limits_fall_back_to_safe_positive_defaults() {
+        let mut session = sample_session();
+        session.capabilities.insert(
+            CAPABILITY_CORE.to_owned(),
+            serde_json::json!({
+                "maxObjectsInGet": 0,
+                "maxCallsInRequest": 0
+            }),
+        );
+        assert_eq!(session.max_objects_in_get(), DEFAULT_MAX_OBJECTS_IN_GET);
+        assert_eq!(session.max_calls_in_request(), DEFAULT_MAX_CALLS_IN_REQUEST);
     }
 }

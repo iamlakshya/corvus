@@ -13,9 +13,22 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::client::JmapClient;
+use crate::transport::validate_last_event_id_header;
 
-/// Maximum buffered bytes for a single SSE frame before rejecting as oversized (1 MiB).
+/// Maximum buffered bytes for a single SSE line or event payload before rejecting (1 MiB).
 const MAX_SSE_BUFFER_BYTES: usize = 1024 * 1024;
+
+/// Maximum permitted byte length for an SSE `event:` type name.
+const MAX_SSE_EVENT_NAME_BYTES: usize = 256;
+
+/// Sanitizes an SSE `id:` value for safe transmission in HTTP `Last-Event-ID` headers,
+/// returning `None` if it is empty, oversized, or contains CR/LF/NUL/control/non-ASCII bytes.
+#[must_use]
+pub fn sanitize_last_event_id(raw: &str) -> Option<String> {
+    validate_last_event_id_header(raw)
+        .ok()
+        .map(|_| raw.to_owned())
+}
 
 /// RFC 8620 Section 7.3 `closeafter` parameter controlling connection lifecycle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -148,15 +161,19 @@ pub struct SseFrame {
     pub retry_ms: Option<u64>,
 }
 
-/// Incremental, chunk-boundary-safe WHATWG Server-Sent Events parser.
+/// Incremental, chunk-boundary-safe WHATWG Server-Sent Events parser with strict O(1) memory
+/// bounds and `Last-Event-ID` header-injection sanitization.
 #[derive(Debug, Default)]
 pub struct SseParser {
     line_buf: Vec<u8>,
     event_type: Option<String>,
     data_lines: Vec<String>,
+    data_bytes: usize,
+    pending_event_id: Option<Option<String>>,
     last_event_id: Option<String>,
     retry_ms: Option<u64>,
     pending_cr: bool,
+    seen_first_line: bool,
 }
 
 impl SseParser {
@@ -164,6 +181,18 @@ impl SseParser {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns the most recent validated `Last-Event-ID` observed by this parser.
+    #[must_use]
+    pub fn last_event_id(&self) -> Option<&str> {
+        self.last_event_id.as_deref()
+    }
+
+    /// Takes any server `retry:` hint observed since the last call.
+    #[must_use]
+    pub fn take_retry_ms(&mut self) -> Option<u64> {
+        self.retry_ms.take()
     }
 
     /// Feeds an arbitrary chunk of bytes and returns all completed [`SseFrame`]s.
@@ -197,12 +226,17 @@ impl SseParser {
         Ok(frames)
     }
 
-    /// Flushes any trailing line on stream EOF.
+    /// Resets any incomplete trailing event at stream EOF per WHATWG SSE Section 9.2.6
+    /// (events without a terminating blank line — including uncommitted `id:` buffers — are
+    /// discarded so reconnects replay from the last completed event).
     pub fn finish_eof(&mut self) -> DriverResult<Option<SseFrame>> {
-        if !self.line_buf.is_empty() {
-            let _ = self.finish_line()?;
-        }
-        Ok(self.dispatch_frame())
+        self.line_buf.clear();
+        self.event_type = None;
+        self.data_lines.clear();
+        self.data_bytes = 0;
+        self.pending_event_id = None;
+        self.pending_cr = false;
+        Ok(None)
     }
 
     fn finish_line(&mut self) -> DriverResult<Option<SseFrame>> {
@@ -210,8 +244,13 @@ impl SseParser {
         let line = String::from_utf8(raw).map_err(|err| DriverError::Transport {
             detail: format!("invalid UTF-8 in SSE stream: {err}"),
         })?;
-        // Strip UTF-8 BOM if present at stream start.
-        let line = line.strip_prefix('\u{feff}').unwrap_or(&line);
+        // Strip UTF-8 BOM only at the very start of the stream per WHATWG SSE.
+        let line = if self.seen_first_line {
+            line.as_str()
+        } else {
+            self.seen_first_line = true;
+            line.strip_prefix('\u{feff}').unwrap_or(&line)
+        };
 
         if line.is_empty() {
             return Ok(self.dispatch_frame());
@@ -228,20 +267,33 @@ impl SseParser {
 
         match field {
             "event" => {
+                if raw_val.len() > MAX_SSE_EVENT_NAME_BYTES {
+                    return Err(DriverError::Transport {
+                        detail: "SSE event type name exceeded maximum length".to_owned(),
+                    });
+                }
                 self.event_type = Some(raw_val.to_owned());
             }
             "data" => {
-                let total_len: usize = self.data_lines.iter().map(String::len).sum();
-                if total_len.saturating_add(raw_val.len()) > MAX_SSE_BUFFER_BYTES {
+                // Count +1 byte per line for the joined '\n' delimiter so empty `data:` floods
+                // cannot OOM `data_lines` or trigger O(N^2) scans.
+                let next_bytes = self
+                    .data_bytes
+                    .saturating_add(raw_val.len())
+                    .saturating_add(1);
+                if next_bytes > MAX_SSE_BUFFER_BYTES {
                     return Err(DriverError::Transport {
                         detail: "SSE event data exceeded maximum 1 MiB limit".to_owned(),
                     });
                 }
+                self.data_bytes = next_bytes;
                 self.data_lines.push(raw_val.to_owned());
             }
             "id" => {
-                if !raw_val.contains('\0') {
-                    self.last_event_id = Some(raw_val.to_owned());
+                if raw_val.is_empty() {
+                    self.pending_event_id = Some(None);
+                } else if let Some(safe_id) = sanitize_last_event_id(raw_val) {
+                    self.pending_event_id = Some(Some(safe_id));
                 }
             }
             "retry" => {
@@ -257,11 +309,15 @@ impl SseParser {
     }
 
     fn dispatch_frame(&mut self) -> Option<SseFrame> {
+        if let Some(id_update) = self.pending_event_id.take() {
+            self.last_event_id = id_update;
+        }
         let event = self.event_type.take();
-        let retry_ms = self.retry_ms.take();
+        self.data_bytes = 0;
         if self.data_lines.is_empty() {
             return None;
         }
+        let retry_ms = self.retry_ms.take();
         let data = std::mem::take(&mut self.data_lines).join("\n");
         Some(SseFrame {
             event,
@@ -346,13 +402,22 @@ impl JmapPushStream {
         ctx: DriverCtx,
         config: EventSourceConfig,
     ) -> DriverResult<Self> {
+        if let Some(ref eid) = config.last_event_id
+            && !eid.is_empty()
+        {
+            let _ = validate_last_event_id_header(eid)?;
+        }
         let session = client.session(&ctx).await?;
         let url = session.expand_event_source_url(
             &config.types_param(),
             config.close_after.as_str(),
             config.ping_secs,
         )?;
-        let last_event_id = config.last_event_id.clone();
+        let last_event_id = config
+            .last_event_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
         let resp = client
             .open_sse_response(&ctx, &url, last_event_id.as_deref())
             .await?;
@@ -415,6 +480,12 @@ impl JmapPushStream {
                 Some(Ok(bytes)) => {
                     self.reconnect_attempts = 0;
                     let frames = self.parser.push_bytes(&bytes)?;
+                    if let Some(eid) = self.parser.last_event_id() {
+                        self.last_event_id = Some(eid.to_owned());
+                    }
+                    if let Some(retry_ms) = self.parser.take_retry_ms() {
+                        self.server_retry_hint = Some(Duration::from_millis(retry_ms));
+                    }
                     self.enqueue_frames(frames)?;
                 }
                 Some(Err(_err)) => {
@@ -545,5 +616,45 @@ mod tests {
         assert_eq!(d1, Duration::from_secs(2));
         // Capped at 30s + 25% max jitter = 37.5s
         assert_eq!(d5, Duration::from_millis(37_500));
+    }
+
+    #[test]
+    fn sse_parser_bounds_empty_data_flood_and_sanitizes_last_event_id() {
+        let mut parser = SseParser::new();
+        // Split CR | LF and bare CR line endings + multi-line data concatenation.
+        let frames = parser.push_bytes(b"event: ping\rdata: line1\r").unwrap();
+        assert!(frames.is_empty());
+        let frames = parser.push_bytes(b"\ndata: line2\r\r").unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].data, "line1\nline2");
+
+        // CR/LF/NUL/control injection in Last-Event-ID is strictly rejected.
+        assert!(sanitize_last_event_id("ev-1\r\nX-Injected: evil").is_none());
+        assert!(sanitize_last_event_id("ev-1\nX-Evil: 1").is_none());
+        assert!(sanitize_last_event_id("ev-1\0tail").is_none());
+        assert!(sanitize_last_event_id("ev-1\x1fbad").is_none());
+        assert_eq!(sanitize_last_event_id("ev-42").as_deref(), Some("ev-42"));
+
+        // Empty `data:` line flood cannot OOM past MAX_SSE_BUFFER_BYTES.
+        let mut flood = SseParser::new();
+        let chunk = b"data:\n".repeat(4096);
+        let mut rejected = false;
+        for _ in 0..300 {
+            if flood.push_bytes(&chunk).is_err() {
+                rejected = true;
+                break;
+            }
+        }
+        assert!(rejected, "expected empty data: flood to hit 1 MiB bound");
+
+        // Truncated incomplete event at EOF is discarded cleanly (does not fail JSON parse).
+        let mut eof_parser = SseParser::new();
+        assert!(
+            eof_parser
+                .push_bytes(b"event: state\ndata: {\"truncated\":")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(eof_parser.finish_eof().unwrap().is_none());
     }
 }

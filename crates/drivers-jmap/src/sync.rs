@@ -2,15 +2,17 @@
 //! `cannotCalculateChanges` fallback), chunked `Email/get`, `bodyStructure`/
 //! `textBody`/`htmlBody`/`attachments` mapping, and blob download streaming.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use bytes::Bytes;
-use chrono::{DateTime, Utc};
-use core_model::{EmailAddress, Keyword};
 use engine::{BoxAsyncRead, DriverCtx, DriverError, DriverResult, SyncBatch};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use crate::client::{Invocation, JmapClient, JmapResponse};
+pub use crate::email_model::{
+    DEFAULT_EMAIL_SYNC_PROPERTIES, JmapBodyPart, JmapBodyValue, JmapDeltaSyncResult, JmapEmail,
+    JmapEmailAddress, JmapSyncCheckpoint,
+};
 pub use crate::mailboxes::{
     JmapMailbox, JmapMailboxRights, create_mailbox, delete_mailbox, derive_container_id,
     fetch_mailboxes, find_mailbox_id_by_role, jmap_role_to_standard, list_containers,
@@ -18,252 +20,9 @@ pub use crate::mailboxes::{
 };
 use crate::session::{CAPABILITY_CORE, CAPABILITY_MAIL};
 
-/// Default RFC 8621 properties fetched during batched `Email/get` synchronization.
-pub const DEFAULT_EMAIL_SYNC_PROPERTIES: &[&str] = &[
-    "id",
-    "blobId",
-    "threadId",
-    "mailboxIds",
-    "keywords",
-    "size",
-    "receivedAt",
-    "messageId",
-    "inReplyTo",
-    "references",
-    "sender",
-    "from",
-    "to",
-    "cc",
-    "bcc",
-    "replyTo",
-    "subject",
-    "sentAt",
-    "hasAttachment",
-    "preview",
-    "bodyStructure",
-    "textBody",
-    "htmlBody",
-    "attachments",
-    "bodyValues",
-];
-
-/// Serialized sync cursor persisted in [`SyncBatch::next_checkpoint`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct JmapSyncCheckpoint {
-    pub account_id: String,
-    pub mailbox_state: String,
-    pub email_state: String,
-}
-
-impl JmapSyncCheckpoint {
-    /// Serializes this checkpoint to a compact JSON string.
-    pub fn encode(&self) -> DriverResult<String> {
-        serde_json::to_string(self).map_err(|err| DriverError::InvalidInput {
-            detail: format!("failed to serialize JMAP sync checkpoint: {err}"),
-        })
-    }
-
-    /// Parses a checkpoint string previously emitted by [`Self::encode`].
-    #[must_use]
-    pub fn decode(raw: &str) -> Option<Self> {
-        serde_json::from_str(raw).ok()
-    }
-}
-
-/// RFC 8621 EmailAddress object (`{ name, email }`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct JmapEmailAddress {
-    #[serde(default)]
-    pub name: Option<String>,
-    pub email: String,
-}
-
-impl From<JmapEmailAddress> for EmailAddress {
-    fn from(value: JmapEmailAddress) -> Self {
-        Self {
-            name: value.name,
-            address: value.email,
-        }
-    }
-}
-
-/// RFC 8621 Section 4.1.4 recursive `EmailBodyPart` descriptor.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct JmapBodyPart {
-    #[serde(default)]
-    pub part_id: Option<String>,
-    #[serde(default)]
-    pub blob_id: Option<String>,
-    #[serde(default)]
-    pub size: u64,
-    #[serde(default)]
-    pub name: Option<String>,
-    #[serde(rename = "type", default)]
-    pub content_type: String,
-    #[serde(default)]
-    pub charset: Option<String>,
-    #[serde(default)]
-    pub disposition: Option<String>,
-    #[serde(default)]
-    pub cid: Option<String>,
-    #[serde(default)]
-    pub location: Option<String>,
-    #[serde(default)]
-    pub language: Option<Vec<String>>,
-    #[serde(default)]
-    pub sub_parts: Option<Vec<JmapBodyPart>>,
-}
-
-impl JmapBodyPart {
-    /// Recursively searches this body part tree for a part matching `part_id` (or `blob_id`).
-    #[must_use]
-    pub fn find_by_part_or_blob<'a>(&'a self, target: &str) -> Option<&'a JmapBodyPart> {
-        if self.part_id.as_deref() == Some(target) || self.blob_id.as_deref() == Some(target) {
-            return Some(self);
-        }
-        if let Some(children) = &self.sub_parts {
-            for child in children {
-                if let Some(found) = child.find_by_part_or_blob(target) {
-                    return Some(found);
-                }
-            }
-        }
-        None
-    }
-}
-
-/// RFC 8621 Section 4.1.4 `EmailBodyValue` text payload.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct JmapBodyValue {
-    #[serde(default)]
-    pub value: String,
-    #[serde(default)]
-    pub is_encoding_problem: bool,
-    #[serde(default)]
-    pub is_truncated: bool,
-}
-
-/// RFC 8621 Section 4.1 Email object with MIME structure and attachments.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct JmapEmail {
-    pub id: String,
-    #[serde(default)]
-    pub blob_id: String,
-    #[serde(default)]
-    pub thread_id: String,
-    #[serde(default)]
-    pub mailbox_ids: BTreeMap<String, bool>,
-    #[serde(default)]
-    pub keywords: BTreeMap<String, bool>,
-    #[serde(default)]
-    pub size: u64,
-    #[serde(default)]
-    pub received_at: Option<DateTime<Utc>>,
-    #[serde(default)]
-    pub message_id: Option<Vec<String>>,
-    #[serde(default)]
-    pub in_reply_to: Option<Vec<String>>,
-    #[serde(default)]
-    pub references: Option<Vec<String>>,
-    #[serde(default)]
-    pub sender: Option<Vec<JmapEmailAddress>>,
-    #[serde(default)]
-    pub from: Option<Vec<JmapEmailAddress>>,
-    #[serde(default)]
-    pub to: Option<Vec<JmapEmailAddress>>,
-    #[serde(default)]
-    pub cc: Option<Vec<JmapEmailAddress>>,
-    #[serde(default)]
-    pub bcc: Option<Vec<JmapEmailAddress>>,
-    #[serde(default)]
-    pub reply_to: Option<Vec<JmapEmailAddress>>,
-    #[serde(default)]
-    pub subject: Option<String>,
-    #[serde(default)]
-    pub sent_at: Option<DateTime<Utc>>,
-    #[serde(default)]
-    pub has_attachment: bool,
-    #[serde(default)]
-    pub preview: Option<String>,
-    #[serde(default)]
-    pub body_structure: Option<JmapBodyPart>,
-    #[serde(default)]
-    pub text_body: Vec<JmapBodyPart>,
-    #[serde(default)]
-    pub html_body: Vec<JmapBodyPart>,
-    #[serde(default)]
-    pub attachments: Vec<JmapBodyPart>,
-    #[serde(default)]
-    pub body_values: BTreeMap<String, JmapBodyValue>,
-}
-
-impl JmapEmail {
-    /// Returns active normalized [`Keyword`]s where the JMAP keyword map value is `true`.
-    #[must_use]
-    pub fn normalized_keywords(&self) -> Vec<Keyword> {
-        self.keywords
-            .iter()
-            .filter(|&(_, &enabled)| enabled)
-            .map(|(k, _)| Keyword::parse_normalized(k))
-            .collect()
-    }
-
-    /// Returns active remote mailbox IDs where `mailboxIds[id] == true`.
-    #[must_use]
-    pub fn active_mailbox_ids(&self) -> Vec<&str> {
-        self.mailbox_ids
-            .iter()
-            .filter(|&(_, &present)| present)
-            .map(|(id, _)| id.as_str())
-            .collect()
-    }
-
-    /// Finds the `(blob_id, filename, content_type)` for a given `part_id` (or direct `blob_id`)
-    /// across `attachments`, `textBody`, `htmlBody`, and `bodyStructure`.
-    #[must_use]
-    pub fn resolve_part_blob(&self, part_id: &str) -> Option<(String, String, String)> {
-        let candidate = self
-            .attachments
-            .iter()
-            .chain(self.text_body.iter())
-            .chain(self.html_body.iter())
-            .find_map(|part| part.find_by_part_or_blob(part_id))
-            .or_else(|| {
-                self.body_structure
-                    .as_ref()
-                    .and_then(|root| root.find_by_part_or_blob(part_id))
-            })?;
-
-        let blob_id = candidate.blob_id.as_ref()?.clone();
-        let name = candidate
-            .name
-            .clone()
-            .unwrap_or_else(|| format!("part-{part_id}"));
-        let content_type = if candidate.content_type.is_empty() {
-            "application/octet-stream".to_owned()
-        } else {
-            candidate.content_type.clone()
-        };
-        Some((blob_id, name, content_type))
-    }
-}
-
-/// Rich output of [`sync_changes`] including both the canonical [`SyncBatch`] summary
-/// and the decoded JMAP entities/deltas.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct JmapDeltaSyncResult {
-    pub batch: SyncBatch,
-    pub checkpoint: JmapSyncCheckpoint,
-    pub full_resync_triggered: bool,
-    pub mailbox_changed: bool,
-    pub created_email_ids: Vec<String>,
-    pub updated_email_ids: Vec<String>,
-    pub destroyed_email_ids: Vec<String>,
-    pub emails: Vec<JmapEmail>,
-}
+/// Hard ceiling on paginated `Email/query` pages during a single full resync to prevent
+/// unbounded loops against broken or malicious JMAP servers.
+const MAX_QUERY_PAGES: usize = 512;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -337,31 +96,72 @@ pub async fn sync_changes(
         "eml_chg",
     );
 
-    let resp = client
-        .call_batch(
-            ctx,
-            vec![CAPABILITY_CORE.to_owned(), CAPABILITY_MAIL.to_owned()],
-            vec![mbx_call, email_call],
-        )
-        .await?;
+    let (mbx_resp, email_resp) = if max_calls >= 2 {
+        let resp = client
+            .call_batch(
+                ctx,
+                vec![CAPABILITY_CORE.to_owned(), CAPABILITY_MAIL.to_owned()],
+                vec![mbx_call, email_call],
+            )
+            .await?;
+        (resp.clone(), resp)
+    } else {
+        let mbx_resp = client
+            .call_batch(
+                ctx,
+                vec![CAPABILITY_CORE.to_owned(), CAPABILITY_MAIL.to_owned()],
+                vec![mbx_call],
+            )
+            .await?;
+        let email_resp = client
+            .call_batch(
+                ctx,
+                vec![CAPABILITY_CORE.to_owned(), CAPABILITY_MAIL.to_owned()],
+                vec![email_call],
+            )
+            .await?;
+        (mbx_resp, email_resp)
+    };
 
-    let (new_mailbox_state, mailbox_changed) = if is_cannot_calculate_changes(&resp, "mbx_chg") {
+    let (new_mailbox_state, mailbox_changed) = if is_cannot_calculate_changes(&mbx_resp, "mbx_chg")
+    {
         let (_, fresh_mbx_state) = fetch_mailboxes(client, ctx).await?;
         (fresh_mbx_state, true)
     } else {
-        let mbx_chg: ChangesResponse = resp.take_method_response("Mailbox/changes", "mbx_chg")?;
-        let changed = !mbx_chg.created.is_empty()
-            || !mbx_chg.updated.is_empty()
-            || !mbx_chg.destroyed.is_empty()
-            || mbx_chg.new_state != cp.mailbox_state;
-        (mbx_chg.new_state, changed)
+        let mbx_chg: ChangesResponse =
+            mbx_resp.take_method_response("Mailbox/changes", "mbx_chg")?;
+        if mbx_chg.has_more_changes {
+            let (_, fresh_mbx_state) = fetch_mailboxes(client, ctx).await?;
+            (fresh_mbx_state, true)
+        } else {
+            let changed = !mbx_chg.created.is_empty()
+                || !mbx_chg.updated.is_empty()
+                || !mbx_chg.destroyed.is_empty()
+                || mbx_chg.new_state != cp.mailbox_state;
+            let state = if mbx_chg.new_state.is_empty() {
+                cp.mailbox_state.clone()
+            } else {
+                mbx_chg.new_state
+            };
+            (state, changed)
+        }
     };
 
-    if is_cannot_calculate_changes(&resp, "eml_chg") {
+    if is_cannot_calculate_changes(&email_resp, "eml_chg") {
         return full_resync(client, ctx, &account_id, max_in_get, max_calls).await;
     }
 
-    let email_chg: ChangesResponse = resp.take_method_response("Email/changes", "eml_chg")?;
+    let email_chg: ChangesResponse = email_resp.take_method_response("Email/changes", "eml_chg")?;
+
+    // Guard against cyclic / non-advancing `hasMoreChanges` loops.
+    if email_chg.has_more_changes
+        && (email_chg.new_state.is_empty() || email_chg.new_state == cp.email_state)
+    {
+        return Err(DriverError::Transient {
+            detail: "JMAP Email/changes reported hasMoreChanges without advancing newState"
+                .to_owned(),
+        });
+    }
 
     let mut fetch_ids = Vec::with_capacity(email_chg.created.len() + email_chg.updated.len());
     let mut seen = BTreeSet::new();
@@ -374,10 +174,15 @@ pub async fn sync_changes(
     let (emails, _) =
         fetch_emails_chunked(client, ctx, &account_id, &fetch_ids, max_in_get, max_calls).await?;
 
+    let next_email_state = if email_chg.new_state.is_empty() {
+        cp.email_state
+    } else {
+        email_chg.new_state
+    };
     let next_cp = JmapSyncCheckpoint {
         account_id,
         mailbox_state: new_mailbox_state,
-        email_state: email_chg.new_state,
+        email_state: next_email_state,
     };
     let encoded_cp = next_cp.encode()?;
 
@@ -410,11 +215,27 @@ async fn full_resync(
     let (_, mailbox_state) = fetch_mailboxes(client, ctx).await?;
 
     let mut all_ids = Vec::new();
+    let mut seen_ids = BTreeSet::new();
     let mut position = 0u64;
+    let mut pages = 0usize;
     let page_limit = max_in_get.max(1) as u64;
     let mut last_query_state = None;
 
     loop {
+        if ctx.cancel.is_cancelled() {
+            return Err(DriverError::Transient {
+                detail: "JMAP full resync cancelled".to_owned(),
+            });
+        }
+        pages = pages.saturating_add(1);
+        if pages > MAX_QUERY_PAGES {
+            return Err(DriverError::Transient {
+                detail: format!(
+                    "JMAP Email/query pagination exceeded maximum page bound ({MAX_QUERY_PAGES})"
+                ),
+            });
+        }
+
         let query_call = Invocation::new(
             "Email/query",
             serde_json::json!({
@@ -438,13 +259,33 @@ async fn full_resync(
             last_query_state = Some(q.query_state);
         }
         let page_len = q.ids.len() as u64;
-        all_ids.extend(q.ids);
+        let mut new_unique = 0usize;
+        for id in q.ids {
+            if seen_ids.insert(id.clone()) {
+                all_ids.push(id);
+                new_unique = new_unique.saturating_add(1);
+            }
+        }
         let next_pos = q.position.saturating_add(page_len);
         let reached_end = page_len == 0
             || page_len < page_limit
             || q.total.is_some_and(|total| next_pos >= total);
         if reached_end {
             break;
+        }
+        if next_pos <= position {
+            return Err(DriverError::Transient {
+                detail: format!(
+                    "JMAP Email/query pagination did not advance position (cur={position}, returned={}, page_len={page_len})",
+                    q.position
+                ),
+            });
+        }
+        if new_unique == 0 {
+            return Err(DriverError::Transient {
+                detail: "JMAP Email/query pagination returned duplicate page without new email IDs"
+                    .to_owned(),
+            });
         }
         position = next_pos;
     }
@@ -563,22 +404,22 @@ pub async fn fetch_emails_chunked(
     Ok((all_emails, latest_state))
 }
 
-/// Fetches the raw RFC 5322 bytes of a message by looking up its `blobId` via `Email/get`
-/// and downloading through the session `downloadUrl` template.
-pub async fn fetch_raw_message(
+async fn fetch_single_email(
     client: &JmapClient,
     ctx: &DriverCtx,
+    account_id: &str,
     remote_id: &str,
-) -> DriverResult<Bytes> {
-    let (_session, account_id) = client.mail_session_and_account(ctx).await?;
+    properties: &[&str],
+    call_id: &str,
+) -> DriverResult<JmapEmail> {
     let call = Invocation::new(
         "Email/get",
         serde_json::json!({
             "accountId": account_id,
             "ids": [remote_id],
-            "properties": ["id", "blobId"]
+            "properties": properties
         }),
-        "raw0",
+        call_id,
     );
     let resp = client
         .call_batch(
@@ -587,21 +428,40 @@ pub async fn fetch_raw_message(
             vec![call],
         )
         .await?;
-    let parsed: EmailGetResponse = resp.take_method_response("Email/get", "raw0")?;
+    let parsed: EmailGetResponse = resp.take_method_response("Email/get", call_id)?;
     if parsed.not_found.iter().any(|id| id == remote_id) {
         return Err(DriverError::NotFound {
             resource: "message",
             id: remote_id.to_owned(),
         });
     }
-    let email = parsed
+    parsed
         .list
         .into_iter()
         .find(|e| e.id == remote_id)
         .ok_or_else(|| DriverError::NotFound {
             resource: "message",
             id: remote_id.to_owned(),
-        })?;
+        })
+}
+
+/// Fetches the raw RFC 5322 bytes of a message by looking up its `blobId` via `Email/get`
+/// and downloading through the session `downloadUrl` template.
+pub async fn fetch_raw_message(
+    client: &JmapClient,
+    ctx: &DriverCtx,
+    remote_id: &str,
+) -> DriverResult<Bytes> {
+    let (_session, account_id) = client.mail_session_and_account(ctx).await?;
+    let email = fetch_single_email(
+        client,
+        ctx,
+        &account_id,
+        remote_id,
+        &["id", "blobId"],
+        "raw0",
+    )
+    .await?;
     if email.blob_id.is_empty() {
         return Err(DriverError::NotFound {
             resource: "blob",
@@ -627,37 +487,15 @@ pub async fn fetch_attachment_stream(
     part_id: &str,
 ) -> DriverResult<BoxAsyncRead> {
     let (_session, account_id) = client.mail_session_and_account(ctx).await?;
-    let call = Invocation::new(
-        "Email/get",
-        serde_json::json!({
-            "accountId": account_id,
-            "ids": [remote_message_id],
-            "properties": ["id", "attachments", "bodyStructure", "textBody", "htmlBody"]
-        }),
+    let email = fetch_single_email(
+        client,
+        ctx,
+        &account_id,
+        remote_message_id,
+        &["id", "attachments", "bodyStructure", "textBody", "htmlBody"],
         "att0",
-    );
-    let resp = client
-        .call_batch(
-            ctx,
-            vec![CAPABILITY_CORE.to_owned(), CAPABILITY_MAIL.to_owned()],
-            vec![call],
-        )
-        .await?;
-    let parsed: EmailGetResponse = resp.take_method_response("Email/get", "att0")?;
-    if parsed.not_found.iter().any(|id| id == remote_message_id) {
-        return Err(DriverError::NotFound {
-            resource: "message",
-            id: remote_message_id.to_owned(),
-        });
-    }
-    let email = parsed
-        .list
-        .into_iter()
-        .find(|e| e.id == remote_message_id)
-        .ok_or_else(|| DriverError::NotFound {
-            resource: "message",
-            id: remote_message_id.to_owned(),
-        })?;
+    )
+    .await?;
     let Some((blob_id, name, content_type)) = email.resolve_part_blob(part_id) else {
         return Err(DriverError::NotFound {
             resource: "attachment",

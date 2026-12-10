@@ -1,6 +1,7 @@
 #![allow(clippy::expect_used, clippy::unwrap_used, dead_code, unused_imports)]
 
 pub mod engine_store;
+pub mod engine_store_aux;
 pub mod mock_jmap;
 pub mod mock_jmap_methods;
 
@@ -34,6 +35,7 @@ pub fn make_ctx() -> DriverCtx {
 pub fn make_loopback_transport() -> Arc<DirectReqwestTransport> {
     let client = reqwest::Client::builder()
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(5))
         .build()
         .expect("loopback test reqwest client");

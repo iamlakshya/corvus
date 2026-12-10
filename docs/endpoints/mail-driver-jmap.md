@@ -27,7 +27,7 @@ let oauth_driver = JmapMailDriver::new(JmapDriverConfig::oauth(
 - **Discovery URL resolution (`resolve_session_url`):**
   - Bare origins (`https://api.fastmail.com` or `https://api.fastmail.com/`) automatically resolve to `/.well-known/jmap` per RFC 8620 Section 2.2.
   - Explicit paths (`https://mail.example.com/jmap/session`) are preserved verbatim.
-- **Transport security:** `JmapMailDriver::new` always uses `RuntimeNetTransport` (`EndpointRuntime::http_client()`), enforcing socket-level SSRF checks, connect-time DNS validation, circuit breakers, quota buckets, and RFC 9110 `Retry-After` handling.
+- **Transport & Endpoint Security:** `JmapMailDriver::new` always uses `RuntimeNetTransport` (`EndpointRuntime::http_client()`), enforcing socket-level SSRF checks, connect-time DNS validation, redirect disabled, circuit breakers, quota buckets, and RFC 9110 `Retry-After` handling. Discovered session endpoints (`apiUrl`, `uploadUrl`, `downloadUrl`, `eventSourceUrl`) are validated against HTTPS->HTTP downgrades, embedded userinfo, untrusted external hosts (credential-exfiltration guard; optional CDN domains can be allowlisted via `JmapDriverConfig::with_allowed_endpoint_host`), and SSRF policy.
 
 ---
 
@@ -64,7 +64,7 @@ Once the JMAP session is discovered (or with JMAP defaults prior to first networ
 | `append_raw_message` | `POST uploadUrl` -> `Email/import` | Imports RFC 5322 blob into target mailbox with keywords. |
 | `upsert_draft` | `POST uploadUrl` -> `[Email/import, Email/set { destroy }]` | Atomically creates new `$draft` in `drafts` mailbox and destroys rotated `existing_remote_id`. |
 | `delete_draft` / `purge_message` | `Email/set { destroy }` | Permanently removes remote JMAP email object. |
-| `send_raw` | `Identity/get` + `Mailbox/get` + `POST uploadUrl` -> `[Email/import, EmailSubmission/set]` | Matches exact or strict `*@domain` identity; clamps `hold_for_secs` to `maxDelayedSend` in `envelope.mailFrom.parameters.HOLDFOR`; atomically moves Draft -> Sent via `onSuccessUpdateEmail`; emits `DriverError::AmbiguousSend` on post-dispatch wire failure. |
+| `send_raw` | `[Identity/get, Mailbox/get]` + `POST uploadUrl` -> `[Email/import, EmailSubmission/set]` | Honors `verified.stamp_auto_submitted()` (`Auto-Submitted: auto-generated`); matches exact or strict `*@domain` identity; clamps `hold_for_secs` to `maxDelayedSend` in `envelope.mailFrom.parameters.HOLDFOR`; atomically moves Draft -> Sent via `onSuccessUpdateEmail`; emits `DriverError::AmbiguousSend` with zero retries on any post-dispatch transport/timeout/5xx/parse failure. |
 | `cancel_held_send` | `EmailSubmission/set { update: { id: { undoStatus: "canceled" } } }` | Returns `Ok(true)` if canceled, `Ok(false)` on `cannotUnsend` or `notFound`. |
 | `server_search` | `Mailbox/get` + `Email/query` | Translates `SearchQueryAst` into RFC 8621 `FilterCondition` / `FilterOperator`, excluding `trash` and `junk` via `inMailboxOtherThan` when `include_spam_trash == false`. |
 
@@ -91,4 +91,4 @@ Call `driver.open_push_stream(&ctx, EventSourceConfig::default()).await?` to ope
 | `alreadyExists` / `mailboxHasChild` / `mailboxHasEmail` | `DriverError::Conflict` |
 | `stateMismatch` | `DriverError::PreconditionFailed` |
 | Missing `urn:ietf:params:jmap:submission` / `unknownMethod` | `DriverError::NotSupported` |
-| Transport drop / reset / timeout after `EmailSubmission/set` wire send | `DriverError::AmbiguousSend` |
+| Transport drop / reset / timeout / HTTP `5xx` after `EmailSubmission/set` wire send | `DriverError::AmbiguousSend` |

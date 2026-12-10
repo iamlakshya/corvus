@@ -19,6 +19,7 @@
 //!   backoff + jitter and `Last-Event-ID` resumption.
 
 pub mod client;
+pub mod email_model;
 pub mod identities;
 pub mod mailboxes;
 pub mod mutations;
@@ -28,6 +29,8 @@ pub mod search;
 pub mod session;
 pub mod submission;
 pub mod sync;
+pub mod transport;
+pub mod uri;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -75,6 +78,9 @@ pub struct JmapDriverConfig {
     pub account_id: Option<String>,
     /// Optional cap for inline `429 Retry-After` wait before surfacing `DriverError::RateLimited`.
     pub max_inline_retry_wait: Option<Duration>,
+    /// Optional trusted host patterns (exact host or `*.domain`) allowed for session endpoints
+    /// (`apiUrl`, `uploadUrl`, `downloadUrl`, `eventSourceUrl`) outside the session origin.
+    pub allowed_endpoint_hosts: Vec<String>,
 }
 
 impl JmapDriverConfig {
@@ -86,6 +92,7 @@ impl JmapDriverConfig {
             auth: JmapAuth::Bearer(token.into()),
             account_id: None,
             max_inline_retry_wait: None,
+            allowed_endpoint_hosts: Vec::new(),
         }
     }
 
@@ -106,6 +113,7 @@ impl JmapDriverConfig {
             },
             account_id: None,
             max_inline_retry_wait: None,
+            allowed_endpoint_hosts: Vec::new(),
         }
     }
 
@@ -122,6 +130,13 @@ impl JmapDriverConfig {
         self.max_inline_retry_wait = Some(wait);
         self
     }
+
+    /// Allows an additional trusted endpoint host or wildcard suffix (e.g. `*.fastmailusercontent.com`).
+    #[must_use]
+    pub fn with_allowed_endpoint_host(mut self, host: impl Into<String>) -> Self {
+        self.allowed_endpoint_hosts.push(host.into());
+        self
+    }
 }
 
 /// RFC 8620 / RFC 8621 JMAP [`MailDriver`] implementation.
@@ -133,13 +148,7 @@ pub struct JmapMailDriver {
 impl JmapMailDriver {
     /// Creates a new [`JmapMailDriver`] using `runtime-net`'s SSRF-enforced HTTP transport.
     pub fn new(config: JmapDriverConfig) -> DriverResult<Self> {
-        let mut client = JmapClient::new(&config.session_url, config.auth, config.account_id)?;
-        if let Some(wait) = config.max_inline_retry_wait {
-            client = client.with_max_inline_retry_wait(wait);
-        }
-        Ok(Self {
-            client: Arc::new(client),
-        })
+        Self::with_transport(config, Arc::new(RuntimeNetTransport))
     }
 
     /// Creates a [`JmapMailDriver`] with a custom [`JmapHttpTransport`].
@@ -155,6 +164,9 @@ impl JmapMailDriver {
         )?;
         if let Some(wait) = config.max_inline_retry_wait {
             client = client.with_max_inline_retry_wait(wait);
+        }
+        if !config.allowed_endpoint_hosts.is_empty() {
+            client = client.with_allowed_endpoint_hosts(config.allowed_endpoint_hosts);
         }
         Ok(Self {
             client: Arc::new(client),

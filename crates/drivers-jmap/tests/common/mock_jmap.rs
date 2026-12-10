@@ -21,6 +21,7 @@ use super::mock_jmap_methods::execute_jmap_calls;
 pub struct RecordedSseConn {
     pub path_and_query: String,
     pub last_event_id: Option<String>,
+    pub accept_header: Option<String>,
 }
 
 /// Recorded outbound `EmailSubmission/set` create request for assertions.
@@ -61,7 +62,11 @@ pub struct MockJmapState {
     pub email_changes_destroyed: Vec<String>,
     pub force_cannot_calculate_email_changes: bool,
     pub force_cannot_calculate_mailbox_changes: bool,
+    pub force_stuck_email_changes: bool,
+    pub force_stuck_query_position: bool,
     pub drop_next_submission_wire: bool,
+    pub fail_next_submission_status: Option<u16>,
+    pub override_api_url: Option<String>,
     pub submission_wire_received_count: usize,
     pub rate_limit_429_remaining: usize,
     pub rate_limit_retry_after: Option<String>,
@@ -197,7 +202,11 @@ impl Default for MockJmapState {
             email_changes_destroyed: Vec::new(),
             force_cannot_calculate_email_changes: false,
             force_cannot_calculate_mailbox_changes: false,
+            force_stuck_email_changes: false,
+            force_stuck_query_position: false,
             drop_next_submission_wire: false,
+            fail_next_submission_status: None,
+            override_api_url: None,
             submission_wire_received_count: 0,
             rate_limit_429_remaining: 0,
             rate_limit_retry_after: None,
@@ -472,6 +481,7 @@ async fn handle_connection(
             st.recorded_sse_conns.push(RecordedSseConn {
                 path_and_query: req.target.clone(),
                 last_event_id: req.headers.get("last-event-id").cloned(),
+                accept_header: req.headers.get("accept").cloned(),
             });
             st.sse_scripts.pop_front()
         };
@@ -503,19 +513,37 @@ async fn handle_connection(
             .iter()
             .any(|c| c.get(0).and_then(Value::as_str) == Some("EmailSubmission/set"));
         if has_submission {
-            let should_drop = {
+            let (should_drop, fail_status) = {
                 let mut st = state.lock().unwrap();
                 st.submission_wire_received_count += 1;
-                if st.drop_next_submission_wire {
+                let drop_flag = if st.drop_next_submission_wire {
                     st.drop_next_submission_wire = false;
                     true
                 } else {
                     false
-                }
+                };
+                let status_opt = st.fail_next_submission_status.take();
+                (drop_flag, status_opt)
             };
             if should_drop {
                 let _ = stream.shutdown().await;
                 return Ok(());
+            }
+            if let Some(code) = fail_status {
+                let reason = if code == 503 {
+                    "Service Unavailable"
+                } else {
+                    "Internal Server Error"
+                };
+                return write_http_response(
+                    &mut stream,
+                    code,
+                    reason,
+                    "text/plain",
+                    &[],
+                    b"backend timeout after dispatch",
+                )
+                .await;
             }
         }
 
@@ -591,7 +619,10 @@ fn build_session_bytes(state: &Arc<Mutex<MockJmapState>>, origin: &str) -> Vec<u
             "urn:ietf:params:jmap:submission": acc
         },
         "username": "alice@example.com",
-        "apiUrl": format!("{origin}/jmap/api"),
+        "apiUrl": st
+            .override_api_url
+            .clone()
+            .unwrap_or_else(|| format!("{origin}/jmap/api")),
         "downloadUrl": format!("{origin}/jmap/download/{{accountId}}/{{blobId}}/{{name}}?accept={{type}}"),
         "uploadUrl": format!("{origin}/jmap/upload/{{accountId}}/"),
         "eventSourceUrl": format!("{origin}/jmap/events?types={{types}}&closeafter={{closeafter}}&ping={{ping}}"),

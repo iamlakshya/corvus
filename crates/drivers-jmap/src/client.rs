@@ -1,23 +1,20 @@
 //! RFC 8620 JMAP HTTP client built on `runtime-net`'s [`EndpointRuntime`]:
-//! SSRF-validated transport, Bearer / Basic / OAuth `TokenBroker` auth with single-flight
-//! 401 refresh, circuit-breaker & quota pacing, RFC 9110 `Retry-After` handling,
-//! blob upload/streaming download, and crash-safe `AmbiguousSend` protection for
-//! outbound `EmailSubmission/set`.
+//! SSRF-validated transport, session endpoint origin/downgrade validation,
+//! Bearer / Basic / OAuth `TokenBroker` auth with single-flight 401 refresh,
+//! circuit-breaker & quota pacing, RFC 9110 `Retry-After` handling, blob upload/streaming
+//! download, and crash-safe zero-retry `AmbiguousSend` protection for `EmailSubmission/set`.
 
 use std::io;
 use std::sync::{Arc, PoisonError, RwLock as StdRwLock};
 use std::time::Duration;
 
-use async_trait::async_trait;
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use bytes::Bytes;
 use chrono::Utc;
 use engine::{BoxAsyncRead, DriverCtx, DriverError, DriverResult};
 use futures_util::TryStreamExt as _;
-use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderValue, RETRY_AFTER};
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
 use reqwest::{Method, StatusCode};
-use runtime_net::{NetError, TokenBroker, TokenRefreshBackend, compute_rate_limit_backoff};
+use runtime_net::compute_rate_limit_backoff;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::io::StreamReader;
 use url::Url;
@@ -27,146 +24,14 @@ pub use crate::protocol::{
     ResultReference, SetError, escape_json_pointer_segment, map_http_error, map_method_error,
     map_net_error, map_set_error,
 };
-use crate::session::{JmapSession, resolve_session_url};
+use crate::session::{JmapSession, resolve_session_url, validate_endpoint_url};
+pub use crate::transport::{
+    DirectReqwestTransport, JmapAuth, JmapHttpTransport, JmapTokenProvider, RuntimeNetTransport,
+    validate_last_event_id_header,
+};
 
 /// Maximum inline wait duration for automatic `429` retry before surfacing `DriverError::RateLimited`.
 const DEFAULT_MAX_INLINE_RETRY_WAIT: Duration = Duration::from_secs(2);
-
-/// Object-safe bridge to [`runtime_net::TokenBroker`] for single-flight OAuth token refresh.
-#[async_trait]
-pub trait JmapTokenProvider: Send + Sync {
-    /// Returns a fresh OAuth access token for `(account_key, audience_key)`.
-    async fn get_access_token(
-        &self,
-        account_key: &str,
-        audience_key: &str,
-    ) -> Result<String, NetError>;
-
-    /// Invalidates `rejected_token` (if still cached) and mints a replacement token.
-    async fn refresh_after_rejection(
-        &self,
-        account_key: &str,
-        audience_key: &str,
-        rejected_token: &str,
-    ) -> Result<String, NetError>;
-}
-
-#[async_trait]
-impl<B: TokenRefreshBackend + 'static> JmapTokenProvider for TokenBroker<B> {
-    async fn get_access_token(
-        &self,
-        account_key: &str,
-        audience_key: &str,
-    ) -> Result<String, NetError> {
-        let grant = self.get_token(account_key, audience_key).await?;
-        Ok(grant.access_token)
-    }
-
-    async fn refresh_after_rejection(
-        &self,
-        account_key: &str,
-        audience_key: &str,
-        rejected_token: &str,
-    ) -> Result<String, NetError> {
-        let grant =
-            TokenBroker::refresh_after_rejection(self, account_key, audience_key, rejected_token)
-                .await?;
-        Ok(grant.access_token)
-    }
-}
-
-/// Authentication strategy for JMAP HTTP and EventSource requests.
-#[derive(Clone)]
-pub enum JmapAuth {
-    /// Static OAuth / Fastmail API Bearer token.
-    Bearer(String),
-    /// HTTP Basic credentials (RFC 7617), common on Cyrus and Stalwart deployments.
-    Basic { username: String, password: String },
-    /// Managed OAuth 2.0 credentials backed by `runtime-net` [`TokenBroker`].
-    OAuth {
-        broker: Arc<dyn JmapTokenProvider>,
-        account_key: String,
-        audience_key: String,
-    },
-}
-
-impl std::fmt::Debug for JmapAuth {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Bearer(_) => f.write_str("JmapAuth::Bearer(<redacted>)"),
-            Self::Basic { username, .. } => f
-                .debug_struct("JmapAuth::Basic")
-                .field("username", username)
-                .field("password", &"<redacted>")
-                .finish(),
-            Self::OAuth {
-                account_key,
-                audience_key,
-                ..
-            } => f
-                .debug_struct("JmapAuth::OAuth")
-                .field("account_key", account_key)
-                .field("audience_key", audience_key)
-                .finish(),
-        }
-    }
-}
-
-/// Pluggable HTTP request builder abstraction enabling SSRF-enforced [`RuntimeNetTransport`]
-/// in production and explicit loopback clients in local mock-server integration tests.
-pub trait JmapHttpTransport: Send + Sync {
-    /// Builds an authenticated-ready `reqwest::RequestBuilder` for `(method, url)`.
-    fn build_request(
-        &self,
-        ctx: &DriverCtx,
-        method: Method,
-        url: &Url,
-    ) -> DriverResult<reqwest::RequestBuilder>;
-}
-
-/// Default production transport delegating strictly to `ctx.runtime.http_client()`
-/// (full SSRF URL/IP validation, connect-time DNS validation, redirect disabled, rustls).
-#[derive(Debug, Default, Clone, Copy)]
-pub struct RuntimeNetTransport;
-
-impl JmapHttpTransport for RuntimeNetTransport {
-    fn build_request(
-        &self,
-        ctx: &DriverCtx,
-        method: Method,
-        url: &Url,
-    ) -> DriverResult<reqwest::RequestBuilder> {
-        ctx.runtime
-            .http_client()
-            .request(method, url)
-            .map_err(map_net_error)
-    }
-}
-
-/// Explicit `reqwest::Client` transport for controlled loopback/mock testing environments.
-#[derive(Debug, Clone)]
-pub struct DirectReqwestTransport {
-    client: reqwest::Client,
-}
-
-impl DirectReqwestTransport {
-    /// Wraps a caller-supplied `reqwest::Client`.
-    #[must_use]
-    pub const fn new(client: reqwest::Client) -> Self {
-        Self { client }
-    }
-}
-
-impl JmapHttpTransport for DirectReqwestTransport {
-    fn build_request(
-        &self,
-        _ctx: &DriverCtx,
-        method: Method,
-        url: &Url,
-    ) -> DriverResult<reqwest::RequestBuilder> {
-        Ok(self.client.request(method, url.clone()))
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DispatchSemantics {
@@ -174,12 +39,20 @@ enum DispatchSemantics {
     SubmissionOnce,
 }
 
-/// Shared RFC 8620 JMAP HTTP client with session caching, auth brokering, pacing, and SSRF defense.
+enum RequestPayload<'a> {
+    Get,
+    Post { content_type: &'a str, body: Bytes },
+    EventStream { last_event_id: Option<&'a str> },
+}
+
+/// Shared RFC 8620 JMAP HTTP client with session caching, endpoint validation,
+/// auth brokering, pacing, and SSRF defense.
 pub struct JmapClient {
     session_url: Url,
     endpoint_key: String,
     auth: JmapAuth,
     account_override: Option<String>,
+    allowed_endpoint_hosts: Vec<String>,
     transport: Arc<dyn JmapHttpTransport>,
     session_cache: StdRwLock<Option<JmapSession>>,
     session_lock: AsyncMutex<()>,
@@ -193,6 +66,7 @@ impl std::fmt::Debug for JmapClient {
             .field("endpoint_key", &self.endpoint_key)
             .field("auth", &self.auth)
             .field("account_override", &self.account_override)
+            .field("allowed_endpoint_hosts", &self.allowed_endpoint_hosts)
             .finish_non_exhaustive()
     }
 }
@@ -229,6 +103,7 @@ impl JmapClient {
             endpoint_key,
             auth,
             account_override,
+            allowed_endpoint_hosts: Vec::new(),
             transport,
             session_cache: StdRwLock::new(None),
             session_lock: AsyncMutex::new(()),
@@ -240,6 +115,14 @@ impl JmapClient {
     #[must_use]
     pub const fn with_max_inline_retry_wait(mut self, wait: Duration) -> Self {
         self.max_inline_retry_wait = wait;
+        self
+    }
+
+    /// Configures additional trusted endpoint host patterns (exact host or `*.domain`) permitted
+    /// for discovered `apiUrl`/`uploadUrl`/`downloadUrl`/`eventSourceUrl` endpoints.
+    #[must_use]
+    pub fn with_allowed_endpoint_hosts(mut self, hosts: Vec<String>) -> Self {
+        self.allowed_endpoint_hosts = hosts;
         self
     }
 
@@ -326,8 +209,9 @@ impl JmapClient {
             .await
     }
 
-    /// Dispatches an outbound `EmailSubmission/set` batch with crash-safe [`DriverError::AmbiguousSend`]
-    /// semantics if the transport fails after wire dispatch.
+    /// Dispatches an outbound `EmailSubmission/set` batch with zero retries and crash-safe
+    /// [`DriverError::AmbiguousSend`] semantics if any post-dispatch transport/timeout/5xx/parse
+    /// failure occurs.
     pub async fn call_batch_submission(
         &self,
         ctx: &DriverCtx,
@@ -357,13 +241,13 @@ impl JmapClient {
             });
         }
         let upload_url = session.expand_upload_url(account_id)?;
+        self.verify_target_url(ctx, &upload_url, "uploadUrl")?;
         let resp_bytes = self
             .execute_bytes(
                 ctx,
                 Method::POST,
                 &upload_url,
-                Some((content_type, body)),
-                None,
+                RequestPayload::Post { content_type, body },
                 DispatchSemantics::Standard,
             )
             .await?;
@@ -383,12 +267,12 @@ impl JmapClient {
     ) -> DriverResult<Bytes> {
         let session = self.session(ctx).await?;
         let url = session.expand_download_url(account_id, blob_id, name, content_type)?;
+        self.verify_target_url(ctx, &url, "downloadUrl")?;
         self.execute_bytes(
             ctx,
             Method::GET,
             &url,
-            None,
-            None,
+            RequestPayload::Get,
             DispatchSemantics::Standard,
         )
         .await
@@ -405,13 +289,13 @@ impl JmapClient {
     ) -> DriverResult<BoxAsyncRead> {
         let session = self.session(ctx).await?;
         let url = session.expand_download_url(account_id, blob_id, name, content_type)?;
+        self.verify_target_url(ctx, &url, "downloadUrl")?;
         let resp = self
             .execute_response(
                 ctx,
                 Method::GET,
                 &url,
-                None,
-                None,
+                RequestPayload::Get,
                 DispatchSemantics::Standard,
             )
             .await?;
@@ -429,31 +313,45 @@ impl JmapClient {
         url: &Url,
         last_event_id: Option<&str>,
     ) -> DriverResult<reqwest::Response> {
+        self.verify_target_url(ctx, url, "eventSourceUrl")?;
         self.execute_response(
             ctx,
             Method::GET,
             url,
-            None,
-            last_event_id,
+            RequestPayload::EventStream { last_event_id },
             DispatchSemantics::Standard,
         )
         .await
     }
 
+    fn verify_target_url(&self, ctx: &DriverCtx, url: &Url, label: &str) -> DriverResult<()> {
+        validate_endpoint_url(&self.session_url, url, label, &self.allowed_endpoint_hosts)?;
+        self.transport.validate_url(ctx, url)
+    }
+
     async fn fetch_session_uncached(&self, ctx: &DriverCtx) -> DriverResult<JmapSession> {
+        self.transport.validate_url(ctx, &self.session_url)?;
         let bytes = self
             .execute_bytes(
                 ctx,
                 Method::GET,
                 &self.session_url,
-                None,
-                None,
+                RequestPayload::Get,
                 DispatchSemantics::Standard,
             )
             .await?;
-        serde_json::from_slice(&bytes).map_err(|err| DriverError::Transient {
-            detail: format!("failed to parse JMAP session JSON: {err}"),
-        })
+        let session: JmapSession =
+            serde_json::from_slice(&bytes).map_err(|err| DriverError::Transient {
+                detail: format!("failed to parse JMAP session JSON: {err}"),
+            })?;
+        // Validate ALL discovered endpoints (scheme, HTTPS downgrade, userinfo, trusted host,
+        // and EndpointRuntime SSRF policy) before caching or transmitting credentials to them.
+        let discovered_urls =
+            session.validate_endpoints(&self.session_url, &self.allowed_endpoint_hosts)?;
+        for endpoint_url in &discovered_urls {
+            self.transport.validate_url(ctx, endpoint_url)?;
+        }
+        Ok(session)
     }
 
     async fn call_batch_inner(
@@ -474,6 +372,7 @@ impl JmapClient {
             });
         }
         let api_url = session.parsed_api_url()?;
+        self.verify_target_url(ctx, &api_url, "apiUrl")?;
         let payload = JmapRequest {
             using,
             method_calls,
@@ -487,15 +386,26 @@ impl JmapClient {
                 ctx,
                 Method::POST,
                 &api_url,
-                Some(("application/json", Bytes::from(body_bytes))),
-                None,
+                RequestPayload::Post {
+                    content_type: "application/json",
+                    body: Bytes::from(body_bytes),
+                },
                 semantics,
             )
             .await?;
-        let parsed: JmapResponse =
-            serde_json::from_slice(&resp_bytes).map_err(|err| DriverError::Transient {
-                detail: format!("failed to parse JMAP response JSON: {err}"),
-            })?;
+        let parsed: JmapResponse = serde_json::from_slice(&resp_bytes).map_err(|err| {
+            if semantics == DispatchSemantics::SubmissionOnce {
+                DriverError::AmbiguousSend {
+                    reason: format!(
+                        "failed to parse JMAP EmailSubmission/set response JSON after wire dispatch: {err}"
+                    ),
+                }
+            } else {
+                DriverError::Transient {
+                    detail: format!("failed to parse JMAP response JSON: {err}"),
+                }
+            }
+        })?;
 
         if !parsed.session_state.is_empty() && parsed.session_state != session.state {
             let mut guard = self
@@ -518,12 +428,11 @@ impl JmapClient {
         ctx: &DriverCtx,
         method: Method,
         url: &Url,
-        body: Option<(&str, Bytes)>,
-        last_event_id: Option<&str>,
+        payload: RequestPayload<'_>,
         semantics: DispatchSemantics,
     ) -> DriverResult<Bytes> {
         let resp = self
-            .execute_response(ctx, method, url, body, last_event_id, semantics)
+            .execute_response(ctx, method, url, payload, semantics)
             .await?;
         tokio::select! {
             biased;
@@ -564,10 +473,17 @@ impl JmapClient {
         ctx: &DriverCtx,
         method: Method,
         url: &Url,
-        body: Option<(&str, Bytes)>,
-        last_event_id: Option<&str>,
+        payload: RequestPayload<'_>,
         semantics: DispatchSemantics,
     ) -> DriverResult<reqwest::Response> {
+        // Validate Last-Event-ID upfront before touching network or auth.
+        let validated_last_event_id = match &payload {
+            RequestPayload::EventStream {
+                last_event_id: Some(eid),
+            } if !eid.is_empty() => Some(validate_last_event_id_header(eid)?),
+            _ => None,
+        };
+
         let mut auth_refreshed = false;
         let mut rate_limit_attempt = 0u32;
 
@@ -585,20 +501,21 @@ impl JmapClient {
                 bucket.acquire(1.0, false).await.map_err(map_net_error)?;
             }
 
-            let (auth_header, raw_oauth_token) = self.build_auth_header().await?;
+            let (auth_header, raw_oauth_token) = self.auth.build_header().await?;
             let mut req = self.transport.build_request(ctx, method.clone(), url)?;
             req = req.header(AUTHORIZATION, auth_header);
 
-            if last_event_id.is_some() {
-                req = req.header(ACCEPT, "text/event-stream");
-            }
-            if let Some(eid) = last_event_id
-                && !eid.is_empty()
-            {
-                req = req.header("Last-Event-ID", eid);
-            }
-            if let Some((ct, ref data)) = body {
-                req = req.header(CONTENT_TYPE, ct).body(data.clone());
+            match &payload {
+                RequestPayload::Get => {}
+                RequestPayload::Post { content_type, body } => {
+                    req = req.header(CONTENT_TYPE, *content_type).body(body.clone());
+                }
+                RequestPayload::EventStream { .. } => {
+                    req = req.header(ACCEPT, "text/event-stream");
+                    if let Some(ref eid) = validated_last_event_id {
+                        req = req.header("Last-Event-ID", eid.clone());
+                    }
+                }
             }
 
             let send_res = tokio::select! {
@@ -620,10 +537,10 @@ impl JmapClient {
                 Ok(r) => r,
                 Err(err) => {
                     breaker.record_failure();
-                    if semantics == DispatchSemantics::SubmissionOnce && !err.is_connect() {
+                    if semantics == DispatchSemantics::SubmissionOnce {
                         return Err(DriverError::AmbiguousSend {
                             reason: format!(
-                                "transport error after EmailSubmission/set dispatch: {err}"
+                                "transport/timeout error after EmailSubmission/set dispatch: {err}"
                             ),
                         });
                     }
@@ -639,8 +556,31 @@ impl JmapClient {
                 return Ok(resp);
             }
 
+            // For non-idempotent outbound submission: ANY 5xx (including 500, 502, 503, 504)
+            // after wire dispatch MUST map strictly to AmbiguousSend with ZERO retries.
+            if semantics == DispatchSemantics::SubmissionOnce && status.is_server_error() {
+                breaker.record_failure();
+                let err_body = resp.bytes().await.unwrap_or_default();
+                let snippet: String = String::from_utf8_lossy(&err_body)
+                    .chars()
+                    .take(160)
+                    .collect();
+                return Err(DriverError::AmbiguousSend {
+                    reason: format!(
+                        "server returned HTTP {} after EmailSubmission/set dispatch{}",
+                        status.as_u16(),
+                        if snippet.is_empty() {
+                            String::new()
+                        } else {
+                            format!(": {snippet}")
+                        }
+                    ),
+                });
+            }
+
             if status == StatusCode::UNAUTHORIZED {
-                if !auth_refreshed
+                if semantics == DispatchSemantics::Standard
+                    && !auth_refreshed
                     && let (
                         JmapAuth::OAuth {
                             broker,
@@ -711,31 +651,5 @@ impl JmapClient {
             }
             return Err(map_http_error(status, &err_body));
         }
-    }
-
-    async fn build_auth_header(&self) -> DriverResult<(HeaderValue, Option<String>)> {
-        let (header_str, oauth_token) = match &self.auth {
-            JmapAuth::Bearer(token) => (format!("Bearer {token}"), None),
-            JmapAuth::Basic { username, password } => {
-                let encoded = BASE64_STANDARD.encode(format!("{username}:{password}"));
-                (format!("Basic {encoded}"), None)
-            }
-            JmapAuth::OAuth {
-                broker,
-                account_key,
-                audience_key,
-            } => {
-                let token = broker
-                    .get_access_token(account_key, audience_key)
-                    .await
-                    .map_err(map_net_error)?;
-                (format!("Bearer {token}"), Some(token))
-            }
-        };
-        let value =
-            HeaderValue::from_str(&header_str).map_err(|err| DriverError::InvalidInput {
-                detail: format!("invalid JMAP Authorization header value: {err}"),
-            })?;
-        Ok((value, oauth_token))
     }
 }

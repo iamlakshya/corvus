@@ -16,6 +16,9 @@ use crate::sync::{JmapMailbox, fetch_mailboxes};
 /// Default search page size when `SearchQueryAst::limit` is `0`.
 const DEFAULT_SEARCH_LIMIT: u32 = 50;
 
+/// RFC 8620 Section 1.3 maximum `UnsignedInt` (`2^53 - 1`, IEEE 754 safe integer ceiling).
+const JMAP_MAX_UNSIGNED_INT: u64 = (1u64 << 53) - 1;
+
 /// RFC 8621 Section 4.4.1 `Email/query` filter node (`FilterOperator` or `FilterCondition`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -143,6 +146,17 @@ pub fn compile_search_filter(
     query: &SearchQueryAst,
     lookup: &MailboxSearchLookup,
 ) -> Option<JmapEmailFilter> {
+    match compile_search_query(query, lookup) {
+        CompiledFilter::All => None,
+        CompiledFilter::Nothing => Some(JmapEmailFilter::Condition(Box::new(FilterCondition {
+            min_size: Some(JMAP_MAX_UNSIGNED_INT),
+            ..FilterCondition::default()
+        }))),
+        CompiledFilter::Some(filter) => Some(filter),
+    }
+}
+
+fn compile_search_query(query: &SearchQueryAst, lookup: &MailboxSearchLookup) -> CompiledFilter {
     let mut parts = Vec::new();
 
     if !query.include_spam_trash && !lookup.spam_trash_ids.is_empty() {
@@ -155,13 +169,7 @@ pub fn compile_search_filter(
     if let Some(ref expr) = query.expr {
         match compile_expr(expr, lookup, Polarity::Positive) {
             CompiledFilter::All => {}
-            CompiledFilter::Nothing => {
-                // Unsatisfiable query: emit impossible size filter rather than returning all mail.
-                parts.push(JmapEmailFilter::Condition(Box::new(FilterCondition {
-                    min_size: Some(u64::MAX),
-                    ..FilterCondition::default()
-                })));
-            }
+            CompiledFilter::Nothing => return CompiledFilter::Nothing,
             CompiledFilter::Some(filter) => parts.push(filter),
         }
     } else if !query.raw_query.trim().is_empty() {
@@ -171,14 +179,7 @@ pub fn compile_search_filter(
         })));
     }
 
-    match parts.len() {
-        0 => None,
-        1 => parts.into_iter().next(),
-        _ => Some(JmapEmailFilter::Operator(FilterOperator {
-            operator: "AND".to_owned(),
-            conditions: parts,
-        })),
-    }
+    combine_operator("AND", parts, CompiledFilter::All)
 }
 
 fn compile_expr(
@@ -275,10 +276,16 @@ fn compile_field(
             subject: Some(val.to_owned()),
             ..FilterCondition::default()
         }),
-        SearchFilterField::Container => cond(FilterCondition {
-            in_mailbox: Some(lookup.resolve_mailbox(val)),
-            ..FilterCondition::default()
-        }),
+        SearchFilterField::Container => {
+            if val.is_empty() {
+                unknown_for_polarity(polarity)
+            } else {
+                cond(FilterCondition {
+                    in_mailbox: Some(lookup.resolve_mailbox(val)),
+                    ..FilterCondition::default()
+                })
+            }
+        }
         SearchFilterField::Label => {
             if let Some(mbx_id) = lookup.by_role_or_name.get(&val.to_ascii_lowercase()) {
                 cond(FilterCondition {
@@ -436,7 +443,11 @@ pub async fn search_remote(
     let (_session, account_id) = client.mail_session_and_account(ctx).await?;
     let (mailboxes, _) = fetch_mailboxes(client, ctx).await?;
     let lookup = MailboxSearchLookup::from_mailboxes(&mailboxes);
-    let filter = compile_search_filter(query, &lookup);
+    let filter = match compile_search_query(query, &lookup) {
+        CompiledFilter::Nothing => return Ok(Vec::new()),
+        CompiledFilter::All => None,
+        CompiledFilter::Some(f) => Some(f),
+    };
     let limit = if query.limit == 0 {
         DEFAULT_SEARCH_LIMIT
     } else {

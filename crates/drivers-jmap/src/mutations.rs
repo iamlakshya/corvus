@@ -241,7 +241,7 @@ pub async fn upsert_draft(
     existing_remote_id: Option<&str>,
     raw_mime: Bytes,
 ) -> DriverResult<DraftUploadResult> {
-    let (_session, account_id) = client.mail_session_and_account(ctx).await?;
+    let (session, account_id) = client.mail_session_and_account(ctx).await?;
     let drafts_mbx_id = find_mailbox_id_by_role(client, ctx, "drafts")
         .await?
         .ok_or_else(|| DriverError::NotFound {
@@ -256,7 +256,7 @@ pub async fn upsert_draft(
     let mut mbx_map = serde_json::Map::new();
     mbx_map.insert(drafts_mbx_id, serde_json::Value::Bool(true));
 
-    let mut calls = vec![Invocation::new(
+    let import_call = Invocation::new(
         "Email/import",
         serde_json::json!({
             "accountId": account_id,
@@ -272,30 +272,76 @@ pub async fn upsert_draft(
             }
         }),
         "dft_imp",
-    )];
+    );
 
-    if let Some(old_id) = existing_remote_id
-        && !old_id.is_empty()
+    let rotate_id = existing_remote_id.filter(|s| !s.is_empty());
+    let max_calls = session.max_calls_in_request();
+
+    let (import_resp, del_state) = if let Some(old_id) = rotate_id
+        && max_calls >= 2
     {
-        calls.push(Invocation::new(
+        let del_call = Invocation::new(
             "Email/set",
             serde_json::json!({
                 "accountId": account_id,
                 "destroy": [old_id]
             }),
             "dft_del_old",
-        ));
-    }
+        );
+        let resp = client
+            .call_batch(
+                ctx,
+                vec![CAPABILITY_CORE.to_owned(), CAPABILITY_MAIL.to_owned()],
+                vec![import_call, del_call],
+            )
+            .await?;
+        let import_resp: EmailImportResponse =
+            resp.take_method_response("Email/import", "dft_imp")?;
+        let del_state = resp
+            .take_method_response::<EmailSetResponse>("Email/set", "dft_del_old")
+            .ok()
+            .filter(|r| !r.new_state.is_empty())
+            .map(|r| r.new_state);
+        (import_resp, del_state)
+    } else {
+        let resp = client
+            .call_batch(
+                ctx,
+                vec![CAPABILITY_CORE.to_owned(), CAPABILITY_MAIL.to_owned()],
+                vec![import_call],
+            )
+            .await?;
+        let import_resp: EmailImportResponse =
+            resp.take_method_response("Email/import", "dft_imp")?;
+        let del_state = if let Some(old_id) = rotate_id {
+            let del_call = Invocation::new(
+                "Email/set",
+                serde_json::json!({
+                    "accountId": account_id,
+                    "destroy": [old_id]
+                }),
+                "dft_del_old",
+            );
+            client
+                .call_batch(
+                    ctx,
+                    vec![CAPABILITY_CORE.to_owned(), CAPABILITY_MAIL.to_owned()],
+                    vec![del_call],
+                )
+                .await
+                .ok()
+                .and_then(|r| {
+                    r.take_method_response::<EmailSetResponse>("Email/set", "dft_del_old")
+                        .ok()
+                })
+                .filter(|r| !r.new_state.is_empty())
+                .map(|r| r.new_state)
+        } else {
+            None
+        };
+        (import_resp, del_state)
+    };
 
-    let resp = client
-        .call_batch(
-            ctx,
-            vec![CAPABILITY_CORE.to_owned(), CAPABILITY_MAIL.to_owned()],
-            calls,
-        )
-        .await?;
-
-    let import_resp: EmailImportResponse = resp.take_method_response("Email/import", "dft_imp")?;
     if let Some(err) = import_resp.not_created.as_ref().and_then(|m| m.get("dft0")) {
         return Err(map_set_error("draft", "dft0", err));
     }
@@ -308,16 +354,8 @@ pub async fn upsert_draft(
             detail: "JMAP Email/import did not return created draft id".to_owned(),
         })?;
 
-    let final_state = if let Some(_old_id) = existing_remote_id.filter(|s| !s.is_empty()) {
-        // Best-effort check: if old draft was already deleted remotely, do not fail the new upload.
-        resp.take_method_response::<EmailSetResponse>("Email/set", "dft_del_old")
-            .ok()
-            .filter(|r| !r.new_state.is_empty())
-            .map(|r| r.new_state)
-            .or_else(|| (!import_resp.new_state.is_empty()).then_some(import_resp.new_state))
-    } else {
-        (!import_resp.new_state.is_empty()).then_some(import_resp.new_state)
-    };
+    let final_state =
+        del_state.or_else(|| (!import_resp.new_state.is_empty()).then_some(import_resp.new_state));
 
     Ok(DraftUploadResult {
         remote_id: created_id,

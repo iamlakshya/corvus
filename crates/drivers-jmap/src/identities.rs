@@ -154,49 +154,52 @@ pub fn match_identity(
     None
 }
 
-fn strip_angle_brackets(raw: &str) -> &str {
-    let trimmed = raw.trim();
-    trimmed
+fn strip_angle_brackets(raw: &str) -> Option<&str> {
+    if raw.is_empty() || raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let unwrapped = raw
         .strip_prefix('<')
         .and_then(|s| s.strip_suffix('>'))
-        .map_or(trimmed, str::trim)
-}
-
-fn parse_concrete_address(raw: &str) -> Option<(String, String)> {
-    let cleaned = strip_angle_brackets(raw);
-    let (local, domain) = cleaned.split_once('@')?;
-    if local.is_empty()
-        || domain.is_empty()
-        || domain.contains('@')
-        || local.contains('*')
-        || domain.contains('*')
-        || cleaned
+        .unwrap_or(raw);
+    if unwrapped.is_empty()
+        || unwrapped
             .bytes()
-            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+            .any(|b| matches!(b, b'<' | b'>' | b',' | b';' | b'"' | b'\\'))
     {
         return None;
     }
-    let normalized_domain = domain.trim_end_matches('.').to_ascii_lowercase();
-    if normalized_domain.is_empty() {
+    Some(unwrapped)
+}
+
+fn normalize_valid_domain(raw_domain: &str) -> Option<String> {
+    let without_trailing_dot = raw_domain.strip_suffix('.').unwrap_or(raw_domain);
+    if without_trailing_dot.is_empty()
+        || without_trailing_dot.contains('@')
+        || without_trailing_dot.contains('*')
+        || without_trailing_dot.starts_with('.')
+        || without_trailing_dot.ends_with('.')
+        || without_trailing_dot.split('.').any(str::is_empty)
+    {
         return None;
     }
+    Some(without_trailing_dot.to_ascii_lowercase())
+}
+
+fn parse_concrete_address(raw: &str) -> Option<(String, String)> {
+    let cleaned = strip_angle_brackets(raw)?;
+    let (local, domain) = cleaned.split_once('@')?;
+    if local.is_empty() || local.contains('*') {
+        return None;
+    }
+    let normalized_domain = normalize_valid_domain(domain)?;
     Some((local.to_ascii_lowercase(), normalized_domain))
 }
 
 fn wildcard_domain(raw: &str) -> Option<String> {
-    let cleaned = strip_angle_brackets(raw);
+    let cleaned = strip_angle_brackets(raw)?;
     let domain = cleaned.strip_prefix("*@")?;
-    if domain.is_empty()
-        || domain.contains('@')
-        || domain.contains('*')
-        || domain
-            .bytes()
-            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
-    {
-        return None;
-    }
-    let normalized = domain.trim_end_matches('.').to_ascii_lowercase();
-    (!normalized.is_empty()).then_some(normalized)
+    normalize_valid_domain(domain)
 }
 
 #[cfg(test)]
@@ -238,11 +241,21 @@ mod tests {
         let identities = vec![mk_identity("id-wild", "*@example.com")];
 
         assert!(match_identity(&identities, "alias@example.com").is_some());
+        assert!(match_identity(&identities, "alias@EXAMPLE.COM").is_some());
+        assert!(match_identity(&identities, "<alias@example.com>").is_some());
         assert!(match_identity(&identities, "alias@evil-example.com").is_none());
         assert!(match_identity(&identities, "alias@sub.example.com").is_none());
         assert!(match_identity(&identities, "alias@example.com.evil.org").is_none());
         assert!(match_identity(&identities, "@example.com").is_none());
         assert!(match_identity(&identities, "*@example.com").is_none());
         assert!(match_identity(&identities, "user@a@example.com").is_none());
+        // Whitespace, CR/LF, empty local parts, and malformed domains must be rejected.
+        assert!(match_identity(&identities, " alias@example.com").is_none());
+        assert!(match_identity(&identities, "alias@example.com ").is_none());
+        assert!(match_identity(&identities, "alias@example.com\r\n").is_none());
+        assert!(match_identity(&identities, "\nalias@example.com").is_none());
+        assert!(match_identity(&identities, "al ias@example.com").is_none());
+        assert!(match_identity(&identities, "alias@.example.com").is_none());
+        assert!(match_identity(&identities, "alias@example..com").is_none());
     }
 }

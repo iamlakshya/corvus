@@ -186,11 +186,16 @@ fn handle_email_query(st: &mut MockJmapState, args: &Value) -> Value {
     let pos = args.get("position").and_then(Value::as_u64).unwrap_or(0) as usize;
     let lim = args.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
     let slice: Vec<String> = ids.into_iter().skip(pos).take(lim).collect();
+    let reported_pos = if st.force_stuck_query_position {
+        0
+    } else {
+        pos
+    };
     json!(["Email/query", {
         "accountId": st.account_id,
         "queryState": "q-s1",
         "canCalculateChanges": true,
-        "position": pos,
+        "position": reported_pos,
         "total": total,
         "ids": slice
     }, ""])
@@ -264,6 +269,17 @@ fn handle_email_changes(st: &mut MockJmapState) -> Value {
             "description": "state expired"
         }, ""]);
     }
+    if st.force_stuck_email_changes {
+        return json!(["Email/changes", {
+            "accountId": st.account_id,
+            "oldState": st.email_state,
+            "newState": st.email_state,
+            "hasMoreChanges": true,
+            "created": [],
+            "updated": [],
+            "destroyed": []
+        }, ""]);
+    }
     let old_state = st.email_state.clone();
     let new_state = format!("{old_state}-next");
     st.email_state = new_state.clone();
@@ -294,7 +310,7 @@ fn handle_email_get(st: &mut MockJmapState, args: &Value) -> Value {
         .unwrap_or_default();
 
     st.recorded_email_get_batch_sizes.push(ids.len());
-    if (ids.len() as u64) > st.max_objects_in_get {
+    if st.max_objects_in_get > 0 && (ids.len() as u64) > st.max_objects_in_get {
         return json!(["error", {
             "type": "tooLarge",
             "description": format!("requested {} > maxObjectsInGet {}", ids.len(), st.max_objects_in_get)
