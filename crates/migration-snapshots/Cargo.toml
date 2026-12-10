@@ -1,0 +1,33 @@
+[package]
+name = "migration-snapshots"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "Foreign mail/account importers (mboxrd, Maildir, Thunderbird, K-9 Mail, Apple Mail .emlx, .eml, zip-bomb-safe .zip) and SHA-256 manifest-verified DB + CAS snapshots."
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes.workspace = true
+chrono.workspace = true
+core-model.workspace = true
+engine.workspace = true
+hex = "0.4"
+mime-context.workspace = true
+quick-xml = "0.41"
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+storage-core.workspace = true
+thiserror.workspace = true
+tokio = { version = "1", features = ["fs", "io-util", "rt", "sync"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[dev-dependencies]
+blob-cas.workspace = true
+storage-sqlite.workspace = true
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "fs"] }

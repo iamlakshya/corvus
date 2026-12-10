@@ -1,0 +1,171 @@
+name: corvus
+
+# ---------------------------------------------------------------------------
+# Corvus Production Docker Compose
+#
+# Profiles:
+#   1. Zero-daemon homelab SQLite (default):
+#        docker compose -f deploy/compose.yaml up -d
+#   2. Horizontally scalable PostgreSQL 17 + pgvector (server + worker):
+#        docker compose -f deploy/compose.yaml --profile postgres up -d
+# ---------------------------------------------------------------------------
+
+services:
+  # -------------------------------------------------------------------------
+  # Profile 1: Zero-daemon SQLite (single-binary all-in-one homelab default)
+  # -------------------------------------------------------------------------
+  corvus-sqlite:
+    profiles: ["", "sqlite"]
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: runtime
+    image: ghcr.io/iamlakshya/corvus:latest
+    container_name: corvus-sqlite
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      CORVUS_BIND_ADDR: 0.0.0.0:8080
+      CORVUS_DATA_DIR: /data
+      CORVUS_ROLE: ${CORVUS_ROLE:-all}
+      DATABASE_URL: sqlite:///data/corvus.db
+      CORVUS_INITIAL_PRESET: ${CORVUS_PERMISSION_PRESET:-standard}
+      CORVUS_SEND_MODE: ${CORVUS_SEND_MODE:-autonomous}
+      CORVUS_CAS_BACKEND: ${CORVUS_CAS_BACKEND:-local}
+      CORVUS_CAS_DIR: /data/blobs
+      CORVUS_VAULT_KEY_ID: ${CORVUS_VAULT_KEY_ID:-k1}
+      CORVUS_VAULT_KEY_FILE: ${CORVUS_VAULT_KEY_FILE:-/data/vault.key}
+      RUST_LOG: ${RUST_LOG:-info}
+    ports:
+      - "${CORVUS_HOST_BIND:-127.0.0.1}:${CORVUS_HOST_PORT:-8080}:8080"
+    volumes:
+      - corvus_sqlite_data:/data
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=64m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/readyz"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  # -------------------------------------------------------------------------
+  # Profile 2: PostgreSQL 17 + pgvector + Stateless API Server + Dedicated Worker
+  # -------------------------------------------------------------------------
+  postgres:
+    profiles: ["postgres"]
+    image: pgvector/pgvector:pg17
+    container_name: corvus-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-corvus}
+      POSTGRES_USER: ${POSTGRES_USER:-corvus}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/.env}
+    volumes:
+      - corvus_pg_data:/var/lib/postgresql/data
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-corvus} -d ${POSTGRES_DB:-corvus}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  corvus-server:
+    profiles: ["postgres"]
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: runtime
+    image: ghcr.io/iamlakshya/corvus:latest
+    container_name: corvus-server
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      CORVUS_BIND_ADDR: 0.0.0.0:8080
+      CORVUS_DATA_DIR: /data
+      CORVUS_ROLE: server
+      DATABASE_URL: postgres://${POSTGRES_USER:-corvus}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/.env}@postgres:5432/${POSTGRES_DB:-corvus}
+      CORVUS_INITIAL_PRESET: ${CORVUS_PERMISSION_PRESET:-standard}
+      CORVUS_SEND_MODE: ${CORVUS_SEND_MODE:-autonomous}
+      CORVUS_CAS_BACKEND: ${CORVUS_CAS_BACKEND:-local}
+      CORVUS_CAS_DIR: /data/blobs
+      CORVUS_VAULT_KEY_ID: ${CORVUS_VAULT_KEY_ID:-k1}
+      CORVUS_VAULT_KEY_FILE: ${CORVUS_VAULT_KEY_FILE:-/data/vault.key}
+      RUST_LOG: ${RUST_LOG:-info}
+    ports:
+      - "${CORVUS_HOST_BIND:-127.0.0.1}:${CORVUS_HOST_PORT:-8080}:8080"
+    volumes:
+      - corvus_shared_blobs:/data
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=64m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/readyz"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  corvus-worker:
+    profiles: ["postgres"]
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: runtime
+    image: ghcr.io/iamlakshya/corvus:latest
+    container_name: corvus-worker
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      CORVUS_DATA_DIR: /data
+      CORVUS_ROLE: worker
+      CORVUS_WORKER_ID: ${CORVUS_WORKER_ID:-corvus-worker-1}
+      CORVUS_WORKER_INTERVAL_MS: ${CORVUS_WORKER_INTERVAL_MS:-2000}
+      DATABASE_URL: postgres://${POSTGRES_USER:-corvus}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/.env}@postgres:5432/${POSTGRES_DB:-corvus}
+      CORVUS_INITIAL_PRESET: ${CORVUS_PERMISSION_PRESET:-standard}
+      CORVUS_CAS_BACKEND: ${CORVUS_CAS_BACKEND:-local}
+      CORVUS_CAS_DIR: /data/blobs
+      CORVUS_VAULT_KEY_ID: ${CORVUS_VAULT_KEY_ID:-k1}
+      CORVUS_VAULT_KEY_FILE: ${CORVUS_VAULT_KEY_FILE:-/data/vault.key}
+      RUST_LOG: ${RUST_LOG:-info}
+    volumes:
+      - corvus_shared_blobs:/data
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=64m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD-SHELL", "grep -qa corvusd /proc/1/cmdline || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  corvus_sqlite_data:
+  corvus_pg_data:
+  corvus_shared_blobs:
