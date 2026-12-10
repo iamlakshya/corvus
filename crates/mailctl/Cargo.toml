@@ -1,0 +1,27 @@
+[package]
+name = "mailctl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "Corvus operator & automation CLI: OAuth helper, mail/policy/approvals/webhooks control, SSE watch, shell completions, and --jq filtering."
+
+[lints]
+workspace = true
+
+[dependencies]
+clap = { version = "4.5", features = ["derive", "env"] }
+clap_complete = "4.5"
+futures = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "json", "stream"] }
+runtime-net.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }
+url = "2"
+
+[dev-dependencies]
+axum = "0.8"
+tempfile = "3"
