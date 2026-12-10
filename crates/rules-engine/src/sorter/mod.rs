@@ -634,40 +634,38 @@ fn compute_target_state(
         .collect();
 
     let mut should_purge = false;
-    if let Some(disposition) = plan.terminal_disposition {
-        match disposition {
-            TerminalDisposition::MoveToContainer(dest) => {
+    match plan.terminal_disposition {
+        Some(TerminalDisposition::MoveToContainer(dest)) => {
+            target_containers.retain(|cid| virtual_ids.contains(cid));
+            target_containers.insert(dest);
+        }
+        Some(TerminalDisposition::Archive) => {
+            if let Some(dest) = find_role_container(containers, StandardContainerRole::Archive) {
+                target_containers.retain(|cid| virtual_ids.contains(cid));
+                target_containers.insert(dest);
+            } else if let Some(inbox) =
+                find_role_container(containers, StandardContainerRole::Inbox)
+            {
+                target_containers.remove(&inbox);
+            }
+        }
+        Some(TerminalDisposition::Trash) => {
+            if let Some(dest) = find_role_container(containers, StandardContainerRole::Trash) {
                 target_containers.retain(|cid| virtual_ids.contains(cid));
                 target_containers.insert(dest);
             }
-            TerminalDisposition::Archive => {
-                if let Some(dest) = find_role_container(containers, StandardContainerRole::Archive)
-                {
-                    target_containers.retain(|cid| virtual_ids.contains(cid));
-                    target_containers.insert(dest);
-                } else if let Some(inbox) =
-                    find_role_container(containers, StandardContainerRole::Inbox)
-                {
-                    target_containers.remove(&inbox);
-                }
-            }
-            TerminalDisposition::Trash => {
-                if let Some(dest) = find_role_container(containers, StandardContainerRole::Trash) {
-                    target_containers.retain(|cid| virtual_ids.contains(cid));
-                    target_containers.insert(dest);
-                }
-            }
-            TerminalDisposition::MarkSpam => {
-                target_keywords.insert(Keyword::Junk);
-                if let Some(dest) = find_role_container(containers, StandardContainerRole::Junk) {
-                    target_containers.retain(|cid| virtual_ids.contains(cid));
-                    target_containers.insert(dest);
-                }
-            }
-            TerminalDisposition::Discard | TerminalDisposition::Delete => {
-                should_purge = true;
+        }
+        Some(TerminalDisposition::MarkSpam) => {
+            target_keywords.insert(Keyword::Junk);
+            if let Some(dest) = find_role_container(containers, StandardContainerRole::Junk) {
+                target_containers.retain(|cid| virtual_ids.contains(cid));
+                target_containers.insert(dest);
             }
         }
+        Some(TerminalDisposition::Discard | TerminalDisposition::Delete) => {
+            should_purge = true;
+        }
+        None => {}
     }
     (target_containers, target_keywords, should_purge)
 }

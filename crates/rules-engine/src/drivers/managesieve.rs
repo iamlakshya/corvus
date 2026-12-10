@@ -28,8 +28,8 @@ use crate::compiler::{
     compile_longest_prefix,
 };
 use crate::drivers::managesieve_proto::{
-    MAX_LITERAL_BYTES, ResponseStatus, encode_sasl_plain, encode_sasl_xoauth2, parse_capabilities,
-    parse_quoted_tokens, quote_ms_string, read_response,
+    MAX_LITERAL_BYTES, ManageSieveResponse, ResponseStatus, encode_sasl_plain, encode_sasl_xoauth2,
+    parse_capabilities, parse_quoted_tokens, quote_ms_string, read_response,
 };
 use crate::drivers::managesieve_vacation::{parse_vacation_metadata, synthesize_vacation_sieve};
 use crate::transport::{
@@ -208,26 +208,29 @@ struct Session {
 
 impl Session {
     async fn send_raw(&mut self, bytes: &[u8]) -> DriverResult<()> {
-        self.reader
-            .get_mut()
-            .write_all(bytes)
-            .await
-            .map_err(|err| DriverError::Transport {
-                detail: format!("ManageSieve write error: {err}"),
-            })?;
-        self.reader
-            .get_mut()
-            .flush()
-            .await
-            .map_err(|err| DriverError::Transport {
-                detail: format!("ManageSieve flush error: {err}"),
-            })
+        write_and_flush(self.reader.get_mut(), bytes, "ManageSieve").await
     }
 
     async fn logout(mut self) {
         let _ = self.send_raw(b"LOGOUT\r\n").await;
         let _ = read_response(&mut self.reader).await;
     }
+}
+
+async fn write_and_flush<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    bytes: &[u8],
+    op: &str,
+) -> DriverResult<()> {
+    writer
+        .write_all(bytes)
+        .await
+        .map_err(|err| DriverError::Transport {
+            detail: format!("{op} write error: {err}"),
+        })?;
+    writer.flush().await.map_err(|err| DriverError::Transport {
+        detail: format!("{op} flush error: {err}"),
+    })
 }
 
 /// Async RFC 5804 ManageSieve driver implementing [`ServerRulesDriver`] and raw Sieve CRUD.
@@ -287,26 +290,17 @@ impl ManageSieveDriver {
                     });
                 }
 
-                plain_reader
-                    .get_mut()
-                    .write_all(b"STARTTLS\r\n")
-                    .await
-                    .map_err(|err| DriverError::Transport {
-                        detail: format!("ManageSieve STARTTLS write error: {err}"),
-                    })?;
-                plain_reader
-                    .get_mut()
-                    .flush()
-                    .await
-                    .map_err(|err| DriverError::Transport {
-                        detail: format!("ManageSieve STARTTLS flush error: {err}"),
-                    })?;
+                write_and_flush(
+                    plain_reader.get_mut(),
+                    b"STARTTLS\r\n",
+                    "ManageSieve STARTTLS",
+                )
+                .await?;
 
                 let ack = read_response(&mut plain_reader).await?;
                 ensure_ok(&ack, "STARTTLS")?;
 
-                // CVE-2021-3618 pre-STARTTLS buffer injection guard:
-                // Fail closed immediately if ANY unread plaintext bytes remain in BufReader.
+                // CVE-2021-3618: fail closed if any unread plaintext bytes remain before TLS upgrade.
                 let trailing = plain_reader.buffer().to_vec();
                 ensure_pre_tls_buffer_empty(&trailing).map_err(map_net_error)?;
                 let tcp = plain_reader.into_inner();
@@ -322,7 +316,6 @@ impl ManageSieveDriver {
             }
         };
 
-        // Authenticate via PLAIN or XOAUTH2.
         let auth_cmd = match &self.config.auth {
             ManageSieveAuth::Plain { username, password } => {
                 let encoded = encode_sasl_plain(username, password)?;
@@ -337,20 +330,12 @@ impl ManageSieveDriver {
             }
         };
 
-        reader
-            .get_mut()
-            .write_all(auth_cmd.as_bytes())
-            .await
-            .map_err(|err| DriverError::Transport {
-                detail: format!("ManageSieve AUTHENTICATE write error: {err}"),
-            })?;
-        reader
-            .get_mut()
-            .flush()
-            .await
-            .map_err(|err| DriverError::Transport {
-                detail: format!("ManageSieve AUTHENTICATE flush error: {err}"),
-            })?;
+        write_and_flush(
+            reader.get_mut(),
+            auth_cmd.as_bytes(),
+            "ManageSieve AUTHENTICATE",
+        )
+        .await?;
 
         let auth_resp = read_response(&mut reader).await?;
         if auth_resp.status != ResponseStatus::Ok {
@@ -528,18 +513,17 @@ impl ServerRulesDriver for ManageSieveDriver {
     async fn list_server_rules(&self, ctx: &DriverCtx) -> DriverResult<Vec<ServerRuleMirror>> {
         let mut session = self.connect_and_auth(ctx).await?;
         let scripts = exec_list_scripts(&mut session).await?;
-        let target_name = self.config.managed_script_name.clone();
-        let has_managed = scripts.iter().any(|s| s.name == target_name);
-        if !has_managed {
+        let target_name = self.config.managed_script_name.as_str();
+        if !scripts.iter().any(|s| s.name == target_name) {
             session.logout().await;
             return Ok(Vec::new());
         }
-        let body = exec_get_script(&mut session, &target_name).await?;
+        let body = exec_get_script(&mut session, target_name).await?;
         session.logout().await;
 
         Ok(extract_sieve_rule_mirrors(
             ctx.account_id,
-            &target_name,
+            target_name,
             &body,
         ))
     }
@@ -566,7 +550,7 @@ impl ServerRulesDriver for ManageSieveDriver {
             detail: err.to_string(),
         })?;
 
-        let script_name = self.config.managed_script_name.clone();
+        let script_name = self.config.managed_script_name.as_str();
         let CompiledServerRules::Sieve(compiled) = partition.compiled else {
             let scripts = exec_list_scripts(&mut session).await?;
             if scripts.iter().any(|s| s.name == script_name && s.active) {
@@ -576,7 +560,7 @@ impl ServerRulesDriver for ManageSieveDriver {
             return Ok(Vec::new());
         };
 
-        let has_space = exec_have_space(&mut session, &script_name, compiled.script.len()).await?;
+        let has_space = exec_have_space(&mut session, script_name, compiled.script.len()).await?;
         if !has_space {
             session.logout().await;
             return Err(DriverError::InvalidInput {
@@ -597,8 +581,8 @@ impl ServerRulesDriver for ManageSieveDriver {
             });
         }
 
-        exec_put_script(&mut session, &script_name, &compiled.script).await?;
-        exec_set_active(&mut session, Some(&script_name)).await?;
+        exec_put_script(&mut session, script_name, &compiled.script).await?;
+        exec_set_active(&mut session, Some(script_name)).await?;
         session.logout().await;
 
         let hash = sha256_hex(compiled.script.as_bytes());
@@ -619,12 +603,12 @@ impl ServerRulesDriver for ManageSieveDriver {
     async fn get_auto_reply(&self, ctx: &DriverCtx) -> DriverResult<Option<AutoReplyConfig>> {
         let mut session = self.connect_and_auth(ctx).await?;
         let scripts = exec_list_scripts(&mut session).await?;
-        let name = self.config.vacation_script_name.clone();
+        let name = self.config.vacation_script_name.as_str();
         let Some(info) = scripts.into_iter().find(|s| s.name == name) else {
             session.logout().await;
             return Ok(None);
         };
-        let body = exec_get_script(&mut session, &name).await?;
+        let body = exec_get_script(&mut session, name).await?;
         session.logout().await;
 
         Ok(parse_vacation_metadata(&body, ctx.account_id, info.active))
@@ -632,13 +616,13 @@ impl ServerRulesDriver for ManageSieveDriver {
 
     async fn set_auto_reply(&self, ctx: &DriverCtx, config: &AutoReplyConfig) -> DriverResult<()> {
         let mut session = self.connect_and_auth(ctx).await?;
-        let name = self.config.vacation_script_name.clone();
+        let name = self.config.vacation_script_name.as_str();
         if !config.enabled {
             let scripts = exec_list_scripts(&mut session).await?;
             if scripts.iter().any(|s| s.name == name && s.active) {
                 exec_set_active(&mut session, None).await?;
             }
-            match exec_delete_script(&mut session, &name).await {
+            match exec_delete_script(&mut session, name).await {
                 Ok(()) | Err(DriverError::NotFound { .. }) => {}
                 Err(err) => {
                     session.logout().await;
@@ -653,8 +637,8 @@ impl ServerRulesDriver for ManageSieveDriver {
             synthesize_vacation_sieve(config).map_err(|err| DriverError::InvalidInput {
                 detail: err.to_string(),
             })?;
-        exec_put_script(&mut session, &name, &script).await?;
-        exec_set_active(&mut session, Some(&name)).await?;
+        exec_put_script(&mut session, name, &script).await?;
+        exec_set_active(&mut session, Some(name)).await?;
         session.logout().await;
         Ok(())
     }
@@ -686,12 +670,7 @@ async fn exec_get_script(session: &mut Session, name: &str) -> DriverResult<Stri
         .send_raw(format!("GETSCRIPT {q}\r\n").as_bytes())
         .await?;
     let resp = read_response(&mut session.reader).await?;
-    if resp.status == ResponseStatus::No
-        && resp
-            .code
-            .as_deref()
-            .is_some_and(|c| c.eq_ignore_ascii_case("NONEXISTENT"))
-    {
+    if is_nonexistent(&resp) {
         return Err(DriverError::NotFound {
             resource: "sieve_script",
             id: name.to_owned(),
@@ -702,16 +681,7 @@ async fn exec_get_script(session: &mut Session, name: &str) -> DriverResult<Stri
 }
 
 async fn exec_put_script(session: &mut Session, name: &str, script: &str) -> DriverResult<()> {
-    if script.as_bytes().contains(&0) {
-        return Err(DriverError::InvalidInput {
-            detail: "Sieve script contains forbidden NUL byte".to_owned(),
-        });
-    }
-    if script.len() > MAX_LITERAL_BYTES {
-        return Err(DriverError::InvalidInput {
-            detail: format!("Sieve script exceeds {MAX_LITERAL_BYTES} byte limit"),
-        });
-    }
+    validate_script_payload(script)?;
     let q = quote_ms_string(name)?;
     let cmd = format!("PUTSCRIPT {q} {{{}+}}\r\n{script}\r\n", script.len());
     session.send_raw(cmd.as_bytes()).await?;
@@ -737,12 +707,7 @@ async fn exec_delete_script(session: &mut Session, name: &str) -> DriverResult<(
         .send_raw(format!("DELETESCRIPT {q}\r\n").as_bytes())
         .await?;
     let resp = read_response(&mut session.reader).await?;
-    if resp.status == ResponseStatus::No
-        && resp
-            .code
-            .as_deref()
-            .is_some_and(|c| c.eq_ignore_ascii_case("NONEXISTENT"))
-    {
+    if is_nonexistent(&resp) {
         return Err(DriverError::NotFound {
             resource: "sieve_script",
             id: name.to_owned(),
@@ -774,27 +739,18 @@ async fn exec_check_script(
     session: &mut Session,
     script: &str,
 ) -> DriverResult<SieveValidationResult> {
-    if script.as_bytes().contains(&0) {
-        return Err(DriverError::InvalidInput {
-            detail: "Sieve script contains forbidden NUL byte".to_owned(),
-        });
-    }
-    if script.len() > MAX_LITERAL_BYTES {
-        return Err(DriverError::InvalidInput {
-            detail: format!("Sieve script exceeds {MAX_LITERAL_BYTES} byte limit"),
-        });
-    }
+    validate_script_payload(script)?;
     let cmd = format!("CHECKSCRIPT {{{}+}}\r\n{script}\r\n", script.len());
     session.send_raw(cmd.as_bytes()).await?;
     let resp = read_response(&mut session.reader).await?;
     match resp.status {
         ResponseStatus::Ok => Ok(SieveValidationResult {
             valid: true,
-            warnings_or_errors: resp
-                .message
-                .is_empty()
-                .then(Vec::new)
-                .unwrap_or_else(|| vec![resp.message]),
+            warnings_or_errors: if resp.message.is_empty() {
+                Vec::new()
+            } else {
+                vec![resp.message]
+            },
         }),
         ResponseStatus::No => Ok(SieveValidationResult {
             valid: false,
@@ -806,10 +762,29 @@ async fn exec_check_script(
     }
 }
 
-fn ensure_ok(
-    resp: &crate::drivers::managesieve_proto::ManageSieveResponse,
-    op: &str,
-) -> DriverResult<()> {
+fn validate_script_payload(script: &str) -> DriverResult<()> {
+    if script.as_bytes().contains(&0) {
+        return Err(DriverError::InvalidInput {
+            detail: "Sieve script contains forbidden NUL byte".to_owned(),
+        });
+    }
+    if script.len() > MAX_LITERAL_BYTES {
+        return Err(DriverError::InvalidInput {
+            detail: format!("Sieve script exceeds {MAX_LITERAL_BYTES} byte limit"),
+        });
+    }
+    Ok(())
+}
+
+fn is_nonexistent(resp: &ManageSieveResponse) -> bool {
+    resp.status == ResponseStatus::No
+        && resp
+            .code
+            .as_deref()
+            .is_some_and(|c| c.eq_ignore_ascii_case("NONEXISTENT"))
+}
+
+fn ensure_ok(resp: &ManageSieveResponse, op: &str) -> DriverResult<()> {
     match resp.status {
         ResponseStatus::Ok => Ok(()),
         ResponseStatus::No => Err(DriverError::InvalidInput {

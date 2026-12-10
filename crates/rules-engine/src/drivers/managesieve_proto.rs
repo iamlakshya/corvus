@@ -297,7 +297,7 @@ fn parse_status_line(line: &str) -> Option<(ResponseStatus, Option<String>, Stri
         (ResponseStatus::Bye, r)
     };
 
-    if !rest.is_empty() && !rest.starts_with(' ') && !rest.starts_with('\t') {
+    if !rest.is_empty() && !rest.starts_with([' ', '\t']) {
         return None;
     }
 

@@ -590,19 +590,20 @@ fn find_method_response<'a>(
         }
         let name = tuple[0].as_str().unwrap_or_default();
         let call_id = tuple[2].as_str().unwrap_or_default();
-        if call_id == expected_call_id {
-            if name == "error" {
-                let err_type = tuple[1]
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown");
-                return Err(DriverError::InvalidInput {
-                    detail: format!("JMAP method '{expected_name}' returned error '{err_type}'"),
-                });
-            }
-            if name == expected_name {
-                return Ok(&tuple[1]);
-            }
+        if call_id != expected_call_id {
+            continue;
+        }
+        if name == "error" {
+            let err_type = tuple[1]
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            return Err(DriverError::InvalidInput {
+                detail: format!("JMAP method '{expected_name}' returned error '{err_type}'"),
+            });
+        }
+        if name == expected_name {
+            return Ok(&tuple[1]);
         }
     }
     Err(DriverError::Transport {

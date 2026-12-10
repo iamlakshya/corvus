@@ -83,6 +83,20 @@ impl OneDriveLinkProvider {
     pub const fn new(config: OneDriveConfig) -> Self {
         Self { config }
     }
+
+    fn encoded_drive_prefix(&self) -> DriverResult<String> {
+        let segments = sanitize_relative_folder_path(&self.config.drive_prefix)?;
+        if segments.is_empty() {
+            return Err(DriverError::InvalidInput {
+                detail: "OneDrive drive_prefix must not be empty".to_owned(),
+            });
+        }
+        Ok(segments
+            .iter()
+            .map(|seg| encode_path_segment(seg))
+            .collect::<Vec<_>>()
+            .join("/"))
+    }
 }
 
 #[async_trait]
@@ -103,17 +117,7 @@ impl CloudLinkProvider for OneDriveLinkProvider {
         let filename = sanitize_filename(&req.filename)?;
         let total_len = payload.len();
 
-        let prefix_segments = sanitize_relative_folder_path(&self.config.drive_prefix)?;
-        if prefix_segments.is_empty() {
-            return Err(DriverError::InvalidInput {
-                detail: "OneDrive drive_prefix must not be empty".to_owned(),
-            });
-        }
-        let prefix = prefix_segments
-            .iter()
-            .map(|seg| encode_path_segment(seg))
-            .collect::<Vec<_>>()
-            .join("/");
+        let prefix = self.encoded_drive_prefix()?;
 
         let folder_segments = match &self.config.folder_path {
             Some(folder) => sanitize_relative_folder_path(folder)?,
@@ -177,7 +181,6 @@ impl CloudLinkProvider for OneDriveLinkProvider {
         let upload_url = Url::parse(&session.upload_url).map_err(|err| DriverError::Transport {
             detail: format!("invalid OneDrive uploadUrl: {err}"),
         })?;
-        // Enforce same-origin, zero userinfo, no HTTPS->HTTP downgrade, and SSRF policy on uploadUrl!
         validate_same_origin_url(&self.config.base_url, &upload_url)?;
         self.config.transport.validate_url(ctx, &upload_url)?;
 
@@ -315,17 +318,7 @@ impl CloudLinkProvider for OneDriveLinkProvider {
                         "expected OneDrive link_id in '<item_id>:<perm_id>' format, got '{link_id}'"
                     ),
                 })?;
-        let prefix_segments = sanitize_relative_folder_path(&self.config.drive_prefix)?;
-        if prefix_segments.is_empty() {
-            return Err(DriverError::InvalidInput {
-                detail: "OneDrive drive_prefix must not be empty".to_owned(),
-            });
-        }
-        let prefix = prefix_segments
-            .iter()
-            .map(|seg| encode_path_segment(seg))
-            .collect::<Vec<_>>()
-            .join("/");
+        let prefix = self.encoded_drive_prefix()?;
         let safe_item = encode_safe_path_segment("onedrive_item", item_id)?;
         let safe_perm = encode_safe_path_segment("onedrive_permission", perm_id)?;
         let path = format!("{prefix}/items/{safe_item}/permissions/{safe_perm}");

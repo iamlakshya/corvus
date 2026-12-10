@@ -179,15 +179,9 @@ fn eval_block(cmds: &[SieveCommand], ctx: &SortMessageContext<'_>, outcome: &mut
                 branches,
                 else_branch,
             } => {
-                let mut matched = false;
-                for (test, body) in branches {
-                    if eval_test(test, ctx) {
-                        eval_block(body, ctx, outcome);
-                        matched = true;
-                        break;
-                    }
-                }
-                if !matched && let Some(else_cmds) = else_branch {
+                if let Some((_, body)) = branches.iter().find(|(test, _)| eval_test(test, ctx)) {
+                    eval_block(body, ctx, outcome);
+                } else if let Some(else_cmds) = else_branch {
                     eval_block(else_cmds, ctx, outcome);
                 }
             }

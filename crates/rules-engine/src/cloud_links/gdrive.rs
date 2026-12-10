@@ -120,10 +120,6 @@ impl CloudLinkProvider for GoogleDriveLinkProvider {
             "Google Drive upload session init",
         )
         .await?;
-        let location_header = init_headers
-            .get(LOCATION)
-            .and_then(|v| v.to_str().ok())
-            .map(ToOwned::to_owned);
         if !init_status.is_success() {
             return Err(map_http_status_with_headers(
                 init_status,
@@ -134,13 +130,15 @@ impl CloudLinkProvider for GoogleDriveLinkProvider {
             ));
         }
 
-        let session_str = location_header.ok_or_else(|| DriverError::Transport {
-            detail: "Google Drive resumable upload response missing Location header".to_owned(),
-        })?;
-        let session_url = Url::parse(&session_str).map_err(|err| DriverError::Transport {
+        let session_str = init_headers
+            .get(LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| DriverError::Transport {
+                detail: "Google Drive resumable upload response missing Location header".to_owned(),
+            })?;
+        let session_url = Url::parse(session_str).map_err(|err| DriverError::Transport {
             detail: format!("invalid Google Drive Location session URL: {err}"),
         })?;
-        // Enforce same-origin, zero userinfo, no HTTPS->HTTP downgrade, and SSRF policy on Location!
         validate_same_origin_url(&self.config.api_base_url, &session_url)?;
         self.config.transport.validate_url(ctx, &session_url)?;
 

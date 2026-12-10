@@ -109,12 +109,11 @@ impl RuleExpr {
             Self::To(pred) => eval_text_candidates(&format_addresses(&ctx.message.to), pred),
             Self::Cc(pred) => eval_text_candidates(&format_addresses(&ctx.message.cc), pred),
             Self::Subject(pred) => {
-                let vals = ctx
-                    .message
-                    .subject
-                    .as_deref()
-                    .map_or_else(Vec::new, |s| vec![s.to_owned()]);
-                eval_text_candidates(&vals, pred)
+                let vals: &[&str] = match ctx.message.subject.as_deref() {
+                    Some(s) => &[s],
+                    None => &[],
+                };
+                eval_text_candidates(vals, pred)
             }
             Self::Header { name, predicate } => {
                 let vals = ctx.header_values(name);
@@ -212,16 +211,18 @@ fn eval_canonical_condition(
         RuleField::To => eval_text_candidates(&format_addresses(&ctx.message.to), &pred),
         RuleField::Cc => eval_text_candidates(&format_addresses(&ctx.message.cc), &pred),
         RuleField::Subject => {
-            let vals = ctx
-                .message
-                .subject
-                .as_deref()
-                .map_or_else(Vec::new, |s| vec![s.to_owned()]);
-            eval_text_candidates(&vals, &pred)
+            let vals: &[&str] = match ctx.message.subject.as_deref() {
+                Some(s) => &[s],
+                None => &[],
+            };
+            eval_text_candidates(vals, &pred)
         }
         RuleField::Body => {
-            let vals = ctx.body_text.map_or_else(Vec::new, |b| vec![b.to_owned()]);
-            eval_text_candidates(&vals, &pred)
+            let vals: &[&str] = match ctx.body_text {
+                Some(b) => &[b],
+                None => &[],
+            };
+            eval_text_candidates(vals, &pred)
         }
         RuleField::Header(name) => {
             let vals = ctx.header_values(name);
@@ -263,21 +264,22 @@ fn eval_canonical_condition(
         }
         RuleField::AuthVerdict => {
             let verdict = trust_verdict_str(ctx.message.signals.trust.verdict);
-            eval_text_candidates(&[verdict.to_owned()], &pred)
+            eval_text_candidates(&[verdict], &pred)
         }
         RuleField::Category => {
             let cat = category_str(ctx.message.signals.category);
-            eval_text_candidates(&[cat.to_owned()], &pred)
+            eval_text_candidates(&[cat], &pred)
         }
     }
 }
 
-fn eval_numeric_header(values: &[String], op: RuleOp, threshold_str: &str) -> bool {
+fn eval_numeric_header<S: AsRef<str>>(values: &[S], op: RuleOp, threshold_str: &str) -> bool {
     let Ok(threshold) = threshold_str.trim().parse::<f64>() else {
         return false;
     };
     values.iter().any(|raw| {
         let Some(num) = raw
+            .as_ref()
             .split_whitespace()
             .next()
             .and_then(|tok| tok.parse::<f64>().ok())
@@ -292,27 +294,30 @@ fn eval_numeric_header(values: &[String], op: RuleOp, threshold_str: &str) -> bo
     })
 }
 
-fn eval_text_candidates(candidates: &[String], pred: &TextPredicate) -> Result<bool, SortError> {
+fn eval_text_candidates<S: AsRef<str>>(
+    candidates: &[S],
+    pred: &TextPredicate,
+) -> Result<bool, SortError> {
     match pred.op {
         RuleOp::Exists => Ok(!candidates.is_empty()),
         RuleOp::NotContains => Ok(candidates
             .iter()
-            .all(|c| !text_contains(c, &pred.value, pred.case_sensitive))),
+            .all(|c| !text_contains(c.as_ref(), &pred.value, pred.case_sensitive))),
         RuleOp::NotEquals => Ok(candidates
             .iter()
-            .all(|c| !text_equals(c, &pred.value, pred.case_sensitive))),
+            .all(|c| !text_equals(c.as_ref(), &pred.value, pred.case_sensitive))),
         RuleOp::Contains => Ok(candidates
             .iter()
-            .any(|c| text_contains(c, &pred.value, pred.case_sensitive))),
+            .any(|c| text_contains(c.as_ref(), &pred.value, pred.case_sensitive))),
         RuleOp::Equals => Ok(candidates
             .iter()
-            .any(|c| text_equals(c, &pred.value, pred.case_sensitive))),
+            .any(|c| text_equals(c.as_ref(), &pred.value, pred.case_sensitive))),
         RuleOp::StartsWith => Ok(candidates
             .iter()
-            .any(|c| text_starts_with(c, &pred.value, pred.case_sensitive))),
+            .any(|c| text_starts_with(c.as_ref(), &pred.value, pred.case_sensitive))),
         RuleOp::EndsWith => Ok(candidates
             .iter()
-            .any(|c| text_ends_with(c, &pred.value, pred.case_sensitive))),
+            .any(|c| text_ends_with(c.as_ref(), &pred.value, pred.case_sensitive))),
         RuleOp::MatchesRegex => {
             if pred.value.len() > MAX_REGEX_PATTERN_BYTES {
                 return Err(SortError::InvalidRegex {
@@ -332,7 +337,7 @@ fn eval_text_candidates(candidates: &[String], pred: &TextPredicate) -> Result<b
                     pattern: pred.value.clone(),
                     detail: err.to_string(),
                 })?;
-            Ok(candidates.iter().any(|c| regex.is_match(c)))
+            Ok(candidates.iter().any(|c| regex.is_match(c.as_ref())))
         }
         RuleOp::GreaterThan | RuleOp::LessThan => {
             Ok(eval_numeric_header(candidates, pred.op, &pred.value))

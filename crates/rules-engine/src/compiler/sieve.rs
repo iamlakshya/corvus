@@ -171,10 +171,6 @@ fn compile_sieve_condition(
         RuleField::ListId => compile_sieve_match("header", "List-Id", cond, comp, required),
         RuleField::Header(name) => {
             let validated = validate_sieve_header_name(name)?;
-            if matches!(cond.op, RuleOp::Exists) {
-                let q = escape_sieve_string(validated)?;
-                return Ok(format!("exists {q}"));
-            }
             compile_sieve_match("header", validated, cond, comp, required)
         }
         RuleField::SizeBytes => {

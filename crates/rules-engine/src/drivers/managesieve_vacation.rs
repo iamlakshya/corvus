@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use core_model::{AccountId, AutoReplyConfig};
 
 use crate::compiler::{CompilerError, escape_sieve_string};
@@ -95,7 +95,6 @@ pub fn parse_vacation_metadata(
         }
     }
     if script.contains("vacation") {
-        let now: DateTime<Utc> = Utc::now();
         return Some(AutoReplyConfig {
             account_id,
             enabled: active,
@@ -107,7 +106,7 @@ pub fn parse_vacation_metadata(
             contacts_only: false,
             internal_only: false,
             min_interval_days: 1,
-            saved_at: now,
+            saved_at: Utc::now(),
         });
     }
     None

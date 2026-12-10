@@ -84,7 +84,7 @@ pub(crate) fn sanitize_relative_folder_path(raw: &str) -> DriverResult<Vec<Strin
     let mut segments = Vec::new();
     for seg in trimmed.split('/') {
         let s = seg.trim();
-        if s.is_empty() || s == "." || s == ".." || contains_encoded_traversal(s) {
+        if s.is_empty() || s == "." || s == ".." {
             return Err(DriverError::InvalidInput {
                 detail: format!("cloud folder path contains forbidden segment '{seg}'"),
             });

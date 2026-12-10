@@ -12,6 +12,7 @@
 //!    `Auto-Submitted: auto-replied` header.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -258,7 +259,7 @@ impl OooService {
     /// 3. Per-sender deduplication window (`min_interval_days`) + atomic
     ///    `WorkflowAndLeaseStore::compare_and_swap_auto_reply` CAS fence
     /// 4. [`GuardrailGate::verify_mail_outbound`] (`VerifiedOutbound`) with mandatory
-    ///    `Auto-Submitted: auto-replied` header!
+    ///    `Auto-Submitted: auto-replied` header.
     pub async fn handle_inbound_local_fallback(
         &self,
         storage: &StorageBundle,
@@ -351,7 +352,6 @@ impl OooService {
             return Ok(LocalOooOutcome::SkippedConcurrentCas);
         }
 
-        // Build RFC 5322 + RFC 3834 auto-reply MIME with mandatory `Auto-Submitted: auto-replied`.
         let reply_subject = if current.subject.trim().is_empty() {
             let orig = req.inbound_message.subject.as_deref().unwrap_or("");
             format!("Auto: {orig}")
@@ -478,7 +478,6 @@ pub fn evaluate_rfc3834_safety(
         reasons.push("list_signal_present".to_owned());
     }
 
-    // Header checks (case-insensitive across map keys).
     let header_vals = |target: &str| -> Vec<&str> {
         headers
             .iter()
@@ -551,7 +550,6 @@ pub fn evaluate_rfc3834_safety(
         }
     }
 
-    // Determine reply target (`Reply-To` or `From`) and check own/system/malformed addresses.
     let target = message
         .reply_to
         .first()
@@ -562,11 +560,7 @@ pub fn evaluate_rfc3834_safety(
         None => reasons.push("missing_sender_address".to_owned()),
         Some(addr) if addr.is_empty() => reasons.push("empty_sender_address".to_owned()),
         Some(addr) => {
-            if addr
-                .bytes()
-                .any(|b| b < 0x20 || b == 0x7f || b.is_ascii_whitespace())
-                || !addr.contains('@')
-            {
+            if addr.bytes().any(|b| b <= 0x20 || b == 0x7f) || !addr.contains('@') {
                 reasons.push("invalid_reply_target".to_owned());
             }
             let lower = addr.to_ascii_lowercase();
@@ -643,12 +637,12 @@ fn build_auto_reply_mime(
     let mut mime = String::new();
     mime.push_str("Auto-Submitted: auto-replied\r\n");
     mime.push_str("Precedence: auto_reply\r\n");
-    mime.push_str(&format!("From: {from_hdr}\r\n"));
-    mime.push_str(&format!("To: {}\r\n", sanitize_hdr(to)));
-    mime.push_str(&format!("Subject: {}\r\n", sanitize_hdr(subject)));
-    mime.push_str(&format!("Message-ID: {}\r\n", sanitize_hdr(message_id)));
+    let _ = write!(mime, "From: {from_hdr}\r\n");
+    let _ = write!(mime, "To: {}\r\n", sanitize_hdr(to));
+    let _ = write!(mime, "Subject: {}\r\n", sanitize_hdr(subject));
+    let _ = write!(mime, "Message-ID: {}\r\n", sanitize_hdr(message_id));
     if let Some(irt) = in_reply_to {
-        mime.push_str(&format!("In-Reply-To: {}\r\n", sanitize_hdr(irt)));
+        let _ = write!(mime, "In-Reply-To: {}\r\n", sanitize_hdr(irt));
     }
     mime.push_str("MIME-Version: 1.0\r\n");
     mime.push_str("Content-Type: text/plain; charset=utf-8\r\n");

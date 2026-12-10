@@ -28,7 +28,6 @@ storage-core.workspace = true
 thiserror.workspace = true
 tokio = { version = "1", features = ["io-util", "net", "rt", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
-tracing = "0.1"
 url = { version = "2", features = ["serde"] }
 uuid.workspace = true
 

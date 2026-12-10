@@ -110,11 +110,7 @@ impl HttpAuth {
     pub fn apply(&self, builder: RequestBuilder) -> DriverResult<RequestBuilder> {
         let raw = match self {
             Self::Bearer(token) => {
-                if token.is_empty()
-                    || token
-                        .bytes()
-                        .any(|b| b <= 0x20 || b == 0x7f || b == b'\r' || b == b'\n')
-                {
+                if token.is_empty() || token.bytes().any(|b| b <= 0x20 || b == 0x7f) {
                     return Err(DriverError::InvalidInput {
                         detail: "Bearer token is empty or contains forbidden whitespace/control characters"
                             .to_owned(),
@@ -251,25 +247,15 @@ pub async fn send_bounded(
 /// (which may carry API keys or pre-signed tokens) or credentials.
 #[must_use]
 pub fn sanitize_reqwest_error(op: &str, err: &reqwest::Error) -> DriverError {
-    let stripped = err.without_url_ref_string();
+    let raw = err.to_string();
+    let stripped = if let Some(url) = err.url() {
+        let safe = format!("{}{}", url.origin().ascii_serialization(), url.path());
+        raw.replace(url.as_str(), &safe)
+    } else {
+        raw
+    };
     DriverError::Transport {
         detail: format!("{op} failed: {}", redact_secrets(&stripped)),
-    }
-}
-
-trait ReqwestErrorSanitizeExt {
-    fn without_url_ref_string(&self) -> String;
-}
-
-impl ReqwestErrorSanitizeExt for reqwest::Error {
-    fn without_url_ref_string(&self) -> String {
-        let raw = self.to_string();
-        if let Some(url) = self.url() {
-            let safe = format!("{}{}", url.origin().ascii_serialization(), url.path());
-            raw.replace(url.as_str(), &safe)
-        } else {
-            raw
-        }
     }
 }
 
@@ -279,12 +265,9 @@ impl ReqwestErrorSanitizeExt for reqwest::Error {
 pub fn redact_secrets(raw: &str) -> String {
     let mut out = raw.to_owned();
 
-    // Redact `Bearer <tok>` and `Basic <tok>` tokens (case-insensitive prefix scan).
-    for scheme in [
-        "Bearer ", "bearer ", "BEARER ", "Basic ", "basic ", "BASIC ",
-    ] {
+    for scheme in ["bearer ", "basic "] {
         let mut cursor = 0usize;
-        while let Some(rel) = out[cursor..].find(scheme) {
+        while let Some(rel) = out[cursor..].to_ascii_lowercase().find(scheme) {
             let start = cursor + rel + scheme.len();
             let end = out[start..]
                 .find(|c: char| {
@@ -300,7 +283,6 @@ pub fn redact_secrets(raw: &str) -> String {
         }
     }
 
-    // Redact `key=`, `api_key=`, `access_token=`, `token=`, `password=`, `secret=`, `client_secret=`.
     for param in [
         "access_token=",
         "api_key=",
@@ -426,17 +408,6 @@ pub fn map_http_status_with_headers(
     }
 }
 
-/// Maps a non-2xx HTTP response status into a canonical [`DriverError`] (without headers).
-#[must_use]
-pub fn map_http_status(
-    status: StatusCode,
-    body: &[u8],
-    resource: &'static str,
-    resource_id: &str,
-) -> DriverError {
-    map_http_status_with_headers(status, &HeaderMap::new(), body, resource, resource_id)
-}
-
 /// Percent-encodes a single URL path segment per RFC 3986, explicitly encoding
 /// dot-segments (`"."` -> `"%2E"`, `".."` -> `"%2E%2E"`).
 #[must_use]
@@ -521,12 +492,9 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 /// Computes a deterministic UUIDv5-shaped [`RuleId`] for a remote server rule.
 #[must_use]
 pub fn deterministic_rule_id(namespace: &str, remote_id: &str) -> RuleId {
-    let hex = sha256_hex(format!("{namespace}:{remote_id}").as_bytes());
+    let digest = Sha256::digest(format!("{namespace}:{remote_id}").as_bytes());
     let mut bytes = [0u8; 16];
-    for (idx, chunk) in hex.as_bytes()[..32].as_chunks::<2>().0.iter().enumerate() {
-        let pair = std::str::from_utf8(chunk).unwrap_or("00");
-        bytes[idx] = u8::from_str_radix(pair, 16).unwrap_or(0);
-    }
+    bytes.copy_from_slice(&digest[..16]);
     bytes[6] = (bytes[6] & 0x0f) | 0x50;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     RuleId::from_uuid(Uuid::from_bytes(bytes))

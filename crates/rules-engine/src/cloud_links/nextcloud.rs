@@ -212,7 +212,6 @@ impl CloudLinkProvider for NextcloudLinkProvider {
         })?;
         let share_id = match data.id {
             Value::String(s) => s,
-            Value::Number(n) => n.to_string(),
             other => other.to_string(),
         };
 

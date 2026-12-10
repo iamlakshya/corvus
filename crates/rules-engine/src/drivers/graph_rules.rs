@@ -411,7 +411,6 @@ impl ServerRulesDriver for GraphRulesDriver {
 
         let body = setting
             .external_reply_message
-            .clone()
             .filter(|s| !s.is_empty())
             .or(setting.internal_reply_message)
             .unwrap_or_default();

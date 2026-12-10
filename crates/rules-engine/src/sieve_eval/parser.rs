@@ -90,60 +90,18 @@ fn tokenize(input: &str) -> Result<Vec<Token>, SieveError> {
 
         let pos = i;
         match b {
-            b'{' => {
-                tokens.push(Token {
-                    pos,
-                    kind: TokenKind::LBrace,
-                });
-                i += 1;
-            }
-            b'}' => {
-                tokens.push(Token {
-                    pos,
-                    kind: TokenKind::RBrace,
-                });
-                i += 1;
-            }
-            b'(' => {
-                tokens.push(Token {
-                    pos,
-                    kind: TokenKind::LParen,
-                });
-                i += 1;
-            }
-            b')' => {
-                tokens.push(Token {
-                    pos,
-                    kind: TokenKind::RParen,
-                });
-                i += 1;
-            }
-            b'[' => {
-                tokens.push(Token {
-                    pos,
-                    kind: TokenKind::LBracket,
-                });
-                i += 1;
-            }
-            b']' => {
-                tokens.push(Token {
-                    pos,
-                    kind: TokenKind::RBracket,
-                });
-                i += 1;
-            }
-            b',' => {
-                tokens.push(Token {
-                    pos,
-                    kind: TokenKind::Comma,
-                });
-                i += 1;
-            }
-            b';' => {
-                tokens.push(Token {
-                    pos,
-                    kind: TokenKind::Semicolon,
-                });
+            b'{' | b'}' | b'(' | b')' | b'[' | b']' | b',' | b';' => {
+                let kind = match b {
+                    b'{' => TokenKind::LBrace,
+                    b'}' => TokenKind::RBrace,
+                    b'(' => TokenKind::LParen,
+                    b')' => TokenKind::RParen,
+                    b'[' => TokenKind::LBracket,
+                    b']' => TokenKind::RBracket,
+                    b',' => TokenKind::Comma,
+                    _ => TokenKind::Semicolon,
+                };
+                tokens.push(Token { pos, kind });
                 i += 1;
             }
             b'"' => {
