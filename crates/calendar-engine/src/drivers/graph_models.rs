@@ -128,7 +128,11 @@ pub(crate) fn graph_event_to_model(
         .end
         .as_ref()
         .and_then(parse_graph_dt)
-        .unwrap_or(starts_at + Duration::hours(1));
+        .unwrap_or_else(|| {
+            starts_at
+                .checked_add_signed(Duration::hours(1))
+                .unwrap_or(starts_at)
+        });
 
     let timezone = item.start.and_then(|s| s.time_zone);
     let join_url = item

@@ -104,8 +104,8 @@ pub fn encode_exchange_goid_hex(data: &[u8], exception_date: Option<NaiveDate>) 
     bytes.extend_from_slice(&EXCHANGE_GOID_PREFIX);
     if let Some(date) = exception_date {
         let year = u16::try_from(date.year_ce().1).unwrap_or(0);
-        let month = u8::try_from(chrono::Datelike::month(&date)).unwrap_or(0);
-        let day = u8::try_from(chrono::Datelike::day(&date)).unwrap_or(0);
+        let month = u8::try_from(date.month()).unwrap_or(0);
+        let day = u8::try_from(date.day()).unwrap_or(0);
         bytes.extend_from_slice(&year.to_be_bytes());
         bytes.push(month);
         bytes.push(day);
@@ -123,8 +123,6 @@ pub fn encode_exchange_goid_hex(data: &[u8], exception_date: Option<NaiveDate>) 
 fn try_decode_exchange_goid_bytes(input: &str) -> Option<Vec<u8>> {
     // 1. Hex-encoded GlobalObjectId (Outlook / Graph iCalUId format).
     if input.len() >= MIN_GOID_LEN * 2
-        && input.len().is_multiple_of(2)
-        && input.bytes().all(|b| b.is_ascii_hexdigit())
         && let Some(decoded) = decode_hex(input)
         && decoded.starts_with(&EXCHANGE_GOID_PREFIX)
     {
@@ -167,10 +165,7 @@ fn extract_vcal_uid(bytes: &[u8]) -> Option<String> {
     let data_len = declared_size.min(available);
     let data = &bytes[MIN_GOID_LEN..MIN_GOID_LEN + data_len];
     let rest = data.strip_prefix(VCAL_UID_WRAPPER)?;
-    let trimmed = match rest.iter().position(|&b| b == 0) {
-        Some(pos) => &rest[..pos],
-        None => rest,
-    };
+    let trimmed = rest.split(|&b| b == 0).next().unwrap_or(rest);
     let s = std::str::from_utf8(trimmed).ok()?.trim();
     if s.is_empty() || s.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return None;

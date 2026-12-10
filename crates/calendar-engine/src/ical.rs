@@ -2,6 +2,7 @@
 //! parameter decoder, `VEVENT` / `VALARM` / `VTIMEZONE` model, and bidirectional
 //! `core_model::CalendarEvent` codec.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Duration, Utc};
@@ -195,18 +196,16 @@ pub fn unfold_ical_lines(raw: &str) -> Vec<String> {
 /// smuggle additional iCalendar properties.
 #[must_use]
 pub fn fold_ical_line(line: &str) -> String {
-    let clean_owned;
     let clean = if line.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
-        clean_owned = sanitize_ical_inline(line);
-        clean_owned.as_str()
+        Cow::Owned(sanitize_ical_inline(line))
     } else {
-        line
+        Cow::Borrowed(line)
     };
     if clean.len() <= ICAL_MAX_LINE_OCTETS {
-        return clean.to_owned();
+        return clean.into_owned();
     }
     let mut out = String::with_capacity(clean.len() + (clean.len() / 70) * 3);
-    let mut remaining = clean;
+    let mut remaining = clean.as_ref();
     let mut first = true;
 
     while !remaining.is_empty() {
@@ -226,15 +225,8 @@ pub fn fold_ical_line(line: &str) -> String {
         }
 
         let mut split_at = budget;
-        while split_at > 0 && !remaining.is_char_boundary(split_at) {
+        while !remaining.is_char_boundary(split_at) {
             split_at -= 1;
-        }
-        // Defensive fallback if a single char somehow exceeds budget (cannot happen for UTF-8 <= 4B).
-        if split_at == 0 {
-            split_at = remaining
-                .chars()
-                .next()
-                .map_or(remaining.len(), char::len_utf8);
         }
 
         if !first {
@@ -325,7 +317,7 @@ pub fn parse_ics(raw: &str) -> CalendarResult<VCalendar> {
             let comp = cl.value.trim().to_ascii_uppercase();
             match comp.as_str() {
                 "VCALENDAR" => saw_vcalendar = true,
-                "VTIMEZONE" => cur_tz = Some(vec![cl.clone()]),
+                "VTIMEZONE" => cur_tz = Some(vec![cl]),
                 "VEVENT" => {
                     cur_event_lines = Some(Vec::new());
                     cur_event_alarms.clear();
@@ -335,7 +327,7 @@ pub fn parse_ics(raw: &str) -> CalendarResult<VCalendar> {
                 }
                 _ => {
                     if let Some(tz) = cur_tz.as_mut() {
-                        tz.push(cl.clone());
+                        tz.push(cl);
                     }
                 }
             }
@@ -743,13 +735,13 @@ fn build_vevent(lines: Vec<ContentLine>, alarms: Vec<VAlarm>) -> CalendarResult<
     let end = match ends_at {
         Some(dt) => dt,
         None => {
-            let delta = if let Some(d) = duration {
-                d
-            } else if all_day {
-                Duration::days(1)
-            } else {
-                Duration::hours(1)
-            };
+            let delta = duration.unwrap_or_else(|| {
+                if all_day {
+                    Duration::days(1)
+                } else {
+                    Duration::hours(1)
+                }
+            });
             start
                 .checked_add_signed(delta)
                 .ok_or_else(|| CalendarError::InvalidIcal {

@@ -92,11 +92,11 @@ pub struct ExpansionResult {
 
 /// Parses an RFC 5545 `RRULE` value string (with or without leading `RRULE:`).
 pub fn parse_rrule(raw: &str) -> CalendarResult<RRule> {
-    let rule_str = raw
-        .trim()
+    let trimmed = raw.trim();
+    let rule_str = trimmed
         .strip_prefix("RRULE:")
-        .or_else(|| raw.trim().strip_prefix("rrule:"))
-        .unwrap_or_else(|| raw.trim());
+        .or_else(|| trimmed.strip_prefix("rrule:"))
+        .unwrap_or(trimmed);
 
     let mut freq = None;
     let mut interval = 1u32;
@@ -266,7 +266,7 @@ pub fn expand_event_in_window(
     let exdate_set: BTreeSet<DateTime<Utc>> = exdates.iter().copied().collect();
     let exdate_dates: BTreeSet<NaiveDate> = exdates.iter().map(DateTime::date_naive).collect();
 
-    let (candidate_starts, truncated) = if let Some(rrule_str) = &event.rrule {
+    let (candidate_starts, mut truncated) = if let Some(rrule_str) = &event.rrule {
         let rrule = parse_rrule(rrule_str)?;
         generate_rrule_starts(
             event.starts_at,
@@ -287,7 +287,6 @@ pub fn expand_event_in_window(
 
     let mut occurrences = Vec::new();
     let mut consumed_overrides = BTreeSet::new();
-    let mut truncated = truncated;
 
     for start in all_starts {
         if is_excluded(start, event.all_day, &exdate_set, &exdate_dates) {
@@ -500,19 +499,22 @@ struct PeriodCandidates {
     dates: Vec<NaiveDate>,
 }
 
+impl PeriodCandidates {
+    const fn empty() -> Self {
+        Self {
+            anchor: None,
+            dates: Vec::new(),
+        }
+    }
+}
+
 fn daily_period(start: NaiveDate, idx: i64, rule: &RRule) -> PeriodCandidates {
     let offset = idx.saturating_mul(i64::from(rule.interval));
     let Some(delta) = Duration::try_days(offset) else {
-        return PeriodCandidates {
-            anchor: None,
-            dates: Vec::new(),
-        };
+        return PeriodCandidates::empty();
     };
     let Some(date) = start.checked_add_signed(delta) else {
-        return PeriodCandidates {
-            anchor: None,
-            dates: Vec::new(),
-        };
+        return PeriodCandidates::empty();
     };
     let matches_month = rule.by_month.is_empty() || rule.by_month.contains(&date.month());
     let matches_mday = rule.by_month_day.is_empty()
@@ -536,25 +538,16 @@ fn daily_period(start: NaiveDate, idx: i64, rule: &RRule) -> PeriodCandidates {
 fn weekly_period(start: NaiveDate, idx: i64, rule: &RRule) -> PeriodCandidates {
     let week_start_offset = i64::from(weekday_distance(rule.wkst, start.weekday()));
     let Some(base_week_start) = start.checked_sub_signed(Duration::days(week_start_offset)) else {
-        return PeriodCandidates {
-            anchor: None,
-            dates: Vec::new(),
-        };
+        return PeriodCandidates::empty();
     };
     let offset_days = idx
         .saturating_mul(i64::from(rule.interval))
         .saturating_mul(7);
     let Some(delta) = Duration::try_days(offset_days) else {
-        return PeriodCandidates {
-            anchor: None,
-            dates: Vec::new(),
-        };
+        return PeriodCandidates::empty();
     };
     let Some(week_start) = base_week_start.checked_add_signed(delta) else {
-        return PeriodCandidates {
-            anchor: None,
-            dates: Vec::new(),
-        };
+        return PeriodCandidates::empty();
     };
 
     let target_weekdays: Vec<Weekday> = if rule.by_day.is_empty() {
@@ -591,10 +584,7 @@ fn monthly_period(start: NaiveDate, idx: i64, rule: &RRule) -> PeriodCandidates 
     let year_i64 = total_months.div_euclid(12);
     let month_u32 = (total_months.rem_euclid(12) as u32) + 1;
     let Ok(year) = i32::try_from(year_i64) else {
-        return PeriodCandidates {
-            anchor: None,
-            dates: Vec::new(),
-        };
+        return PeriodCandidates::empty();
     };
     let anchor = NaiveDate::from_ymd_opt(year, month_u32, 1);
     if !rule.by_month.is_empty() && !rule.by_month.contains(&month_u32) {
@@ -605,29 +595,7 @@ fn monthly_period(start: NaiveDate, idx: i64, rule: &RRule) -> PeriodCandidates 
     }
 
     let mut set = BTreeSet::new();
-    if !rule.by_day.is_empty() {
-        for bd in &rule.by_day {
-            for date in matching_byday_in_month(year, month_u32, *bd) {
-                if rule.by_month_day.is_empty()
-                    || rule
-                        .by_month_day
-                        .iter()
-                        .any(|&d| matches_month_day(date, d))
-                {
-                    set.insert(date);
-                }
-            }
-        }
-    } else if !rule.by_month_day.is_empty() {
-        for &md in &rule.by_month_day {
-            if let Some(date) = resolve_month_day(year, month_u32, md) {
-                set.insert(date);
-            }
-        }
-    } else if let Some(date) = NaiveDate::from_ymd_opt(year, month_u32, start.day()) {
-        set.insert(date);
-    }
-
+    collect_month_candidates(year, month_u32, start.day(), rule, &mut set);
     PeriodCandidates {
         anchor,
         dates: set.into_iter().collect(),
@@ -638,13 +606,10 @@ fn yearly_period(start: NaiveDate, idx: i64, rule: &RRule) -> PeriodCandidates {
     let year_i64 =
         i64::from(start.year()).saturating_add(idx.saturating_mul(i64::from(rule.interval)));
     let Ok(year) = i32::try_from(year_i64) else {
-        return PeriodCandidates {
-            anchor: None,
-            dates: Vec::new(),
-        };
+        return PeriodCandidates::empty();
     };
     let anchor = NaiveDate::from_ymd_opt(year, 1, 1);
-    let months: Vec<u32> = if rule.by_month.is_empty() {
+    let months = if rule.by_month.is_empty() {
         vec![start.month()]
     } else {
         rule.by_month.clone()
@@ -652,33 +617,43 @@ fn yearly_period(start: NaiveDate, idx: i64, rule: &RRule) -> PeriodCandidates {
 
     let mut set = BTreeSet::new();
     for month in months {
-        if !rule.by_day.is_empty() {
-            for bd in &rule.by_day {
-                for date in matching_byday_in_month(year, month, *bd) {
-                    if rule.by_month_day.is_empty()
-                        || rule
-                            .by_month_day
-                            .iter()
-                            .any(|&d| matches_month_day(date, d))
-                    {
-                        set.insert(date);
-                    }
-                }
-            }
-        } else if !rule.by_month_day.is_empty() {
-            for &md in &rule.by_month_day {
-                if let Some(date) = resolve_month_day(year, month, md) {
-                    set.insert(date);
-                }
-            }
-        } else if let Some(date) = NaiveDate::from_ymd_opt(year, month, start.day()) {
-            set.insert(date);
-        }
+        collect_month_candidates(year, month, start.day(), rule, &mut set);
     }
 
     PeriodCandidates {
         anchor,
         dates: set.into_iter().collect(),
+    }
+}
+
+fn collect_month_candidates(
+    year: i32,
+    month: u32,
+    start_day: u32,
+    rule: &RRule,
+    out: &mut BTreeSet<NaiveDate>,
+) {
+    if !rule.by_day.is_empty() {
+        for bd in &rule.by_day {
+            for date in matching_byday_in_month(year, month, *bd) {
+                if rule.by_month_day.is_empty()
+                    || rule
+                        .by_month_day
+                        .iter()
+                        .any(|&d| matches_month_day(date, d))
+                {
+                    out.insert(date);
+                }
+            }
+        }
+    } else if !rule.by_month_day.is_empty() {
+        for &md in &rule.by_month_day {
+            if let Some(date) = resolve_month_day(year, month, md) {
+                out.insert(date);
+            }
+        }
+    } else if let Some(date) = NaiveDate::from_ymd_opt(year, month, start_day) {
+        out.insert(date);
     }
 }
 

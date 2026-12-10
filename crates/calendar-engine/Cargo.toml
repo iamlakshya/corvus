@@ -13,7 +13,6 @@ workspace = true
 [dependencies]
 async-trait.workspace = true
 base64 = "0.22"
-bytes.workspace = true
 chrono.workspace = true
 core-model.workspace = true
 engine.workspace = true
@@ -26,10 +25,9 @@ serde_json.workspace = true
 sha2 = "0.10"
 storage-core.workspace = true
 thiserror.workspace = true
-tokio = { version = "1", features = ["rt", "sync", "time"] }
-tracing = "0.1"
 url = { version = "2", features = ["serde"] }
 uuid.workspace = true
 
 [dev-dependencies]
+bytes.workspace = true
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }

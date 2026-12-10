@@ -145,16 +145,7 @@ impl ScopedCalendar {
             Some(&res_id),
         )
         .await?;
-        self.workspace
-            .storage()
-            .calendar
-            .get_calendar(calendar_id)
-            .await?
-            .filter(|c| c.account_id == self.account.id)
-            .ok_or(CorvusError::NotFound {
-                resource: "calendar",
-                id: res_id,
-            })
+        self.require_owned_calendar(calendar_id).await
     }
 
     /// Pulls calendars from the registered [`CalendarDriver`] and persists them (`CALENDAR_WRITE`).
@@ -166,15 +157,7 @@ impl ScopedCalendar {
             None,
         )
         .await?;
-        let driver = self
-            .calendar_driver()
-            .ok_or_else(|| CorvusError::Validation {
-                code: "calendar.no_driver".to_owned(),
-                detail: format!(
-                    "no CalendarDriver registered for account '{}'",
-                    self.account.id
-                ),
-            })?;
+        let driver = self.require_driver()?;
         let mut cals = driver.sync_calendars(&self.driver_ctx()).await?;
         for cal in &mut cals {
             cal.account_id = self.account.id;
@@ -207,15 +190,7 @@ impl ScopedCalendar {
             Some(calendar_remote_id),
         )
         .await?;
-        let driver = self
-            .calendar_driver()
-            .ok_or_else(|| CorvusError::Validation {
-                code: "calendar.no_driver".to_owned(),
-                detail: format!(
-                    "no CalendarDriver registered for account '{}'",
-                    self.account.id
-                ),
-            })?;
+        let driver = self.require_driver()?;
         let batch = driver
             .sync_events(&self.driver_ctx(), calendar_remote_id, checkpoint)
             .await?;
@@ -331,17 +306,7 @@ impl ScopedCalendar {
         )
         .await?;
 
-        let mut event = self
-            .workspace
-            .storage()
-            .calendar
-            .get_event(event_id)
-            .await?
-            .filter(|e| e.account_id == self.account.id)
-            .ok_or_else(|| CorvusError::NotFound {
-                resource: "calendar_event",
-                id: evt_id_str.clone(),
-            })?;
+        let mut event = self.require_owned_event(event_id).await?;
         let _ = self.require_writable_calendar(event.calendar_id).await?;
 
         let mut edited = EditedFields::empty();
@@ -384,10 +349,11 @@ impl ScopedCalendar {
             event.updated_at = Utc::now();
         }
 
-        let patched_ics = match patch.base_raw_ics.as_deref() {
-            Some(raw) => Some(patch_ics_surgically(raw, &event, edited)?),
-            None => None,
-        };
+        let patched_ics = patch
+            .base_raw_ics
+            .as_deref()
+            .map(|raw| patch_ics_surgically(raw, &event, edited))
+            .transpose()?;
 
         if let (Some(driver), Some(remote_cal)) = (self.calendar_driver(), calendar_remote_id)
             && !edited.is_empty()
@@ -433,17 +399,7 @@ impl ScopedCalendar {
         )
         .await?;
 
-        let existing = self
-            .workspace
-            .storage()
-            .calendar
-            .get_event(event_id)
-            .await?
-            .filter(|e| e.account_id == self.account.id)
-            .ok_or_else(|| CorvusError::NotFound {
-                resource: "calendar_event",
-                id: evt_id_str.clone(),
-            })?;
+        let existing = self.require_owned_event(event_id).await?;
         let _ = self.require_writable_calendar(existing.calendar_id).await?;
 
         if let (Some(driver), Some(cal_remote)) = (self.calendar_driver(), calendar_remote_id) {
@@ -483,16 +439,8 @@ impl ScopedCalendar {
         )
         .await?;
         let series = self
-            .workspace
-            .storage()
-            .calendar
-            .get_event(override_entry.series_event_id)
-            .await?
-            .filter(|e| e.account_id == self.account.id)
-            .ok_or(CorvusError::NotFound {
-                resource: "calendar_event",
-                id: id_str,
-            })?;
+            .require_owned_event(override_entry.series_event_id)
+            .await?;
         let _ = self.require_writable_calendar(series.calendar_id).await?;
         self.workspace
             .storage()
@@ -609,6 +557,30 @@ impl ScopedCalendar {
         self.record_audit(operation, "reminder", Some(&updated.id), "calendar:write")
             .await?;
         Ok(updated)
+    }
+
+    fn require_driver(&self) -> Result<Arc<dyn CalendarDriver>, CorvusError> {
+        self.calendar_driver()
+            .ok_or_else(|| CorvusError::Validation {
+                code: "calendar.no_driver".to_owned(),
+                detail: format!(
+                    "no CalendarDriver registered for account '{}'",
+                    self.account.id
+                ),
+            })
+    }
+
+    async fn require_owned_event(&self, event_id: EventId) -> Result<CalendarEvent, CorvusError> {
+        self.workspace
+            .storage()
+            .calendar
+            .get_event(event_id)
+            .await?
+            .filter(|e| e.account_id == self.account.id)
+            .ok_or_else(|| CorvusError::NotFound {
+                resource: "calendar_event",
+                id: event_id.to_string(),
+            })
     }
 
     pub(crate) async fn require_owned_calendar(

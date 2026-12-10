@@ -25,7 +25,7 @@ use crate::drivers::{
 };
 use crate::ical::parse_ics;
 use crate::jscalendar::{
-    JsCalendarEvent, build_jscalendar_patch, calendar_event_to_jscalendar,
+    JsCalendarEvent, build_jscalendar_patch, calendar_event_to_jscalendar, format_js_part_stat,
     jscalendar_to_calendar_event,
 };
 
@@ -468,13 +468,7 @@ impl CalendarDriver for JmapCalendarDriver {
         let part_stat = ev
             .attendees
             .first()
-            .map_or("accepted", |a| match a.part_stat {
-                core_model::PartStat::Accepted => "accepted",
-                core_model::PartStat::Declined => "declined",
-                core_model::PartStat::Tentative => "tentative",
-                core_model::PartStat::Delegated => "delegated",
-                core_model::PartStat::NeedsAction => "needs-action",
-            });
+            .map_or("accepted", |a| format_js_part_stat(a.part_stat));
 
         let mut updates = Map::new();
         updates.insert(
@@ -563,11 +557,15 @@ fn extract_events_from_get(
             .and_then(Value::as_str)
             .or_else(|| item.get("uid").and_then(Value::as_str))
             .unwrap_or("unknown");
-        if let Ok(js) = serde_json::from_value::<JsCalendarEvent>(item.clone()) {
-            let evt_id = deterministic_event_id("jmap_cal", account_id, remote_id);
-            if let Ok(ev) = jscalendar_to_calendar_event(&js, evt_id, cal_id, account_id) {
-                out.push(ev);
-            }
+        if let Ok(js) = serde_json::from_value::<JsCalendarEvent>(item.clone())
+            && let Ok(ev) = jscalendar_to_calendar_event(
+                &js,
+                deterministic_event_id("jmap_cal", account_id, remote_id),
+                cal_id,
+                account_id,
+            )
+        {
+            out.push(ev);
         }
     }
 }

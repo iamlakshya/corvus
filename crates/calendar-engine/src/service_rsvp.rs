@@ -55,7 +55,7 @@ impl ScopedCalendar {
                     driver_caps,
                     &self.effective,
                     self.workspace.principal().send_mode,
-                    req.local_only,
+                    false,
                 )
             })
         };

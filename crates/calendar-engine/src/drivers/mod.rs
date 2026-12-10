@@ -10,6 +10,8 @@ pub mod graph_cal;
 mod graph_models;
 pub mod jmap_cal;
 
+use std::fmt::Write as _;
+
 use core_model::{AccountId, CalendarId, EventId};
 use engine::{DriverCtx, DriverError, DriverResult};
 use reqwest::{Method, StatusCode};
@@ -182,13 +184,7 @@ pub fn validate_path_segment(label: &str, segment: &str) -> DriverResult<()> {
         });
     }
     let decoded = percent_decode_ascii_lossy(segment);
-    if segment == "."
-        || segment == ".."
-        || decoded == "."
-        || decoded == ".."
-        || decoded.contains('/')
-        || decoded.contains('\\')
-    {
+    if decoded == "." || decoded == ".." || decoded.contains('/') || decoded.contains('\\') {
         return Err(DriverError::InvalidInput {
             detail: format!("refusing dot-segment or traversal in {label}"),
         });
@@ -284,15 +280,10 @@ fn check_no_dot_segments_in_raw_path(raw_href: &str) -> DriverResult<()> {
         if seg.is_empty() {
             continue;
         }
-        if seg == "." || seg == ".." {
-            return Err(DriverError::InvalidInput {
-                detail: format!("refusing dot-segment in href '{raw_href}'"),
-            });
-        }
         let decoded = percent_decode_ascii_lossy(seg);
         if decoded == "." || decoded == ".." || decoded.contains('/') || decoded.contains('\\') {
             return Err(DriverError::InvalidInput {
-                detail: format!("refusing encoded traversal segment in href '{raw_href}'"),
+                detail: format!("refusing dot-segment or traversal in href '{raw_href}'"),
             });
         }
     }
@@ -341,7 +332,6 @@ pub fn encode_path_segment(segment: &str) -> String {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
             encoded.push(char::from(byte));
         } else {
-            use std::fmt::Write as _;
             let _ = write!(encoded, "%{byte:02X}");
         }
     }

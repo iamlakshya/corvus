@@ -12,7 +12,7 @@
 use std::sync::RwLock;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use core_model::{Calendar, CalendarEvent};
 use engine::{
     CalendarCapabilities, CalendarDriver, DriverCtx, DriverError, DriverResult, SchedulingPayload,
@@ -440,7 +440,7 @@ impl CalendarDriver for CalDavDriver {
         let xml = self
             .send_dav_xml(ctx, "PROPFIND", &home_url, Some("1"), propfind_body)
             .await?;
-        let now: DateTime<Utc> = Utc::now();
+        let now = Utc::now();
         let mut calendars = Vec::new();
         for resp in parse_multistatus(&xml) {
             if !resp.is_calendar {
@@ -749,9 +749,7 @@ fn parse_multistatus_with_token(xml: &str) -> (Vec<DavResponse>, Option<String>)
                         (_, "calendar-color") if !val.is_empty() => r.color = Some(val),
                         (_, "calendar-timezone") if !val.is_empty() => r.timezone = Some(val),
                         (_, "getetag") if !val.is_empty() => r.etag = Some(val),
-                        (_, "calendar-data") if !text_buf.trim().is_empty() => {
-                            r.calendar_data = Some(text_buf.trim().to_owned());
-                        }
+                        (_, "calendar-data") if !val.is_empty() => r.calendar_data = Some(val),
                         _ => {}
                     }
                 }

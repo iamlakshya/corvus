@@ -324,7 +324,6 @@ fn find_target_vevent_span(
     recurrence_id: Option<&str>,
 ) -> Option<(usize, usize)> {
     let mut idx = 0usize;
-    let mut first_master: Option<(usize, usize)> = None;
 
     while idx < lines.len() {
         if lines[idx].name == "BEGIN" && lines[idx].value.trim().eq_ignore_ascii_case("VEVENT") {
@@ -355,7 +354,6 @@ fn find_target_vevent_span(
                         return Some((start, end_idx));
                     }
                     (None, None) => return Some((start, end_idx)),
-                    (_, None) if first_master.is_none() => first_master = Some((start, end_idx)),
                     _ => {}
                 }
             }
@@ -363,11 +361,7 @@ fn find_target_vevent_span(
         idx += 1;
     }
 
-    if recurrence_id.is_none() {
-        first_master
-    } else {
-        None
-    }
+    None
 }
 
 fn apply_surgical_property_edits(
@@ -440,7 +434,6 @@ fn apply_surgical_property_edits(
         }
     }
 
-    // Update DTSTAMP & SEQUENCE on surgical mutation.
     upsert_single_prop(
         props,
         ContentLine::new("DTSTAMP", format_ical_utc(Utc::now())),
@@ -450,11 +443,7 @@ fn apply_surgical_property_edits(
         .find(|p| p.name == "SEQUENCE")
         .and_then(|p| p.value.trim().parse::<u32>().ok())
         .unwrap_or(0);
-    let next_seq = if updated.sequence > existing_seq {
-        updated.sequence
-    } else {
-        existing_seq.saturating_add(1)
-    };
+    let next_seq = updated.sequence.max(existing_seq.saturating_add(1));
     upsert_single_prop(props, ContentLine::new("SEQUENCE", next_seq.to_string()));
 }
 

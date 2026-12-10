@@ -20,7 +20,7 @@ use engine::{
     SyncBatch, VerifiedOutbound,
 };
 use reqwest::{Method, StatusCode};
-use serde_json::{Value, json};
+use serde_json::{Map, Value};
 use url::Url;
 
 use crate::drivers::graph_models::{
@@ -235,12 +235,12 @@ impl GraphCalendarDriver {
             ),
             &[],
         )?;
-        let mut body = json!({ "sendResponse": send_response });
-        if let Some(c) = comment
-            && let Some(obj) = body.as_object_mut()
-        {
-            obj.insert("comment".to_owned(), Value::String(c.to_owned()));
+        let mut body = Map::new();
+        body.insert("sendResponse".to_owned(), Value::Bool(send_response));
+        if let Some(c) = comment {
+            body.insert("comment".to_owned(), Value::String(c.to_owned()));
         }
+        let body = Value::Object(body);
         let _ = self
             .send_json(
                 ctx,

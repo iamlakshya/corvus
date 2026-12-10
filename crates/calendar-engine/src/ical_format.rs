@@ -1,5 +1,7 @@
 //! RFC 5545 date/time, duration, text/parameter escaping, and enum token helpers.
 
+use std::fmt::Write as _;
+
 use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use core_model::{EventStatus, EventTransparency, PartStat};
 
@@ -142,18 +144,18 @@ pub fn format_ical_duration(dur: Duration) -> String {
 
     let mut out = format!("{sign}P");
     if days > 0 {
-        out.push_str(&format!("{days}D"));
+        let _ = write!(out, "{days}D");
     }
     if hours > 0 || mins > 0 || secs > 0 || days == 0 {
         out.push('T');
         if hours > 0 {
-            out.push_str(&format!("{hours}H"));
+            let _ = write!(out, "{hours}H");
         }
         if mins > 0 {
-            out.push_str(&format!("{mins}M"));
+            let _ = write!(out, "{mins}M");
         }
         if secs > 0 || (days == 0 && hours == 0 && mins == 0) {
-            out.push_str(&format!("{secs}S"));
+            let _ = write!(out, "{secs}S");
         }
     }
     out
@@ -286,11 +288,9 @@ pub(crate) fn split_unquoted(input: &str, delim: char) -> Vec<String> {
 }
 
 pub(crate) fn strip_outer_quotes(s: &str) -> &str {
-    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
-        &s[1..s.len() - 1]
-    } else {
-        s
-    }
+    s.strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .unwrap_or(s)
 }
 
 pub(crate) fn escape_param_value(s: &str) -> String {

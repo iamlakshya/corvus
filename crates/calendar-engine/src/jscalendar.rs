@@ -105,32 +105,16 @@ pub struct JsCalendarEvent {
 /// Converts a canonical [`CalendarEvent`] into an RFC 8984 [`JsCalendarEvent`].
 #[must_use]
 pub fn calendar_event_to_jscalendar(event: &CalendarEvent) -> JsCalendarEvent {
-    let mut locations = BTreeMap::new();
-    if let Some(loc) = &event.location {
-        locations.insert(
-            "loc-1".to_owned(),
-            JsLocation {
-                kind: default_location_type(),
-                name: Some(loc.clone()),
-                description: None,
-            },
-        );
-    }
-
-    let mut virtual_locations = BTreeMap::new();
-    if let Some(url) = &event.join_url {
-        let mut features = BTreeMap::new();
-        features.insert("video".to_owned(), true);
-        virtual_locations.insert(
-            "vloc-1".to_owned(),
-            JsVirtualLocation {
-                kind: default_vloc_type(),
-                name: Some("Online Meeting".to_owned()),
-                uri: url.clone(),
-                features,
-            },
-        );
-    }
+    let locations = event
+        .location
+        .as_deref()
+        .map(single_js_location)
+        .unwrap_or_default();
+    let virtual_locations = event
+        .join_url
+        .as_deref()
+        .map(single_js_virtual_location)
+        .unwrap_or_default();
 
     let participants = build_js_participants(event);
 
@@ -248,15 +232,14 @@ pub fn jscalendar_to_calendar_event(
         _ => EventStatus::Confirmed,
     };
 
-    let transparency = match js
+    let transparency = if js
         .free_busy_status
         .as_deref()
-        .unwrap_or("busy")
-        .to_ascii_lowercase()
-        .as_str()
+        .is_some_and(|s| s.eq_ignore_ascii_case("free"))
     {
-        "free" => EventTransparency::Transparent,
-        _ => EventTransparency::Opaque,
+        EventTransparency::Transparent
+    } else {
+        EventTransparency::Opaque
     };
 
     let now = Utc::now();
@@ -303,16 +286,7 @@ pub fn build_jscalendar_patch(event: &CalendarEvent, edited: EditedFields) -> Ma
     }
     if edited.contains(EditedFields::LOCATION) {
         if let Some(loc) = &event.location {
-            let mut locs = BTreeMap::new();
-            locs.insert(
-                "loc-1".to_owned(),
-                JsLocation {
-                    kind: default_location_type(),
-                    name: Some(loc.clone()),
-                    description: None,
-                },
-            );
-            if let Ok(val) = serde_json::to_value(locs) {
+            if let Ok(val) = serde_json::to_value(single_js_location(loc)) {
                 patch.insert("locations".to_owned(), val);
             }
         } else {
@@ -338,19 +312,7 @@ pub fn build_jscalendar_patch(event: &CalendarEvent, edited: EditedFields) -> Ma
     }
     if edited.contains(EditedFields::JOIN_URL) {
         if let Some(url) = &event.join_url {
-            let mut vlocs = BTreeMap::new();
-            let mut features = BTreeMap::new();
-            features.insert("video".to_owned(), true);
-            vlocs.insert(
-                "vloc-1".to_owned(),
-                JsVirtualLocation {
-                    kind: default_vloc_type(),
-                    name: Some("Online Meeting".to_owned()),
-                    uri: url.clone(),
-                    features,
-                },
-            );
-            if let Ok(val) = serde_json::to_value(vlocs) {
+            if let Ok(val) = serde_json::to_value(single_js_virtual_location(url)) {
                 patch.insert("virtualLocations".to_owned(), val);
             }
         } else {
@@ -437,7 +399,30 @@ fn parse_js_part_stat(raw: Option<&str>) -> PartStat {
     }
 }
 
-const fn format_js_part_stat(stat: PartStat) -> &'static str {
+fn single_js_location(loc: &str) -> BTreeMap<String, JsLocation> {
+    BTreeMap::from([(
+        "loc-1".to_owned(),
+        JsLocation {
+            kind: default_location_type(),
+            name: Some(loc.to_owned()),
+            description: None,
+        },
+    )])
+}
+
+fn single_js_virtual_location(url: &str) -> BTreeMap<String, JsVirtualLocation> {
+    BTreeMap::from([(
+        "vloc-1".to_owned(),
+        JsVirtualLocation {
+            kind: default_vloc_type(),
+            name: Some("Online Meeting".to_owned()),
+            uri: url.to_owned(),
+            features: BTreeMap::from([("video".to_owned(), true)]),
+        },
+    )])
+}
+
+pub(crate) const fn format_js_part_stat(stat: PartStat) -> &'static str {
     match stat {
         PartStat::NeedsAction => "needs-action",
         PartStat::Accepted => "accepted",

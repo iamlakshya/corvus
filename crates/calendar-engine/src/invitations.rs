@@ -299,7 +299,8 @@ pub fn build_imip_reply(
     }
     lines.push(att_line);
 
-    if let Some(note) = comment.filter(|c| !c.trim().is_empty()) {
+    let trimmed_comment = comment.filter(|c| !c.trim().is_empty());
+    if let Some(note) = trimmed_comment {
         lines.push(ContentLine::new("COMMENT", escape_ical_text(note)));
     }
 
@@ -310,13 +311,11 @@ pub fn build_imip_reply(
 
     let clean_summary = sanitize_header_value(&invitation.summary);
     let subject = format!("{stat_label}: {clean_summary}");
-    let body_text = match comment.filter(|c| !c.trim().is_empty()) {
+    let body_text = match trimmed_comment {
         Some(note) => format!(
-            "{clean_responder} has responded '{stat_label}' to '{clean_summary}'.\r\n\r\nComment: {note}\r\n",
+            "{clean_responder} has responded '{stat_label}' to '{clean_summary}'.\r\n\r\nComment: {note}\r\n"
         ),
-        None => {
-            format!("{clean_responder} has responded '{stat_label}' to '{clean_summary}'.\r\n",)
-        }
+        None => format!("{clean_responder} has responded '{stat_label}' to '{clean_summary}'.\r\n"),
     };
 
     let boundary = format!("corvus-imip-{}", uuid::Uuid::now_v7());

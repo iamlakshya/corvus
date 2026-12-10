@@ -213,17 +213,15 @@ impl GoogleCalendarHybridDriver {
 
         for _ in 0..200 {
             check_cancelled(ctx).map_err(EventsSyncError::Driver)?;
-            let mut query: Vec<(&str, String)> = Vec::new();
+            let mut query: Vec<(&str, &str)> = Vec::with_capacity(2);
             if let Some(st) = sync_token.filter(|s| !s.trim().is_empty()) {
-                query.push(("syncToken", st.to_owned()));
+                query.push(("syncToken", st));
             } else {
-                query.push(("showDeleted", "true".to_owned()));
+                query.push(("showDeleted", "true"));
             }
-            if let Some(pt) = &page_token {
-                query.push(("pageToken", pt.clone()));
+            if let Some(pt) = page_token.as_deref() {
+                query.push(("pageToken", pt));
             }
-            let query_refs: Vec<(&str, &str)> =
-                query.iter().map(|(k, v)| (*k, v.as_str())).collect();
 
             let url = build_api_url(
                 &self.base_url,
@@ -231,7 +229,7 @@ impl GoogleCalendarHybridDriver {
                     "calendars/{}/events",
                     encode_path_segment(calendar_remote_id)
                 ),
-                &query_refs,
+                &query,
             )
             .map_err(EventsSyncError::Driver)?;
 
@@ -678,11 +676,15 @@ fn google_event_to_model(
     account_id: AccountId,
 ) -> Option<CalendarEvent> {
     let (starts_at, all_day, timezone) = parse_google_time(item.start.as_ref())?;
-    let (ends_at, _, _) = parse_google_time(item.end.as_ref()).unwrap_or((
-        starts_at + chrono::Duration::hours(1),
-        all_day,
-        timezone.clone(),
-    ));
+    let (ends_at, _, _) = parse_google_time(item.end.as_ref()).unwrap_or_else(|| {
+        (
+            starts_at
+                .checked_add_signed(chrono::Duration::hours(1))
+                .unwrap_or(starts_at),
+            all_day,
+            timezone.clone(),
+        )
+    });
 
     let join_url = item
         .conference_data
