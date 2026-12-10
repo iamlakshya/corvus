@@ -254,9 +254,8 @@ pub fn parse_byte_size(raw: &str) -> Option<u64> {
     Some(scaled as u64)
 }
 
-/// Parses an ISO date (`YYYY-MM-DD`, `YYYY/MM/DD`), RFC 3339 timestamp, or
-/// relative duration (`7d`, `2m`, `1y`, `12h`, `3w`) relative to `now`.
-pub fn parse_date_or_duration(raw: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+/// Parses an absolute RFC 3339 timestamp or ISO date (`YYYY-MM-DD`, `YYYY/MM/DD`) as UTC.
+pub(crate) fn parse_absolute_timestamp(raw: &str) -> Option<DateTime<Utc>> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -271,7 +270,13 @@ pub fn parse_date_or_duration(raw: &str, now: DateTime<Utc>) -> Option<DateTime<
             return Some(DateTime::<Utc>::from_naive_utc_and_offset(naive_dt, Utc));
         }
     }
-    parse_relative_duration(trimmed, now)
+    None
+}
+
+/// Parses an ISO date (`YYYY-MM-DD`, `YYYY/MM/DD`), RFC 3339 timestamp, or
+/// relative duration (`7d`, `2m`, `1y`, `12h`, `3w`) relative to `now`.
+pub fn parse_date_or_duration(raw: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    parse_absolute_timestamp(raw).or_else(|| parse_relative_duration(raw, now))
 }
 
 /// Parses a relative duration token (`7d`, `2m`, `1y`, `12h`, `3w`) subtracted from `now`.

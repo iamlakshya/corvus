@@ -2,13 +2,13 @@
 //! candidates against [`core_model::Message`], [`core_model::MessageBody`],
 //! container/label metadata, and attachment filenames.
 
-use chrono::{DateTime, NaiveDate, Utc};
 use core_model::{
     AttachmentMeta, Container, EmailAddress, Keyword, Label, Message, MessageBody, MessageCategory,
     ProfileId, SearchExpr, StandardContainerRole,
 };
 
 use crate::search::parser::{MAX_DEPTH, RichFilterField, RichSearchExpr, parse_byte_size};
+use crate::search::parser_lexer::parse_absolute_timestamp;
 use crate::threading::normalize_rfc_message_id;
 
 /// Optional account-level context enriching local AST evaluation for container
@@ -166,10 +166,10 @@ fn eval_filter(
             is_imp == parse_bool_str(trimmed)
         }
         RichFilterField::Before => {
-            parse_filter_timestamp(trimmed).is_some_and(|ts| message.received_at < ts)
+            parse_absolute_timestamp(trimmed).is_some_and(|ts| message.received_at < ts)
         }
         RichFilterField::After => {
-            parse_filter_timestamp(trimmed).is_some_and(|ts| message.received_at >= ts)
+            parse_absolute_timestamp(trimmed).is_some_and(|ts| message.received_at >= ts)
         }
         RichFilterField::LargerThan => {
             parse_byte_size(trimmed).is_some_and(|bytes| message.size_bytes > bytes)
@@ -286,7 +286,7 @@ fn matches_filename(message: &Message, ctx: &LocalEvalContext<'_>, needle: &str)
     if !message.has_attachments {
         return false;
     }
-    // Without loaded attachment metadata, check snippet as fallback only if exact filename present.
+    // Fallback to snippet when attachment metadata is not loaded.
     message
         .snippet
         .as_deref()
@@ -311,16 +311,13 @@ fn matches_free_text(needle: &str, message: &Message, body: Option<&MessageBody>
     if all_participants(message).any(|addr| matches_email(addr, needle)) {
         return true;
     }
-    if let Some(b) = body
-        && (contains_case_insensitive(&b.latest_text, needle)
+    body.is_some_and(|b| {
+        contains_case_insensitive(&b.latest_text, needle)
             || contains_case_insensitive(&b.latest_markdown, needle)
             || b.raw_text
                 .as_deref()
-                .is_some_and(|raw| contains_case_insensitive(raw, needle)))
-    {
-        return true;
-    }
-    false
+                .is_some_and(|raw| contains_case_insensitive(raw, needle))
+    })
 }
 
 fn matches_phrase(phrase: &str, message: &Message, body: Option<&MessageBody>) -> bool {
@@ -341,17 +338,14 @@ fn matches_phrase(phrase: &str, message: &Message, body: Option<&MessageBody>) -
     {
         return true;
     }
-    if let Some(b) = body
-        && (check(&b.latest_text)
+    body.is_some_and(|b| {
+        check(&b.latest_text)
             || check(&b.latest_markdown)
-            || b.raw_text.as_deref().is_some_and(check))
-    {
-        return true;
-    }
-    false
+            || b.raw_text.as_deref().is_some_and(check)
+    })
 }
 
-fn all_participants(message: &Message) -> impl Iterator<Item = &EmailAddress> {
+pub(super) fn all_participants(message: &Message) -> impl Iterator<Item = &EmailAddress> {
     message
         .from
         .iter()
@@ -407,21 +401,6 @@ pub(crate) fn parse_bool_str(val: &str) -> bool {
         val.trim().to_ascii_lowercase().as_str(),
         "0" | "false" | "no" | "off"
     )
-}
-
-pub(crate) fn parse_filter_timestamp(raw: &str) -> Option<DateTime<Utc>> {
-    let trimmed = raw.trim();
-    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
-        return Some(dt.with_timezone(&Utc));
-    }
-    for fmt in ["%Y-%m-%d", "%Y/%m/%d"] {
-        if let Ok(date) = NaiveDate::parse_from_str(trimmed, fmt)
-            && let Some(naive_dt) = date.and_hms_opt(0, 0, 0)
-        {
-            return Some(DateTime::<Utc>::from_naive_utc_and_offset(naive_dt, Utc));
-        }
-    }
-    None
 }
 
 fn category_name(cat: MessageCategory) -> &'static str {

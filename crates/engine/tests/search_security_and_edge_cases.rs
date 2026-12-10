@@ -832,55 +832,30 @@ async fn embeddings_dos_bounds_and_api_key_redaction() {
     // 5. Dimensions cap, URL credential rejection, scheme rejection, and CR/LF API key rejection
     assert!(HashDeterministicEmbedder::new(MAX_EMBEDDING_DIMENSIONS + 1).is_err());
 
+    let ok_transport = Arc::new(EchoSecretTransport {
+        status: 200,
+        body: String::new(),
+    });
+
     let mut bad_dims = cfg.clone();
     bad_dims.dimensions = MAX_EMBEDDING_DIMENSIONS + 1;
     assert!(
-        OpenAiCompatibleEmbedder::with_transport(
-            bad_dims,
-            Arc::new(EchoSecretTransport {
-                status: 200,
-                body: String::new()
-            })
-        )
-        .is_err()
+        OpenAiCompatibleEmbedder::with_transport(bad_dims, Arc::clone(&ok_transport) as _).is_err()
     );
 
     let mut cred_url = cfg.clone();
     cred_url.base_url = "https://user:pass@api.example.com/v1".to_owned();
     assert!(
-        OpenAiCompatibleEmbedder::with_transport(
-            cred_url,
-            Arc::new(EchoSecretTransport {
-                status: 200,
-                body: String::new()
-            })
-        )
-        .is_err()
+        OpenAiCompatibleEmbedder::with_transport(cred_url, Arc::clone(&ok_transport) as _).is_err()
     );
 
     let mut ftp_url = cfg.clone();
     ftp_url.base_url = "ftp://api.example.com/v1".to_owned();
     assert!(
-        OpenAiCompatibleEmbedder::with_transport(
-            ftp_url,
-            Arc::new(EchoSecretTransport {
-                status: 200,
-                body: String::new()
-            })
-        )
-        .is_err()
+        OpenAiCompatibleEmbedder::with_transport(ftp_url, Arc::clone(&ok_transport) as _).is_err()
     );
 
     let mut crlf_key = cfg;
     crlf_key.api_key = Some("sk-bad\r\nX-Injected: 1".to_owned());
-    assert!(
-        OpenAiCompatibleEmbedder::with_transport(
-            crlf_key,
-            Arc::new(EchoSecretTransport {
-                status: 200,
-                body: String::new()
-            })
-        )
-        .is_err()
-    );
+    assert!(OpenAiCompatibleEmbedder::with_transport(crlf_key, ok_transport).is_err());
 }

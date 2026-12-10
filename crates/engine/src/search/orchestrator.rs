@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 use core_model::{
-    AccountId, CorvusError, Message, MessageBody, MessageId, PermissionSet, ProfileId,
+    AccountId, ContainerId, CorvusError, Message, MessageBody, MessageId, PermissionSet, ProfileId,
     SearchMode as CoreSearchMode, SearchQueryAst,
 };
 use storage_core::{LocatorKind, MessageListFilter, QueryEmbedding, RrfConfig};
@@ -126,8 +126,8 @@ impl ScopedSearch<'_> {
         )
         .await?;
 
-        let total = Some(hits.len() as u64);
         Ok(SearchResponse {
+            total_estimate: Some(hits.len() as u64),
             hits,
             parsed_ast,
             mode_requested: request.mode,
@@ -136,7 +136,6 @@ impl ScopedSearch<'_> {
             diagnostics,
             next_cursor: None,
             has_more: false,
-            total_estimate: total,
         })
     }
 
@@ -197,12 +196,12 @@ impl ScopedSearch<'_> {
         Ok(())
     }
 
-    async fn authorize_and_load_visible_message(
+    async fn authorize_message_mail_read(
         &self,
         account_id: AccountId,
         message_id: MessageId,
         operation: &str,
-    ) -> CorvusResult<Message> {
+    ) -> CorvusResult<BTreeSet<ContainerId>> {
         let principal = self.workspace.principal();
         let (_, effective) = self
             .workspace
@@ -220,10 +219,21 @@ impl ScopedSearch<'_> {
         )
         .await?;
 
-        let virtual_ids = self
-            .workspace
+        self.workspace
             .engine()
             .virtual_container_ids(account_id)
+            .await
+    }
+
+    async fn authorize_and_load_visible_message(
+        &self,
+        account_id: AccountId,
+        message_id: MessageId,
+        operation: &str,
+    ) -> CorvusResult<Message> {
+        let principal = self.workspace.principal();
+        let virtual_ids = self
+            .authorize_message_mail_read(account_id, message_id, operation)
             .await?;
         self.workspace
             .storage()
@@ -246,30 +256,12 @@ impl ScopedSearch<'_> {
         &self,
         account_id: AccountId,
         message_id: MessageId,
-        container_ids: &[core_model::ContainerId],
+        container_ids: &[ContainerId],
         operation: &str,
     ) -> CorvusResult<()> {
         let principal = self.workspace.principal();
-        let (_, effective) = self
-            .workspace
-            .resolve_account_permissions(account_id)
-            .await?;
-        require_capability(
-            self.workspace.storage(),
-            principal,
-            account_id,
-            &effective,
-            PermissionSet::MAIL_READ,
-            operation,
-            "message",
-            Some(&message_id.to_string()),
-        )
-        .await?;
-
         let virtual_ids = self
-            .workspace
-            .engine()
-            .virtual_container_ids(account_id)
+            .authorize_message_mail_read(account_id, message_id, operation)
             .await?;
         if !principal
             .scope

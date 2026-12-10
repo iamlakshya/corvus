@@ -650,13 +650,12 @@ impl HashDeterministicEmbedder {
         let mut vec = vec![0.0_f32; self.dimensions];
         let lower = text.to_lowercase();
 
-        // 1. Whole-token features (weighted 2.0)
+        // Whole-token features (weighted 2.0) and character trigrams (weighted 1.0).
         for token in lower
             .split(|c: char| !c.is_alphanumeric())
             .filter(|t| !t.is_empty())
         {
             project_feature(&mut vec, b"w:", token.as_bytes(), 2.0);
-            // 2. Character trigrams within each token (weighted 1.0)
             let chars: Vec<char> = token.chars().collect();
             if chars.len() >= 3 {
                 for window in chars.windows(3) {

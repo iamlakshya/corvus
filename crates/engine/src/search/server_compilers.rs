@@ -7,8 +7,9 @@ use core_model::SearchExpr;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::search::local_eval::{parse_bool_str, parse_filter_timestamp};
+use crate::search::local_eval::parse_bool_str;
 use crate::search::parser::{RichFilterField, RichSearchExpr, parse_byte_size};
+use crate::search::parser_lexer::parse_absolute_timestamp;
 use crate::search::server_algebra::{
     CompiledServerPlan, NnfAtom, ServerQueryPlan, eval_nnf, is_empty_atom, to_nnf,
 };
@@ -35,9 +36,19 @@ fn contains_unsafe_wire_chars(raw: &str) -> bool {
     raw.chars().any(|ch| matches!(ch, '\r' | '\n' | '\0'))
 }
 
-// ---------------------------------------------------------------------------
-// 1. IMAP SEARCH Compiler (RFC 3501 / RFC 9051)
-// ---------------------------------------------------------------------------
+fn escape_double_quoted(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
 
 /// Compiles a canonical [`SearchExpr`] into an IMAP `SEARCH` criteria plan.
 #[must_use]
@@ -93,15 +104,14 @@ fn compile_imap_lit(atom: &NnfAtom, negated: bool) -> CompiledServerPlan<String>
                     "UNFLAGGED".to_owned()
                 });
             }
-            RichFilterField::LargerThan => {
+            RichFilterField::LargerThan | RichFilterField::SmallerThan => {
+                let op = if *field == RichFilterField::LargerThan {
+                    "LARGER"
+                } else {
+                    "SMALLER"
+                };
                 match parse_byte_size(v).and_then(|b| u32::try_from(b).ok()) {
-                    Some(bytes) => CompiledServerPlan::exact_filter(format!("LARGER {bytes}")),
-                    None => CompiledServerPlan::unknown(),
-                }
-            }
-            RichFilterField::SmallerThan => {
-                match parse_byte_size(v).and_then(|b| u32::try_from(b).ok()) {
-                    Some(bytes) => CompiledServerPlan::exact_filter(format!("SMALLER {bytes}")),
+                    Some(bytes) => CompiledServerPlan::exact_filter(format!("{op} {bytes}")),
                     None => CompiledServerPlan::unknown(),
                 }
             }
@@ -141,7 +151,7 @@ fn imap_quoted_plan(prefix: &str, raw: &str, exact: bool) -> CompiledServerPlan<
     if contains_unsafe_wire_chars(raw) {
         return CompiledServerPlan::unknown();
     }
-    let criterion = format!("{prefix} {}", imap_quote(raw));
+    let criterion = format!("{prefix} {}", escape_double_quoted(raw));
     if exact {
         CompiledServerPlan::exact_filter(criterion)
     } else {
@@ -150,7 +160,7 @@ fn imap_quoted_plan(prefix: &str, raw: &str, exact: bool) -> CompiledServerPlan<
 }
 
 fn compile_imap_after(raw: &str) -> CompiledServerPlan<String> {
-    let Some(dt) = parse_filter_timestamp(raw) else {
+    let Some(dt) = parse_absolute_timestamp(raw) else {
         return CompiledServerPlan::unknown();
     };
     // Widen by 1 day to absorb non-UTC server INTERNALDATE timezone offsets (UTC-12..UTC+14).
@@ -161,7 +171,7 @@ fn compile_imap_after(raw: &str) -> CompiledServerPlan<String> {
 }
 
 fn compile_imap_before(raw: &str) -> CompiledServerPlan<String> {
-    let Some(dt) = parse_filter_timestamp(raw) else {
+    let Some(dt) = parse_absolute_timestamp(raw) else {
         return CompiledServerPlan::unknown();
     };
     // Widen by 1 day (UTC midnight) or 2 days (sub-day timestamp) for non-UTC server timezones.
@@ -183,24 +193,6 @@ fn format_imap_date(dt: DateTime<Utc>) -> String {
     let month = MONTHS.get(dt.month0() as usize).copied().unwrap_or("Jan");
     format!("{:02}-{month}-{:04}", dt.day(), dt.year())
 }
-
-fn imap_quote(raw: &str) -> String {
-    let mut escaped = String::with_capacity(raw.len() + 2);
-    escaped.push('"');
-    for ch in raw.chars() {
-        match ch {
-            '\\' => escaped.push_str("\\\\"),
-            '"' => escaped.push_str("\\\""),
-            other => escaped.push(other),
-        }
-    }
-    escaped.push('"');
-    escaped
-}
-
-// ---------------------------------------------------------------------------
-// 2. JMAP FilterOperator / FilterCondition JSON Compiler (RFC 8621)
-// ---------------------------------------------------------------------------
 
 /// Compiles a canonical [`SearchExpr`] into an RFC 8621 JMAP `Email/query` filter JSON plan.
 #[must_use]
@@ -310,14 +302,14 @@ fn compile_jmap_lit(atom: &NnfAtom, negated: bool) -> CompiledServerPlan<Value> 
                     Value::String("$flagged".to_owned()),
                 ));
             }
-            RichFilterField::Before => match parse_filter_timestamp(v) {
+            RichFilterField::Before => match parse_absolute_timestamp(v) {
                 Some(dt) => CompiledServerPlan::exact_filter(jmap_cond(
                     "before",
                     Value::String(dt.to_rfc3339()),
                 )),
                 None => CompiledServerPlan::unknown(),
             },
-            RichFilterField::After => match parse_filter_timestamp(v) {
+            RichFilterField::After => match parse_absolute_timestamp(v) {
                 Some(dt) => CompiledServerPlan::exact_filter(jmap_cond(
                     "after",
                     Value::String(dt.to_rfc3339()),
@@ -378,10 +370,6 @@ fn compile_jmap_lit(atom: &NnfAtom, negated: bool) -> CompiledServerPlan<Value> 
         compiled
     }
 }
-
-// ---------------------------------------------------------------------------
-// 3. Gmail REST `q=` Query String Compiler
-// ---------------------------------------------------------------------------
 
 /// Compiles a canonical [`SearchExpr`] into a Gmail REST `q=` query string plan.
 #[must_use]
@@ -480,7 +468,7 @@ fn compile_gmail_timestamp(
     raw: &str,
     round_up_subsec: bool,
 ) -> CompiledServerPlan<String> {
-    let Some(dt) = parse_filter_timestamp(raw) else {
+    let Some(dt) = parse_absolute_timestamp(raw) else {
         return CompiledServerPlan::unknown();
     };
     let ts = dt.timestamp();
@@ -488,18 +476,17 @@ fn compile_gmail_timestamp(
         return CompiledServerPlan::unknown();
     }
     if dt.nanosecond() == 0 {
-        CompiledServerPlan::exact_filter(format!("{op}:{ts}"))
-    } else {
-        let adjusted = if round_up_subsec {
-            let Some(next) = ts.checked_add(1) else {
-                return CompiledServerPlan::unknown();
-            };
-            next
-        } else {
-            ts
-        };
-        CompiledServerPlan::approx_filter(format!("{op}:{adjusted}"))
+        return CompiledServerPlan::exact_filter(format!("{op}:{ts}"));
     }
+    let adjusted = if round_up_subsec {
+        let Some(next) = ts.checked_add(1) else {
+            return CompiledServerPlan::unknown();
+        };
+        next
+    } else {
+        ts
+    };
+    CompiledServerPlan::approx_filter(format!("{op}:{adjusted}"))
 }
 
 fn gmail_value_plan(
@@ -511,7 +498,7 @@ fn gmail_value_plan(
         return CompiledServerPlan::unknown();
     }
     let rendered = if always_quote {
-        gmail_quote(raw)
+        escape_double_quoted(raw)
     } else {
         gmail_term(raw)
     };
@@ -534,29 +521,11 @@ fn gmail_term(raw: &str) -> String {
             .chars()
             .any(|c| c.is_whitespace() || matches!(c, '"' | '\\' | '(' | ')' | '{' | '}' | ':'));
     if needs_quote {
-        gmail_quote(raw)
+        escape_double_quoted(raw)
     } else {
         raw.to_owned()
     }
 }
-
-fn gmail_quote(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len() + 2);
-    out.push('"');
-    for ch in raw.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            other => out.push(other),
-        }
-    }
-    out.push('"');
-    out
-}
-
-// ---------------------------------------------------------------------------
-// 4. Microsoft Graph `$filter` / `$search` Compiler
-// ---------------------------------------------------------------------------
 
 /// Compiles a canonical [`SearchExpr`] into a Microsoft Graph `$filter`/`$search` plan.
 #[must_use]
@@ -695,14 +664,14 @@ fn compile_graph_lit(atom: &NnfAtom, negated: bool) -> CompiledServerPlan<GraphQ
                 };
                 return graph_filter(format!("importance {op} 'high'"));
             }
-            RichFilterField::After => match parse_filter_timestamp(v) {
+            RichFilterField::After => match parse_absolute_timestamp(v) {
                 Some(dt) => {
                     let op = if negated { "lt" } else { "ge" };
                     return graph_filter(format!("receivedDateTime {op} {}", dt.to_rfc3339()));
                 }
                 None => CompiledServerPlan::unknown(),
             },
-            RichFilterField::Before => match parse_filter_timestamp(v) {
+            RichFilterField::Before => match parse_absolute_timestamp(v) {
                 Some(dt) => {
                     let op = if negated { "ge" } else { "lt" };
                     return graph_filter(format!("receivedDateTime {op} {}", dt.to_rfc3339()));

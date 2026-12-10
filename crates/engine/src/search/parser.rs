@@ -165,10 +165,10 @@ impl Parser {
             match tok.kind {
                 TokenKind::RParen | TokenKind::Or => break,
                 TokenKind::And => {
-                    let and_tok = self.advance();
-                    if terms.is_empty()
-                        && let Some(t) = and_tok
-                    {
+                    let Some(t) = self.advance() else {
+                        break;
+                    };
+                    if terms.is_empty() {
                         self.diagnostics.push(ParseDiagnostic {
                             code: "search.dangling_boolean_operator".to_owned(),
                             message: "leading 'AND' operator without left-hand operand".to_owned(),
@@ -178,7 +178,6 @@ impl Parser {
                     } else if self
                         .peek()
                         .is_none_or(|n| matches!(n.kind, TokenKind::RParen | TokenKind::Or))
-                        && let Some(t) = and_tok
                     {
                         self.diagnostics.push(ParseDiagnostic {
                             code: "search.dangling_boolean_operator".to_owned(),
@@ -204,32 +203,31 @@ impl Parser {
     }
 
     fn parse_not(&mut self, depth: usize) -> Option<RichSearchExpr> {
-        let is_neg = self
+        if !self
             .peek()
-            .is_some_and(|t| matches!(t.kind, TokenKind::Minus | TokenKind::Not));
-        if is_neg {
-            let neg_tok = self.advance()?;
-            if depth >= MAX_DEPTH {
-                self.fail_max_depth(neg_tok.span);
-                return None;
-            }
-            if let Some(child) = self.parse_not(depth + 1) {
-                return Some(RichSearchExpr::Not {
-                    child: Box::new(child),
-                });
-            }
-            if !self.depth_exceeded {
-                self.diagnostics.push(ParseDiagnostic {
-                    code: "search.dangling_negation".to_owned(),
-                    message: "negation operator without an operand".to_owned(),
-                    span: Some(neg_tok.span),
-                    severity: DiagnosticSeverity::Warning,
-                });
-            }
+            .is_some_and(|t| matches!(t.kind, TokenKind::Minus | TokenKind::Not))
+        {
+            return self.parse_primary(depth);
+        }
+        let neg_tok = self.advance()?;
+        if depth >= MAX_DEPTH {
+            self.fail_max_depth(neg_tok.span);
             return None;
         }
-
-        self.parse_primary(depth)
+        if let Some(child) = self.parse_not(depth + 1) {
+            return Some(RichSearchExpr::Not {
+                child: Box::new(child),
+            });
+        }
+        if !self.depth_exceeded {
+            self.diagnostics.push(ParseDiagnostic {
+                code: "search.dangling_negation".to_owned(),
+                message: "negation operator without an operand".to_owned(),
+                span: Some(neg_tok.span),
+                severity: DiagnosticSeverity::Warning,
+            });
+        }
+        None
     }
 
     fn parse_primary(&mut self, depth: usize) -> Option<RichSearchExpr> {
@@ -440,17 +438,16 @@ impl Parser {
         err_code: &str,
         span: (usize, usize),
     ) -> Option<RichSearchExpr> {
-        if let Some(dt) = parse_date_or_duration(val, self.now) {
-            Some(filter(field, dt.to_rfc3339_opts(SecondsFormat::Secs, true)))
-        } else {
+        let Some(dt) = parse_date_or_duration(val, self.now) else {
             self.diagnostics.push(ParseDiagnostic {
                 code: err_code.to_owned(),
                 message: format!("invalid date or duration '{val}' for '{name}:'"),
                 span: Some(span),
                 severity: DiagnosticSeverity::Warning,
             });
-            None
-        }
+            return None;
+        };
+        Some(filter(field, dt.to_rfc3339_opts(SecondsFormat::Secs, true)))
     }
 
     fn parse_size_op(
@@ -460,17 +457,16 @@ impl Parser {
         val: &str,
         span: (usize, usize),
     ) -> Option<RichSearchExpr> {
-        if let Some(bytes) = parse_byte_size(val) {
-            Some(filter(field, bytes.to_string()))
-        } else {
+        let Some(bytes) = parse_byte_size(val) else {
             self.diagnostics.push(ParseDiagnostic {
                 code: "search.invalid_size".to_owned(),
                 message: format!("invalid byte size '{val}' for '{name}:'"),
                 span: Some(span),
                 severity: DiagnosticSeverity::Warning,
             });
-            None
-        }
+            return None;
+        };
+        Some(filter(field, bytes.to_string()))
     }
 }
 

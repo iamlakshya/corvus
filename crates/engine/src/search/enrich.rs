@@ -9,6 +9,7 @@ use core_model::{
 };
 
 use crate::search::embeddings::CorvusResult;
+use crate::search::local_eval::all_participants;
 use crate::search::parser::ParsedSearchQuery;
 use crate::search::server_algebra::{
     LocalEvalContext, eval_rich_locally, eval_rich_structured_only,
@@ -197,14 +198,7 @@ pub(super) fn extract_indexable_body(message: &Message, body: Option<&MessageBod
 
 pub(super) fn format_participants_text(message: &Message) -> String {
     let mut parts = Vec::new();
-    for addr in message
-        .from
-        .iter()
-        .chain(message.sender.iter())
-        .chain(message.to.iter())
-        .chain(message.cc.iter())
-        .chain(message.bcc.iter())
-    {
+    for addr in all_participants(message) {
         if let Some(ref name) = addr.name
             && !name.trim().is_empty()
         {
@@ -247,6 +241,8 @@ fn build_snippet_and_highlights(
 ) -> (String, Vec<String>) {
     let source = extract_indexable_body(message, body);
     let subject = message.subject.as_deref().unwrap_or("");
+    let lower_subject = subject.to_lowercase();
+    let lower_source = source.to_lowercase();
 
     let mut highlights = Vec::new();
     for term in terms {
@@ -254,9 +250,7 @@ fn build_snippet_and_highlights(
         if lower_term.is_empty() {
             continue;
         }
-        if subject.to_lowercase().contains(&lower_term)
-            || source.to_lowercase().contains(&lower_term)
-        {
+        if lower_subject.contains(&lower_term) || lower_source.contains(&lower_term) {
             highlights.push(term.clone());
             if highlights.len() >= 8 {
                 break;
@@ -300,9 +294,7 @@ fn extract_snippet_window(text: &str, highlights: &[String], max_chars: usize) -
     if start > 0 {
         out.push_str("...");
     }
-    for &ch in &chars[start..end] {
-        out.push(ch);
-    }
+    out.extend(&chars[start..end]);
     if end < chars.len() {
         out.push_str("...");
     }

@@ -2,7 +2,7 @@
 
 **Status:** Implemented (`crates/engine/src/search/`)  
 **Crate License:** `MIT OR Apache-2.0` (strictly permissive dependency tree; zero SQL/DB-driver imports; zero `match provider` logic)  
-**Safety Invariants:** `#![forbid(unsafe_code)]`, `[lints] workspace = true` (zero `.unwrap()`/`.expect()` in `src/`), all `.rs` files `< 750` lines
+**Safety Invariants:** `#![forbid(unsafe_code)]`, `[lints] workspace = true` (zero `.unwrap()`/`.expect()` in `src/`), all `src/` `.rs` files `< 750` lines (all `.rs` files `< 1,000` lines)
 
 ---
 

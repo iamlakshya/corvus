@@ -110,20 +110,10 @@ impl<F> CompiledServerPlan<F> {
     {
         match (self.plan, other.plan) {
             (ServerQueryPlan::Nothing, _) | (_, ServerQueryPlan::Nothing) => Self::nothing(),
-            (ServerQueryPlan::All, rhs) => {
+            (ServerQueryPlan::All, plan) | (plan, ServerQueryPlan::All) => {
                 let exact = self.exact && other.exact;
                 Self {
-                    plan: rhs,
-                    exact,
-                    requires_local_post_filter: !exact
-                        || self.requires_local_post_filter
-                        || other.requires_local_post_filter,
-                }
-            }
-            (lhs, ServerQueryPlan::All) => {
-                let exact = self.exact && other.exact;
-                Self {
-                    plan: lhs,
+                    plan,
                     exact,
                     requires_local_post_filter: !exact
                         || self.requires_local_post_filter
