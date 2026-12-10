@@ -547,6 +547,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "calendar-engine"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "bytes",
+ "chrono",
+ "core-model",
+ "engine",
+ "mime-context",
+ "quick-xml",
+ "reqwest 0.12.28",
+ "runtime-net",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "storage-core",
+ "thiserror",
+ "tokio",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "camellia"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -1,0 +1,33 @@
+[package]
+name = "calendar-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "Provider-agnostic Calendar Engine for Corvus: RFC 5545 iCalendar, RFC 8984 JSCalendar, bounded RRULE expansion, surgical .ics and 6-bit Graph EditedFields patching, Exchange GlobalObjectId normalization, CalDAV/Google/Graph/JMAP CalendarDrivers, RFC 9074/MS-OXORMDR reminders, and AnswerRoute iMIP/iTIP invitations."
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+base64 = "0.22"
+chrono.workspace = true
+core-model.workspace = true
+engine.workspace = true
+mime-context.workspace = true
+quick-xml = "0.41"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "stream"] }
+runtime-net.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+storage-core.workspace = true
+thiserror.workspace = true
+url = { version = "2", features = ["serde"] }
+uuid.workspace = true
+
+[dev-dependencies]
+bytes.workspace = true
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
