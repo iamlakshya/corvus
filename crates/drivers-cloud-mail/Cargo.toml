@@ -1,0 +1,32 @@
+[package]
+name = "drivers-cloud-mail"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "Cloud REST MailDrivers for Corvus: Gmail REST API (quota-paced history.list + Pub/Sub watch) and Native Microsoft Graph Mail (ImmutableId delta sync + shared mailboxes)."
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+base64 = "0.22"
+bytes.workspace = true
+chrono.workspace = true
+core-model.workspace = true
+engine.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "stream", "socks"] }
+runtime-net.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+tokio = { version = "1", features = ["io-util", "rt", "sync", "time"] }
+tracing = "0.1"
+url = { version = "2", features = ["serde"] }
+uuid.workspace = true
+
+[dev-dependencies]
+storage-core.workspace = true
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
