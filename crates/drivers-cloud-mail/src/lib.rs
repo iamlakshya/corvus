@@ -18,6 +18,7 @@
 pub mod common;
 pub mod gmail;
 pub mod graph;
+pub(crate) mod http_core;
 
 pub use common::{HttpTransport, RetryPolicy};
 pub use gmail::{

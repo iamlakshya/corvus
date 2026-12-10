@@ -73,9 +73,9 @@ Every Gmail call acquires its exact quota cost from `EndpointRuntime`'s per-user
 | Attachment download | `GET {prefix}/messages/{id}/attachments/{partId}/$value` | Supports raw binary response and JSON `contentBytes` fallback. |
 | Mutate / Move / Purge | `PATCH {prefix}/messages/{id}`, `POST {prefix}/messages/{id}/move`, `DELETE {prefix}/messages/{id}` | Updates `isRead`, `flag.flagStatus`, `categories`; moves preserve `ImmutableId`. |
 | Draft upsert / delete | `POST {prefix}/messages` (`text/plain` base64 MIME), `DELETE {prefix}/messages/{id}` | Lossless MIME draft rotation. |
-| Send (`<= 3 MiB`) | `POST {prefix}/sendMail` (`Content-Type: text/plain` base64 MIME) | Requires `VerifiedOutbound`; `SentCopyPolicy::AutoFiledByServer`; `AmbiguousSend` on post-dispatch drop. |
-| Send (`> 3 MiB`) | `POST {prefix}/messages` → `POST .../attachments/createUploadSession` → `PUT {uploadUrl}` (`Content-Range`) → `POST {prefix}/messages/{id}/send` | Automatic chunked upload session for large messages. |
-| Remote search | `GET {prefix}[/mailFolders/{id}]/messages?$filter=...` or `?$search="..."` | Automatically separates OData `$filter` vs KQL `$search` (with `ConsistencyLevel: eventual`) because Graph disallows combining both. |
+| Send (`<= 3 MiB`) | `POST {prefix}/sendMail` (`Content-Type: text/plain` base64 MIME) | Requires `VerifiedOutbound`; stamps `Auto-Submitted: auto-generated` when required; `SentCopyPolicy::AutoFiledByServer`; `AmbiguousSend` on post-dispatch drop/timeout/`5xx`. |
+| Send (`> 3 MiB`) | `POST {prefix}/messages` → `POST .../attachments/createUploadSession` → `PUT {uploadUrl}` (`Content-Range`) → `POST {prefix}/messages/{id}/send` | Automatic chunked upload session for large messages with same-origin `uploadUrl` validation & orphaned-draft cleanup on pre-send failure. |
+| Remote search | `GET {prefix}[/mailFolders/{id}]/messages?$filter=...` or `?$search="..."` | Automatically separates OData `$filter` (strict `chrono` date parsing + quote escaping) vs KQL `$search` (with `ConsistencyLevel: eventual` and backslash-first escaping) because Graph disallows combining both. |
 
 ### Throttling & Error Mapping
 - **`429 Too Many Requests` & `503 Service Unavailable`:** Parsed via `runtime_net::compute_rate_limit_backoff` honoring RFC 9110 `Retry-After` (delta-seconds or HTTP-date). Waits `<= RetryPolicy::max_inline_sleep` retry inline with cancellation support; longer waits return `DriverError::RateLimited { retry_after_secs }`.

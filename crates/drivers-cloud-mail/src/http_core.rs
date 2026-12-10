@@ -1,0 +1,385 @@
+//! Shared authenticated cloud HTTP execution engine backing both
+//! [`crate::gmail::GmailClient`] and [`crate::graph::GraphClient`].
+//!
+//! Centralizes:
+//! - Circuit-breaker gating and failure/success/auth-refusal accounting
+//! - Single-flight `401 Unauthorized` OAuth token refresh (strictly bounded to 1 attempt)
+//! - RFC 9110 `Retry-After` rate-limit backoff & inline sleep vs `DriverError::RateLimited`
+//! - Exponential backoff for idempotent `5xx` and transport errors
+//! - Zero-retry non-idempotent outbound send execution mapping ALL post-dispatch
+//!   transport, timeout, body-read, and `5xx` responses strictly to [`DriverError::AmbiguousSend`]
+
+use std::future::Future;
+use std::sync::Arc;
+
+use bytes::Bytes;
+use chrono::Utc;
+use engine::{DriverCtx, DriverError, DriverResult};
+use reqwest::header::HeaderMap;
+use reqwest::{Method, StatusCode};
+use runtime_net::{TokenBroker, TokenRefreshBackend, compute_rate_limit_backoff};
+use tracing::{debug, warn};
+use url::Url;
+
+use crate::common::{
+    HttpTransport, RetryPolicy, check_cancelled, classify_outbound_send_error, extract_retry_after,
+    map_common_http_status, map_net_error, rate_limit_retry_after_secs, sleep_cancellable,
+    transient_backoff_delay,
+};
+
+/// Provider-specific error classification hook for non-2xx responses.
+pub(crate) enum NonSuccessDisposition {
+    /// Provider indicated rate limiting (e.g. Gmail `429`/`403 rateLimitExceeded`, Graph `429`/`503`).
+    RateLimited { detail: String },
+    /// Provider-specific special non-error outcome (e.g. Graph `410 Gone` / `syncStateNotFound`).
+    DeltaSyncExpired { detail: String },
+    /// Ordinary HTTP error with extracted provider message.
+    Error { detail: String },
+}
+
+/// Outcome returned by [`CloudAuthClient::execute_idempotent`].
+pub(crate) enum IdempotentOutcome {
+    Ok(Bytes),
+    DeltaSyncExpired { detail: String },
+}
+
+/// Shared authenticated cloud REST executor parameterized over [`TokenRefreshBackend`].
+pub(crate) struct CloudAuthClient<B: TokenRefreshBackend> {
+    pub provider_name: &'static str,
+    pub base_url: Url,
+    pub endpoint_key: String,
+    pub account_key: String,
+    pub audience_key: String,
+    pub retry_policy: RetryPolicy,
+    pub token_broker: Arc<TokenBroker<B>>,
+    pub transport: HttpTransport,
+}
+
+impl<B: TokenRefreshBackend> CloudAuthClient<B> {
+    /// Executes an idempotent HTTP request with circuit-breaker gating, single-flight
+    /// `401` OAuth refresh (bounded to 1 attempt), `Retry-After` throttling backoff,
+    /// and bounded exponential retries on transient `5xx` / transport errors.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_idempotent<FPre, FutPre, FClassify>(
+        &self,
+        ctx: &DriverCtx,
+        method: Method,
+        url: &Url,
+        body: Option<Bytes>,
+        headers: &[(&str, &str)],
+        resource_kind: &'static str,
+        resource_id: &str,
+        mut pre_attempt: FPre,
+        classify_non_success: FClassify,
+    ) -> DriverResult<IdempotentOutcome>
+    where
+        FPre: FnMut() -> FutPre,
+        FutPre: Future<Output = DriverResult<()>>,
+        FClassify: Fn(StatusCode, &[u8]) -> NonSuccessDisposition,
+    {
+        check_cancelled(ctx)?;
+
+        let breaker = ctx.runtime.circuit_breaker(&self.endpoint_key);
+        breaker.check_allowed().map_err(map_net_error)?;
+
+        let mut refreshed_after_401 = false;
+        let mut retry_attempt = 0u32;
+
+        loop {
+            check_cancelled(ctx)?;
+            pre_attempt().await?;
+
+            let token = self
+                .token_broker
+                .get_token(&self.account_key, &self.audience_key)
+                .await
+                .map_err(map_net_error)?;
+
+            let mut req = self
+                .transport
+                .prepare_request(ctx, method.clone(), url)?
+                .bearer_auth(&token.access_token);
+            for (name, value) in headers {
+                req = req.header(*name, *value);
+            }
+            if let Some(ref payload) = body {
+                req = req.body(payload.clone());
+            }
+
+            let resp = match req.send().await {
+                Ok(resp) => resp,
+                Err(err) => {
+                    breaker.record_failure();
+                    if retry_attempt < self.retry_policy.max_retries {
+                        let delay = transient_backoff_delay(
+                            self.retry_policy.transient_base_delay,
+                            retry_attempt,
+                            self.retry_policy.max_inline_sleep,
+                        );
+                        retry_attempt = retry_attempt.saturating_add(1);
+                        sleep_cancellable(ctx, delay).await?;
+                        continue;
+                    }
+                    return Err(DriverError::Transport {
+                        detail: format!("{} HTTP transport error: {err}", self.provider_name),
+                    });
+                }
+            };
+
+            let status = resp.status();
+            let resp_headers = resp.headers().clone();
+
+            if status == StatusCode::UNAUTHORIZED && !refreshed_after_401 {
+                refreshed_after_401 = true;
+                debug!(
+                    provider = self.provider_name,
+                    account = %self.account_key,
+                    "upstream returned 401; performing single-flight OAuth refresh"
+                );
+                self.refresh_after_401(&breaker, &token.access_token)
+                    .await?;
+                continue;
+            }
+
+            let resp_body = resp.bytes().await.map_err(|err| {
+                breaker.record_failure();
+                DriverError::Transport {
+                    detail: format!(
+                        "failed reading {} HTTP response body: {err}",
+                        self.provider_name
+                    ),
+                }
+            })?;
+
+            if status.is_success() {
+                breaker.record_success();
+                return Ok(IdempotentOutcome::Ok(resp_body));
+            }
+
+            if status == StatusCode::UNAUTHORIZED {
+                let _ = breaker.record_auth_refusal();
+                let detail = match classify_non_success(status, &resp_body) {
+                    NonSuccessDisposition::Error { detail }
+                    | NonSuccessDisposition::RateLimited { detail }
+                    | NonSuccessDisposition::DeltaSyncExpired { detail } => detail,
+                };
+                return Err(DriverError::AuthRequired { detail });
+            }
+
+            match classify_non_success(status, &resp_body) {
+                NonSuccessDisposition::DeltaSyncExpired { detail } => {
+                    return Ok(IdempotentOutcome::DeltaSyncExpired { detail });
+                }
+                NonSuccessDisposition::RateLimited { detail } => {
+                    if self
+                        .maybe_sleep_rate_limit(ctx, status, &resp_headers, retry_attempt)
+                        .await?
+                    {
+                        retry_attempt = retry_attempt.saturating_add(1);
+                        continue;
+                    }
+                    let decision = compute_rate_limit_backoff(
+                        extract_retry_after(&resp_headers),
+                        retry_attempt,
+                        Utc::now(),
+                    );
+                    return Err(DriverError::RateLimited {
+                        detail,
+                        retry_after_secs: Some(rate_limit_retry_after_secs(decision.base_delay)),
+                    });
+                }
+                NonSuccessDisposition::Error { detail } => {
+                    if status.is_server_error() {
+                        breaker.record_failure();
+                        if retry_attempt < self.retry_policy.max_retries {
+                            let delay = transient_backoff_delay(
+                                self.retry_policy.transient_base_delay,
+                                retry_attempt,
+                                self.retry_policy.max_inline_sleep,
+                            );
+                            retry_attempt = retry_attempt.saturating_add(1);
+                            sleep_cancellable(ctx, delay).await?;
+                            continue;
+                        }
+                    }
+                    return Err(map_common_http_status(
+                        status,
+                        detail,
+                        resource_kind,
+                        resource_id,
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Executes a non-idempotent outbound mail send (`messages/send`, `drafts/send`,
+    /// `sendMail`, or `messages/{id}/send`).
+    ///
+    /// Security & duplicate-prevention invariants:
+    /// - Performs at most ONE single-flight OAuth refresh on `401 Unauthorized`
+    ///   (auth gateway rejected credentials before accepting the message).
+    /// - NEVER blindly retries after request transmission begins.
+    /// - Maps EVERY post-dispatch transport error, timeout, response body read failure,
+    ///   and `5xx` server error strictly to [`DriverError::AmbiguousSend`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_send<FPre, FutPre, FClassify>(
+        &self,
+        ctx: &DriverCtx,
+        url: &Url,
+        body: Option<Bytes>,
+        headers: &[(&str, &str)],
+        mut pre_attempt: FPre,
+        classify_non_success: FClassify,
+    ) -> DriverResult<Bytes>
+    where
+        FPre: FnMut() -> FutPre,
+        FutPre: Future<Output = DriverResult<()>>,
+        FClassify: Fn(StatusCode, &[u8]) -> NonSuccessDisposition,
+    {
+        check_cancelled(ctx)?;
+
+        let breaker = ctx.runtime.circuit_breaker(&self.endpoint_key);
+        breaker.check_allowed().map_err(map_net_error)?;
+
+        let mut refreshed_after_401 = false;
+
+        loop {
+            check_cancelled(ctx)?;
+            pre_attempt().await?;
+
+            let token = self
+                .token_broker
+                .get_token(&self.account_key, &self.audience_key)
+                .await
+                .map_err(map_net_error)?;
+
+            let mut req = self
+                .transport
+                .prepare_request(ctx, Method::POST, url)?
+                .bearer_auth(&token.access_token);
+            for (name, value) in headers {
+                req = req.header(*name, *value);
+            }
+            if let Some(ref payload) = body {
+                req = req.body(payload.clone());
+            }
+
+            let resp = match req.send().await {
+                Ok(resp) => resp,
+                Err(err) => {
+                    breaker.record_failure();
+                    return Err(classify_outbound_send_error(&err));
+                }
+            };
+
+            let status = resp.status();
+            let resp_headers = resp.headers().clone();
+
+            if status == StatusCode::UNAUTHORIZED && !refreshed_after_401 {
+                refreshed_after_401 = true;
+                self.refresh_after_401(&breaker, &token.access_token)
+                    .await?;
+                continue;
+            }
+
+            let resp_body = match resp.bytes().await {
+                Ok(b) => b,
+                Err(err) => {
+                    breaker.record_failure();
+                    return Err(DriverError::AmbiguousSend {
+                        reason: format!(
+                            "failed reading {} send response body after status {status}: {err}",
+                            self.provider_name
+                        ),
+                    });
+                }
+            };
+
+            if status.is_success() {
+                breaker.record_success();
+                return Ok(resp_body);
+            }
+
+            // Any 5xx after transmitting the send request means the backend may have
+            // already enqueued delivery before failing to respond -> ALWAYS AmbiguousSend.
+            if status.is_server_error() {
+                breaker.record_failure();
+                let detail = match classify_non_success(status, &resp_body) {
+                    NonSuccessDisposition::Error { detail }
+                    | NonSuccessDisposition::RateLimited { detail }
+                    | NonSuccessDisposition::DeltaSyncExpired { detail } => detail,
+                };
+                return Err(DriverError::AmbiguousSend {
+                    reason: format!(
+                        "{} send returned HTTP {status} after dispatch: {detail}",
+                        self.provider_name
+                    ),
+                });
+            }
+
+            if status == StatusCode::UNAUTHORIZED {
+                let _ = breaker.record_auth_refusal();
+            }
+
+            return match classify_non_success(status, &resp_body) {
+                NonSuccessDisposition::RateLimited { detail } => {
+                    let decision = compute_rate_limit_backoff(
+                        extract_retry_after(&resp_headers),
+                        0,
+                        Utc::now(),
+                    );
+                    Err(DriverError::RateLimited {
+                        detail,
+                        retry_after_secs: Some(rate_limit_retry_after_secs(decision.base_delay)),
+                    })
+                }
+                NonSuccessDisposition::Error { detail }
+                | NonSuccessDisposition::DeltaSyncExpired { detail } => {
+                    Err(map_common_http_status(status, detail, "message", "send"))
+                }
+            };
+        }
+    }
+
+    async fn refresh_after_401(
+        &self,
+        breaker: &runtime_net::CircuitBreaker,
+        rejected_token: &str,
+    ) -> DriverResult<()> {
+        let _ = self
+            .token_broker
+            .refresh_after_rejection(&self.account_key, &self.audience_key, rejected_token)
+            .await
+            .map_err(|err| {
+                let _ = breaker.record_auth_refusal();
+                map_net_error(err)
+            })?;
+        Ok(())
+    }
+
+    async fn maybe_sleep_rate_limit(
+        &self,
+        ctx: &DriverCtx,
+        status: StatusCode,
+        headers: &HeaderMap,
+        retry_attempt: u32,
+    ) -> DriverResult<bool> {
+        let decision =
+            compute_rate_limit_backoff(extract_retry_after(headers), retry_attempt, Utc::now());
+        if retry_attempt < self.retry_policy.max_retries
+            && decision.delay_with_jitter <= self.retry_policy.max_inline_sleep
+        {
+            warn!(
+                provider = self.provider_name,
+                status = %status,
+                retry_attempt,
+                delay_ms = decision.delay_with_jitter.as_millis(),
+                "upstream rate limit hit; honoring Retry-After backoff"
+            );
+            sleep_cancellable(ctx, decision.delay_with_jitter).await?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}

@@ -1,9 +1,10 @@
 //! Microsoft Graph folder hierarchy sync, well-known folder role mapping,
 //! per-folder delta sync (`mailFolders/{id}/messages/delta`) with `@odata.nextLink` /
-//! `@odata.deltaLink` persistence, `@removed` tombstones, `410 Gone` / `syncStateNotFound`
-//! full-resync recovery, and raw MIME (`$value`) / attachment streaming.
+//! `@odata.deltaLink` persistence and loop termination guards, `@removed` tombstones,
+//! `410 Gone` / `syncStateNotFound` full-resync recovery, and raw MIME (`$value`) /
+//! attachment streaming.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -18,7 +19,9 @@ use runtime_net::TokenRefreshBackend;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
-use crate::common::{bytes_to_async_read, deterministic_container_id, encode_path_segment};
+use crate::common::{
+    bytes_to_async_read, deterministic_container_id, encode_path_segment, require_non_empty_segment,
+};
 use crate::graph::client::{GraphClient, GraphRequestOptions, GraphRequestOutcome};
 
 const GRAPH_CONTAINER_NAMESPACE: &str = "ms-graph-folder";
@@ -205,9 +208,18 @@ async fn fetch_all_folders_recursive<B: TokenRefreshBackend>(
     ctx: &DriverCtx,
 ) -> DriverResult<Vec<GraphMailFolder>> {
     let initial_url = client.mailbox_url("mailFolders", &[("$top", "100")])?;
-    let mut all = fetch_folder_pages(client, ctx, initial_url).await?;
+    let initial = fetch_folder_pages(client, ctx, initial_url).await?;
 
-    // Breadth-first traversal for nested childFolders when childFolderCount > 0.
+    let mut seen_ids: HashSet<String> = HashSet::with_capacity(initial.len());
+    let mut all = Vec::with_capacity(initial.len());
+    for folder in initial {
+        let id = folder.id.trim();
+        if !id.is_empty() && id != "." && id != ".." && seen_ids.insert(folder.id.clone()) {
+            all.push(folder);
+        }
+    }
+
+    // Breadth-first traversal for nested childFolders with cycle protection via `seen_ids`.
     let mut cursor = 0usize;
     while cursor < all.len() {
         let folder_id = all[cursor].id.clone();
@@ -221,7 +233,13 @@ async fn fetch_all_folders_recursive<B: TokenRefreshBackend>(
             );
             let child_url = client.mailbox_url(&child_path, &[("$top", "100")])?;
             let children = fetch_folder_pages(client, ctx, child_url).await?;
-            all.extend(children);
+            for child in children {
+                let cid = child.id.trim();
+                if !cid.is_empty() && cid != "." && cid != ".." && seen_ids.insert(child.id.clone())
+                {
+                    all.push(child);
+                }
+            }
         }
     }
 
@@ -233,11 +251,23 @@ async fn fetch_folder_pages<B: TokenRefreshBackend>(
     ctx: &DriverCtx,
     first_url: url::Url,
 ) -> DriverResult<Vec<GraphMailFolder>> {
+    let max_pages = client.config().max_pagination_pages;
     let mut out = Vec::new();
     let mut current_url = first_url;
+    let mut visited_urls: HashSet<String> = HashSet::from([current_url.as_str().to_owned()]);
+    let mut pages_fetched = 0usize;
     let opts = GraphRequestOptions::default();
 
     loop {
+        if pages_fetched >= max_pages {
+            return Err(DriverError::Transient {
+                detail: format!(
+                    "Graph mailFolders pagination exceeded maximum page limit ({max_pages})"
+                ),
+            });
+        }
+        pages_fetched = pages_fetched.saturating_add(1);
+
         let page: GraphFolderListResponse = client
             .request_json(
                 ctx,
@@ -250,8 +280,23 @@ async fn fetch_folder_pages<B: TokenRefreshBackend>(
             )
             .await?;
         out.extend(page.value);
-        match page.next_link {
-            Some(next) => current_url = client.parse_odata_link(&next)?,
+        match page
+            .next_link
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(next) => {
+                let next_url = client.parse_odata_link(next)?;
+                if !visited_urls.insert(next_url.as_str().to_owned()) {
+                    return Err(DriverError::Transient {
+                        detail: format!(
+                            "Graph mailFolders pagination cycle detected on @odata.nextLink '{next_url}'"
+                        ),
+                    });
+                }
+                current_url = next_url;
+            }
             None => break,
         }
     }
@@ -320,18 +365,17 @@ pub async fn create_container<B: TokenRefreshBackend>(
     ctx: &DriverCtx,
     input: &ContainerCreateInput,
 ) -> DriverResult<Container> {
-    let trimmed = input.name.trim();
-    if trimmed.is_empty() {
-        return Err(DriverError::InvalidInput {
-            detail: "Microsoft Graph mail folder displayName must not be empty".to_owned(),
-        });
-    }
+    let trimmed =
+        require_non_empty_segment("Microsoft Graph mail folder displayName", &input.name)?;
 
     let path = match &input.parent_remote_id {
-        Some(parent) if !parent.trim().is_empty() => format!(
-            "mailFolders/{}/childFolders",
-            encode_path_segment(parent.trim())
-        ),
+        Some(parent) if !parent.trim().is_empty() => {
+            let parent_id = require_non_empty_segment("Microsoft Graph parent folder", parent)?;
+            format!(
+                "mailFolders/{}/childFolders",
+                encode_path_segment(parent_id)
+            )
+        }
         _ => "mailFolders".to_owned(),
     };
     let url = client.mailbox_url(&path, &[])?;
@@ -370,21 +414,17 @@ pub async fn update_container<B: TokenRefreshBackend>(
     remote_id: &str,
     input: &ContainerUpdateInput,
 ) -> DriverResult<Container> {
+    let folder_id = require_non_empty_segment("Microsoft Graph mail folder", remote_id)?;
     let mut patch = serde_json::Map::new();
     if let Some(name) = &input.name {
-        let trimmed = name.trim();
-        if trimmed.is_empty() {
-            return Err(DriverError::InvalidInput {
-                detail: "Microsoft Graph mail folder displayName must not be empty".to_owned(),
-            });
-        }
+        let trimmed = require_non_empty_segment("Microsoft Graph mail folder displayName", name)?;
         patch.insert(
             "displayName".to_owned(),
             serde_json::Value::String(trimmed.to_owned()),
         );
     }
 
-    let path = format!("mailFolders/{}", encode_path_segment(remote_id));
+    let path = format!("mailFolders/{}", encode_path_segment(folder_id));
     let url = client.mailbox_url(&path, &[])?;
     let body = serde_json::to_vec(&serde_json::Value::Object(patch)).map_err(|err| {
         DriverError::InvalidInput {
@@ -404,7 +444,7 @@ pub async fn update_container<B: TokenRefreshBackend>(
             Some(Bytes::from(body)),
             &opts,
             "mail_folder",
-            remote_id,
+            folder_id,
         )
         .await?;
 
@@ -419,7 +459,8 @@ pub async fn delete_container<B: TokenRefreshBackend>(
     ctx: &DriverCtx,
     remote_id: &str,
 ) -> DriverResult<()> {
-    let path = format!("mailFolders/{}", encode_path_segment(remote_id));
+    let folder_id = require_non_empty_segment("Microsoft Graph mail folder", remote_id)?;
+    let path = format!("mailFolders/{}", encode_path_segment(folder_id));
     let url = client.mailbox_url(&path, &[])?;
     let opts = GraphRequestOptions::default();
     client
@@ -430,7 +471,7 @@ pub async fn delete_container<B: TokenRefreshBackend>(
             None,
             &opts,
             "mail_folder",
-            remote_id,
+            folder_id,
         )
         .await
 }
@@ -481,74 +522,111 @@ pub async fn sync_delta<B: TokenRefreshBackend>(
 }
 
 /// Executes a complete delta sync pass for a single Graph folder (`@odata.nextLink` ->
-/// `@odata.deltaLink`), transparently restarting a fresh full folder delta on `410 Gone`
-/// or `syncStateNotFound`.
+/// `@odata.deltaLink`), enforcing cycle/page-limit guards and origin validation on both
+/// `@odata.nextLink` and `@odata.deltaLink`, and transparently restarting a fresh full
+/// folder delta on `410 Gone` or `syncStateNotFound`.
 pub async fn sync_single_folder_delta<B: TokenRefreshBackend>(
     client: &GraphClient<B>,
     ctx: &DriverCtx,
     folder_remote_id: &str,
     existing_cursor: Option<&GraphFolderCursor>,
 ) -> DriverResult<GraphDeltaPage> {
+    let folder_id = require_non_empty_segment("Microsoft Graph mail folder", folder_remote_id)?;
     let fresh_url = client.mailbox_url(
         &format!(
             "mailFolders/{}/messages/delta",
-            encode_path_segment(folder_remote_id)
+            encode_path_segment(folder_id)
         ),
         &[],
     )?;
 
-    let mut current_url = match existing_cursor {
-        Some(c) if c.next_link.is_some() => {
-            if let Some(ref nl) = c.next_link {
-                client.parse_odata_link(nl)?
-            } else {
-                fresh_url.clone()
-            }
-        }
-        Some(c) if c.delta_link.is_some() => {
-            if let Some(ref dl) = c.delta_link {
-                client.parse_odata_link(dl)?
-            } else {
-                fresh_url.clone()
-            }
-        }
-        _ => fresh_url.clone(),
+    let mut current_url = match existing_cursor
+        .and_then(|c| c.next_link.as_deref().or(c.delta_link.as_deref()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(link) => client.parse_odata_link(link)?,
+        None => fresh_url.clone(),
     };
 
-    let mut upserted_ids = Vec::new();
-    let mut removed_ids = Vec::new();
+    let max_pages = client.config().max_pagination_pages;
+    let mut visited_urls: HashSet<String> = HashSet::from([current_url.as_str().to_owned()]);
+    let mut pages_fetched = 0usize;
+    let mut net_items: BTreeMap<String, bool> = BTreeMap::new();
     let mut recovered_from_410 = false;
     let mut retried_full_resync = false;
 
     loop {
+        if pages_fetched >= max_pages {
+            return Err(DriverError::Transient {
+                detail: format!(
+                    "Graph delta sync for folder '{folder_id}' exceeded maximum page limit ({max_pages})"
+                ),
+            });
+        }
+        pages_fetched = pages_fetched.saturating_add(1);
+
         match client
-            .request_delta_json::<GraphDeltaResponse>(ctx, &current_url, folder_remote_id)
+            .request_delta_json::<GraphDeltaResponse>(ctx, &current_url, folder_id)
             .await?
         {
             GraphRequestOutcome::Ok(page) => {
                 for item in page.value {
-                    if item.removed.is_some() {
-                        removed_ids.push(item.id);
-                    } else {
-                        upserted_ids.push(item.id);
+                    let id = item.id.trim();
+                    if id.is_empty() {
+                        continue;
                     }
+                    net_items.insert(id.to_owned(), item.removed.is_some());
                 }
-                if let Some(next_link) = page.next_link {
-                    current_url = client.parse_odata_link(&next_link)?;
+                if let Some(next_link) = page
+                    .next_link
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let next_url = client.parse_odata_link(next_link)?;
+                    if !visited_urls.insert(next_url.as_str().to_owned()) {
+                        return Err(DriverError::Transient {
+                            detail: format!(
+                                "Graph delta pagination cycle detected on @odata.nextLink '{next_url}' for folder '{folder_id}'"
+                            ),
+                        });
+                    }
+                    current_url = next_url;
                 } else {
+                    let validated_delta_link = match page
+                        .delta_link
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        Some(dl) => Some(client.parse_odata_link(dl)?.into()),
+                        None => None,
+                    };
+
+                    let mut upserted_ids = Vec::new();
+                    let mut removed_ids = Vec::new();
+                    for (id, is_removed) in net_items {
+                        if is_removed {
+                            removed_ids.push(id);
+                        } else {
+                            upserted_ids.push(id);
+                        }
+                    }
+
                     debug!(
-                        folder_id = %folder_remote_id,
+                        folder_id = %folder_id,
                         upserted = upserted_ids.len(),
                         removed = removed_ids.len(),
                         recovered_from_410,
                         "completed Graph folder delta pass"
                     );
                     return Ok(GraphDeltaPage {
-                        folder_id: folder_remote_id.to_owned(),
+                        folder_id: folder_id.to_owned(),
                         upserted_ids,
                         removed_ids,
                         next_cursor: GraphFolderCursor {
-                            delta_link: page.delta_link,
+                            delta_link: validated_delta_link,
                             next_link: None,
                         },
                         recovered_from_410,
@@ -557,20 +635,22 @@ pub async fn sync_single_folder_delta<B: TokenRefreshBackend>(
             }
             GraphRequestOutcome::DeltaSyncExpired { detail } if !retried_full_resync => {
                 warn!(
-                    folder_id = %folder_remote_id,
+                    folder_id = %folder_id,
                     %detail,
                     "Graph delta token expired (410 Gone / syncStateNotFound); restarting full folder resync"
                 );
                 retried_full_resync = true;
                 recovered_from_410 = true;
-                upserted_ids.clear();
-                removed_ids.clear();
+                net_items.clear();
+                pages_fetched = 0;
                 current_url = fresh_url.clone();
+                visited_urls.clear();
+                visited_urls.insert(current_url.as_str().to_owned());
             }
             GraphRequestOutcome::DeltaSyncExpired { detail } => {
                 return Err(DriverError::PreconditionFailed {
                     detail: format!(
-                        "Graph delta resync failed repeatedly for folder '{folder_remote_id}': {detail}"
+                        "Graph delta resync failed repeatedly for folder '{folder_id}': {detail}"
                     ),
                 });
             }
@@ -584,11 +664,12 @@ pub async fn fetch_raw_message<B: TokenRefreshBackend>(
     ctx: &DriverCtx,
     remote_id: &str,
 ) -> DriverResult<Bytes> {
-    let path = format!("messages/{}/$value", encode_path_segment(remote_id));
+    let msg_id = require_non_empty_segment("Microsoft Graph message", remote_id)?;
+    let path = format!("messages/{}/$value", encode_path_segment(msg_id));
     let url = client.mailbox_url(&path, &[])?;
     let opts = GraphRequestOptions::default();
     client
-        .request_bytes(ctx, Method::GET, &url, None, &opts, "message", remote_id)
+        .request_bytes(ctx, Method::GET, &url, None, &opts, "message", msg_id)
         .await
 }
 
@@ -598,7 +679,8 @@ pub async fn fetch_message_metadata<B: TokenRefreshBackend>(
     ctx: &DriverCtx,
     remote_id: &str,
 ) -> DriverResult<GraphMessageMetadata> {
-    let path = format!("messages/{}", encode_path_segment(remote_id));
+    let msg_id = require_non_empty_segment("Microsoft Graph message", remote_id)?;
+    let path = format!("messages/{}", encode_path_segment(msg_id));
     let url = client.mailbox_url(
         &path,
         &[(
@@ -608,7 +690,7 @@ pub async fn fetch_message_metadata<B: TokenRefreshBackend>(
     )?;
     let opts = GraphRequestOptions::default();
     client
-        .request_json(ctx, Method::GET, &url, None, &opts, "message", remote_id)
+        .request_json(ctx, Method::GET, &url, None, &opts, "message", msg_id)
         .await
 }
 
@@ -620,15 +702,17 @@ pub async fn fetch_attachment_stream<B: TokenRefreshBackend>(
     remote_message_id: &str,
     part_id: &str,
 ) -> DriverResult<BoxAsyncRead> {
+    let msg_id = require_non_empty_segment("Microsoft Graph message", remote_message_id)?;
+    let att_id = require_non_empty_segment("Microsoft Graph attachment", part_id)?;
     let path = format!(
         "messages/{}/attachments/{}/$value",
-        encode_path_segment(remote_message_id),
-        encode_path_segment(part_id)
+        encode_path_segment(msg_id),
+        encode_path_segment(att_id)
     );
     let url = client.mailbox_url(&path, &[])?;
     let opts = GraphRequestOptions::default();
     let bytes = client
-        .request_bytes(ctx, Method::GET, &url, None, &opts, "attachment", part_id)
+        .request_bytes(ctx, Method::GET, &url, None, &opts, "attachment", att_id)
         .await?;
 
     // If a server responds with Graph JSON containing base64 `contentBytes`, decode it.

@@ -11,12 +11,14 @@
 //!   expired `startHistoryId` `404` full-reconciliation cursor reset, and vanished
 //!   message `404` tolerance.
 //! - `VerifiedOutbound`-guarded `messages/send` & `drafts/send` with
-//!   `SentCopyPolicy::AutoFiledByServer` (`submission_auto_files_sent: true`) and
-//!   `DriverError::AmbiguousSend` on post-dispatch transport failures.
+//!   `SentCopyPolicy::AutoFiledByServer` (`submission_auto_files_sent: true`),
+//!   RFC 3834 `Auto-Submitted` stamping, and `DriverError::AmbiguousSend` on
+//!   post-dispatch transport/timeout/`5xx` failures.
 //! - `users.watch` renewal (< 7d expiration) and Pub/Sub `StreamingPull`/push
 //!   notification decoding into [`engine::SyncSupervisor`] wakeups.
 
 pub mod client;
+pub mod history;
 pub mod mutations;
 pub mod sync;
 pub mod watch;
@@ -34,14 +36,14 @@ use engine::{
 };
 use runtime_net::{QuotaBucketConfig, TokenBroker, TokenRefreshBackend};
 
-use crate::common::{HttpTransport, RetryPolicy};
+use crate::common::{DEFAULT_MAX_PAGINATION_PAGES, HttpTransport, RetryPolicy};
 
 pub use client::GmailClient;
-pub use mutations::translate_gmail_search_query;
-pub use sync::{
+pub use history::{
     CoalescedHistoryDelta, GmailHistoryRecord, GmailMessageRef, GmailSyncCursor, GmailSyncMode,
     coalesce_history_records,
 };
+pub use mutations::translate_gmail_search_query;
 pub use watch::{
     GMAIL_WATCH_MAX_LIFETIME_SECS, GMAIL_WATCH_RENEW_THRESHOLD_SECS, GmailWakeupTrigger,
     GmailWatchRequest, GmailWatchResponse, LabelFilterBehavior, PubSubMessage, PubSubNotification,
@@ -98,8 +100,10 @@ pub struct GmailConfig {
     pub quota_config: QuotaBucketConfig,
     /// Retry and inline-sleep policy for idempotent API calls.
     pub retry_policy: RetryPolicy,
-    /// Maximum messages or history records requested per page (1..=500).
+    /// Maximum messages or history records requested per page (`1..=500`).
     pub max_results_per_page: u32,
+    /// Maximum pagination pages followed within a single incremental history sync pass.
+    pub max_pagination_pages: usize,
 }
 
 impl GmailConfig {
@@ -117,6 +121,7 @@ impl GmailConfig {
             quota_config: QuotaBucketConfig::gmail_default(),
             retry_policy: RetryPolicy::default(),
             max_results_per_page: 100,
+            max_pagination_pages: DEFAULT_MAX_PAGINATION_PAGES,
         }
     }
 
@@ -155,10 +160,23 @@ impl GmailConfig {
         self
     }
 
-    /// Override page size (`maxResults`).
+    /// Override page size (`maxResults`, clamped to `1..=500`).
     #[must_use]
     pub const fn with_max_results_per_page(mut self, max_results: u32) -> Self {
-        self.max_results_per_page = if max_results == 0 { 1 } else { max_results };
+        self.max_results_per_page = if max_results == 0 {
+            1
+        } else if max_results > 500 {
+            500
+        } else {
+            max_results
+        };
+        self
+    }
+
+    /// Override the maximum number of pages followed in a single incremental `history.list` pass.
+    #[must_use]
+    pub const fn with_max_pagination_pages(mut self, max_pages: usize) -> Self {
+        self.max_pagination_pages = if max_pages == 0 { 1 } else { max_pages };
         self
     }
 }
@@ -223,13 +241,16 @@ impl<B: TokenRefreshBackend> GmailRestDriver<B> {
         mutations::send_draft(&self.client, ctx, draft_id, outbound).await
     }
 
-    /// Dispatches a verified [`OutboundSubmission`] witness directly through `messages/send`.
+    /// Dispatches a verified [`OutboundSubmission`] witness directly through `messages/send`,
+    /// stamping `Auto-Submitted: auto-generated` when `outbound.stamp_auto_submitted()` is true.
     pub async fn send_submission(
         &self,
         ctx: &DriverCtx,
         outbound: VerifiedOutbound<OutboundSubmission>,
     ) -> DriverResult<SendResult> {
-        mutations::send_payload(&self.client, ctx, &outbound.into_payload().raw_mime).await
+        let stamp_auto_submitted = outbound.stamp_auto_submitted();
+        let submission = outbound.into_payload();
+        mutations::send_payload(&self.client, ctx, submission.raw_mime, stamp_auto_submitted).await
     }
 }
 

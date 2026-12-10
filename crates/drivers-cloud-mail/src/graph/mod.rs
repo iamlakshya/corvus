@@ -8,15 +8,18 @@
 //! - First-class support for both `/me/mailFolders` and delegated/shared mailboxes
 //!   via `/users/{shared_mailbox}/mailFolders`.
 //! - Per-folder delta sync (`mailFolders/{id}/messages/delta`) following
-//!   `@odata.nextLink`, persisting `@odata.deltaLink` in `SyncCheckpoint`, handling
-//!   `@removed` tombstones, and recovering cleanly from `410 Gone` / `syncStateNotFound`.
+//!   `@odata.nextLink` with cycle/page-limit guards, persisting origin-validated
+//!   `@odata.deltaLink` in `SyncCheckpoint`, handling `@removed` tombstones, and
+//!   recovering cleanly from `410 Gone` / `syncStateNotFound`.
 //! - `PATCH` (`isRead`, `flag`), `POST /move`, `DELETE`, draft create/update,
 //!   MIME `POST /sendMail` (`<= 3 MiB`) and create-draft + upload-session + `POST /send`
-//!   (`> 3 MiB`), `SentCopyPolicy::AutoFiledByServer`, and `AmbiguousSend` safety.
-//! - `$search` / `$filter` translation and `429`/`503` `Retry-After` throttling compliance.
+//!   (`> 3 MiB`), RFC 3834 `Auto-Submitted` stamping, `SentCopyPolicy::AutoFiledByServer`,
+//!   and `AmbiguousSend` safety on post-dispatch transport/timeout/`5xx` failures.
+//! - Injection-safe `$search` / `$filter` translation and `429`/`503` `Retry-After` compliance.
 
 pub mod client;
 pub mod mutations;
+pub mod search;
 pub mod sync;
 
 use std::sync::Arc;
@@ -32,10 +35,12 @@ use engine::{
 };
 use runtime_net::{TokenBroker, TokenRefreshBackend};
 
-use crate::common::{HttpTransport, RetryPolicy, encode_path_segment};
+use crate::common::{
+    DEFAULT_MAX_PAGINATION_PAGES, HttpTransport, RetryPolicy, encode_path_segment,
+};
 
 pub use client::{GraphClient, GraphRequestOutcome};
-pub use mutations::{GraphSearchPlan, translate_graph_search_query};
+pub use search::{GraphSearchPlan, translate_graph_search_query};
 pub use sync::{
     GraphDeltaCheckpoint, GraphDeltaPage, GraphFolderCursor, GraphMessageMetadata,
     map_graph_well_known_role,
@@ -102,6 +107,8 @@ pub struct GraphConfig {
     /// Threshold in bytes above which `send_raw` switches from MIME `POST /sendMail`
     /// to draft creation + upload session + `POST /messages/{id}/send`.
     pub simple_send_limit_bytes: usize,
+    /// Maximum `@odata.nextLink` pages followed within a single folder or delta pass.
+    pub max_pagination_pages: usize,
 }
 
 impl GraphConfig {
@@ -116,6 +123,7 @@ impl GraphConfig {
             retry_policy: RetryPolicy::default(),
             delta_page_size: 50,
             simple_send_limit_bytes: GRAPH_SIMPLE_SEND_LIMIT_BYTES,
+            max_pagination_pages: DEFAULT_MAX_PAGINATION_PAGES,
         }
     }
 
@@ -158,6 +166,13 @@ impl GraphConfig {
     #[must_use]
     pub const fn with_simple_send_limit_bytes(mut self, limit_bytes: usize) -> Self {
         self.simple_send_limit_bytes = limit_bytes;
+        self
+    }
+
+    /// Override the maximum number of `@odata.nextLink` pages followed per sync pass.
+    #[must_use]
+    pub const fn with_max_pagination_pages(mut self, max_pages: usize) -> Self {
+        self.max_pagination_pages = if max_pages == 0 { 1 } else { max_pages };
         self
     }
 }
@@ -212,13 +227,16 @@ impl<B: TokenRefreshBackend> GraphMailDriver<B> {
         sync::fetch_message_metadata(&self.client, ctx, remote_id).await
     }
 
-    /// Dispatches a verified [`OutboundSubmission`] witness directly through Graph mail send.
+    /// Dispatches a verified [`OutboundSubmission`] witness directly through Graph mail send,
+    /// stamping `Auto-Submitted: auto-generated` when `outbound.stamp_auto_submitted()` is true.
     pub async fn send_submission(
         &self,
         ctx: &DriverCtx,
         outbound: VerifiedOutbound<OutboundSubmission>,
     ) -> DriverResult<SendResult> {
-        mutations::send_payload(&self.client, ctx, &outbound.into_payload().raw_mime).await
+        let stamp_auto_submitted = outbound.stamp_auto_submitted();
+        let submission = outbound.into_payload();
+        mutations::send_payload(&self.client, ctx, submission.raw_mime, stamp_auto_submitted).await
     }
 }
 

@@ -2,7 +2,7 @@
 //! draft-churn coalescing, `404` expired-history & vanished-message reconciliation,
 //! and raw MIME / attachment retrieval.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use base64::Engine;
 use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
@@ -14,207 +14,20 @@ use engine::{
 };
 use reqwest::Method;
 use runtime_net::TokenRefreshBackend;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use tracing::{debug, warn};
 
-use crate::common::{bytes_to_async_read, deterministic_container_id, encode_path_segment};
+use crate::common::{
+    bytes_to_async_read, deterministic_container_id, encode_path_segment, require_non_empty_segment,
+};
 use crate::gmail::{GmailClient, GmailQuotaCost};
 
+pub use super::history::{
+    CoalescedHistoryDelta, GmailHistoryLabelEvent, GmailHistoryMessageEvent, GmailHistoryRecord,
+    GmailMessageRef, GmailSyncCursor, GmailSyncMode, coalesce_history_records,
+};
+
 const GMAIL_CONTAINER_NAMESPACE: &str = "gmail-label";
-
-/// Execution mode encoded inside [`GmailSyncCursor`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GmailSyncMode {
-    /// Initial or reset full mailbox reconciliation paginated via `messages.list`.
-    FullReconcile,
-    /// Steady-state incremental sync anchored at `history_id` via `history.list`.
-    Incremental,
-}
-
-/// Serializable sync checkpoint stored in `SyncCheckpoint.cursor`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GmailSyncCursor {
-    pub mode: GmailSyncMode,
-    pub history_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub page_token: Option<String>,
-    /// Set to `true` when the previous incremental cursor expired (`404`) and triggered a reset.
-    #[serde(default)]
-    pub reset_from_expired_history: bool,
-}
-
-impl GmailSyncCursor {
-    /// Parses a serialized JSON [`GmailSyncCursor`] or a bare numeric `historyId` string.
-    pub fn parse(raw: &str) -> DriverResult<Self> {
-        let trimmed = raw.trim();
-        if trimmed.starts_with('{') {
-            serde_json::from_str(trimmed).map_err(|err| DriverError::InvalidInput {
-                detail: format!("invalid Gmail sync cursor JSON: {err}"),
-            })
-        } else if !trimmed.is_empty() {
-            Ok(Self {
-                mode: GmailSyncMode::Incremental,
-                history_id: trimmed.to_owned(),
-                page_token: None,
-                reset_from_expired_history: false,
-            })
-        } else {
-            Err(DriverError::InvalidInput {
-                detail: "Gmail sync cursor must not be empty".to_owned(),
-            })
-        }
-    }
-
-    /// Serializes the cursor into compact JSON for persistence in `SyncCheckpoint`.
-    pub fn encode(&self) -> DriverResult<String> {
-        serde_json::to_string(self).map_err(|err| DriverError::InvalidInput {
-            detail: format!("failed to encode Gmail sync cursor: {err}"),
-        })
-    }
-}
-
-/// Minimal Gmail message reference embedded inside `history.list` events.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GmailMessageRef {
-    pub id: String,
-    #[serde(rename = "threadId", default)]
-    pub thread_id: Option<String>,
-    #[serde(rename = "labelIds", default)]
-    pub label_ids: Vec<String>,
-}
-
-/// Wrapper for `messagesAdded` / `messagesDeleted` entries in `history.list`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GmailHistoryMessageEvent {
-    pub message: GmailMessageRef,
-}
-
-/// Wrapper for `labelsAdded` / `labelsRemoved` entries in `history.list`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GmailHistoryLabelEvent {
-    pub message: GmailMessageRef,
-    #[serde(rename = "labelIds", default)]
-    pub label_ids: Vec<String>,
-}
-
-/// Single history record returned by Gmail `users.history.list`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GmailHistoryRecord {
-    pub id: String,
-    #[serde(rename = "messagesAdded", default)]
-    pub messages_added: Vec<GmailHistoryMessageEvent>,
-    #[serde(rename = "messagesDeleted", default)]
-    pub messages_deleted: Vec<GmailHistoryMessageEvent>,
-    #[serde(rename = "labelsAdded", default)]
-    pub labels_added: Vec<GmailHistoryLabelEvent>,
-    #[serde(rename = "labelsRemoved", default)]
-    pub labels_removed: Vec<GmailHistoryLabelEvent>,
-}
-
-/// Coalesced per-message net operations derived from a batch of Gmail history records.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct CoalescedHistoryDelta {
-    /// Deduplicated remote message IDs that require a single `messages.get` fetch.
-    pub fetch_ids: Vec<String>,
-    /// Deduplicated remote message IDs that were deleted (and NOT created within the same batch).
-    pub delete_ids: Vec<String>,
-    /// Count of ephemeral messages created and deleted within the same batch (draft churn)
-    /// that required zero `messages.get` RPCs.
-    pub coalesced_draft_churn_count: usize,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CoalescedOp {
-    /// Added during this batch and still alive (requires 1 fetch).
-    AddedAlive,
-    /// Existed prior to this batch and had label/state updates (requires 1 fetch).
-    ModifiedAlive,
-    /// Added and then deleted within this exact same batch (0 fetches, 0 external deletes).
-    EphemeralChurn,
-    /// Existed prior to this batch and was deleted (0 fetches, 1 delete).
-    DeletedExisting,
-}
-
-/// Coalesces an ordered slice of [`GmailHistoryRecord`]s per `messageId` so rapid draft
-/// save/update/delete churn never wastes quota on redundant or doomed `messages.get` RPCs.
-#[must_use]
-pub fn coalesce_history_records(records: &[GmailHistoryRecord]) -> CoalescedHistoryDelta {
-    let mut state: BTreeMap<String, CoalescedOp> = BTreeMap::new();
-
-    for record in records {
-        for added in &record.messages_added {
-            let id = &added.message.id;
-            if id.is_empty() {
-                continue;
-            }
-            state
-                .entry(id.clone())
-                .and_modify(|op| {
-                    *op = match *op {
-                        CoalescedOp::DeletedExisting => CoalescedOp::ModifiedAlive,
-                        CoalescedOp::EphemeralChurn | CoalescedOp::AddedAlive => {
-                            CoalescedOp::AddedAlive
-                        }
-                        CoalescedOp::ModifiedAlive => CoalescedOp::ModifiedAlive,
-                    };
-                })
-                .or_insert(CoalescedOp::AddedAlive);
-        }
-
-        for label_ev in record
-            .labels_added
-            .iter()
-            .chain(record.labels_removed.iter())
-        {
-            let id = &label_ev.message.id;
-            if id.is_empty() {
-                continue;
-            }
-            state
-                .entry(id.clone())
-                .and_modify(|op| {
-                    if matches!(*op, CoalescedOp::DeletedExisting) {
-                        *op = CoalescedOp::ModifiedAlive;
-                    }
-                })
-                .or_insert(CoalescedOp::ModifiedAlive);
-        }
-
-        for deleted in &record.messages_deleted {
-            let id = &deleted.message.id;
-            if id.is_empty() {
-                continue;
-            }
-            state
-                .entry(id.clone())
-                .and_modify(|op| {
-                    *op = match *op {
-                        CoalescedOp::AddedAlive | CoalescedOp::EphemeralChurn => {
-                            CoalescedOp::EphemeralChurn
-                        }
-                        CoalescedOp::ModifiedAlive | CoalescedOp::DeletedExisting => {
-                            CoalescedOp::DeletedExisting
-                        }
-                    };
-                })
-                .or_insert(CoalescedOp::DeletedExisting);
-        }
-    }
-
-    let mut delta = CoalescedHistoryDelta::default();
-    for (id, op) in state {
-        match op {
-            CoalescedOp::AddedAlive | CoalescedOp::ModifiedAlive => delta.fetch_ids.push(id),
-            CoalescedOp::DeletedExisting => delta.delete_ids.push(id),
-            CoalescedOp::EphemeralChurn => {
-                delta.coalesced_draft_churn_count =
-                    delta.coalesced_draft_churn_count.saturating_add(1);
-            }
-        }
-    }
-    delta
-}
 
 #[derive(Debug, Deserialize)]
 struct GmailProfileResponse {
@@ -383,12 +196,7 @@ pub async fn create_container<B: TokenRefreshBackend>(
     ctx: &DriverCtx,
     input: &ContainerCreateInput,
 ) -> DriverResult<Container> {
-    let trimmed = input.name.trim();
-    if trimmed.is_empty() {
-        return Err(DriverError::InvalidInput {
-            detail: "Gmail label name must not be empty".to_owned(),
-        });
-    }
+    let trimmed = require_non_empty_segment("Gmail label name", &input.name)?;
 
     let full_name = match &input.parent_remote_id {
         Some(parent) if !parent.trim().is_empty() => format!("{}/{trimmed}", parent.trim()),
@@ -438,14 +246,10 @@ pub async fn update_container<B: TokenRefreshBackend>(
     remote_id: &str,
     input: &ContainerUpdateInput,
 ) -> DriverResult<Container> {
+    let label_id = require_non_empty_segment("Gmail label", remote_id)?;
     let mut patch = serde_json::Map::new();
     if let Some(name) = &input.name {
-        let trimmed = name.trim();
-        if trimmed.is_empty() {
-            return Err(DriverError::InvalidInput {
-                detail: "Gmail label name must not be empty".to_owned(),
-            });
-        }
+        let trimmed = require_non_empty_segment("Gmail label name", name)?;
         patch.insert(
             "name".to_owned(),
             serde_json::Value::String(trimmed.to_owned()),
@@ -468,7 +272,7 @@ pub async fn update_container<B: TokenRefreshBackend>(
         );
     }
 
-    let path = format!("labels/{}", encode_path_segment(remote_id));
+    let path = format!("labels/{}", encode_path_segment(label_id));
     let url = client.user_url(&path, &[])?;
     let body = serde_json::Value::Object(patch);
     let updated: GmailLabelResource = client
@@ -480,7 +284,7 @@ pub async fn update_container<B: TokenRefreshBackend>(
             GmailQuotaCost::LABELS_PATCH,
             false,
             "label",
-            remote_id,
+            label_id,
         )
         .await?;
 
@@ -497,7 +301,8 @@ pub async fn delete_container<B: TokenRefreshBackend>(
     ctx: &DriverCtx,
     remote_id: &str,
 ) -> DriverResult<()> {
-    let path = format!("labels/{}", encode_path_segment(remote_id));
+    let label_id = require_non_empty_segment("Gmail label", remote_id)?;
+    let path = format!("labels/{}", encode_path_segment(label_id));
     let url = client.user_url(&path, &[])?;
     client
         .request_empty(
@@ -508,7 +313,7 @@ pub async fn delete_container<B: TokenRefreshBackend>(
             GmailQuotaCost::LABELS_DELETE,
             false,
             "label",
-            remote_id,
+            label_id,
         )
         .await
 }
@@ -549,7 +354,7 @@ async fn run_full_reconcile<B: TokenRefreshBackend>(
     reset_from_expired_history: bool,
 ) -> DriverResult<SyncBatch> {
     let anchor_history_id = match existing_anchor_history_id {
-        Some(id) if !id.is_empty() => id,
+        Some(id) if !id.trim().is_empty() => id,
         _ => {
             let profile_url = client.user_url("profile", &[])?;
             let profile: GmailProfileResponse = client
@@ -570,7 +375,9 @@ async fn run_full_reconcile<B: TokenRefreshBackend>(
 
     let max_results = client.config().max_results_per_page.to_string();
     let mut query: Vec<(&str, &str)> = vec![("maxResults", &max_results)];
-    if let Some(ref token) = page_token {
+    if let Some(ref token) = page_token
+        && !token.trim().is_empty()
+    {
         query.push(("pageToken", token));
     }
 
@@ -593,30 +400,27 @@ async fn run_full_reconcile<B: TokenRefreshBackend>(
     let mut deleted_count = 0usize;
 
     for msg in &list_resp.messages {
-        if !seen_ids.insert(msg.id.clone()) {
+        let id = msg.id.trim();
+        if id.is_empty() || !seen_ids.insert(id.to_owned()) {
             continue;
         }
-        match fetch_message_metadata_tolerant(client, ctx, &msg.id).await? {
+        match fetch_message_metadata_tolerant(client, ctx, id).await? {
             FetchOutcome::Present => upserted_count = upserted_count.saturating_add(1),
             FetchOutcome::Vanished404 => deleted_count = deleted_count.saturating_add(1),
         }
     }
 
-    let has_more = list_resp.next_page_token.is_some();
-    let next_cursor = if let Some(next_token) = list_resp.next_page_token {
-        GmailSyncCursor {
-            mode: GmailSyncMode::FullReconcile,
-            history_id: anchor_history_id,
-            page_token: Some(next_token),
-            reset_from_expired_history,
-        }
-    } else {
-        GmailSyncCursor {
-            mode: GmailSyncMode::Incremental,
-            history_id: anchor_history_id,
-            page_token: None,
-            reset_from_expired_history,
-        }
+    let next_token = list_resp.next_page_token.filter(|t| !t.trim().is_empty());
+    let has_more = next_token.is_some();
+    let next_cursor = GmailSyncCursor {
+        mode: if has_more {
+            GmailSyncMode::FullReconcile
+        } else {
+            GmailSyncMode::Incremental
+        },
+        history_id: anchor_history_id,
+        page_token: next_token,
+        reset_from_expired_history,
     };
 
     Ok(SyncBatch {
@@ -633,11 +437,23 @@ async fn run_incremental_history<B: TokenRefreshBackend>(
     cursor: GmailSyncCursor,
 ) -> DriverResult<SyncBatch> {
     let max_results = client.config().max_results_per_page.to_string();
+    let max_pages = client.config().max_pagination_pages;
     let mut all_records = Vec::new();
-    let mut page_token = cursor.page_token.clone();
+    let mut page_token = cursor.page_token.clone().filter(|t| !t.trim().is_empty());
+    let mut seen_tokens: HashSet<String> = page_token.iter().cloned().collect();
     let mut latest_history_id = cursor.history_id.clone();
+    let mut pages_fetched = 0usize;
 
     loop {
+        if pages_fetched >= max_pages {
+            return Err(DriverError::Transient {
+                detail: format!(
+                    "Gmail history.list pagination exceeded maximum page limit ({max_pages})"
+                ),
+            });
+        }
+        pages_fetched = pages_fetched.saturating_add(1);
+
         let mut query: Vec<(&str, &str)> = vec![
             ("startHistoryId", &cursor.history_id),
             ("maxResults", &max_results),
@@ -662,11 +478,20 @@ async fn run_incremental_history<B: TokenRefreshBackend>(
 
         match resp {
             Ok(page) => {
-                if let Some(hid) = page.history_id {
+                if let Some(hid) = page.history_id
+                    && !hid.trim().is_empty()
+                {
                     latest_history_id = hid;
                 }
                 all_records.extend(page.history);
-                if let Some(next) = page.next_page_token {
+                if let Some(next) = page.next_page_token.filter(|t| !t.trim().is_empty()) {
+                    if !seen_tokens.insert(next.clone()) {
+                        return Err(DriverError::Transient {
+                            detail: format!(
+                                "Gmail history.list pagination cycle detected on pageToken '{next}'"
+                            ),
+                        });
+                    }
                     page_token = Some(next);
                 } else {
                     break;
@@ -733,7 +558,8 @@ async fn fetch_message_metadata_tolerant<B: TokenRefreshBackend>(
     ctx: &DriverCtx,
     remote_id: &str,
 ) -> DriverResult<FetchOutcome> {
-    let path = format!("messages/{}", encode_path_segment(remote_id));
+    let msg_id = require_non_empty_segment("Gmail message", remote_id)?;
+    let path = format!("messages/{}", encode_path_segment(msg_id));
     let url = client.user_url(&path, &[("format", "metadata")])?;
     let res: Result<serde_json::Value, DriverError> = client
         .request_json(
@@ -744,7 +570,7 @@ async fn fetch_message_metadata_tolerant<B: TokenRefreshBackend>(
             GmailQuotaCost::MESSAGES_GET,
             true,
             "message",
-            remote_id,
+            msg_id,
         )
         .await;
     match res {
@@ -760,7 +586,8 @@ pub async fn fetch_raw_message<B: TokenRefreshBackend>(
     ctx: &DriverCtx,
     remote_id: &str,
 ) -> DriverResult<Bytes> {
-    let path = format!("messages/{}", encode_path_segment(remote_id));
+    let msg_id = require_non_empty_segment("Gmail message", remote_id)?;
+    let path = format!("messages/{}", encode_path_segment(msg_id));
     let url = client.user_url(&path, &[("format", "raw")])?;
     let resp: GmailRawMessageResponse = client
         .request_json(
@@ -771,12 +598,12 @@ pub async fn fetch_raw_message<B: TokenRefreshBackend>(
             GmailQuotaCost::MESSAGES_GET,
             false,
             "message",
-            remote_id,
+            msg_id,
         )
         .await?;
 
     let encoded = resp.raw.ok_or_else(|| DriverError::Transient {
-        detail: format!("Gmail message '{remote_id}' response omitted 'raw' RFC 5322 payload"),
+        detail: format!("Gmail message '{msg_id}' response omitted 'raw' RFC 5322 payload"),
     })?;
     let decoded = decode_base64url_flexible(&encoded)?;
     Ok(Bytes::from(decoded))
@@ -789,10 +616,12 @@ pub async fn fetch_attachment_stream<B: TokenRefreshBackend>(
     remote_message_id: &str,
     part_id: &str,
 ) -> DriverResult<BoxAsyncRead> {
+    let msg_id = require_non_empty_segment("Gmail message", remote_message_id)?;
+    let att_id = require_non_empty_segment("Gmail attachment", part_id)?;
     let path = format!(
         "messages/{}/attachments/{}",
-        encode_path_segment(remote_message_id),
-        encode_path_segment(part_id)
+        encode_path_segment(msg_id),
+        encode_path_segment(att_id)
     );
     let url = client.user_url(&path, &[])?;
     let resp: GmailAttachmentResponse = client
@@ -804,13 +633,13 @@ pub async fn fetch_attachment_stream<B: TokenRefreshBackend>(
             GmailQuotaCost::ATTACHMENTS_GET,
             false,
             "attachment",
-            part_id,
+            att_id,
         )
         .await?;
 
     let encoded = resp.data.ok_or_else(|| DriverError::NotFound {
         resource: "attachment",
-        id: part_id.to_owned(),
+        id: att_id.to_owned(),
     })?;
     let decoded = decode_base64url_flexible(&encoded)?;
     Ok(bytes_to_async_read(Bytes::from(decoded)))

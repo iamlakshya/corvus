@@ -15,7 +15,9 @@ use reqwest::Method;
 use runtime_net::TokenRefreshBackend;
 use serde::Deserialize;
 
-use crate::common::encode_path_segment;
+use crate::common::{
+    encode_path_segment, ensure_auto_submitted_header, is_falsy_flag, require_non_empty_segment,
+};
 use crate::gmail::{GmailClient, GmailQuotaCost};
 
 #[derive(Debug, Deserialize)]
@@ -53,6 +55,7 @@ pub async fn mutate_message<B: TokenRefreshBackend>(
     remote_id: &str,
     mutation: &MessageMutation,
 ) -> DriverResult<()> {
+    let msg_id = require_non_empty_segment("Gmail message", remote_id)?;
     let mut add_labels: BTreeSet<String> = BTreeSet::new();
     let mut remove_labels: BTreeSet<String> = BTreeSet::new();
 
@@ -127,7 +130,7 @@ pub async fn mutate_message<B: TokenRefreshBackend>(
         "removeLabelIds": remove_labels.into_iter().collect::<Vec<_>>(),
     });
 
-    let path = format!("messages/{}/modify", encode_path_segment(remote_id));
+    let path = format!("messages/{}/modify", encode_path_segment(msg_id));
     let url = client.user_url(&path, &[])?;
     client
         .request_empty(
@@ -138,7 +141,7 @@ pub async fn mutate_message<B: TokenRefreshBackend>(
             GmailQuotaCost::MESSAGES_MODIFY,
             false,
             "message",
-            remote_id,
+            msg_id,
         )
         .await
 }
@@ -152,8 +155,8 @@ pub async fn append_raw_message<B: TokenRefreshBackend>(
     keywords: &[Keyword],
 ) -> DriverResult<String> {
     let mut label_ids: BTreeSet<String> = BTreeSet::new();
-    if !remote_container_id.is_empty() {
-        label_ids.insert(remote_container_id.to_owned());
+    if !remote_container_id.trim().is_empty() {
+        label_ids.insert(remote_container_id.trim().to_owned());
     }
 
     let is_seen = keywords.iter().any(|k| matches!(k, Keyword::Seen));
@@ -205,7 +208,8 @@ pub async fn purge_message<B: TokenRefreshBackend>(
     ctx: &DriverCtx,
     remote_id: &str,
 ) -> DriverResult<()> {
-    let path = format!("messages/{}", encode_path_segment(remote_id));
+    let msg_id = require_non_empty_segment("Gmail message", remote_id)?;
+    let path = format!("messages/{}", encode_path_segment(msg_id));
     let url = client.user_url(&path, &[])?;
     match client
         .request_empty(
@@ -216,7 +220,7 @@ pub async fn purge_message<B: TokenRefreshBackend>(
             GmailQuotaCost::MESSAGES_DELETE,
             false,
             "message",
-            remote_id,
+            msg_id,
         )
         .await
     {
@@ -242,7 +246,11 @@ pub async fn upsert_draft<B: TokenRefreshBackend>(
         }
     });
 
-    if let Some(draft_id) = existing_remote_id.filter(|id| !id.trim().is_empty()) {
+    if let Some(raw_id) = existing_remote_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        let draft_id = require_non_empty_segment("Gmail draft", raw_id)?;
         let path = format!("drafts/{}", encode_path_segment(draft_id));
         let url = client.user_url(&path, &[])?;
         let res: Result<GmailDraftResponse, DriverError> = client
@@ -297,7 +305,8 @@ pub async fn delete_draft<B: TokenRefreshBackend>(
     ctx: &DriverCtx,
     remote_id: &str,
 ) -> DriverResult<()> {
-    let path = format!("drafts/{}", encode_path_segment(remote_id));
+    let draft_id = require_non_empty_segment("Gmail draft", remote_id)?;
+    let path = format!("drafts/{}", encode_path_segment(draft_id));
     let url = client.user_url(&path, &[])?;
     match client
         .request_empty(
@@ -308,7 +317,7 @@ pub async fn delete_draft<B: TokenRefreshBackend>(
             GmailQuotaCost::DRAFTS_DELETE,
             false,
             "draft",
-            remote_id,
+            draft_id,
         )
         .await
     {
@@ -318,22 +327,29 @@ pub async fn delete_draft<B: TokenRefreshBackend>(
 }
 
 /// Dispatches an outbound message via `messages.send` (100 quota units), strictly consuming
-/// a compile-time [`VerifiedOutbound<RawMimePayload>`] witness.
+/// a compile-time [`VerifiedOutbound<RawMimePayload>`] witness and stamping
+/// `Auto-Submitted: auto-generated` when `outbound.stamp_auto_submitted()` is true.
 pub async fn send_raw<B: TokenRefreshBackend>(
     client: &GmailClient<B>,
     ctx: &DriverCtx,
     outbound: VerifiedOutbound<RawMimePayload>,
 ) -> DriverResult<SendResult> {
+    let stamp = outbound.stamp_auto_submitted();
     let payload = outbound.into_payload();
-    send_payload(client, ctx, &payload).await
+    send_payload(client, ctx, payload, stamp).await
 }
 
 /// Internal verified-send dispatcher shared by `send_raw` and `send_submission`.
 pub(crate) async fn send_payload<B: TokenRefreshBackend>(
     client: &GmailClient<B>,
     ctx: &DriverCtx,
-    payload: &RawMimePayload,
+    mut payload: RawMimePayload,
+    stamp_auto_submitted: bool,
 ) -> DriverResult<SendResult> {
+    if stamp_auto_submitted {
+        payload.raw_mime = ensure_auto_submitted_header(payload.raw_mime);
+    }
+
     let mut body = serde_json::json!({
         "raw": URL_SAFE_NO_PAD.encode(&payload.raw_mime),
     });
@@ -361,14 +377,21 @@ pub(crate) async fn send_payload<B: TokenRefreshBackend>(
 }
 
 /// Dispatches an existing Gmail draft via `drafts.send` (100 quota units), strictly
-/// consuming a [`VerifiedOutbound<RawMimePayload>`] witness.
+/// consuming a [`VerifiedOutbound<RawMimePayload>`] witness and stamping
+/// `Auto-Submitted: auto-generated` when `outbound.stamp_auto_submitted()` is true.
 pub async fn send_draft<B: TokenRefreshBackend>(
     client: &GmailClient<B>,
     ctx: &DriverCtx,
     draft_id: &str,
     outbound: VerifiedOutbound<RawMimePayload>,
 ) -> DriverResult<SendResult> {
-    let payload = outbound.into_payload();
+    let draft_id = require_non_empty_segment("Gmail draft", draft_id)?;
+    let stamp = outbound.stamp_auto_submitted();
+    let mut payload = outbound.into_payload();
+    if stamp {
+        payload.raw_mime = ensure_auto_submitted_header(payload.raw_mime);
+    }
+
     let mut msg = serde_json::json!({
         "raw": URL_SAFE_NO_PAD.encode(&payload.raw_mime),
     });
@@ -441,7 +464,7 @@ pub fn translate_gmail_search_query(query: &SearchQueryAst) -> String {
             return translated;
         }
     }
-    query.raw_query.trim().to_owned()
+    sanitize_query_chars(query.raw_query.trim())
 }
 
 fn translate_expr(expr: &SearchExpr) -> String {
@@ -485,12 +508,12 @@ fn translate_expr(expr: &SearchExpr) -> String {
 fn translate_filter(field: SearchFilterField, value: &str) -> String {
     let trimmed = value.trim();
     match field {
-        SearchFilterField::From => format!("from:{}", format_gmail_token(trimmed)),
-        SearchFilterField::To => format!("to:{}", format_gmail_token(trimmed)),
-        SearchFilterField::Cc => format!("cc:{}", format_gmail_token(trimmed)),
-        SearchFilterField::Subject => format!("subject:{}", format_gmail_token(trimmed)),
-        SearchFilterField::Container => format!("in:{}", format_gmail_token(trimmed)),
-        SearchFilterField::Label => format!("label:{}", format_gmail_token(trimmed)),
+        SearchFilterField::From => format_gmail_field("from", trimmed),
+        SearchFilterField::To => format_gmail_field("to", trimmed),
+        SearchFilterField::Cc => format_gmail_field("cc", trimmed),
+        SearchFilterField::Subject => format_gmail_field("subject", trimmed),
+        SearchFilterField::Container => format_gmail_field("in", trimmed),
+        SearchFilterField::Label => format_gmail_field("label", trimmed),
         SearchFilterField::HasAttachment => {
             if is_falsy_flag(trimmed) {
                 "-has:attachment".to_owned()
@@ -498,7 +521,7 @@ fn translate_filter(field: SearchFilterField, value: &str) -> String {
                 "has:attachment".to_owned()
             }
         }
-        SearchFilterField::Filename => format!("filename:{}", format_gmail_token(trimmed)),
+        SearchFilterField::Filename => format_gmail_field("filename", trimmed),
         SearchFilterField::IsUnread => {
             if is_falsy_flag(trimmed) {
                 "is:read".to_owned()
@@ -513,40 +536,51 @@ fn translate_filter(field: SearchFilterField, value: &str) -> String {
                 "is:starred".to_owned()
             }
         }
-        SearchFilterField::Before => format!("before:{}", format_gmail_token(trimmed)),
-        SearchFilterField::After => format!("after:{}", format_gmail_token(trimmed)),
-        SearchFilterField::LargerThan => format!("larger:{}", format_gmail_token(trimmed)),
-        SearchFilterField::SmallerThan => format!("smaller:{}", format_gmail_token(trimmed)),
-        SearchFilterField::Category => format!("category:{}", format_gmail_token(trimmed)),
+        SearchFilterField::Before => format_gmail_field("before", trimmed),
+        SearchFilterField::After => format_gmail_field("after", trimmed),
+        SearchFilterField::LargerThan => format_gmail_field("larger", trimmed),
+        SearchFilterField::SmallerThan => format_gmail_field("smaller", trimmed),
+        SearchFilterField::Category => format_gmail_field("category", trimmed),
         // Account/Profile scoping is enforced locally by the engine, not inside Gmail q=.
         SearchFilterField::Account | SearchFilterField::Profile => String::new(),
     }
 }
 
-fn is_falsy_flag(value: &str) -> bool {
-    matches!(
-        value.to_ascii_lowercase().as_str(),
-        "false" | "0" | "no" | "off"
-    )
+fn format_gmail_field(prefix: &str, value: &str) -> String {
+    let token = format_gmail_token(value);
+    if token.is_empty() {
+        String::new()
+    } else {
+        format!("{prefix}:{token}")
+    }
+}
+
+fn sanitize_query_chars(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !matches!(c, '\0' | '\r' | '\n'))
+        .collect()
 }
 
 fn format_gmail_token(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    let cleaned = sanitize_query_chars(raw.trim());
+    if cleaned.is_empty() {
         return String::new();
     }
-    if trimmed.chars().any(char::is_whitespace) {
-        format_gmail_phrase(trimmed)
+    let needs_quoting = cleaned
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '"' | '\\' | '(' | ')'));
+    if needs_quoting {
+        format_gmail_phrase(&cleaned)
     } else {
-        trimmed.to_owned()
+        cleaned
     }
 }
 
 fn format_gmail_phrase(raw: &str) -> String {
-    let escaped = raw.trim().replace('"', "\\\"");
-    if escaped.is_empty() {
-        String::new()
-    } else {
-        format!("\"{escaped}\"")
+    let cleaned = sanitize_query_chars(raw.trim());
+    if cleaned.is_empty() {
+        return String::new();
     }
+    let escaped = cleaned.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{escaped}\"")
 }
