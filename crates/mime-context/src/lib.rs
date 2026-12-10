@@ -15,6 +15,7 @@ pub mod mime_plan;
 pub mod otp;
 pub mod outbound;
 pub mod photo_shrink;
+pub use photo_shrink::shrink_contact_photo;
 pub mod preflight;
 pub mod reports;
 pub mod signals;
