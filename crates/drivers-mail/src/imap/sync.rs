@@ -30,12 +30,18 @@ impl ImapMessageLocator {
         format!("{}::{}::{}", self.mailbox, self.uid_validity, self.uid)
     }
 
-    /// Parses `<mailbox>::<uidvalidity>::<uid>` (or a bare numeric UID defaulting to `INBOX`).
+    /// Parses `<mailbox>::<uidvalidity>::<uid>` (splitting from the right so mailbox names
+    /// containing `::` remain intact), or a bare numeric UID defaulting to `INBOX`.
     pub fn parse(raw: &str) -> DriverResult<Self> {
         let trimmed = raw.trim();
-        if let Some((mailbox, rest)) = trimmed.split_once("::")
-            && let Some((uv_str, uid_str)) = rest.split_once("::")
+        if let Some((prefix, uid_str)) = trimmed.rsplit_once("::")
+            && let Some((mailbox, uv_str)) = prefix.rsplit_once("::")
         {
+            if mailbox.is_empty() {
+                return Err(DriverError::InvalidInput {
+                    detail: format!("empty IMAP mailbox in remote_id '{raw}'"),
+                });
+            }
             let uid_validity = uv_str
                 .parse::<u32>()
                 .map_err(|_| DriverError::InvalidInput {
@@ -46,6 +52,11 @@ impl ImapMessageLocator {
                 .map_err(|_| DriverError::InvalidInput {
                     detail: format!("invalid IMAP UID in remote_id '{raw}'"),
                 })?;
+            if uid == 0 {
+                return Err(DriverError::InvalidInput {
+                    detail: format!("IMAP UID must be non-zero in remote_id '{raw}'"),
+                });
+            }
             return Ok(Self {
                 mailbox: mailbox.to_owned(),
                 uid_validity,
@@ -53,7 +64,9 @@ impl ImapMessageLocator {
             });
         }
 
-        if let Ok(uid) = trimmed.parse::<u32>() {
+        if let Ok(uid) = trimmed.parse::<u32>()
+            && uid > 0
+        {
             return Ok(Self {
                 mailbox: "INBOX".to_owned(),
                 uid_validity: 0,
@@ -328,7 +341,23 @@ pub async fn run_incremental_sync(
             Some(old) if old.uid_validity == selected.uid_validity && selected.uid_validity > 0 => {
                 old
             }
-            _ => MailboxSyncState {
+            Some(old) => {
+                // RFC 9051 §2.3.1.1: UIDVALIDITY changed — purge all stale UIDs from the
+                // previous epoch and trigger a full resync of the mailbox.
+                if !old.known_uids.is_empty() {
+                    let stale: Vec<u32> = old.known_uids.into_iter().collect();
+                    deleted_count += stale.len();
+                    sink.on_messages_vanished(&mbx.name, old.uid_validity, &stale)
+                        .await?;
+                }
+                MailboxSyncState {
+                    uid_validity: selected.uid_validity,
+                    highest_modseq: None,
+                    last_uid: 0,
+                    known_uids: BTreeSet::new(),
+                }
+            }
+            None => MailboxSyncState {
                 uid_validity: selected.uid_validity,
                 highest_modseq: None,
                 last_uid: 0,
@@ -384,6 +413,9 @@ pub async fn run_incremental_sync(
                     continue;
                 }
                 state.known_uids.insert(item.uid);
+                if let Some(m) = item.modseq {
+                    state.highest_modseq = Some(state.highest_modseq.unwrap_or(0).max(m));
+                }
                 let synced = SyncedImapMessage {
                     locator: ImapMessageLocator {
                         mailbox: mbx.name.clone(),

@@ -20,6 +20,9 @@ use tokio_rustls::client::TlsStream;
 /// Default maximum length for a single protocol response line (256 KiB).
 pub const DEFAULT_MAX_LINE_BYTES: usize = 256 * 1024;
 
+/// Default maximum length for a single protocol binary literal (64 MiB).
+pub const DEFAULT_MAX_LITERAL_BYTES: usize = 64 * 1024 * 1024;
+
 /// Default read chunk size when filling the line/literal buffer (8 KiB).
 const READ_CHUNK_SIZE: usize = 8 * 1024;
 
@@ -391,6 +394,11 @@ impl LineStream {
                 let end = self.pos + rel_nl;
                 let line_slice = &self.buf[self.pos..end];
                 let trimmed = line_slice.strip_suffix(b"\r").unwrap_or(line_slice);
+                if trimmed.len() > max_len {
+                    return Err(DriverError::Transport {
+                        detail: format!("protocol line exceeded maximum length of {max_len} bytes"),
+                    });
+                }
                 let line = String::from_utf8_lossy(trimmed).into_owned();
                 self.pos = end + 1;
                 self.maybe_compact();
@@ -407,8 +415,27 @@ impl LineStream {
         }
     }
 
-    /// Reads exactly `len` raw octets (e.g. an IMAP `{len}` literal payload).
+    /// Reads exactly `len` raw octets (e.g. an IMAP `{len}` literal payload), bounded by
+    /// [`DEFAULT_MAX_LITERAL_BYTES`].
     pub async fn read_exact_bytes(&mut self, len: usize) -> DriverResult<Vec<u8>> {
+        self.read_exact_bytes_bounded(len, DEFAULT_MAX_LITERAL_BYTES)
+            .await
+    }
+
+    /// Reads exactly `len` raw octets, rejecting any literal larger than `max_len` bytes
+    /// before allocating memory.
+    pub async fn read_exact_bytes_bounded(
+        &mut self,
+        len: usize,
+        max_len: usize,
+    ) -> DriverResult<Vec<u8>> {
+        if len > max_len {
+            return Err(DriverError::Transport {
+                detail: format!(
+                    "protocol literal length ({len} bytes) exceeds maximum allowed ({max_len} bytes)"
+                ),
+            });
+        }
         timeout(self.io_timeout, self.read_exact_inner(len))
             .await
             .map_err(|_| DriverError::Transient {
@@ -420,7 +447,9 @@ impl LineStream {
     }
 
     async fn read_exact_inner(&mut self, len: usize) -> DriverResult<Vec<u8>> {
-        let mut out = Vec::with_capacity(len);
+        // Cap initial capacity so a malicious peer claiming a huge literal before EOF
+        // cannot force a multi-megabyte upfront allocation.
+        let mut out = Vec::with_capacity(len.min(64 * 1024));
         while out.len() < len {
             let available = self.buf.len().saturating_sub(self.pos);
             if available > 0 {

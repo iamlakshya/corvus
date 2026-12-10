@@ -55,6 +55,7 @@ pub use smtp::{
     parse_ehlo_capabilities,
 };
 pub use transport::{
-    DEFAULT_MAX_LINE_BYTES, DirectTcpConnector, LineStream, MailConnector, MailStream,
-    RuntimeNetConnector, TransportSecurity, default_connector, map_net_error,
+    DEFAULT_MAX_LINE_BYTES, DEFAULT_MAX_LITERAL_BYTES, DirectTcpConnector, LineStream,
+    MailConnector, MailStream, RuntimeNetConnector, TransportSecurity, default_connector,
+    map_net_error,
 };

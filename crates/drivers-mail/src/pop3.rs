@@ -20,11 +20,18 @@ use engine::{
 use runtime_net::build_xoauth2_initial_response;
 use serde::{Deserialize, Serialize};
 
-use crate::smtp::{SmtpClient, SmtpConfig};
+use crate::quirks::validate_sasl_field;
+use crate::smtp::{SmtpClient, SmtpConfig, apply_auto_submitted_if_required};
 use crate::transport::{
     DEFAULT_MAX_LINE_BYTES, LineStream, MailConnector, TransportSecurity, default_connector,
     map_net_error,
 };
+
+/// Maximum total bytes accepted in a single multi-line POP3 response (64 MiB).
+const MAX_POP3_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Maximum number of lines accepted in a single multi-line POP3 response.
+const MAX_POP3_MULTILINE_COUNT: usize = 200_000;
 
 /// POP3 authentication method.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -199,8 +206,8 @@ impl Pop3MailDriver {
 
         match &self.config.auth {
             Pop3Auth::UserPass { username, password } => {
-                validate_pop3_token(username, "username")?;
-                validate_pop3_token(password, "password")?;
+                validate_pop3_username(username)?;
+                validate_pop3_password(password)?;
                 send_pop3_cmd(&mut stream, &format!("USER {username}")).await?;
                 let u_resp = stream.read_line(DEFAULT_MAX_LINE_BYTES).await?;
                 expect_auth_ok(&u_resp)?;
@@ -213,15 +220,24 @@ impl Pop3MailDriver {
                 username,
                 access_token,
             } => {
+                validate_sasl_field(username, "username")?;
+                validate_sasl_field(access_token, "access token")?;
                 let b64 = build_xoauth2_initial_response(username, access_token)
                     .map_err(map_net_error)?;
                 send_pop3_cmd(&mut stream, &format!("AUTH XOAUTH2 {b64}")).await?;
                 let resp = stream.read_line(DEFAULT_MAX_LINE_BYTES).await?;
-                if resp == "+" || resp.starts_with("+ ") {
-                    // Server requested challenge-response or returned error challenge.
+                if resp == "+" || resp == "+ " {
+                    // Server requested challenge-response without inline initial response.
                     send_pop3_cmd(&mut stream, &b64).await?;
                     let resp2 = stream.read_line(DEFAULT_MAX_LINE_BYTES).await?;
                     expect_auth_ok(&resp2)?;
+                } else if resp.starts_with("+ ") {
+                    // Non-empty XOAUTH2 error challenge — acknowledge with empty CRLF to get -ERR.
+                    send_pop3_cmd(&mut stream, "").await?;
+                    let err_resp = stream.read_line(DEFAULT_MAX_LINE_BYTES).await?;
+                    return Err(DriverError::AuthRequired {
+                        detail: format!("POP3 XOAUTH2 rejected: '{err_resp}'"),
+                    });
                 } else {
                     expect_auth_ok(&resp)?;
                 }
@@ -541,7 +557,9 @@ impl MailDriver for Pop3MailDriver {
                 detail: "no SMTP submission endpoint configured for this POP3 account".to_owned(),
             });
         };
-        let payload = outbound.into_payload();
+        let stamp_auto_submitted = outbound.stamp_auto_submitted();
+        let mut payload = outbound.into_payload();
+        apply_auto_submitted_if_required(&mut payload, stamp_auto_submitted);
         smtp.submit_payload(ctx, &payload).await
     }
 
@@ -572,7 +590,15 @@ async fn send_pop3_cmd(stream: &mut LineStream, cmd: &str) -> DriverResult<()> {
 
 async fn read_multiline_lines(stream: &mut LineStream) -> DriverResult<Vec<String>> {
     let mut lines = Vec::new();
+    let mut total_bytes = 0usize;
     loop {
+        if lines.len() >= MAX_POP3_MULTILINE_COUNT {
+            return Err(DriverError::Transport {
+                detail: format!(
+                    "POP3 multiline response exceeded maximum of {MAX_POP3_MULTILINE_COUNT} lines"
+                ),
+            });
+        }
         let line = stream.read_line(DEFAULT_MAX_LINE_BYTES).await?;
         if line == "." {
             break;
@@ -583,6 +609,14 @@ async fn read_multiline_lines(stream: &mut LineStream) -> DriverResult<Vec<Strin
         } else {
             line
         };
+        total_bytes = total_bytes.saturating_add(unstuffed.len() + 2);
+        if total_bytes > MAX_POP3_RESPONSE_BYTES {
+            return Err(DriverError::Transport {
+                detail: format!(
+                    "POP3 multiline response exceeded maximum of {MAX_POP3_RESPONSE_BYTES} bytes"
+                ),
+            });
+        }
         lines.push(unstuffed);
     }
     Ok(lines)
@@ -608,10 +642,20 @@ fn expect_auth_ok(line: &str) -> DriverResult<()> {
     }
 }
 
-fn validate_pop3_token(value: &str, label: &str) -> DriverResult<()> {
+fn validate_pop3_username(value: &str) -> DriverResult<()> {
+    if value.is_empty() || value.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err(DriverError::AuthRequired {
+            detail: "POP3 username is empty or contains forbidden whitespace/control characters"
+                .to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_pop3_password(value: &str) -> DriverResult<()> {
     if value.is_empty() || value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
         return Err(DriverError::AuthRequired {
-            detail: format!("POP3 {label} is empty or contains forbidden control characters"),
+            detail: "POP3 password is empty or contains forbidden control characters".to_owned(),
         });
     }
     Ok(())

@@ -18,6 +18,9 @@ use crate::transport::DEFAULT_MAX_LINE_BYTES;
 /// Default RFC 2177 `IDLE` renewal interval (14 minutes = 840 seconds).
 pub const DEFAULT_IDLE_RENEWAL_SECS: u64 = 14 * 60;
 
+/// Maximum untagged lines tolerated while waiting for `+ idling` continuation.
+const MAX_IDLE_PRE_CONTINUATION_LINES: usize = 1024;
+
 /// Push-wakeup events emitted by [`ImapIdleLoop`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IdleEvent {
@@ -74,6 +77,7 @@ pub async fn run_idle_loop(
             .await?;
 
         // Wait for the `+ idling` continuation line (consuming any queued untagged updates).
+        let mut pre_cont_lines = 0usize;
         loop {
             let line = session
                 .stream_mut()
@@ -82,16 +86,25 @@ pub async fn run_idle_loop(
             if line.starts_with('+') {
                 break;
             }
-            if let Some(ev) = parse_idle_untagged(&line) {
-                let is_bye = matches!(ev, IdleEvent::ServerBye(_));
-                let _ = events_tx.send(ev).await;
-                if is_bye {
-                    return Ok(());
-                }
-            } else if line.starts_with(&tag) {
+            if line
+                .strip_prefix(&tag)
+                .is_some_and(|rest| rest.starts_with(' '))
+            {
                 return Err(DriverError::Transient {
                     detail: format!("IMAP IDLE rejected before continuation: '{line}'"),
                 });
+            }
+            pre_cont_lines += 1;
+            if pre_cont_lines > MAX_IDLE_PRE_CONTINUATION_LINES {
+                return Err(DriverError::Transport {
+                    detail: "IMAP IDLE exceeded maximum pre-continuation response lines".to_owned(),
+                });
+            }
+            if let Some(ev) = parse_idle_untagged(&line) {
+                let is_bye = matches!(ev, IdleEvent::ServerBye(_));
+                if events_tx.send(ev).await.is_err() || is_bye {
+                    return Ok(());
+                }
             }
         }
 
@@ -118,9 +131,13 @@ pub async fn run_idle_loop(
                     let line = line_res?;
                     if let Some(ev) = parse_idle_untagged(&line) {
                         let is_bye = matches!(ev, IdleEvent::ServerBye(_));
-                        let _ = events_tx.send(ev).await;
+                        let receiver_closed = events_tx.send(ev).await.is_err();
                         if is_bye {
                             server_closed = true;
+                            should_exit = true;
+                            break;
+                        }
+                        if receiver_closed {
                             should_exit = true;
                             break;
                         }
@@ -140,8 +157,10 @@ pub async fn run_idle_loop(
             .await?;
         let (trailing, _) = session.read_until_tagged(&tag).await?;
         for line in trailing {
-            if let Some(ev) = parse_idle_untagged(&line) {
-                let _ = events_tx.send(ev).await;
+            if let Some(ev) = parse_idle_untagged(&line)
+                && events_tx.send(ev).await.is_err()
+            {
+                return Ok(());
             }
         }
 
@@ -149,7 +168,9 @@ pub async fn run_idle_loop(
             return Ok(());
         }
 
-        let _ = events_tx.send(IdleEvent::Renewed).await;
+        if events_tx.send(IdleEvent::Renewed).await.is_err() {
+            return Ok(());
+        }
     }
 }
 

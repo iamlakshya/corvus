@@ -6,6 +6,7 @@ use chrono::{DateTime, NaiveDate};
 use core_model::{SearchExpr, SearchFilterField, SearchQueryAst};
 use engine::{DriverError, DriverResult};
 
+use crate::imap::parse::{quote_imap_string, validate_imap_flag};
 use crate::quirks::DetectedQuirkProfile;
 
 /// Compiled IMAP `UID SEARCH` criterion payload.
@@ -29,13 +30,15 @@ pub fn compile_imap_search(
 
     let criteria = if let Some(expr) = &query.expr {
         compile_expr(expr, profile, &mut target_container)?
-    } else if !query.raw_query.trim().is_empty() {
+    } else if !query.raw_query.is_empty() {
+        validate_search_text(&query.raw_query)?;
         let raw = query.raw_query.trim();
-        validate_search_text(raw)?;
-        if profile.supports_gmail_extensions {
-            format!("X-GM-RAW {}", quote_search_string(raw))
+        if raw.is_empty() {
+            "ALL".to_owned()
+        } else if profile.supports_gmail_extensions {
+            format!("X-GM-RAW {}", quote_imap_string(raw)?)
         } else {
-            format!("TEXT {}", quote_search_string(raw))
+            format!("TEXT {}", quote_imap_string(raw)?)
         }
     } else {
         "ALL".to_owned()
@@ -92,8 +95,7 @@ fn compile_expr(
             Ok(format!("NOT ({inner})"))
         }
         SearchExpr::Term { value } | SearchExpr::Phrase { value } => {
-            validate_search_text(value)?;
-            Ok(format!("TEXT {}", quote_search_string(value)))
+            Ok(format!("TEXT {}", quote_imap_string(value)?))
         }
         SearchExpr::Filter { field, value } => {
             compile_filter(*field, value, profile, target_container)
@@ -111,19 +113,25 @@ fn compile_filter(
     let trimmed = value.trim();
 
     match field {
-        SearchFilterField::From => Ok(format!("FROM {}", quote_search_string(trimmed))),
-        SearchFilterField::To => Ok(format!("TO {}", quote_search_string(trimmed))),
-        SearchFilterField::Cc => Ok(format!("CC {}", quote_search_string(trimmed))),
-        SearchFilterField::Subject => Ok(format!("SUBJECT {}", quote_search_string(trimmed))),
+        SearchFilterField::From => Ok(format!("FROM {}", quote_imap_string(trimmed)?)),
+        SearchFilterField::To => Ok(format!("TO {}", quote_imap_string(trimmed)?)),
+        SearchFilterField::Cc => Ok(format!("CC {}", quote_imap_string(trimmed)?)),
+        SearchFilterField::Subject => Ok(format!("SUBJECT {}", quote_imap_string(trimmed)?)),
         SearchFilterField::Container => {
             *target_container = Some(trimmed.to_owned());
             Ok("ALL".to_owned())
         }
         SearchFilterField::Label => {
             if profile.supports_gmail_extensions {
-                Ok(format!("X-GM-LABELS {}", quote_search_string(trimmed)))
+                Ok(format!("X-GM-LABELS {}", quote_imap_string(trimmed)?))
             } else {
-                Ok(format!("KEYWORD {}", sanitize_imap_atom(trimmed)?))
+                if trimmed.starts_with('\\') {
+                    return Err(DriverError::InvalidInput {
+                        detail: format!("invalid IMAP keyword atom '{trimmed}'"),
+                    });
+                }
+                validate_imap_flag(trimmed)?;
+                Ok(format!("KEYWORD {trimmed}"))
             }
         }
         SearchFilterField::IsUnread => {
@@ -168,17 +176,17 @@ fn compile_filter(
         SearchFilterField::Filename => {
             if profile.supports_gmail_extensions {
                 let raw = format!("filename:{trimmed}");
-                Ok(format!("X-GM-RAW {}", quote_search_string(&raw)))
+                Ok(format!("X-GM-RAW {}", quote_imap_string(&raw)?))
             } else {
-                Ok(format!("TEXT {}", quote_search_string(trimmed)))
+                Ok(format!("TEXT {}", quote_imap_string(trimmed)?))
             }
         }
         SearchFilterField::Category => {
             if profile.supports_gmail_extensions {
                 let raw = format!("category:{trimmed}");
-                Ok(format!("X-GM-RAW {}", quote_search_string(&raw)))
+                Ok(format!("X-GM-RAW {}", quote_imap_string(&raw)?))
             } else {
-                Ok(format!("TEXT {}", quote_search_string(trimmed)))
+                Ok(format!("TEXT {}", quote_imap_string(trimmed)?))
             }
         }
         SearchFilterField::Account | SearchFilterField::Profile => Ok("ALL".to_owned()),
@@ -192,32 +200,6 @@ fn validate_search_text(value: &str) -> DriverResult<()> {
         });
     }
     Ok(())
-}
-
-fn quote_search_string(value: &str) -> String {
-    let mut out = String::with_capacity(value.len() + 2);
-    out.push('"');
-    for ch in value.chars() {
-        if ch == '"' || ch == '\\' {
-            out.push('\\');
-        }
-        out.push(ch);
-    }
-    out.push('"');
-    out
-}
-
-fn sanitize_imap_atom(value: &str) -> DriverResult<String> {
-    if value.is_empty()
-        || value
-            .bytes()
-            .any(|b| b <= 0x20 || b >= 0x7f || matches!(b, b'(' | b')' | b'{' | b'"' | b'\\'))
-    {
-        return Err(DriverError::InvalidInput {
-            detail: format!("invalid IMAP keyword atom '{value}'"),
-        });
-    }
-    Ok(value.to_owned())
 }
 
 fn is_truthy(value: &str) -> bool {

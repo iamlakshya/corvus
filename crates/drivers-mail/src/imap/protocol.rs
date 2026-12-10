@@ -16,16 +16,28 @@ use crate::imap::parse::{
     ImapFetchItem, ImapMailboxInfo, SelectedMailbox, apply_select_untagged, extract_capabilities,
     extract_literal_section_key, parse_appenduid, parse_copyuid_first_dest, parse_fetch_response,
     parse_id_response, parse_list_line, parse_search_line, parse_status_line, quote_imap_string,
-    strip_prefix_ci, trailing_literal_len,
+    strip_prefix_ci, trailing_literal_len, validate_imap_flag, validate_imap_store_action,
+    validate_imap_uid_set,
 };
 use crate::quirks::{
     DelegatedMailboxAuthMode, DetectedQuirkProfile, QuirkDetector,
-    build_delegated_xoauth2_initial_response,
+    build_delegated_xoauth2_initial_response, reject_forbidden_sasl_bytes,
 };
-use crate::transport::{DEFAULT_MAX_LINE_BYTES, LineStream, MailConnector, TransportSecurity};
+use crate::transport::{
+    DEFAULT_MAX_LINE_BYTES, DEFAULT_MAX_LITERAL_BYTES, LineStream, MailConnector, TransportSecurity,
+};
 
 /// Maximum `LITERAL-` non-synchronizing literal payload size per RFC 7888 / RFC 9051 (4096 bytes).
 const LITERAL_MINUS_MAX_BYTES: usize = 4096;
+
+/// Maximum untagged response lines accepted for a single IMAP command before failing closed.
+const MAX_IMAP_UNTAGGED_LINES: usize = 100_000;
+
+/// Maximum SASL continuation challenges accepted during a single IMAP authentication exchange.
+const MAX_AUTH_CONTINUATIONS: usize = 8;
+
+/// Maximum binary literals allowed inside a single `* <seq> FETCH` response item.
+const MAX_FETCH_LITERALS_PER_ITEM: usize = 64;
 
 /// Authentication credentials for an IMAP session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,11 +133,16 @@ impl ImapSession {
         .await?;
 
         let greeting = stream.read_line(DEFAULT_MAX_LINE_BYTES).await?;
-        if !strip_prefix_ci(&greeting, "* OK").is_some()
-            && !strip_prefix_ci(&greeting, "* PREAUTH").is_some()
-        {
+        let is_preauth = strip_prefix_ci(&greeting, "* PREAUTH").is_some();
+        if strip_prefix_ci(&greeting, "* OK").is_none() && !is_preauth {
             return Err(DriverError::Transport {
                 detail: format!("unexpected IMAP greeting: '{greeting}'"),
+            });
+        }
+        if is_preauth && config.security == TransportSecurity::StartTls && !stream.is_tls() {
+            return Err(DriverError::Transport {
+                detail: "refusing plaintext IMAP PREAUTH greeting when STARTTLS is required"
+                    .to_owned(),
             });
         }
 
@@ -169,7 +186,9 @@ impl ImapSession {
         }
 
         session.update_quirks(config);
-        session.authenticate(config).await?;
+        if !is_preauth {
+            session.authenticate(config).await?;
+        }
         session.refresh_capabilities().await?;
         session.update_quirks(config);
         session.enable_supported_extensions().await?;
@@ -232,12 +251,18 @@ impl ImapSession {
     async fn authenticate(&mut self, config: &ImapEndpointConfig) -> DriverResult<()> {
         match &config.auth {
             ImapAuth::Password { username, password } => {
-                let effective_user = config
-                    .shared_mailbox
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|shared| format!("{username}\\{shared}"))
-                    .unwrap_or_else(|| username.clone());
+                let effective_user = match config.shared_mailbox.as_deref() {
+                    Some(raw) => {
+                        reject_forbidden_sasl_bytes(raw, "shared mailbox")?;
+                        let trimmed = raw.trim();
+                        if trimmed.is_empty() {
+                            username.clone()
+                        } else {
+                            format!("{username}\\{trimmed}")
+                        }
+                    }
+                    None => username.clone(),
+                };
                 let cmd = format!(
                     "LOGIN {} {}",
                     quote_imap_string(&effective_user)?,
@@ -280,9 +305,18 @@ impl ImapSession {
             .await?;
 
         let mut sent_continuation = false;
+        let mut continuations = 0usize;
+        let mut untagged_count = 0usize;
         loop {
             let line = self.stream.read_line(DEFAULT_MAX_LINE_BYTES).await?;
             if line.starts_with('+') {
+                continuations += 1;
+                if continuations > MAX_AUTH_CONTINUATIONS {
+                    return Err(DriverError::Transport {
+                        detail: "IMAP authentication exceeded maximum continuation challenges"
+                            .to_owned(),
+                    });
+                }
                 if let Some(payload) = continuation_payload
                     && !sent_continuation
                 {
@@ -308,6 +342,12 @@ impl ImapSession {
                         })
                     }
                 };
+            }
+            untagged_count += 1;
+            if untagged_count > MAX_IMAP_UNTAGGED_LINES {
+                return Err(DriverError::Transport {
+                    detail: "IMAP authentication response exceeded untagged line limit".to_owned(),
+                });
             }
             extract_capabilities(&line, &mut self.capabilities);
         }
@@ -414,6 +454,8 @@ impl ImapSession {
         items: &str,
         changed_since: Option<u64>,
     ) -> DriverResult<Vec<ImapFetchItem>> {
+        validate_imap_uid_set(uid_set)?;
+        reject_crlf_nul(items, "IMAP FETCH items")?;
         let cmd = match changed_since {
             Some(modseq) if self.quirks.supports_condstore && modseq > 0 => {
                 format!("UID FETCH {uid_set} ({items}) (CHANGEDSINCE {modseq})")
@@ -427,6 +469,7 @@ impl ImapSession {
             .await?;
 
         let mut results = Vec::new();
+        let mut untagged_lines = 0usize;
         loop {
             let line = self.stream.read_line(DEFAULT_MAX_LINE_BYTES).await?;
             if let Some(status) = parse_tagged_status(&tag, &line) {
@@ -438,6 +481,12 @@ impl ImapSession {
                     }),
                 };
             }
+            untagged_lines += 1;
+            if untagged_lines > MAX_IMAP_UNTAGGED_LINES {
+                return Err(DriverError::Transport {
+                    detail: "IMAP UID FETCH exceeded maximum untagged response lines".to_owned(),
+                });
+            }
 
             if line.starts_with("* ") && line.to_ascii_uppercase().contains(" FETCH ") {
                 let mut combined = line.clone();
@@ -445,8 +494,16 @@ impl ImapSession {
                 let mut current_line = line;
 
                 while let Some(lit_len) = trailing_literal_len(&current_line) {
+                    if literals.len() >= MAX_FETCH_LITERALS_PER_ITEM {
+                        return Err(DriverError::Transport {
+                            detail: "IMAP FETCH item exceeded maximum literal count".to_owned(),
+                        });
+                    }
                     let sec_key = extract_literal_section_key(&current_line);
-                    let raw = self.stream.read_exact_bytes(lit_len).await?;
+                    let raw = self
+                        .stream
+                        .read_exact_bytes_bounded(lit_len, DEFAULT_MAX_LITERAL_BYTES)
+                        .await?;
                     literals.push((sec_key, Bytes::from(raw)));
                     let cont = self.stream.read_line(DEFAULT_MAX_LINE_BYTES).await?;
                     combined.push(' ');
@@ -471,6 +528,11 @@ impl ImapSession {
         if flags.is_empty() {
             return Ok(());
         }
+        validate_imap_uid_set(uid_set)?;
+        validate_imap_store_action(action)?;
+        for flag in flags {
+            validate_imap_flag(flag)?;
+        }
         let cmd = format!("UID STORE {uid_set} {action} ({})", flags.join(" "));
         let _ = self.run_simple_command(&cmd).await?;
         Ok(())
@@ -483,6 +545,7 @@ impl ImapSession {
         uid_set: &str,
         dest_mailbox: &str,
     ) -> DriverResult<Option<u32>> {
+        validate_imap_uid_set(uid_set)?;
         let dest = quote_imap_string(dest_mailbox)?;
         if self.quirks.supports_move {
             let (_, tagged) = self
@@ -506,6 +569,7 @@ impl ImapSession {
         uid_set: &str,
         dest_mailbox: &str,
     ) -> DriverResult<Option<u32>> {
+        validate_imap_uid_set(uid_set)?;
         let dest = quote_imap_string(dest_mailbox)?;
         let (_, tagged) = self
             .run_simple_command(&format!("UID COPY {uid_set} {dest}"))
@@ -515,6 +579,7 @@ impl ImapSession {
 
     /// Permanently expunges deleted UIDs (`UID EXPUNGE` with `UIDPLUS`, else `EXPUNGE`).
     pub async fn uid_expunge(&mut self, uid_set: &str) -> DriverResult<()> {
+        validate_imap_uid_set(uid_set)?;
         let cmd = if self.quirks.supports_uidplus {
             format!("UID EXPUNGE {uid_set}")
         } else {
@@ -532,8 +597,11 @@ impl ImapSession {
         flags: &[String],
         raw_mime: &[u8],
     ) -> DriverResult<AppendResult> {
-        let tag = self.next_tag();
         let mbx = quote_imap_string(mailbox)?;
+        for flag in flags {
+            validate_imap_flag(flag)?;
+        }
+        let tag = self.next_tag();
         let flags_part = if flags.is_empty() {
             String::new()
         } else {
@@ -603,6 +671,7 @@ impl ImapSession {
         criteria: &str,
         requires_utf8_charset: bool,
     ) -> DriverResult<Vec<u32>> {
+        reject_crlf_nul(criteria, "IMAP SEARCH criteria")?;
         let cmd = if requires_utf8_charset && !self.utf8_enabled {
             format!("UID SEARCH CHARSET UTF-8 {criteria}")
         } else {
@@ -649,9 +718,23 @@ impl ImapSession {
                     }),
                 };
             }
+            if untagged.len() >= MAX_IMAP_UNTAGGED_LINES {
+                return Err(DriverError::Transport {
+                    detail: "IMAP response exceeded maximum untagged line limit".to_owned(),
+                });
+            }
             untagged.push(line);
         }
     }
+}
+
+fn reject_crlf_nul(value: &str, label: &str) -> DriverResult<()> {
+    if value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        return Err(DriverError::InvalidInput {
+            detail: format!("{label} contains forbidden CR, LF, or NUL byte"),
+        });
+    }
+    Ok(())
 }
 
 enum TaggedStatus<'a> {

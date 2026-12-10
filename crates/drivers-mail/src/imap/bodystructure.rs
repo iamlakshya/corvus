@@ -18,7 +18,7 @@ enum SExpr {
 pub fn parse_bodystructure(input: &str) -> Option<BodyStructureNode> {
     let trimmed = input.trim();
     let (expr, _) = parse_sexpr(trimmed, 0, 0)?;
-    build_node(&expr, "")
+    build_node(&expr, "", 0)
 }
 
 /// Maximum S-expression nesting depth to guard against malicious deeply nested messages.
@@ -53,9 +53,12 @@ fn parse_sexpr(input: &str, mut pos: usize, depth: usize) -> Option<(SExpr, usiz
             while pos < bytes.len() {
                 let b = bytes[pos];
                 if b == b'\\' && pos + 1 < bytes.len() {
-                    out.push(char::from(bytes[pos + 1]));
-                    pos += 2;
-                    continue;
+                    if let Some(escaped_ch) = input[pos + 1..].chars().next() {
+                        out.push(escaped_ch);
+                        pos += 1 + escaped_ch.len_utf8();
+                        continue;
+                    }
+                    break;
                 }
                 if b == b'"' {
                     return Some((SExpr::Quoted(out), pos + 1));
@@ -96,7 +99,10 @@ fn skip_ws(input: &str, mut pos: usize) -> usize {
     pos
 }
 
-fn build_node(expr: &SExpr, section_id: &str) -> Option<BodyStructureNode> {
+fn build_node(expr: &SExpr, section_id: &str, depth: usize) -> Option<BodyStructureNode> {
+    if depth > MAX_SEXPR_DEPTH {
+        return None;
+    }
     let SExpr::List(items) = expr else {
         return None;
     };
@@ -127,7 +133,7 @@ fn build_node(expr: &SExpr, section_id: &str) -> Option<BodyStructureNode> {
             } else {
                 format!("{section_id}.{}", i + 1)
             };
-            if let Some(child_node) = build_node(child_expr, &child_sec) {
+            if let Some(child_node) = build_node(child_expr, &child_sec, depth + 1) {
                 total_size = total_size.saturating_add(child_node.size_bytes);
                 children.push(child_node);
             }

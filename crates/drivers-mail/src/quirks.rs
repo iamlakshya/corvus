@@ -295,7 +295,10 @@ impl QuirkDetector {
 
         // Vendor-specific safety overrides: Exchange Online advertises QRESYNC/CONDSTORE
         // inconsistently across shards and Proton Bridge does not support QRESYNC.
-        if vendor == ServerVendor::ProtonMailBridge {
+        if matches!(
+            vendor,
+            ServerVendor::ProtonMailBridge | ServerVendor::ExchangeOnline
+        ) {
             profile.supports_qresync = false;
             profile.supports_condstore = false;
         }
@@ -373,14 +376,27 @@ impl QuirkDetector {
 /// logins and delegated shared mailboxes (Exchange Online `user=shared@org.com` vs
 /// `authzid=shared@org.com` delegation).
 ///
-/// Rejects `\r`, `\n`, and `\x01` (SOH) in all fields to prevent SASL/IMAP/SMTP injection.
+/// Rejects `\r`, `\n`, `\0`, and `\x01` (SOH) in all fields BEFORE trimming to prevent
+/// SASL/IMAP/SMTP injection.
 pub fn build_delegated_xoauth2_initial_response(
     delegate_user: &str,
     shared_mailbox: Option<&str>,
     access_token: &str,
     mode: DelegatedMailboxAuthMode,
 ) -> DriverResult<String> {
-    let Some(shared) = shared_mailbox.map(str::trim).filter(|s| !s.is_empty()) else {
+    validate_sasl_field(delegate_user, "delegate user")?;
+    validate_sasl_field(access_token, "access token")?;
+
+    let shared = match shared_mailbox {
+        Some(raw) => {
+            reject_forbidden_sasl_bytes(raw, "shared mailbox")?;
+            let trimmed = raw.trim();
+            (!trimmed.is_empty()).then_some(trimmed)
+        }
+        None => None,
+    };
+
+    let Some(shared) = shared else {
         return build_xoauth2_initial_response(delegate_user, access_token).map_err(map_net_error);
     };
 
@@ -391,10 +407,6 @@ pub fn build_delegated_xoauth2_initial_response(
             build_xoauth2_initial_response(shared, access_token).map_err(map_net_error)
         }
         DelegatedMailboxAuthMode::AuthzidDelegation => {
-            validate_sasl_field(delegate_user, "delegate user")?;
-            validate_sasl_field(shared, "shared mailbox")?;
-            validate_sasl_field(access_token, "access token")?;
-
             let mut raw =
                 Vec::with_capacity(delegate_user.len() + shared.len() + access_token.len() + 32);
             raw.extend_from_slice(b"user=");
@@ -412,15 +424,22 @@ pub fn build_delegated_xoauth2_initial_response(
     }
 }
 
-fn validate_sasl_field(value: &str, label: &str) -> DriverResult<()> {
+pub(crate) fn validate_sasl_field(value: &str, label: &str) -> DriverResult<()> {
     if value.is_empty() {
         return Err(DriverError::AuthRequired {
             detail: format!("XOAUTH2 {label} must not be empty"),
         });
     }
-    if value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0x01) {
+    reject_forbidden_sasl_bytes(value, label)
+}
+
+pub(crate) fn reject_forbidden_sasl_bytes(value: &str, label: &str) -> DriverResult<()> {
+    if value
+        .bytes()
+        .any(|b| b == b'\r' || b == b'\n' || b == 0 || b == 0x01)
+    {
         return Err(DriverError::AuthRequired {
-            detail: format!("XOAUTH2 {label} contains forbidden CR, LF, or SOH byte"),
+            detail: format!("XOAUTH2 {label} contains forbidden CR, LF, NUL, or SOH byte"),
         });
     }
     Ok(())

@@ -93,6 +93,95 @@ pub fn quote_imap_string(value: &str) -> DriverResult<String> {
     Ok(out)
 }
 
+/// Validates an IMAP flag/keyword token (`\Seen`, `$Forwarded`, custom RFC 9051 atom)
+/// to prevent `UID STORE` / `APPEND` command injection.
+pub fn validate_imap_flag(flag: &str) -> DriverResult<()> {
+    let atom = flag.strip_prefix('\\').unwrap_or(flag);
+    if atom.is_empty()
+        || atom.bytes().any(|b| {
+            b <= 0x20
+                || b >= 0x7f
+                || matches!(b, b'(' | b')' | b'{' | b'%' | b'*' | b'"' | b'\\' | b']')
+        })
+    {
+        return Err(DriverError::InvalidInput {
+            detail: format!("invalid IMAP flag/keyword '{flag}'"),
+        });
+    }
+    Ok(())
+}
+
+/// Validates an IMAP UID sequence-set (`42`, `1:10`, `1,3:5,9:*`) against command injection.
+pub fn validate_imap_uid_set(uid_set: &str) -> DriverResult<()> {
+    if uid_set.is_empty() {
+        return Err(DriverError::InvalidInput {
+            detail: "IMAP UID set must not be empty".to_owned(),
+        });
+    }
+    for segment in uid_set.split(',') {
+        if segment.is_empty() {
+            return Err(DriverError::InvalidInput {
+                detail: format!("invalid IMAP UID set '{uid_set}'"),
+            });
+        }
+        if let Some((start, end)) = segment.split_once(':') {
+            if !is_valid_uid_bound(start) || !is_valid_uid_bound(end) {
+                return Err(DriverError::InvalidInput {
+                    detail: format!("invalid IMAP UID range in '{uid_set}'"),
+                });
+            }
+        } else if !is_valid_uid_bound(segment) {
+            return Err(DriverError::InvalidInput {
+                detail: format!("invalid IMAP UID token in '{uid_set}'"),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn is_valid_uid_bound(bound: &str) -> bool {
+    bound == "*" || (!bound.is_empty() && bound.bytes().all(|b| b.is_ascii_digit()) && bound != "0")
+}
+
+/// Validates an IMAP `STORE` flag action (`FLAGS`, `+FLAGS`, `-FLAGS`, optionally `.SILENT`).
+pub fn validate_imap_store_action(action: &str) -> DriverResult<()> {
+    match action.to_ascii_uppercase().as_str() {
+        "FLAGS" | "+FLAGS" | "-FLAGS" | "FLAGS.SILENT" | "+FLAGS.SILENT" | "-FLAGS.SILENT" => {
+            Ok(())
+        }
+        _ => Err(DriverError::InvalidInput {
+            detail: format!("invalid IMAP STORE action '{action}'"),
+        }),
+    }
+}
+
+/// Validates an IMAP MIME section part identifier (e.g. `1`, `1.2`, `2.1.MIME`, `1.HEADER`).
+pub fn validate_imap_part_id(part_id: &str) -> DriverResult<()> {
+    if part_id.is_empty() {
+        return Err(DriverError::InvalidInput {
+            detail: "IMAP MIME section part_id must not be empty".to_owned(),
+        });
+    }
+    let segments: Vec<&str> = part_id.split('.').collect();
+    for (idx, seg) in segments.iter().enumerate() {
+        let is_last = idx + 1 == segments.len();
+        let is_numeric = !seg.is_empty()
+            && seg.bytes().all(|b| b.is_ascii_digit())
+            && seg.parse::<u32>().is_ok_and(|n| n > 0);
+        let is_trailing_spec = is_last
+            && matches!(
+                seg.to_ascii_uppercase().as_str(),
+                "MIME" | "HEADER" | "TEXT"
+            );
+        if !is_numeric && !is_trailing_spec {
+            return Err(DriverError::InvalidInput {
+                detail: format!("invalid IMAP MIME section part_id '{part_id}'"),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Extracts `CAPABILITY ...` tokens from either `* CAPABILITY ...` or `[CAPABILITY ...]`.
 pub fn extract_capabilities(line: &str, out: &mut BTreeSet<String>) {
     let upper = line.to_ascii_uppercase();
@@ -504,9 +593,12 @@ fn tokenize_quoted_or_atoms(input: &str) -> Vec<String> {
             let mut s = String::new();
             while i < bytes.len() {
                 if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    s.push(char::from(bytes[i + 1]));
-                    i += 2;
-                    continue;
+                    if let Some(escaped_ch) = input[i + 1..].chars().next() {
+                        s.push(escaped_ch);
+                        i += 1 + escaped_ch.len_utf8();
+                        continue;
+                    }
+                    break;
                 }
                 if bytes[i] == b'"' {
                     i += 1;

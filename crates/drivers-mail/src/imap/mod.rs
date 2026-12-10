@@ -24,7 +24,7 @@ use mime_context::mime_plan::DEFAULT_EAGER_ATTACHMENT_MAX_BYTES;
 use tokio::sync::mpsc;
 
 use crate::imap::idle::{IdleConfig, IdleEvent, run_idle_loop};
-use crate::imap::parse::keyword_to_imap_flag;
+use crate::imap::parse::{keyword_to_imap_flag, validate_imap_part_id};
 use crate::imap::protocol::{ImapAuth, ImapEndpointConfig, ImapSession};
 use crate::imap::search::compile_imap_search;
 use crate::imap::sync::{
@@ -32,7 +32,7 @@ use crate::imap::sync::{
     resolve_container_role, run_incremental_sync,
 };
 use crate::quirks::{DetectedQuirkProfile, ServerSentCopyPolicy};
-use crate::smtp::{SmtpClient, SmtpConfig};
+use crate::smtp::{SmtpClient, SmtpConfig, apply_auto_submitted_if_required};
 use crate::transport::{MailConnector, default_connector};
 
 /// Composite IMAP + SMTP driver implementing [`engine::MailDriver`].
@@ -137,6 +137,25 @@ impl ImapSmtpMailDriver {
             return Ok(found.name.clone());
         }
         Ok(fallback_name.to_owned())
+    }
+
+    async fn select_verified_locator(
+        session: &mut ImapSession,
+        loc: &ImapMessageLocator,
+    ) -> DriverResult<()> {
+        let selected = session.select_mailbox(&loc.mailbox, None).await?;
+        if loc.uid_validity > 0
+            && selected.uid_validity > 0
+            && selected.uid_validity != loc.uid_validity
+        {
+            return Err(DriverError::PreconditionFailed {
+                detail: format!(
+                    "IMAP UIDVALIDITY changed for '{}' (expected {}, server has {}); resync required",
+                    loc.mailbox, loc.uid_validity, selected.uid_validity
+                ),
+            });
+        }
+        Ok(())
     }
 }
 
@@ -288,7 +307,7 @@ impl MailDriver for ImapSmtpMailDriver {
     async fn fetch_raw_message(&self, ctx: &DriverCtx, remote_id: &str) -> DriverResult<Bytes> {
         let loc = ImapMessageLocator::parse(remote_id)?;
         let mut session = self.open_session(ctx).await?;
-        let _ = session.select_mailbox(&loc.mailbox, None).await?;
+        Self::select_verified_locator(&mut session, &loc).await?;
         let items = session
             .uid_fetch(&loc.uid.to_string(), "UID BODY.PEEK[]", None)
             .await?;
@@ -317,19 +336,11 @@ impl MailDriver for ImapSmtpMailDriver {
         remote_message_id: &str,
         part_id: &str,
     ) -> DriverResult<BoxAsyncRead> {
-        if part_id.is_empty()
-            || !part_id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'.')
-        {
-            return Err(DriverError::InvalidInput {
-                detail: format!("invalid IMAP MIME section part_id '{part_id}'"),
-            });
-        }
+        validate_imap_part_id(part_id)?;
 
         let loc = ImapMessageLocator::parse(remote_message_id)?;
         let mut session = self.open_session(ctx).await?;
-        let _ = session.select_mailbox(&loc.mailbox, None).await?;
+        Self::select_verified_locator(&mut session, &loc).await?;
         let fetch_item = format!("UID BODY.PEEK[{part_id}]");
         let items = session
             .uid_fetch(&loc.uid.to_string(), &fetch_item, None)
@@ -364,7 +375,7 @@ impl MailDriver for ImapSmtpMailDriver {
     ) -> DriverResult<()> {
         let loc = ImapMessageLocator::parse(remote_id)?;
         let mut session = self.open_session(ctx).await?;
-        let _ = session.select_mailbox(&loc.mailbox, None).await?;
+        Self::select_verified_locator(&mut session, &loc).await?;
         let uid_str = loc.uid.to_string();
 
         if !mutation.add_keywords.is_empty() {
@@ -450,7 +461,7 @@ impl MailDriver for ImapSmtpMailDriver {
     async fn purge_message(&self, ctx: &DriverCtx, remote_id: &str) -> DriverResult<()> {
         let loc = ImapMessageLocator::parse(remote_id)?;
         let mut session = self.open_session(ctx).await?;
-        let _ = session.select_mailbox(&loc.mailbox, None).await?;
+        Self::select_verified_locator(&mut session, &loc).await?;
         let uid_str = loc.uid.to_string();
         session
             .uid_store_flags(&uid_str, "+FLAGS.SILENT", &["\\Deleted".to_owned()])
@@ -513,7 +524,9 @@ impl MailDriver for ImapSmtpMailDriver {
             });
         };
 
-        let payload = outbound.into_payload();
+        let stamp_auto_submitted = outbound.stamp_auto_submitted();
+        let mut payload = outbound.into_payload();
+        apply_auto_submitted_if_required(&mut payload, stamp_auto_submitted);
         let mut result = smtp.submit_payload(ctx, &payload).await?;
 
         let quirks = self.detected_quirks();

@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -20,8 +21,16 @@ use engine::{
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::smtp::{SmtpClient, SmtpConfig};
+use crate::smtp::{
+    SmtpClient, SmtpConfig, apply_auto_submitted_if_required, has_auto_submitted_header,
+};
 use crate::transport::{MailConnector, map_net_error};
+
+/// Maximum HTTP MTA relay response body bytes read into memory (1 MiB).
+const MAX_HTTP_RELAY_RESPONSE_BYTES: usize = 1024 * 1024;
+
+/// Maximum error response body excerpt included in `DriverError` diagnostics.
+const MAX_ERROR_BODY_EXCERPT_BYTES: usize = 512;
 
 /// Standalone SMTP [`MtaRelayDriver`] wrapping [`SmtpClient`].
 #[derive(Clone)]
@@ -54,7 +63,9 @@ impl MtaRelayDriver for SmtpMtaRelay {
         ctx: &DriverCtx,
         outbound: VerifiedOutbound<RawMimePayload>,
     ) -> DriverResult<SendResult> {
-        let payload = outbound.into_payload();
+        let stamp_auto_submitted = outbound.stamp_auto_submitted();
+        let mut payload = outbound.into_payload();
+        apply_auto_submitted_if_required(&mut payload, stamp_auto_submitted);
         self.client.submit_payload(ctx, &payload).await
     }
 
@@ -132,38 +143,17 @@ impl HttpRelayTransport for RuntimeNetHttpTransport {
         ctx: &DriverCtx,
         request: HttpRelayRequest,
     ) -> DriverResult<HttpRelayResponse> {
+        let method = request.method.clone();
         let mut builder = ctx
             .runtime
             .http_client()
             .request(request.method, &request.url)
             .map_err(map_net_error)?;
-
         builder = builder.header(reqwest::header::CONTENT_TYPE, request.content_type);
         for (name, val) in request.headers {
             builder = builder.header(name, val);
         }
-
-        let resp =
-            builder
-                .body(request.body)
-                .send()
-                .await
-                .map_err(|err| DriverError::Transport {
-                    detail: format!("HTTP MTA relay request failed: {err}"),
-                })?;
-
-        let status = resp.status().as_u16();
-        let retry_after_secs = resp
-            .headers()
-            .get(reqwest::header::RETRY_AFTER)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<u64>().ok());
-        let body = resp.text().await.unwrap_or_default();
-        Ok(HttpRelayResponse {
-            status,
-            retry_after_secs,
-            body,
-        })
+        execute_reqwest(builder, &method, request.body).await
     }
 }
 
@@ -182,9 +172,17 @@ impl Default for DirectHttpTransport {
 impl DirectHttpTransport {
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            client: reqwest::Client::new(),
-        }
+        Self::with_timeout(Duration::from_secs(30))
+    }
+
+    /// Creates a direct HTTP transport with an explicit request timeout.
+    #[must_use]
+    pub fn with_timeout(timeout: Duration) -> Self {
+        let client = reqwest::Client::builder()
+            .timeout(timeout)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self { client }
     }
 }
 
@@ -195,6 +193,7 @@ impl HttpRelayTransport for DirectHttpTransport {
         _ctx: &DriverCtx,
         request: HttpRelayRequest,
     ) -> DriverResult<HttpRelayResponse> {
+        let method = request.method.clone();
         let mut builder = self
             .client
             .request(request.method, request.url)
@@ -202,27 +201,58 @@ impl HttpRelayTransport for DirectHttpTransport {
         for (name, val) in request.headers {
             builder = builder.header(name, val);
         }
-        let resp =
-            builder
-                .body(request.body)
-                .send()
-                .await
-                .map_err(|err| DriverError::Transport {
-                    detail: format!("HTTP MTA relay request failed: {err}"),
-                })?;
-        let status = resp.status().as_u16();
-        let retry_after_secs = resp
-            .headers()
-            .get(reqwest::header::RETRY_AFTER)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<u64>().ok());
-        let body = resp.text().await.unwrap_or_default();
-        Ok(HttpRelayResponse {
-            status,
-            retry_after_secs,
-            body,
-        })
+        execute_reqwest(builder, &method, request.body).await
     }
+}
+
+async fn execute_reqwest(
+    builder: reqwest::RequestBuilder,
+    method: &reqwest::Method,
+    body: Vec<u8>,
+) -> DriverResult<HttpRelayResponse> {
+    let mut resp = match builder.body(body).send().await {
+        Ok(resp) => resp,
+        Err(err) => {
+            if *method == reqwest::Method::POST && !err.is_connect() {
+                return Err(DriverError::AmbiguousSend {
+                    reason: format!(
+                        "HTTP MTA relay failed after request dispatch (timeout/drop): {err}"
+                    ),
+                });
+            }
+            if err.is_timeout() {
+                return Err(DriverError::Transient {
+                    detail: format!("HTTP MTA relay request timed out: {err}"),
+                });
+            }
+            return Err(DriverError::Transport {
+                detail: format!("HTTP MTA relay request failed: {err}"),
+            });
+        }
+    };
+
+    let status = resp.status().as_u16();
+    let retry_after_secs = resp
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok());
+
+    let mut raw_body = Vec::new();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        let remaining = MAX_HTTP_RELAY_RESPONSE_BYTES.saturating_sub(raw_body.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        raw_body.extend_from_slice(&chunk[..take]);
+    }
+    let body = String::from_utf8_lossy(&raw_body).into_owned();
+    Ok(HttpRelayResponse {
+        status,
+        retry_after_secs,
+        body,
+    })
 }
 
 /// Standalone transactional HTTP [`MtaRelayDriver`] supporting Resend, Postmark, Mailgun,
@@ -249,12 +279,23 @@ impl HttpMtaRelay {
         Self { config, transport }
     }
 
-    fn build_send_request(&self, payload: &RawMimePayload) -> DriverResult<HttpRelayRequest> {
+    fn build_send_request(
+        &self,
+        payload: &RawMimePayload,
+        stamp_auto_submitted: bool,
+    ) -> DriverResult<HttpRelayRequest> {
+        validate_http_api_key(&self.config.api_key)?;
         if payload.envelope_recipients.is_empty() {
             return Err(DriverError::InvalidInput {
                 detail: "HTTP MTA relay requires at least one envelope recipient".to_owned(),
             });
         }
+        validate_header_value(&payload.from.address, "from address")?;
+        validate_header_value(&payload.message_id, "Message-ID")?;
+        for rcpt in &payload.envelope_recipients {
+            validate_header_value(rcpt, "recipient address")?;
+        }
+
         let base = self.config.base_url.trim_end_matches('/');
         let mut headers = BTreeMap::new();
         let raw_b64 = BASE64_STANDARD.encode(&payload.raw_mime);
@@ -264,6 +305,8 @@ impl HttpMtaRelay {
             .and_then(|p| p.text_body.clone())
             .unwrap_or_default();
         let html_body = parsed.as_ref().and_then(|p| p.html_body.clone());
+        let include_auto_submitted =
+            stamp_auto_submitted || has_auto_submitted_header(&payload.raw_mime);
 
         let (endpoint, content_type, body) = match self.config.provider {
             HttpMtaProvider::Resend => {
@@ -271,12 +314,23 @@ impl HttpMtaRelay {
                     "Authorization".to_owned(),
                     format!("Bearer {}", self.config.api_key),
                 );
+                let mut custom_headers = serde_json::Map::new();
+                custom_headers.insert(
+                    "Message-ID".to_owned(),
+                    serde_json::Value::String(payload.message_id.clone()),
+                );
+                if include_auto_submitted {
+                    custom_headers.insert(
+                        "Auto-Submitted".to_owned(),
+                        serde_json::Value::String("auto-generated".to_owned()),
+                    );
+                }
                 let mut json_obj = serde_json::json!({
                     "from": format_from_header(&payload.from),
                     "to": payload.envelope_recipients,
                     "subject": payload.subject,
                     "text": text_body,
-                    "headers": { "Message-ID": payload.message_id },
+                    "headers": custom_headers,
                 });
                 if let Some(html) = html_body {
                     json_obj["html"] = serde_json::Value::String(html);
@@ -297,12 +351,19 @@ impl HttpMtaRelay {
                     self.config.api_key.clone(),
                 );
                 headers.insert("Accept".to_owned(), "application/json".to_owned());
+                let mut pm_headers =
+                    vec![serde_json::json!({ "Name": "Message-ID", "Value": payload.message_id })];
+                if include_auto_submitted {
+                    pm_headers.push(
+                        serde_json::json!({ "Name": "Auto-Submitted", "Value": "auto-generated" }),
+                    );
+                }
                 let mut json_obj = serde_json::json!({
                     "From": format_from_header(&payload.from),
                     "To": payload.envelope_recipients.join(", "),
                     "Subject": payload.subject,
                     "TextBody": text_body,
-                    "Headers": [{ "Name": "Message-ID", "Value": payload.message_id }],
+                    "Headers": pm_headers,
                 });
                 if let Some(html) = html_body {
                     json_obj["HtmlBody"] = serde_json::Value::String(html);
@@ -318,14 +379,15 @@ impl HttpMtaRelay {
                 )
             }
             HttpMtaProvider::Mailgun => {
-                let domain = self
-                    .config
-                    .domain
-                    .as_deref()
-                    .filter(|d| !d.trim().is_empty())
-                    .ok_or_else(|| DriverError::InvalidInput {
-                        detail: "Mailgun HTTP MTA relay requires a configured domain".to_owned(),
-                    })?;
+                let domain =
+                    self.config
+                        .domain
+                        .as_deref()
+                        .ok_or_else(|| DriverError::InvalidInput {
+                            detail: "Mailgun HTTP MTA relay requires a configured domain"
+                                .to_owned(),
+                        })?;
+                let domain = validate_mailgun_domain(domain)?;
                 let basic = BASE64_STANDARD.encode(format!("api:{}", self.config.api_key));
                 headers.insert("Authorization".to_owned(), format!("Basic {basic}"));
                 let json_obj = serde_json::json!({
@@ -385,6 +447,7 @@ impl HttpMtaRelay {
     }
 
     fn build_health_request(&self) -> DriverResult<HttpRelayRequest> {
+        validate_http_api_key(&self.config.api_key)?;
         let base = self.config.base_url.trim_end_matches('/');
         let mut headers = BTreeMap::new();
         let endpoint = match self.config.provider {
@@ -435,9 +498,15 @@ impl MtaRelayDriver for HttpMtaRelay {
         ctx: &DriverCtx,
         outbound: VerifiedOutbound<RawMimePayload>,
     ) -> DriverResult<SendResult> {
-        let payload = outbound.into_payload();
-        let req = self.build_send_request(&payload)?;
-        let resp = self.transport.execute(ctx, req).await?;
+        let stamp_auto_submitted = outbound.stamp_auto_submitted();
+        let mut payload = outbound.into_payload();
+        apply_auto_submitted_if_required(&mut payload, stamp_auto_submitted);
+        let req = self.build_send_request(&payload, stamp_auto_submitted)?;
+        let resp = self
+            .transport
+            .execute(ctx, req)
+            .await
+            .map_err(|err| redact_driver_error(err, &self.config.api_key))?;
 
         if (200..300).contains(&resp.status) {
             let remote_id = extract_http_submission_id(&resp.body);
@@ -449,16 +518,20 @@ impl MtaRelayDriver for HttpMtaRelay {
             });
         }
 
-        Err(map_http_status_error(resp))
+        Err(map_http_status_error(resp, &self.config.api_key))
     }
 
     async fn test_connection(&self, ctx: &DriverCtx) -> DriverResult<()> {
         let req = self.build_health_request()?;
-        let resp = self.transport.execute(ctx, req).await?;
+        let resp = self
+            .transport
+            .execute(ctx, req)
+            .await
+            .map_err(|err| redact_driver_error(err, &self.config.api_key))?;
         if (200..300).contains(&resp.status) {
             Ok(())
         } else {
-            Err(map_http_status_error(resp))
+            Err(map_http_status_error(resp, &self.config.api_key))
         }
     }
 }
@@ -482,32 +555,106 @@ fn extract_http_submission_id(body: &str) -> Option<String> {
     None
 }
 
-fn map_http_status_error(resp: HttpRelayResponse) -> DriverError {
+fn map_http_status_error(resp: HttpRelayResponse, api_key: &str) -> DriverError {
+    let safe_body = redact_secret(&truncate_excerpt(&resp.body), api_key);
     match resp.status {
         401 | 403 => DriverError::AuthRequired {
             detail: format!(
-                "HTTP MTA relay rejected credentials ({}): {}",
-                resp.status, resp.body
+                "HTTP MTA relay rejected credentials ({}): {safe_body}",
+                resp.status
             ),
         },
         429 => DriverError::RateLimited {
-            detail: format!("HTTP MTA relay rate limited (429): {}", resp.body),
+            detail: format!("HTTP MTA relay rate limited (429): {safe_body}"),
             retry_after_secs: resp.retry_after_secs,
         },
         400 | 404 | 422 => DriverError::InvalidInput {
             detail: format!(
-                "HTTP MTA relay rejected request ({}): {}",
-                resp.status, resp.body
+                "HTTP MTA relay rejected request ({}): {safe_body}",
+                resp.status
             ),
         },
         500..=599 => DriverError::Transient {
-            detail: format!(
-                "HTTP MTA relay server error ({}): {}",
-                resp.status, resp.body
-            ),
+            detail: format!("HTTP MTA relay server error ({}): {safe_body}", resp.status),
         },
         other => DriverError::Transient {
-            detail: format!("HTTP MTA relay unexpected status ({other}): {}", resp.body),
+            detail: format!("HTTP MTA relay unexpected status ({other}): {safe_body}"),
         },
+    }
+}
+
+fn validate_http_api_key(api_key: &str) -> DriverResult<()> {
+    if api_key.is_empty() || api_key.bytes().any(|b| b <= 0x1f || b == 0x7f) {
+        return Err(DriverError::AuthRequired {
+            detail: "HTTP MTA relay API key is empty or contains forbidden control characters"
+                .to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_header_value(value: &str, label: &str) -> DriverResult<()> {
+    if value.is_empty() || value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        return Err(DriverError::InvalidInput {
+            detail: format!("HTTP MTA relay {label} is empty or contains forbidden control bytes"),
+        });
+    }
+    Ok(())
+}
+
+fn validate_mailgun_domain(domain: &str) -> DriverResult<&str> {
+    if domain.is_empty()
+        || domain.starts_with('.')
+        || domain.ends_with('.')
+        || domain.contains("..")
+        || !domain
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    {
+        return Err(DriverError::InvalidInput {
+            detail: format!("invalid Mailgun sending domain '{domain}'"),
+        });
+    }
+    Ok(domain)
+}
+
+fn truncate_excerpt(body: &str) -> String {
+    if body.len() <= MAX_ERROR_BODY_EXCERPT_BYTES {
+        return body.to_owned();
+    }
+    let mut end = MAX_ERROR_BODY_EXCERPT_BYTES;
+    while end > 0 && !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...(truncated)", &body[..end])
+}
+
+fn redact_secret(text: &str, api_key: &str) -> String {
+    if api_key.is_empty() {
+        return text.to_owned();
+    }
+    let basic_token = BASE64_STANDARD.encode(format!("api:{api_key}"));
+    text.replace(api_key, "[REDACTED]")
+        .replace(&basic_token, "[REDACTED]")
+}
+
+fn redact_driver_error(err: DriverError, api_key: &str) -> DriverError {
+    match err {
+        DriverError::Transport { detail } => DriverError::Transport {
+            detail: redact_secret(&detail, api_key),
+        },
+        DriverError::Transient { detail } => DriverError::Transient {
+            detail: redact_secret(&detail, api_key),
+        },
+        DriverError::AmbiguousSend { reason } => DriverError::AmbiguousSend {
+            reason: redact_secret(&reason, api_key),
+        },
+        DriverError::AuthRequired { detail } => DriverError::AuthRequired {
+            detail: redact_secret(&detail, api_key),
+        },
+        DriverError::InvalidInput { detail } => DriverError::InvalidInput {
+            detail: redact_secret(&detail, api_key),
+        },
+        other => other,
     }
 }

@@ -50,6 +50,16 @@ impl LocalArchiveDriver {
         }
     }
 
+    fn ensure_account(&self, ctx: &DriverCtx) -> DriverResult<()> {
+        if ctx.account_id != self.account_id {
+            return Err(DriverError::NotFound {
+                resource: "local_archive_account",
+                id: ctx.account_id.to_string(),
+            });
+        }
+        Ok(())
+    }
+
     async fn save_locator(
         &self,
         kind: LocatorKind,
@@ -278,15 +288,17 @@ impl MailDriver for LocalArchiveDriver {
         }
     }
 
-    async fn sync_containers(&self, _ctx: &DriverCtx) -> DriverResult<Vec<Container>> {
+    async fn sync_containers(&self, ctx: &DriverCtx) -> DriverResult<Vec<Container>> {
+        self.ensure_account(ctx)?;
         self.ensure_default_containers().await
     }
 
     async fn create_container(
         &self,
-        _ctx: &DriverCtx,
+        ctx: &DriverCtx,
         input: &ContainerCreateInput,
     ) -> DriverResult<Container> {
+        self.ensure_account(ctx)?;
         let (parent_id, full_path) = match &input.parent_remote_id {
             Some(parent_remote) if !parent_remote.trim().is_empty() => {
                 let pid = self.resolve_container_id(parent_remote).await?;
@@ -326,16 +338,18 @@ impl MailDriver for LocalArchiveDriver {
 
     async fn update_container(
         &self,
-        _ctx: &DriverCtx,
+        ctx: &DriverCtx,
         remote_id: &str,
         input: &ContainerUpdateInput,
     ) -> DriverResult<Container> {
+        self.ensure_account(ctx)?;
         let cid = self.resolve_container_id(remote_id).await?;
         let mut container = self
             .mail_store
             .get_container(cid)
             .await
             .map_err(map_storage_err)?
+            .filter(|c| c.account_id == self.account_id)
             .ok_or_else(|| DriverError::NotFound {
                 resource: "local_archive_container",
                 id: remote_id.to_owned(),
@@ -379,8 +393,21 @@ impl MailDriver for LocalArchiveDriver {
         Ok(container)
     }
 
-    async fn delete_container(&self, _ctx: &DriverCtx, remote_id: &str) -> DriverResult<()> {
+    async fn delete_container(&self, ctx: &DriverCtx, remote_id: &str) -> DriverResult<()> {
+        self.ensure_account(ctx)?;
         let cid = self.resolve_container_id(remote_id).await?;
+        if !self
+            .mail_store
+            .get_container(cid)
+            .await
+            .map_err(map_storage_err)?
+            .is_some_and(|c| c.account_id == self.account_id)
+        {
+            return Err(DriverError::NotFound {
+                resource: "local_archive_container",
+                id: remote_id.to_owned(),
+            });
+        }
         if !self
             .mail_store
             .delete_container(cid)
@@ -401,9 +428,10 @@ impl MailDriver for LocalArchiveDriver {
 
     async fn sync_delta(
         &self,
-        _ctx: &DriverCtx,
+        ctx: &DriverCtx,
         checkpoint: Option<&str>,
     ) -> DriverResult<SyncBatch> {
+        self.ensure_account(ctx)?;
         let _ = self.ensure_default_containers().await?;
         let next = checkpoint
             .map(ToOwned::to_owned)
@@ -416,27 +444,27 @@ impl MailDriver for LocalArchiveDriver {
         })
     }
 
-    async fn fetch_raw_message(&self, _ctx: &DriverCtx, remote_id: &str) -> DriverResult<Bytes> {
-        let sha256 = if let Some(hash) = remote_id.strip_prefix("cas:") {
-            hash.to_owned()
-        } else {
-            let mid = self.resolve_message_id(remote_id).await?;
-            let loc = self
-                .mail_store
-                .get_locator_by_entity(self.account_id, LocatorKind::Message, &mid.to_string())
-                .await
-                .map_err(map_storage_err)?
-                .ok_or_else(|| DriverError::NotFound {
-                    resource: "local_archive_locator",
-                    id: remote_id.to_owned(),
-                })?;
-            loc.secondary_key
-                .or_else(|| loc.remote_id.strip_prefix("cas:").map(ToOwned::to_owned))
-                .ok_or_else(|| DriverError::NotFound {
-                    resource: "local_archive_blob_ref",
-                    id: remote_id.to_owned(),
-                })?
-        };
+    async fn fetch_raw_message(&self, ctx: &DriverCtx, remote_id: &str) -> DriverResult<Bytes> {
+        self.ensure_account(ctx)?;
+        // Always resolve through account-scoped ownership checks; never allow direct
+        // unauthenticated `cas:<sha256>` reads across accounts.
+        let mid = self.resolve_message_id(remote_id).await?;
+        let loc = self
+            .mail_store
+            .get_locator_by_entity(self.account_id, LocatorKind::Message, &mid.to_string())
+            .await
+            .map_err(map_storage_err)?
+            .ok_or_else(|| DriverError::NotFound {
+                resource: "local_archive_locator",
+                id: remote_id.to_owned(),
+            })?;
+        let sha256 = loc
+            .secondary_key
+            .or_else(|| loc.remote_id.strip_prefix("cas:").map(ToOwned::to_owned))
+            .ok_or_else(|| DriverError::NotFound {
+                resource: "local_archive_blob_ref",
+                id: remote_id.to_owned(),
+            })?;
 
         self.blob_store
             .get_bytes(&sha256)
@@ -450,10 +478,11 @@ impl MailDriver for LocalArchiveDriver {
 
     async fn fetch_attachment_stream(
         &self,
-        _ctx: &DriverCtx,
+        ctx: &DriverCtx,
         remote_message_id: &str,
         part_id: &str,
     ) -> DriverResult<BoxAsyncRead> {
+        self.ensure_account(ctx)?;
         let mid = self.resolve_message_id(remote_message_id).await?;
         let attachments = self
             .mail_store
@@ -496,16 +525,18 @@ impl MailDriver for LocalArchiveDriver {
 
     async fn mutate_message(
         &self,
-        _ctx: &DriverCtx,
+        ctx: &DriverCtx,
         remote_id: &str,
         mutation: &MessageMutation,
     ) -> DriverResult<()> {
+        self.ensure_account(ctx)?;
         let mid = self.resolve_message_id(remote_id).await?;
         let mut msg = self
             .mail_store
             .get_message(mid)
             .await
             .map_err(map_storage_err)?
+            .filter(|m| m.account_id == self.account_id)
             .ok_or_else(|| DriverError::NotFound {
                 resource: "local_archive_message",
                 id: remote_id.to_owned(),
@@ -540,11 +571,12 @@ impl MailDriver for LocalArchiveDriver {
 
     async fn append_raw_message(
         &self,
-        _ctx: &DriverCtx,
+        ctx: &DriverCtx,
         remote_container_id: &str,
         raw_mime: Bytes,
         keywords: &[Keyword],
     ) -> DriverResult<String> {
+        self.ensure_account(ctx)?;
         let _ = self.ensure_default_containers().await?;
         let container_id = self.resolve_container_id(remote_container_id).await?;
         let now = Utc::now();
@@ -599,13 +631,23 @@ impl MailDriver for LocalArchiveDriver {
         Ok(remote_id)
     }
 
-    async fn purge_message(&self, _ctx: &DriverCtx, remote_id: &str) -> DriverResult<()> {
+    async fn purge_message(&self, ctx: &DriverCtx, remote_id: &str) -> DriverResult<()> {
+        self.ensure_account(ctx)?;
         let mid = self.resolve_message_id(remote_id).await?;
         let loc = self
             .mail_store
             .get_locator_by_entity(self.account_id, LocatorKind::Message, &mid.to_string())
             .await
             .map_err(map_storage_err)?;
+        let attachment_shas: Vec<String> = self
+            .mail_store
+            .list_attachments_for_message(mid)
+            .await
+            .map_err(map_storage_err)?
+            .into_iter()
+            .filter(|a| a.account_id == self.account_id)
+            .filter_map(|a| a.blob_sha256)
+            .collect();
 
         if !self
             .mail_store
@@ -625,31 +667,59 @@ impl MailDriver for LocalArchiveDriver {
         if let Some(sha) = loc.and_then(|l| l.secondary_key) {
             let _ = self.blob_store.decrement_ref(&sha).await;
         }
+        for sha in attachment_shas {
+            let _ = self.blob_store.decrement_ref(&sha).await;
+        }
         Ok(())
     }
 
     async fn upsert_draft(
         &self,
-        _ctx: &DriverCtx,
+        ctx: &DriverCtx,
         existing_remote_id: Option<&str>,
         raw_mime: Bytes,
     ) -> DriverResult<DraftUploadResult> {
+        self.ensure_account(ctx)?;
         let now = Utc::now();
+
+        let (draft_id, prev_blob_sha) = match existing_remote_id {
+            Some(existing_raw) => {
+                let id = existing_raw
+                    .strip_prefix("local-draft:")
+                    .unwrap_or(existing_raw)
+                    .parse::<DraftId>()
+                    .map_err(|_| DriverError::InvalidInput {
+                        detail: format!("invalid local archive draft id '{existing_raw}'"),
+                    })?;
+                if let Some(existing) = self
+                    .mail_store
+                    .get_draft(id)
+                    .await
+                    .map_err(map_storage_err)?
+                    && existing.account_id != self.account_id
+                {
+                    return Err(DriverError::NotFound {
+                        resource: "local_archive_draft",
+                        id: existing_raw.to_owned(),
+                    });
+                }
+                let prev_sha = self
+                    .mail_store
+                    .get_locator_by_entity(self.account_id, LocatorKind::Draft, &id.to_string())
+                    .await
+                    .map_err(map_storage_err)?
+                    .and_then(|l| l.secondary_key);
+                (id, prev_sha)
+            }
+            None => (DraftId::new_v7(), None),
+        };
+
         let blob = self
             .blob_store
             .put_bytes(raw_mime.clone())
             .await
             .map_err(map_storage_err)?;
         let parsed = parse_raw_mime(&raw_mime).ok();
-
-        let draft_id = existing_remote_id
-            .and_then(|r| {
-                r.strip_prefix("local-draft:")
-                    .unwrap_or(r)
-                    .parse::<DraftId>()
-                    .ok()
-            })
-            .unwrap_or_else(DraftId::new_v7);
 
         let draft = Draft {
             id: draft_id,
@@ -701,19 +771,40 @@ impl MailDriver for LocalArchiveDriver {
             Some(blob.sha256.clone()),
         )
         .await?;
+        if let Some(old_sha) = prev_blob_sha {
+            let _ = self.blob_store.decrement_ref(&old_sha).await;
+        }
         Ok(DraftUploadResult {
             remote_id,
             etag_or_modseq: Some(blob.sha256),
         })
     }
 
-    async fn delete_draft(&self, _ctx: &DriverCtx, remote_id: &str) -> DriverResult<()> {
+    async fn delete_draft(&self, ctx: &DriverCtx, remote_id: &str) -> DriverResult<()> {
+        self.ensure_account(ctx)?;
         let raw_id = remote_id.strip_prefix("local-draft:").unwrap_or(remote_id);
         let draft_id = raw_id
             .parse::<DraftId>()
             .map_err(|_| DriverError::InvalidInput {
                 detail: format!("invalid local archive draft id '{remote_id}'"),
             })?;
+        if !self
+            .mail_store
+            .get_draft(draft_id)
+            .await
+            .map_err(map_storage_err)?
+            .is_some_and(|d| d.account_id == self.account_id)
+        {
+            return Err(DriverError::NotFound {
+                resource: "local_archive_draft",
+                id: remote_id.to_owned(),
+            });
+        }
+        let loc = self
+            .mail_store
+            .get_locator_by_entity(self.account_id, LocatorKind::Draft, &draft_id.to_string())
+            .await
+            .map_err(map_storage_err)?;
         if !self
             .mail_store
             .delete_draft(draft_id)
@@ -729,6 +820,9 @@ impl MailDriver for LocalArchiveDriver {
             .mail_store
             .delete_locator(self.account_id, LocatorKind::Draft, &draft_id.to_string())
             .await;
+        if let Some(sha) = loc.and_then(|l| l.secondary_key) {
+            let _ = self.blob_store.decrement_ref(&sha).await;
+        }
         Ok(())
     }
 
@@ -753,9 +847,10 @@ impl MailDriver for LocalArchiveDriver {
 
     async fn server_search(
         &self,
-        _ctx: &DriverCtx,
+        ctx: &DriverCtx,
         query: &SearchQueryAst,
     ) -> DriverResult<Vec<String>> {
+        self.ensure_account(ctx)?;
         let page = self
             .mail_store
             .list_messages(&MessageListFilter {

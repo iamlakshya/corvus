@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use bytes::Bytes;
 use engine::{DriverCtx, DriverError, DriverResult, RawMimePayload, SendResult};
 use serde::{Deserialize, Serialize};
 
@@ -16,6 +17,9 @@ use crate::quirks::{DelegatedMailboxAuthMode, build_delegated_xoauth2_initial_re
 use crate::transport::{
     DEFAULT_MAX_LINE_BYTES, LineStream, MailConnector, TransportSecurity, default_connector,
 };
+
+/// Maximum continuation lines accepted in a single multi-line SMTP reply before failing closed.
+const MAX_SMTP_REPLY_LINES: usize = 512;
 
 /// SMTP authentication mechanism and credentials.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -319,6 +323,7 @@ impl SmtpClient {
                 validate_auth_secret(username, "username")?;
                 validate_auth_secret(password, "password")?;
                 let authzid = self.config.shared_mailbox.as_deref().unwrap_or("");
+                validate_auth_secret(authzid, "shared mailbox authzid")?;
                 let mut raw =
                     Vec::with_capacity(authzid.len() + username.len() + password.len() + 2);
                 raw.extend_from_slice(authzid.as_bytes());
@@ -463,15 +468,32 @@ pub fn parse_ehlo_capabilities(lines: &[String]) -> SmtpCapabilities {
 }
 
 async fn send_ehlo(stream: &mut LineStream, domain: &str) -> DriverResult<SmtpCapabilities> {
-    let ehlo = if domain.trim().is_empty() {
-        "corvus.local"
-    } else {
-        domain.trim()
-    };
+    let ehlo = validate_ehlo_domain(domain)?;
     send_cmd(stream, &format!("EHLO {ehlo}")).await?;
     let reply = read_reply(stream).await?;
     expect_code(&reply, &[250])?;
     Ok(parse_ehlo_capabilities(&reply.lines))
+}
+
+fn validate_ehlo_domain(domain: &str) -> DriverResult<&str> {
+    if domain.bytes().any(|b| b <= 0x1f || b == 0x7f) {
+        return Err(DriverError::InvalidInput {
+            detail: "SMTP EHLO domain contains forbidden control characters".to_owned(),
+        });
+    }
+    let trimmed = domain.trim();
+    if trimmed.is_empty() {
+        return Ok("corvus.local");
+    }
+    if trimmed
+        .bytes()
+        .any(|b| b.is_ascii_whitespace() || !b.is_ascii())
+    {
+        return Err(DriverError::InvalidInput {
+            detail: format!("invalid SMTP EHLO domain '{trimmed}'"),
+        });
+    }
+    Ok(trimmed)
 }
 
 async fn send_cmd(stream: &mut LineStream, line: &str) -> DriverResult<()> {
@@ -510,6 +532,11 @@ async fn read_reply(stream: &mut LineStream) -> DriverResult<SmtpReply> {
     let mut lines = Vec::new();
 
     loop {
+        if lines.len() >= MAX_SMTP_REPLY_LINES {
+            return Err(DriverError::Transport {
+                detail: format!("SMTP reply exceeded maximum of {MAX_SMTP_REPLY_LINES} lines"),
+            });
+        }
         let line = stream.read_line(DEFAULT_MAX_LINE_BYTES).await?;
         if line.len() < 3 {
             return Err(DriverError::Transport {
@@ -606,7 +633,7 @@ fn validate_envelope_addr(addr: &str) -> DriverResult<()> {
     if addr.is_empty()
         || addr
             .bytes()
-            .any(|b| b == b'\r' || b == b'\n' || b == b'>' || b == b'<' || b == 0)
+            .any(|b| b <= 0x20 || b == 0x7f || b == b'>' || b == b'<')
     {
         return Err(DriverError::InvalidInput {
             detail: format!("invalid SMTP envelope address '{addr}'"),
@@ -622,4 +649,32 @@ fn validate_auth_secret(value: &str, label: &str) -> DriverResult<()> {
         });
     }
     Ok(())
+}
+
+/// Returns `true` if `raw` RFC 5322 headers already include an `Auto-Submitted` header.
+#[must_use]
+pub(crate) fn has_auto_submitted_header(raw: &[u8]) -> bool {
+    let header_end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .or_else(|| raw.windows(2).position(|w| w == b"\n\n"))
+        .unwrap_or(raw.len());
+    let header_block = String::from_utf8_lossy(&raw[..header_end]);
+    header_block.lines().any(|line| {
+        line.split_once(':')
+            .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("Auto-Submitted"))
+    })
+}
+
+/// Defense-in-depth RFC 3834 stamping: if `VerifiedOutbound::stamp_auto_submitted()` is `true`
+/// and `payload.raw_mime` does not already carry an `Auto-Submitted` header, prepends
+/// `Auto-Submitted: auto-generated\r\n`.
+pub(crate) fn apply_auto_submitted_if_required(payload: &mut RawMimePayload, stamp: bool) {
+    if !stamp || has_auto_submitted_header(&payload.raw_mime) {
+        return;
+    }
+    let mut stamped = Vec::with_capacity(payload.raw_mime.len() + 32);
+    stamped.extend_from_slice(b"Auto-Submitted: auto-generated\r\n");
+    stamped.extend_from_slice(&payload.raw_mime);
+    payload.raw_mime = Bytes::from(stamped);
 }
