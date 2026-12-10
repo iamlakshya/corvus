@@ -1,0 +1,41 @@
+[package]
+name = "api-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "Corvus Model Context Protocol (MCP) server over stdio and Streamable HTTP (/mcp) with dynamic EffectivePermissions tool filtering and CSPRNG prompt-injection spotlighting."
+
+[lints]
+workspace = true
+
+[dependencies]
+axum = { version = "0.8", features = ["macros"] }
+chrono.workspace = true
+core-model.workspace = true
+engine.workspace = true
+hex = "0.4"
+http = "1"
+rand = "0.9"
+rmcp = { version = "3.13", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server", "chrono"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+storage-core.workspace = true
+thiserror.workspace = true
+tokio = { version = "1", features = ["io-std", "io-util", "rt-multi-thread", "sync", "time"] }
+tokio-util = "0.7"
+tower-service = "0.3"
+tracing = "0.1"
+uuid.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+blob-cas.workspace = true
+bytes.workspace = true
+runtime-net.workspace = true
+storage-sqlite.workspace = true
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "time", "io-util"] }
+tower = { version = "0.5", features = ["util"] }
