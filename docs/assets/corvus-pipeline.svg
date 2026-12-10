@@ -1,0 +1,120 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="100%" role="img" aria-label="Corvus VerifiedOutbound Security Pipeline and SOLID Database-Agnostic Switch">
+  <defs>
+    <linearGradient id="pbg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#080D18"/>
+      <stop offset="100%" stop-color="#0E1628"/>
+    </linearGradient>
+    <linearGradient id="gradCyan" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#818CF8"/>
+    </linearGradient>
+    <linearGradient id="gradAmber" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#F97316"/>
+    </linearGradient>
+    <filter id="pGlow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="3.5" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <style>
+    .hdr { font: 700 13px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #94A3B8; letter-spacing: 0.8px; }
+    .box-t { font: 700 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #F8FAFC; }
+    .box-s { font: 500 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #94A3B8; }
+    .tag { font: 700 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .dash { stroke-dasharray: 6 8; animation: move 2.4s linear infinite; }
+    @keyframes move { from { stroke-dashoffset: 28; } to { stroke-dashoffset: 0; } }
+  </style>
+
+  <rect x="1" y="1" width="1198" height="318" rx="16" fill="url(#pbg)" stroke="#1E293B" stroke-width="1.5"/>
+
+  <!-- Section 1: Outbound Security & Linear Witness Pipeline -->
+  <text x="32" y="34" class="hdr">COMPILE-TIME SECURITY INVARIANT  ·  VERIFIED OUTBOUND WITNESS PIPELINE</text>
+
+  <!-- Step 1 -->
+  <rect x="32" y="54" width="188" height="92" rx="10" fill="#0F172A" stroke="#334155"/>
+  <text x="48" y="78" class="tag" fill="#38BDF8">01 · CALLER SURFACE</text>
+  <text x="48" y="100" class="box-t">REST / MCP / CLI</text>
+  <text x="48" y="119" class="box-s">Bearer SHA-256 Auth</text>
+  <text x="48" y="135" class="box-s">Idempotency-Key</text>
+
+  <!-- Step 2 -->
+  <rect x="266" y="54" width="210" height="92" rx="10" fill="#0F172A" stroke="#6366F1" stroke-opacity="0.7"/>
+  <text x="282" y="78" class="tag" fill="#818CF8">02 · 4-LAYER POLICY</text>
+  <text x="282" y="100" class="box-t">ScopedWorkspace</text>
+  <text x="282" y="119" class="box-s">(Preset | Allow) &amp; !Forbid</text>
+  <text x="282" y="135" class="box-s">ResourceScope ∩ Containers</text>
+
+  <!-- Step 3 -->
+  <rect x="522" y="54" width="214" height="92" rx="10" fill="#0F172A" stroke="#F59E0B" stroke-opacity="0.75"/>
+  <text x="538" y="78" class="tag" fill="#FBBF24">03 · GUARDRAIL GATE</text>
+  <text x="538" y="100" class="box-t">VerifiedOutbound&lt;T&gt;</text>
+  <text x="538" y="119" class="box-s">Single-use (non-Clone)</text>
+  <text x="538" y="135" class="box-s">Rates · Domains · RFC 3834</text>
+
+  <!-- Step 4A: Autonomous -->
+  <rect x="786" y="48" width="184" height="50" rx="8" fill="#0E1E1A" stroke="#22C55E" stroke-opacity="0.65"/>
+  <text x="802" y="69" class="box-t">Autonomous / Approved</text>
+  <text x="802" y="86" class="box-s">data_dot_sent · HOLDFOR</text>
+
+  <!-- Step 4B: ApprovalQueue -->
+  <rect x="786" y="106" width="184" height="46" rx="8" fill="#1F160E" stroke="#FB923C" stroke-opacity="0.65"/>
+  <text x="802" y="126" class="box-t">ApprovalQueue</text>
+  <text x="802" y="142" class="box-s">CAS Blob · Non-Self Approve</text>
+
+  <!-- Step 5: Drivers + Audit -->
+  <rect x="1012" y="54" width="156" height="92" rx="10" fill="#0F172A" stroke="#38BDF8" stroke-opacity="0.7"/>
+  <text x="1028" y="78" class="tag" fill="#38BDF8">04 · DISPATCH</text>
+  <text x="1028" y="100" class="box-t">Domain Drivers</text>
+  <text x="1028" y="119" class="box-s">AmbiguousSend Fence</text>
+  <text x="1028" y="135" class="box-s">7d Audit + Outbox</text>
+
+  <!-- Connectors Top Row -->
+  <path d="M 220 100 L 266 100" fill="none" stroke="#38BDF8" stroke-width="2" class="dash"/>
+  <path d="M 476 100 L 522 100" fill="none" stroke="#818CF8" stroke-width="2" class="dash"/>
+  <path d="M 736 90 C 760 90, 760 73, 786 73" fill="none" stroke="#22C55E" stroke-width="2" class="dash"/>
+  <path d="M 736 112 C 760 112, 760 129, 786 129" fill="none" stroke="#FB923C" stroke-width="2" class="dash"/>
+  <path d="M 970 73 C 990 73, 990 92, 1012 92" fill="none" stroke="#22C55E" stroke-width="2" class="dash"/>
+  <path d="M 970 129 C 990 129, 990 114, 1012 114" fill="none" stroke="#FB923C" stroke-width="2" class="dash"/>
+
+  <circle r="3.5" fill="#38BDF8" filter="url(#pGlow)">
+    <animateMotion dur="3.6s" repeatCount="indefinite" path="M 220 100 L 266 100 L 476 100 L 522 100 L 736 90 C 760 90, 760 73, 786 73 L 970 73 C 990 73, 990 92, 1012 92"/>
+  </circle>
+
+  <!-- Divider -->
+  <line x1="32" y1="176" x2="1168" y2="176" stroke="#1E293B" stroke-dasharray="4 6"/>
+
+  <!-- Section 2: SOLID DB-Agnostic Switch -->
+  <text x="32" y="204" class="hdr">SOLID DEPENDENCY INVERSION  ·  ZERO-CODE-CHANGE DATABASE SWAP VIA DATABASE_URL</text>
+
+  <rect x="32" y="220" width="262" height="72" rx="10" fill="#0F172A" stroke="#334155"/>
+  <text x="48" y="244" class="box-t">14 Domain, Driver &amp; API Crates</text>
+  <text x="48" y="263" class="box-s">0 sqlx / sqlite / postgres deps</text>
+  <text x="48" y="279" class="box-s">Verified via cargo tree</text>
+
+  <rect x="346" y="220" width="234" height="72" rx="10" fill="#0F172A" stroke="url(#gradCyan)" stroke-width="1.6"/>
+  <text x="362" y="244" class="box-t">storage-core::StorageBundle</text>
+  <text x="362" y="263" class="box-s">10 Segregated Async Traits</text>
+  <text x="362" y="279" class="box-s">6 Shared LSP Conformance Suites</text>
+
+  <rect x="636" y="216" width="248" height="36" rx="8" fill="#0E1C2D" stroke="#38BDF8" stroke-opacity="0.6"/>
+  <text x="652" y="238" class="box-s" fill="#E2E8F0"><tspan fill="#38BDF8" font-weight="700">sqlite://</tspan>  WAL · FTS5 · Cosine RRF</text>
+
+  <rect x="636" y="260" width="248" height="36" rx="8" fill="#17162E" stroke="#818CF8" stroke-opacity="0.6"/>
+  <text x="652" y="282" class="box-s" fill="#E2E8F0"><tspan fill="#818CF8" font-weight="700">postgres://</tspan>  PG17/Neon · pgvector · LZ4</text>
+
+  <rect x="936" y="220" width="232" height="72" rx="10" fill="#0F172A" stroke="url(#gradAmber)" stroke-width="1.4"/>
+  <text x="952" y="244" class="box-t">blob-cas + KeyringVault</text>
+  <text x="952" y="263" class="box-s">LocalPosixCas ↔ S3 object_store</text>
+  <text x="952" y="279" class="box-s">HKDF-SHA256 · AES-256-GCM AAD</text>
+
+  <path d="M 294 256 L 346 256" fill="none" stroke="#38BDF8" stroke-width="2" class="dash"/>
+  <path d="M 580 248 C 608 248, 608 234, 636 234" fill="none" stroke="#38BDF8" stroke-width="1.8" class="dash"/>
+  <path d="M 580 264 C 608 264, 608 278, 636 278" fill="none" stroke="#818CF8" stroke-width="1.8" class="dash"/>
+  <path d="M 884 234 C 910 234, 910 248, 936 248" fill="none" stroke="#FB923C" stroke-width="1.8" class="dash"/>
+  <path d="M 884 278 C 910 278, 910 264, 936 264" fill="none" stroke="#FB923C" stroke-width="1.8" class="dash"/>
+</svg>

@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 336" width="100%" role="img" aria-label="Animated terminal session demonstrating corvusd and mailctl">
+  <defs>
+    <linearGradient id="termBg" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#0B1120"/>
+      <stop offset="100%" stop-color="#070B14"/>
+    </linearGradient>
+  </defs>
+
+  <style>
+    .bar-title { font: 600 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #64748B; }
+    .cmd { font: 600 13.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #F8FAFC; }
+    .prompt { fill: #38BDF8; }
+    .flag { fill: #818CF8; }
+    .str { fill: #34D399; }
+    .out { font: 500 12.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #94A3B8; }
+    .ok { fill: #22C55E; font-weight: 700; }
+    .key { fill: #38BDF8; }
+    .val { fill: #FBBF24; }
+    .l1 { opacity: 0; animation: show1 12s infinite; }
+    .l2 { opacity: 0; animation: show2 12s infinite; }
+    .l3 { opacity: 0; animation: show3 12s infinite; }
+    .l4 { opacity: 0; animation: show4 12s infinite; }
+    .l5 { opacity: 0; animation: show5 12s infinite; }
+    .l6 { opacity: 0; animation: show6 12s infinite; }
+    .cursor { animation: cur 1s step-end infinite; }
+
+    @keyframes show1 { 0%, 4% { opacity: 0; } 6%, 94% { opacity: 1; } 98%, 100% { opacity: 0; } }
+    @keyframes show2 { 0%, 14% { opacity: 0; } 17%, 94% { opacity: 1; } 98%, 100% { opacity: 0; } }
+    @keyframes show3 { 0%, 28% { opacity: 0; } 31%, 94% { opacity: 1; } 98%, 100% { opacity: 0; } }
+    @keyframes show4 { 0%, 42% { opacity: 0; } 45%, 94% { opacity: 1; } 98%, 100% { opacity: 0; } }
+    @keyframes show5 { 0%, 58% { opacity: 0; } 61%, 94% { opacity: 1; } 98%, 100% { opacity: 0; } }
+    @keyframes show6 { 0%, 72% { opacity: 0; } 75%, 94% { opacity: 1; } 98%, 100% { opacity: 0; } }
+    @keyframes cur { 0%, 50% { opacity: 1; } 51%, 100% { opacity: 0; } }
+  </style>
+
+  <!-- Window Frame -->
+  <rect x="1" y="1" width="918" height="334" rx="14" fill="url(#termBg)" stroke="#1E293B" stroke-width="1.5"/>
+  <!-- Title Bar -->
+  <path d="M 1 15 Q 1 1 15 1 L 905 1 Q 919 1 919 15 L 919 36 L 1 36 Z" fill="#0F172A"/>
+  <line x1="1" y1="36" x2="919" y2="36" stroke="#1E293B"/>
+  <circle cx="22" cy="18.5" r="5.5" fill="#EF4444" opacity="0.85"/>
+  <circle cx="40" cy="18.5" r="5.5" fill="#F59E0B" opacity="0.85"/>
+  <circle cx="58" cy="18.5" r="5.5" fill="#22C55E" opacity="0.85"/>
+  <text x="460" y="23" text-anchor="middle" class="bar-title">corvusd &amp; mailctl — zsh</text>
+
+  <!-- Terminal Lines -->
+  <g transform="translate(24, 64)">
+    <!-- Line 1: Start daemon -->
+    <g class="l1">
+      <text x="0" y="0" class="cmd"><tspan class="prompt">❯ </tspan><tspan class="key">DATABASE_URL</tspan>=<tspan class="str">"sqlite://./data/corvus.db"</tspan> corvusd <tspan class="flag">&amp;</tspan></text>
+    </g>
+    <g class="l2">
+      <text x="0" y="22" class="out"><tspan class="ok">READY</tspan>  corvusd listening on <tspan class="key">http://127.0.0.1:8080</tspan>  (Scalar docs: <tspan class="key">/docs</tspan>, role: <tspan class="val">all</tspan>, preset: <tspan class="val">standard</tspan>)</text>
+      <text x="0" y="41" class="out"><tspan class="ok">STORE</tspan>  backend=<tspan class="val">sqlite</tspan> (WAL + FTS5 + cosine RRF)  cas=<tspan class="val">local-posix</tspan>  vault=<tspan class="val">aes-256-gcm</tspan></text>
+    </g>
+
+    <!-- Line 2: Status -->
+    <g class="l3">
+      <text x="0" y="76" class="cmd"><tspan class="prompt">❯ </tspan>mailctl status <tspan class="flag">--output</tspan> table</text>
+    </g>
+    <g class="l4">
+      <text x="0" y="98" class="out">HEALTH    BACKEND   PRESET     SEND_MODE       MCP_SURFACE          OPENAPI</text>
+      <text x="0" y="116" class="out"><tspan class="ok">healthy</tspan>   sqlite    standard   approval_queue  stdio + /mcp (rmcp)  3.1.0</text>
+    </g>
+
+    <!-- Line 3: Mail list + embedded jq -->
+    <g class="l5">
+      <text x="0" y="152" class="cmd"><tspan class="prompt">❯ </tspan>mailctl mail list <tspan class="flag">--account</tspan> acc_0195c8f1 <tspan class="flag">--jq</tspan> <tspan class="str">'.items[] | {subject, otp}'</tspan></text>
+    </g>
+    <g class="l6">
+      <text x="0" y="175" class="out">{ <tspan class="key">"subject"</tspan>: <tspan class="str">"Your security verification code"</tspan>, <tspan class="key">"otp"</tspan>: <tspan class="val">"482910"</tspan> }</text>
+      <text x="0" y="194" class="out">{ <tspan class="key">"subject"</tspan>: <tspan class="str">"Q4 Architecture Review — CalDAV + Graph"</tspan>, <tspan class="key">"otp"</tspan>: <tspan class="flag">null</tspan> }</text>
+      <text x="0" y="230" class="cmd"><tspan class="prompt">❯ </tspan>mailctl policy set <tspan class="flag">--preset</tspan> <tspan class="str">standard</tspan>   <tspan class="out"># live L1 policy update — zero restart</tspan><tspan class="cursor" fill="#38BDF8"> ▌</tspan></text>
+    </g>
+  </g>
+</svg>
