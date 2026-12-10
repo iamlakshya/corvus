@@ -87,18 +87,19 @@ impl ScopedFiles {
         if space_id == MailAttachmentDrive::space_id(self.account.id) {
             return Ok(self.attachment_drive().virtual_space(self.account.id));
         }
-        let Some(space) = self.engine.storage().files.get_file_space(space_id).await? else {
+        let Some(space) = self
+            .engine
+            .storage()
+            .files
+            .get_file_space(space_id)
+            .await?
+            .filter(|s| s.account_id == self.account.id)
+        else {
             return Err(CorvusError::NotFound {
                 resource: "file_space",
                 id: space_id.to_string(),
             });
         };
-        if space.account_id != self.account.id {
-            return Err(CorvusError::NotFound {
-                resource: "file_space",
-                id: space_id.to_string(),
-            });
-        }
         Ok(space)
     }
 
@@ -140,26 +141,15 @@ impl ScopedFiles {
                 .single_capability_name()
                 .map(ToOwned::to_owned)
                 .unwrap_or_else(|| required.capability_names().join(","));
-            let entry = AuditEntry {
-                id: AuditId::new_v7(),
-                principal_id: self.principal.id,
-                actor_kind: self.principal.actor_kind,
-                account_id: Some(self.account.id),
-                operation: operation.to_owned(),
-                resource_kind: resource_kind.to_owned(),
-                resource_id: resource_id.map(ToOwned::to_owned),
-                allowed: false,
-                violated_layer: Some(layer),
-                required_capability: Some(cap_name.clone()),
-                undoable: false,
-                undone_at: None,
-                occurred_at: Utc::now(),
-            };
-            self.engine
-                .storage()
-                .accounts
-                .append_audit(&entry, None)
-                .await?;
+            self.append_audit(
+                operation,
+                resource_kind,
+                resource_id,
+                false,
+                Some(layer),
+                &cap_name,
+            )
+            .await?;
             return Err(CorvusError::PolicyDenied {
                 layer,
                 code: format!("policy.{}_denied", operation.replace('.', "_")),
@@ -180,6 +170,26 @@ impl ScopedFiles {
         resource_id: Option<&str>,
         capability: &str,
     ) -> Result<(), CorvusError> {
+        self.append_audit(
+            operation,
+            resource_kind,
+            resource_id,
+            true,
+            None,
+            capability,
+        )
+        .await
+    }
+
+    async fn append_audit(
+        &self,
+        operation: &str,
+        resource_kind: &str,
+        resource_id: Option<&str>,
+        allowed: bool,
+        violated_layer: Option<PolicyLayerKind>,
+        capability: &str,
+    ) -> Result<(), CorvusError> {
         let entry = AuditEntry {
             id: AuditId::new_v7(),
             principal_id: self.principal.id,
@@ -188,8 +198,8 @@ impl ScopedFiles {
             operation: operation.to_owned(),
             resource_kind: resource_kind.to_owned(),
             resource_id: resource_id.map(ToOwned::to_owned),
-            allowed: true,
-            violated_layer: None,
+            allowed,
+            violated_layer,
             required_capability: Some(capability.to_owned()),
             undoable: false,
             undone_at: None,

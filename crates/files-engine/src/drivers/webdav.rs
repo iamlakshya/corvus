@@ -18,9 +18,8 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::drivers::webdav_xml::{
-    MAX_WEBDAV_XML_BYTES, WebDavDepth, WebDavEntry, WebDavPrivileges, build_lock_xml,
-    build_propfind_xml, normalize_lock_token, parse_lock_response_xml, parse_lock_timeout,
-    parse_multistatus_xml,
+    MAX_WEBDAV_XML_BYTES, WebDavDepth, WebDavEntry, build_lock_xml, build_propfind_xml,
+    normalize_lock_token, parse_lock_response_xml, parse_lock_timeout, parse_multistatus_xml,
 };
 use crate::drivers::{
     ConditionalUpload, ExtendedFilesDriver, FilesAuth, FilesHttpTransport, LockRequest,
@@ -632,7 +631,7 @@ impl WebDavFilesDriver {
         &self,
         account_id: AccountId,
         entry: &WebDavEntry,
-    ) -> DriverResult<Option<(FileNode, Option<WebDavPrivileges>)>> {
+    ) -> DriverResult<FileNode> {
         let raw_path = extract_href_path(&self.base_url, &entry.href)?;
         let rel = strip_root_prefix(&self.root_path, &raw_path)?;
         let now = Utc::now();
@@ -644,7 +643,7 @@ impl WebDavFilesDriver {
             .and_then(|s| i64::try_from(s).ok())
             .map(|s| now + Duration::seconds(s));
 
-        let node = self.build_node(
+        Ok(self.build_node(
             account_id,
             &rel,
             entry.kind,
@@ -655,8 +654,7 @@ impl WebDavFilesDriver {
             lock_owner,
             lock_expires,
             entry.last_modified.unwrap_or(now),
-        );
-        Ok(Some((node, entry.privileges.clone())))
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -706,13 +704,6 @@ impl WebDavFilesDriver {
             created_at: modified_at,
         }
     }
-}
-
-/// Formats an RFC 4918 untagged `If` header carrying a lock token: `(<urn:uuid:...>)`.
-#[must_use]
-pub fn format_if_lock_header(lock_token: &str) -> String {
-    let clean = normalize_lock_token(lock_token);
-    format!("(<{clean}>)")
 }
 
 /// Validates a lock token against RFC 4918 `If:` clause/header injection and builds a `HeaderValue`.

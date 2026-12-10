@@ -286,7 +286,7 @@ impl ExtendedFilesDriver for JmapFilesDriver {
                 privileges: None,
             }));
         }
-        let (_session, _acc, found, _) = self.find_node_by_path(ctx, &norm).await?;
+        let (_session, _acc, found) = self.find_node_by_path(ctx, &norm).await?;
         Ok(found.map(|n| RemoteNodeStat {
             full_path: norm,
             kind: if n.is_directory() {
@@ -673,7 +673,7 @@ impl ExtendedFilesDriver for JmapFilesDriver {
                 detail: "refusing to destroy JMAP FileNode root '/'".to_owned(),
             });
         }
-        let (session, jmap_acc, found, _) = self.find_node_by_path(ctx, &norm).await?;
+        let (session, jmap_acc, found) = self.find_node_by_path(ctx, &norm).await?;
         let target = found.ok_or_else(|| DriverError::NotFound {
             resource: "file_node",
             id: norm.clone(),
@@ -716,7 +716,7 @@ impl ExtendedFilesDriver for JmapFilesDriver {
             }
         }
         let norm = normalize_relative_path(path)?;
-        let (_session, jmap_acc, found, _) = self.find_node_by_path(ctx, &norm).await?;
+        let (_session, jmap_acc, found) = self.find_node_by_path(ctx, &norm).await?;
         let node = found.ok_or_else(|| DriverError::NotFound {
             resource: "file_node",
             id: norm.clone(),

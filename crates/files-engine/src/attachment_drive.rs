@@ -426,26 +426,25 @@ impl MailAttachmentDrive {
         let query_lower = query_trimmed.to_ascii_lowercase();
         let query_terms: Vec<&str> = query_lower.split_whitespace().collect();
 
-        // Consult SearchAndVectorStore lexical index when a text query is supplied.
-        let lexical_msg_ids: BTreeSet<MessageId> = if !query_trimmed.is_empty() {
-            let expr = if query_terms.len() == 1 {
-                Some(SearchExpr::Term {
-                    value: query_terms[0].to_owned(),
-                })
-            } else {
-                Some(SearchExpr::And {
-                    children: query_terms
-                        .iter()
-                        .map(|t| SearchExpr::Term {
-                            value: (*t).to_owned(),
-                        })
-                        .collect(),
-                })
-            };
+        let expr = match query_terms.as_slice() {
+            [] => None,
+            [single] => Some(SearchExpr::Term {
+                value: (*single).to_owned(),
+            }),
+            many => Some(SearchExpr::And {
+                children: many
+                    .iter()
+                    .map(|t| SearchExpr::Term {
+                        value: (*t).to_owned(),
+                    })
+                    .collect(),
+            }),
+        };
+        let lexical_msg_ids: BTreeSet<MessageId> = if let Some(expr) = expr {
             let ast = SearchQueryAst {
                 raw_query: query_trimmed.to_owned(),
                 mode: SearchMode::Local,
-                expr,
+                expr: Some(expr),
                 account_ids: vec![account_id],
                 profile_id: None,
                 include_spam_trash: false,
@@ -501,7 +500,7 @@ impl MailAttachmentDrive {
             let mut matched_full_text = false;
             let mut snippet = None;
 
-            if !query_terms.is_empty() {
+            if let Some(&first_term) = query_terms.first() {
                 let meta_haystack = format!(
                     "{} {} {} {}",
                     item.display_filename,
@@ -524,7 +523,7 @@ impl MailAttachmentDrive {
                     let body_lower = extracted.text.to_ascii_lowercase();
                     if query_terms.iter().all(|t| body_lower.contains(t)) {
                         matched_full_text = true;
-                        snippet = Some(build_snippet(&extracted.text, query_terms[0]));
+                        snippet = Some(build_snippet(&extracted.text, first_term));
                     }
                 }
 
@@ -788,12 +787,7 @@ fn sanitize_segment(raw: &str) -> String {
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
         .collect();
-    let trimmed = filtered.trim_matches('.');
-    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
-        String::new()
-    } else {
-        trimmed.to_owned()
-    }
+    filtered.trim_matches('.').to_owned()
 }
 
 /// Maps a MIME type into a human-friendly virtual `/by-type/<mime-group>/` directory.

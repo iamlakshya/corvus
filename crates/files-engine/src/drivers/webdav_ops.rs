@@ -78,9 +78,8 @@ impl FilesDriver for WebDavFilesDriver {
         let entries = self.propfind(ctx, &parent_rel, WebDavDepth::One).await?;
         let mut children = Vec::new();
         for entry in &entries {
-            if let Some((node, _)) = self.entry_to_node(ctx.account_id, entry)?
-                && node.full_path != parent_rel
-            {
+            let node = self.entry_to_node(ctx.account_id, entry)?;
+            if node.full_path != parent_rel {
                 children.push(node);
             }
         }

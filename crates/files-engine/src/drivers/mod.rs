@@ -229,9 +229,6 @@ pub(crate) async fn read_error_snippet(resp: reqwest::Response) -> String {
     let mut out = Vec::new();
     while let Some(Ok(chunk)) = stream.next().await {
         let remaining = MAX_ERROR_BODY_BYTES.saturating_sub(out.len());
-        if remaining == 0 {
-            break;
-        }
         let take = chunk.len().min(remaining);
         out.extend_from_slice(&chunk[..take]);
         if out.len() >= MAX_ERROR_BODY_BYTES {
@@ -262,10 +259,10 @@ pub(crate) fn validate_header_value(raw: &str, label: &str) -> DriverResult<Head
 /// (`<`, `>`, `(`, `)`, whitespace, CR/LF, and control characters).
 pub(crate) fn validate_lock_token(raw: &str) -> DriverResult<String> {
     let trimmed = raw.trim();
-    let stripped = match trimmed.strip_prefix('<').and_then(|s| s.strip_suffix('>')) {
-        Some(inner) => inner.trim(),
-        None => trimmed,
-    };
+    let stripped = trimmed
+        .strip_prefix('<')
+        .and_then(|s| s.strip_suffix('>'))
+        .map_or(trimmed, str::trim);
     if stripped.is_empty() {
         return Err(DriverError::InvalidInput {
             detail: "WebDAV lock token must not be empty".to_owned(),

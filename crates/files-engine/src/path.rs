@@ -135,9 +135,6 @@ fn reject_encoded_traversal(raw: &str, label: &str) -> DriverResult<()> {
                 });
             }
         }
-        if !current.contains('%') {
-            return Ok(());
-        }
         let decoded = percent_decode_str(&current)
             .decode_utf8()
             .map_err(|err| DriverError::InvalidInput {
@@ -162,7 +159,7 @@ fn reject_encoded_traversal(raw: &str, label: &str) -> DriverResult<()> {
             }
             first_non_empty = false;
         }
-        if decoded == current {
+        if decoded == current || !decoded.contains('%') {
             return Ok(());
         }
         current = decoded;
@@ -250,8 +247,11 @@ pub fn encode_url_path(canonical_path: &str) -> String {
     }
     let mut encoded = String::with_capacity(canonical_path.len() + 8);
     for seg in canonical_path.split('/').filter(|s| !s.is_empty()) {
-        encoded.push('/');
-        encoded.push_str(&utf8_percent_encode(seg, PATH_SEGMENT_ENCODE_SET).to_string());
+        let _ = write!(
+            encoded,
+            "/{}",
+            utf8_percent_encode(seg, PATH_SEGMENT_ENCODE_SET)
+        );
     }
     if encoded.is_empty() {
         "/".to_owned()
@@ -344,7 +344,6 @@ pub fn validate_same_origin_destination(
         });
     }
 
-    // Verify decoded destination path stays strictly inside `root_path`.
     let _ = strip_root_prefix(root_path, dest_url.path())?;
     Ok(dest_url.clone())
 }

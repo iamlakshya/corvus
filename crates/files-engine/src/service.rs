@@ -669,24 +669,19 @@ impl ScopedFiles {
             Some(link_id),
         )
         .await?;
-        let Some(existing) = self
+        let Some(_existing) = self
             .engine
             .storage()
             .files
             .get_cloud_share_link(link_id)
             .await?
+            .filter(|link| link.account_id == self.account.id)
         else {
             return Err(CorvusError::NotFound {
                 resource: "cloud_share_link",
                 id: link_id.to_owned(),
             });
         };
-        if existing.account_id != self.account.id {
-            return Err(CorvusError::NotFound {
-                resource: "cloud_share_link",
-                id: link_id.to_owned(),
-            });
-        }
         if let Ok(driver) = self.require_base_driver() {
             match driver.revoke_share_link(&self.driver_ctx(), link_id).await {
                 Ok(())

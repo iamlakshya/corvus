@@ -421,14 +421,13 @@ impl JmapFilesDriver {
         &self,
         ctx: &DriverCtx,
         canonical_path: &str,
-    ) -> DriverResult<(JmapSession, String, Option<JmapFileNode>, Vec<JmapFileNode>)> {
+    ) -> DriverResult<(JmapSession, String, Option<JmapFileNode>)> {
         let norm = normalize_relative_path(canonical_path)?;
         let (session, jmap_acc, nodes, path_by_id) = self.load_tree_index(ctx).await?;
         let found = nodes
-            .iter()
-            .find(|n| path_by_id.get(&n.id).is_some_and(|p| p == &norm))
-            .cloned();
-        Ok((session, jmap_acc, found, nodes))
+            .into_iter()
+            .find(|n| path_by_id.get(&n.id).is_some_and(|p| p == &norm));
+        Ok((session, jmap_acc, found))
     }
 
     pub(crate) fn resolve_parent_id(

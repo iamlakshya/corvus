@@ -337,7 +337,7 @@ pub fn decode_utf_text(bytes: &[u8]) -> String {
         return decode_utf16(rest, false);
     }
     // Heuristic UTF-16 detection when BOM is absent (alternating NUL bytes on ASCII text).
-    // Must run BEFORE std::str::from_utf8 because NUL is valid UTF-8!
+    // Must run BEFORE UTF-8 decoding because NUL is valid UTF-8.
     if bytes.len() >= 4 && bytes.len().is_multiple_of(2) {
         let sample = &bytes[..bytes.len().min(64)];
         let odd_nuls = sample
@@ -354,9 +354,6 @@ pub fn decode_utf_text(bytes: &[u8]) -> String {
         if even_nuls * 4 >= half * 3 && odd_nuls == 0 {
             return decode_utf16(bytes, false);
         }
-    }
-    if let Ok(s) = std::str::from_utf8(bytes) {
-        return s.to_owned();
     }
     String::from_utf8_lossy(bytes).into_owned()
 }

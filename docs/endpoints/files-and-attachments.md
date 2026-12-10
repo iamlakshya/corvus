@@ -17,7 +17,7 @@ All operations flow through `ScopedFiles::open(&workspace, account_id)`, which v
 | `delete_safe` | `files:write` | Rejected (`403 files.space_read_only`) | `files.delete` |
 | `lock_node`, `unlock_node` | `files:write` | Rejected (`403 files.space_read_only`) | `files.lock`, `files.unlock` |
 | `reconcile_uncertain` | `files:write` | Probes & reconciles WAL entries | `files.recovery.reconcile` |
-| `create_share_link` | `files:share` (via `VerifiedOutbound<ShareLinkRequest>`) | Allowed when driver supports share links | `files.share_link.create` |
+| `create_share_link` | `files:share` (via `VerifiedOutbound<ShareLinkRequest>`) | Allowed on WebDAV/JMAP spaces when driver supports share links; rejected on `VirtualAttachments` (`422 files.virtual_space_not_shareable`) | `files.share_link.create` |
 | `revoke_share_link` | `files:share` | Allowed | `files.share_link.revoke` |
 | `index_attachments`, `search_attachments`, `open_attachment` | `files:read` + `mail:read` | Allowed (strict `ResourceScope` container filter) | `files.attachments.{index,search,read}` |
 

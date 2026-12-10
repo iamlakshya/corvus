@@ -455,9 +455,8 @@ async fn persist_pending_and_dispatch(
     storage: &StorageBundle,
     wal: &mut FileOpWalEntry,
 ) -> Result<String, CorvusError> {
-    // Stage 1: Pending
     upsert_wal_records(storage, wal, AutomationState::Pending, None, 0).await?;
-    // Stage 2: Dispatched (claimed with a unique fence token before any wire I/O)
+    // Claim with a unique fence token before any wire I/O.
     let claim_token = format!("claim_{}", uuid::Uuid::now_v7());
     wal.state = WalOpState::Dispatched;
     wal.updated_at = Utc::now();
@@ -478,22 +477,11 @@ async fn mark_reconciled(
     claim_token: &str,
     bytes_transferred: Option<u64>,
 ) -> Result<(), CorvusError> {
-    wal.state = WalOpState::Reconciled;
-    wal.last_error = None;
-    wal.updated_at = Utc::now();
     let _ = storage
         .workflows
         .complete_automation(&wal.op_id, claim_token)
         .await?;
-    upsert_wal_records(
-        storage,
-        wal,
-        AutomationState::Completed,
-        None,
-        bytes_transferred.unwrap_or(0),
-    )
-    .await?;
-    Ok(())
+    finalize_reconciled(storage, wal, bytes_transferred).await
 }
 
 async fn mark_uncertain(
@@ -537,15 +525,11 @@ async fn mark_failed(
     claim_token: &str,
     error: &str,
 ) -> Result<(), CorvusError> {
-    wal.state = WalOpState::Failed;
-    wal.last_error = Some(error.to_owned());
-    wal.updated_at = Utc::now();
     let _ = storage
         .workflows
         .fail_automation(&wal.op_id, claim_token, error, None)
         .await?;
-    upsert_wal_records(storage, wal, AutomationState::Failed, None, 0).await?;
-    Ok(())
+    finalize_failed(storage, wal, error).await
 }
 
 pub(crate) async fn finalize_reconciled(
