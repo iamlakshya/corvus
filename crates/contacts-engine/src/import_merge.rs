@@ -154,7 +154,6 @@ pub async fn import_vcf_stream(
             }
         };
 
-        // Normalize embedded photo via `mime_context::shrink_contact_photo` (<= 1600px EXIF-stripped JPEG).
         if let Some(raw_photo) = &parsed.raw_photo {
             match mime_context::shrink_contact_photo(raw_photo) {
                 Ok(shrunk) => {
@@ -182,19 +181,12 @@ pub async fn import_vcf_stream(
         let dup_match = index.find_match(&parsed.contact);
 
         match (strategy, dup_match) {
-            (ImportMergeStrategy::Preview, Some((existing_id, matched_by))) => {
+            (ImportMergeStrategy::Preview, matched) => {
+                let (existing_contact_id, matched_by) = matched.unzip();
                 report.outcomes.push(ImportItemOutcome::PreviewMatch {
                     index: card_idx,
-                    existing_contact_id: Some(existing_id),
-                    matched_by: Some(matched_by),
-                    full_name: parsed.contact.full_name,
-                });
-            }
-            (ImportMergeStrategy::Preview, None) => {
-                report.outcomes.push(ImportItemOutcome::PreviewMatch {
-                    index: card_idx,
-                    existing_contact_id: None,
-                    matched_by: None,
+                    existing_contact_id,
+                    matched_by,
                     full_name: parsed.contact.full_name,
                 });
             }

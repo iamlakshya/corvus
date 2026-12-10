@@ -174,7 +174,6 @@ impl CardDavDriver {
         &self,
         ctx: &DriverCtx,
     ) -> DriverResult<Vec<DiscoveredAddressBook>> {
-        // 1. Discover principal URL (or direct addressbook-home-set if served at base_url).
         let principal_body = r#"<?xml version="1.0" encoding="utf-8"?>
 <D:propfind xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav">
   <D:prop>
@@ -217,7 +216,6 @@ impl CardDavDriver {
             None => self.base_url.clone(),
         };
 
-        // 2. Enumerate address books inside home-set (`Depth: 1`).
         let list_body = r#"<?xml version="1.0" encoding="utf-8"?>
 <D:propfind xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav" xmlns:CS="http://calendarserver.org/ns/">
   <D:prop>
@@ -484,12 +482,6 @@ impl CardDavDriver {
         let body = read_bounded_text(resp, MAX_API_RESPONSE_BYTES, "CardDAV DELETE")
             .await
             .unwrap_or_default();
-        if status == StatusCode::NOT_FOUND {
-            return Err(DriverError::NotFound {
-                resource: "contact",
-                id: card_href.to_owned(),
-            });
-        }
         if !status.is_success() {
             return Err(map_http_status(
                 status,
@@ -674,8 +666,8 @@ impl ContactsDriver for CardDavDriver {
         let card_url = append_path_segments(&book_url, &[&filename])?;
         let card_href = card_url.path().to_owned();
 
-        // When updating an existing card (ETag present), attempt surgical line-indexed patching
-        // against the current remote vCard so unknown `X-*` / `ITEMn.X-ABLabel` lines survive!
+        // When updating an existing card (ETag present), surgically patch the current remote
+        // vCard so untouched `X-*` / `ITEMn.X-ABLabel` lines survive byte-for-byte.
         let payload = if contact.etag.is_some()
             && let Ok((remote_raw, _)) = self.get_vcard(ctx, &card_href).await
             && let Ok(doc) = VcardDocument::parse_single(&remote_raw)

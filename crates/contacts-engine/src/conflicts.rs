@@ -312,19 +312,16 @@ fn merge_groups(
     };
 
     let mut out = Vec::new();
-    // Keep base items not deleted by either side.
     for g in base_slice {
         if contains_ci(local, g) && contains_ci(remote, g) && !contains_ci(&out, g) {
             out.push(g.clone());
         }
     }
-    // Add items newly introduced by local.
     for g in local {
         if !contains_ci(base_slice, g) && !contains_ci(&out, g) {
             out.push(g.clone());
         }
     }
-    // Add items newly introduced by remote.
     for g in remote {
         if !contains_ci(base_slice, g) && !contains_ci(&out, g) {
             out.push(g.clone());
@@ -427,7 +424,6 @@ fn merge_value_lines(
         }
     }
 
-    // Add newly created local entries.
     for l in local {
         if find_value_by_key(base_slice, l).is_none() && find_value_by_key(&out, l).is_none() {
             if let Some(r) = find_value_by_key(remote, l)
@@ -444,7 +440,6 @@ fn merge_value_lines(
         }
     }
 
-    // Add newly created remote entries that don't collide with local additions.
     for r in remote {
         if find_value_by_key(base_slice, r).is_none() && find_value_by_key(&out, r).is_none() {
             out.push(r.clone());

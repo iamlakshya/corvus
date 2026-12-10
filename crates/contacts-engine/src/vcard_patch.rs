@@ -16,9 +16,10 @@ use core_model::{ContactValueKind, ContactValueLine, SavedContact};
 use mime_context::photo_shrink::ShrunkPhoto;
 
 use crate::error::ContactsError;
-use crate::vcard::{
-    RawVcardLine, VcardDocument, VcardVersion, escape_vcard_value, fold_vcard_line,
-    format_photo_line, format_value_line, line_to_contact_value, vcard_group_labels,
+use crate::vcard::{RawVcardLine, VcardDocument, VcardVersion};
+use crate::vcard_decode::{
+    collect_group_labels, escape_vcard_value, fold_vcard_line, format_photo_line,
+    format_value_line, raw_line_to_contact_value,
 };
 
 /// Result of applying a surgical line-indexed vCard patch.
@@ -56,7 +57,6 @@ pub fn patch_vcard(
         .collect();
     let mut insertions: Vec<String> = Vec::new();
 
-    // 1. FN
     if baseline.full_name != target.full_name {
         let new_line = fold_vcard_line(
             &format!("FN:{}", escape_vcard_value(&target.full_name, version)),
@@ -72,7 +72,6 @@ pub fn patch_vcard(
         changed_properties.push("FN".to_owned());
     }
 
-    // 2. N (given_name / family_name)
     if baseline.family_name != target.family_name || baseline.given_name != target.given_name {
         let replacement = if target.family_name.is_some() || target.given_name.is_some() {
             let fam = target.family_name.as_deref().unwrap_or("");
@@ -98,7 +97,6 @@ pub fn patch_vcard(
         changed_properties.push("N".to_owned());
     }
 
-    // 3-6. Scalar optional properties (NICKNAME, ORG, TITLE, NOTE)
     for (prop_name, base_val, target_val) in [
         ("NICKNAME", &baseline.nickname, &target.nickname),
         ("ORG", &baseline.organization, &target.organization),
@@ -123,7 +121,6 @@ pub fn patch_vcard(
         }
     }
 
-    // 7. CATEGORIES
     if normalize_groups(&baseline.groups) != normalize_groups(&target.groups) {
         let replacement = if target.groups.is_empty() {
             None
@@ -146,8 +143,7 @@ pub fn patch_vcard(
         changed_properties.push("CATEGORIES".to_owned());
     }
 
-    // 8. Multi-valued properties (EMAIL, TEL, ADR, URL, IMPP, X-SOCIALPROFILE)
-    let group_labels = vcard_group_labels(&original.lines);
+    let group_labels = collect_group_labels(&original.lines);
     let mut removed_groups: HashSet<String> = HashSet::new();
     for (kind, prop_name) in [
         (ContactValueKind::Email, "EMAIL"),
@@ -204,7 +200,6 @@ pub fn patch_vcard(
         }
     }
 
-    // 9. PHOTO (shrunk <= 1600px EXIF-stripped JPEG via `mime_context::shrink_contact_photo`)
     let mut photo_shrunk = None;
     if let Some(raw_photo) = new_photo_bytes {
         let shrunk = mime_context::shrink_contact_photo(raw_photo).map_err(|err| {
@@ -274,7 +269,7 @@ fn patch_multi_valued_property(
         .iter()
         .enumerate()
         .filter(|(_, l)| l.name == prop_name)
-        .map(|(idx, l)| (idx, line_to_contact_value(l, group_labels)))
+        .map(|(idx, l)| (idx, raw_line_to_contact_value(l, group_labels)))
         .collect();
 
     let mut unmatched_targets: Vec<bool> = vec![true; target_vals.len()];
@@ -287,11 +282,9 @@ fn patch_multi_valued_property(
                 .enumerate()
                 .position(|(ti, tv)| unmatched_targets[ti] && values_equal(base_val, tv))
         {
-            // Exact unchanged entry: keep the original raw line byte-for-byte!
             unmatched_targets[t_idx] = false;
             kept_indices.insert(*line_idx);
         } else {
-            // Entry was modified, empty, or deleted; mark slot deleted and track group if any.
             slots[*line_idx] = None;
             if let Some(group) = &lines[*line_idx].group {
                 removed_groups.insert(group.to_ascii_uppercase());

@@ -149,15 +149,10 @@ pub fn is_ignored_automated_address(email: &str) -> bool {
     if IGNORED_LOCAL_SUFFIXES.iter().any(|s| local.ends_with(s)) {
         return true;
     }
-    if domain.starts_with("bounce.")
+    domain.starts_with("bounce.")
         || domain.starts_with("bounces.")
         || domain.contains(".bounces.")
         || domain.starts_with("noreply.")
-    {
-        return true;
-    }
-
-    false
 }
 
 /// Ingests outgoing or incoming [`EmailAddress`] interactions into `store`,
@@ -243,37 +238,35 @@ pub fn rank_autocomplete_candidates(
     }
     let q = query.trim().to_ascii_lowercase();
 
-    // Index learned contacts by canonical email for both standalone ranking and saved boost.
     let mut learned_by_email: HashMap<String, &LearnedContact> = HashMap::new();
     for lc in learned {
-        if let Some(norm) = normalize_email(&lc.email) {
-            if is_ignored_automated_address(&norm) {
-                continue;
-            }
-            learned_by_email
-                .entry(norm)
-                .and_modify(|existing| {
-                    if compute_decayed_affinity(lc, now, DEFAULT_AFFINITY_HALF_LIFE_DAYS)
-                        > compute_decayed_affinity(existing, now, DEFAULT_AFFINITY_HALF_LIFE_DAYS)
-                    {
-                        *existing = lc;
-                    }
-                })
-                .or_insert(lc);
+        let Some(norm) = normalize_email(&lc.email) else {
+            continue;
+        };
+        if is_ignored_automated_address(&norm) {
+            continue;
         }
+        learned_by_email
+            .entry(norm)
+            .and_modify(|existing| {
+                if compute_decayed_affinity(lc, now, DEFAULT_AFFINITY_HALF_LIFE_DAYS)
+                    > compute_decayed_affinity(existing, now, DEFAULT_AFFINITY_HALF_LIFE_DAYS)
+                {
+                    *existing = lc;
+                }
+            })
+            .or_insert(lc);
     }
 
     let mut by_email: HashMap<String, AutocompleteCandidate> = HashMap::new();
 
-    // 1. Saved contacts (receive a strong priority boost over learned-only contacts).
     const SAVED_PRIORITY_BOOST: f64 = 100.0;
     for sc in saved {
-        let emails: Vec<&ContactValueLine> = sc
+        for email_line in sc
             .values
             .iter()
             .filter(|v| v.kind == ContactValueKind::Email)
-            .collect();
-        for email_line in emails {
+        {
             let Some(norm_email) = normalize_email(&email_line.value) else {
                 continue;
             };
@@ -313,7 +306,6 @@ pub fn rank_autocomplete_candidates(
         }
     }
 
-    // 2. Prospective learned contacts (only added when not already covered by a saved contact).
     for (norm_email, lc) in &learned_by_email {
         if by_email.contains_key(norm_email) {
             continue;
@@ -416,22 +408,18 @@ fn compute_match_score(q: &str, email: &str, display_name: Option<&str>) -> Opti
     }
     let name_lower = display_name.map(str::to_ascii_lowercase);
 
-    // Exact match on email or display name.
     if email == q || name_lower.as_deref() == Some(q) {
         return Some(60.0);
     }
-    // Prefix match on email or display name.
     if email.starts_with(q) || name_lower.as_deref().is_some_and(|n| n.starts_with(q)) {
         return Some(45.0);
     }
-    // Word-boundary prefix match on display name (e.g. searching last name "lovelace" in "Ada Lovelace").
     if name_lower.as_deref().is_some_and(|n| {
         n.split(|c: char| !c.is_alphanumeric())
             .any(|word| !word.is_empty() && word.starts_with(q))
     }) {
         return Some(35.0);
     }
-    // Substring match anywhere in email or display name.
     if email.contains(q) || name_lower.as_deref().is_some_and(|n| n.contains(q)) {
         return Some(20.0);
     }

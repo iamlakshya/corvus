@@ -353,10 +353,7 @@ pub(crate) fn validate_path_segment(segment: &str, label: &str) -> DriverResult<
             detail: format!("invalid {label} path segment '{segment}'"),
         });
     }
-    if trimmed.contains('/')
-        || trimmed.contains('\\')
-        || trimmed.contains('?')
-        || trimmed.contains('#')
+    if trimmed.contains(['/', '\\', '?', '#'])
         || trimmed.chars().any(char::is_control)
         || contains_encoded_traversal(trimmed)
     {

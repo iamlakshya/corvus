@@ -20,12 +20,9 @@ use uuid::Uuid;
 
 use crate::error::ContactsError;
 use crate::vcard_decode::{
-    collect_group_labels, decode_photo_line, decode_qp_only, parse_card_lines,
-    raw_line_to_contact_value, split_physical_lines, split_unescaped,
-};
-pub(crate) use crate::vcard_decode::{
-    collect_group_labels as vcard_group_labels, escape_vcard_value, fold_vcard_line,
-    format_photo_line, format_value_line, raw_line_to_contact_value as line_to_contact_value,
+    collect_group_labels, decode_photo_line, decode_qp_only, escape_vcard_value, fold_vcard_line,
+    format_photo_line, format_value_line, parse_card_lines, raw_line_to_contact_value,
+    split_physical_lines, split_unescaped,
 };
 
 /// Default DoS guard limits for parsing untrusted `.vcf` streams.

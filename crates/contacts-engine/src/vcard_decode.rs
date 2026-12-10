@@ -136,12 +136,7 @@ fn sanitize_param_value(raw: &str, version: VcardVersion) -> String {
     if cleaned.is_empty() {
         return cleaned;
     }
-    if cleaned.contains(':')
-        || cleaned.contains(';')
-        || cleaned.contains(',')
-        || cleaned.contains(' ')
-        || cleaned.contains('\t')
-    {
+    if cleaned.contains([':', ';', ',', ' ', '\t']) {
         format!("\"{cleaned}\"")
     } else {
         cleaned
@@ -188,7 +183,7 @@ pub(crate) fn parse_card_lines(
         }
     }
 
-    let mut logical_groups: Vec<(String, String, bool)> = Vec::new();
+    let mut logical_groups: Vec<(String, String)> = Vec::new();
     let mut idx = 0usize;
 
     while idx < physical.len() {
@@ -267,11 +262,11 @@ pub(crate) fn parse_card_lines(
                 actual: logical_groups.len() + 1,
             });
         }
-        logical_groups.push((raw_text, unfolded, is_qp_line));
+        logical_groups.push((raw_text, unfolded));
     }
 
     let mut lines = Vec::with_capacity(logical_groups.len());
-    for (line_index, (raw_text, unfolded, _)) in logical_groups.into_iter().enumerate() {
+    for (line_index, (raw_text, unfolded)) in logical_groups.into_iter().enumerate() {
         let parsed = parse_logical_line(line_index, raw_text, &unfolded, version)?;
         lines.push(parsed);
     }
@@ -487,22 +482,26 @@ const fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
+fn push_unescaped_char(out: &mut String, next: Option<char>) {
+    match next {
+        Some('n' | 'N') => out.push('\n'),
+        Some(',') => out.push(','),
+        Some(';') => out.push(';'),
+        Some('\\') => out.push('\\'),
+        Some(other) => {
+            out.push('\\');
+            out.push(other);
+        }
+        None => out.push('\\'),
+    }
+}
+
 fn unescape_vcard_text(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars();
     while let Some(c) = chars.next() {
         if c == '\\' {
-            match chars.next() {
-                Some('n' | 'N') => out.push('\n'),
-                Some(',') => out.push(','),
-                Some(';') => out.push(';'),
-                Some('\\') => out.push('\\'),
-                Some(other) => {
-                    out.push('\\');
-                    out.push(other);
-                }
-                None => out.push('\\'),
-            }
+            push_unescaped_char(&mut out, chars.next());
         } else {
             out.push(c);
         }
@@ -516,17 +515,7 @@ pub(crate) fn split_unescaped(input: &str, delim: char) -> Vec<String> {
     let mut chars = input.chars();
     while let Some(c) = chars.next() {
         if c == '\\' {
-            match chars.next() {
-                Some('n' | 'N') => cur.push('\n'),
-                Some(',') => cur.push(','),
-                Some(';') => cur.push(';'),
-                Some('\\') => cur.push('\\'),
-                Some(other) => {
-                    cur.push('\\');
-                    cur.push(other);
-                }
-                None => cur.push('\\'),
-            }
+            push_unescaped_char(&mut cur, chars.next());
         } else if c == delim {
             parts.push(std::mem::take(&mut cur));
         } else {
@@ -560,7 +549,7 @@ fn strip_apple_label_wrapper(raw: &str) -> String {
         .to_owned()
 }
 
-pub(crate) fn resolve_value_label(
+fn resolve_value_label(
     line: &RawVcardLine,
     group_labels: &HashMap<String, String>,
 ) -> Option<String> {
@@ -636,25 +625,29 @@ pub(crate) fn raw_line_to_contact_value(
 
 const MAX_DECODED_PHOTO_BYTES: usize = 16 * 1024 * 1024;
 
+fn decode_bounded_base64(input: &str) -> Option<Vec<u8>> {
+    let compact: String = input.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    if compact.len() / 4 * 3 > MAX_DECODED_PHOTO_BYTES {
+        return None;
+    }
+    let bytes = BASE64_STANDARD.decode(compact.as_bytes()).ok()?;
+    (bytes.len() <= MAX_DECODED_PHOTO_BYTES).then_some(bytes)
+}
+
 pub(crate) fn decode_photo_line(line: &RawVcardLine) -> Option<(Vec<u8>, Option<String>)> {
     let raw = line.raw_value.trim();
     if raw
         .get(..5)
         .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
         && let Some((meta, data)) = raw[5..].split_once(',')
+        && let Some(bytes) = decode_bounded_base64(data)
     {
         let media = meta
             .split(';')
             .next()
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
-        let compact: String = data.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-        if compact.len() / 4 * 3 <= MAX_DECODED_PHOTO_BYTES
-            && let Ok(bytes) = BASE64_STANDARD.decode(compact.as_bytes())
-            && bytes.len() <= MAX_DECODED_PHOTO_BYTES
-        {
-            return Some((bytes, media));
-        }
+        return Some((bytes, media));
     }
 
     let is_b64 = line.params.iter().any(|p| {
@@ -663,19 +656,13 @@ pub(crate) fn decode_photo_line(line: &RawVcardLine) -> Option<(Vec<u8>, Option<
                 .iter()
                 .any(|v| v.eq_ignore_ascii_case("b") || v.eq_ignore_ascii_case("base64"))
     });
-    if is_b64 {
-        let compact: String = raw.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-        if compact.len() / 4 * 3 <= MAX_DECODED_PHOTO_BYTES
-            && let Ok(bytes) = BASE64_STANDARD.decode(compact.as_bytes())
-            && bytes.len() <= MAX_DECODED_PHOTO_BYTES
-        {
-            let media = line.param("MEDIATYPE").map(ToOwned::to_owned).or_else(|| {
-                line.type_values()
-                    .first()
-                    .map(|t| format!("image/{}", t.to_ascii_lowercase()))
-            });
-            return Some((bytes, media));
-        }
+    if is_b64 && let Some(bytes) = decode_bounded_base64(raw) {
+        let media = line.param("MEDIATYPE").map(ToOwned::to_owned).or_else(|| {
+            line.type_values()
+                .first()
+                .map(|t| format!("image/{}", t.to_ascii_lowercase()))
+        });
+        return Some((bytes, media));
     }
 
     None

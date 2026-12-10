@@ -366,6 +366,7 @@ impl ScopedContacts {
                 Some(&address_book_id.to_string()),
             )
             .await?;
+            let _ = self.load_owned_book(address_book_id).await?;
         } else {
             self.require_write(
                 "contacts.import",
@@ -373,10 +374,6 @@ impl ScopedContacts {
                 Some(&address_book_id.to_string()),
             )
             .await?;
-        }
-        if strategy == ImportMergeStrategy::Preview {
-            let _ = self.load_owned_book(address_book_id).await?;
-        } else {
             let _ = self.load_writable_book(address_book_id).await?;
         }
 
@@ -391,8 +388,7 @@ impl ScopedContacts {
             &VcardParseLimits::default(),
             now,
         )
-        .await
-        .map_err(CorvusError::from)?;
+        .await?;
 
         if strategy != ImportMergeStrategy::Preview {
             self.record_allowed_audit(
@@ -436,8 +432,7 @@ impl ScopedContacts {
         let _ = self.load_owned_book(address_book_id).await?;
         let all =
             load_all_contacts_in_book(self.engine.storage().contacts.as_ref(), address_book_id)
-                .await
-                .map_err(CorvusError::from)?;
+                .await?;
         Ok(export_contacts_vcf(&all, version))
     }
 }

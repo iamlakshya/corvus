@@ -208,37 +208,29 @@ impl GraphContactsDriver {
             None => fresh_url.clone(),
         };
 
-        match self.fetch_delta_pages(ctx, start_url).await {
-            Ok((upserted, deleted_ids, next_delta)) => Ok(GraphContactsSyncResult {
-                batch: SyncBatch {
-                    next_checkpoint: next_delta,
-                    has_more: false,
-                    upserted_count: upserted.len(),
-                    deleted_count: deleted_ids.len(),
-                },
-                upserted,
-                deleted_ids,
-                recovered_from_410: false,
-            }),
-            Err(DeltaFetchErr::Expired) if delta_link.is_some() => {
-                let (upserted, deleted_ids, next_delta) = self
-                    .fetch_delta_pages(ctx, fresh_url)
-                    .await
-                    .map_err(DeltaFetchErr::into_driver_error)?;
-                Ok(GraphContactsSyncResult {
-                    batch: SyncBatch {
-                        next_checkpoint: next_delta,
-                        has_more: false,
-                        upserted_count: upserted.len(),
-                        deleted_count: deleted_ids.len(),
-                    },
-                    upserted,
-                    deleted_ids,
-                    recovered_from_410: true,
-                })
-            }
-            Err(err) => Err(err.into_driver_error()),
-        }
+        let ((upserted, deleted_ids, next_delta), recovered_from_410) =
+            match self.fetch_delta_pages(ctx, start_url).await {
+                Ok(res) => (res, false),
+                Err(DeltaFetchErr::Expired) if delta_link.is_some() => (
+                    self.fetch_delta_pages(ctx, fresh_url)
+                        .await
+                        .map_err(DeltaFetchErr::into_driver_error)?,
+                    true,
+                ),
+                Err(err) => return Err(err.into_driver_error()),
+            };
+
+        Ok(GraphContactsSyncResult {
+            batch: SyncBatch {
+                next_checkpoint: next_delta,
+                has_more: false,
+                upserted_count: upserted.len(),
+                deleted_count: deleted_ids.len(),
+            },
+            upserted,
+            deleted_ids,
+            recovered_from_410,
+        })
     }
 
     /// Creates a new Microsoft Graph contact (`POST /me/contacts` or folder contacts).

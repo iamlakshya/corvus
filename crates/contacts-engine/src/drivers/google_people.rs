@@ -187,37 +187,29 @@ impl GooglePeopleDriver {
         ctx: &DriverCtx,
         sync_token: Option<&str>,
     ) -> DriverResult<GooglePeopleSyncResult> {
-        match self.fetch_connections_pages(ctx, sync_token).await {
-            Ok((upserted, deleted, next_sync_token)) => Ok(GooglePeopleSyncResult {
-                batch: SyncBatch {
-                    next_checkpoint: next_sync_token,
-                    has_more: false,
-                    upserted_count: upserted.len(),
-                    deleted_count: deleted.len(),
-                },
-                upserted,
-                deleted_resource_names: deleted,
-                recovered_from_410: false,
-            }),
-            Err(ConnectionsFetchErr::ExpiredSyncToken) if sync_token.is_some() => {
-                let (upserted, deleted, next_sync_token) = self
-                    .fetch_connections_pages(ctx, None)
-                    .await
-                    .map_err(ConnectionsFetchErr::into_driver_error)?;
-                Ok(GooglePeopleSyncResult {
-                    batch: SyncBatch {
-                        next_checkpoint: next_sync_token,
-                        has_more: false,
-                        upserted_count: upserted.len(),
-                        deleted_count: deleted.len(),
-                    },
-                    upserted,
-                    deleted_resource_names: deleted,
-                    recovered_from_410: true,
-                })
-            }
-            Err(err) => Err(err.into_driver_error()),
-        }
+        let ((upserted, deleted, next_sync_token), recovered_from_410) =
+            match self.fetch_connections_pages(ctx, sync_token).await {
+                Ok(res) => (res, false),
+                Err(ConnectionsFetchErr::ExpiredSyncToken) if sync_token.is_some() => (
+                    self.fetch_connections_pages(ctx, None)
+                        .await
+                        .map_err(ConnectionsFetchErr::into_driver_error)?,
+                    true,
+                ),
+                Err(err) => return Err(err.into_driver_error()),
+            };
+
+        Ok(GooglePeopleSyncResult {
+            batch: SyncBatch {
+                next_checkpoint: next_sync_token,
+                has_more: false,
+                upserted_count: upserted.len(),
+                deleted_count: deleted.len(),
+            },
+            upserted,
+            deleted_resource_names: deleted,
+            recovered_from_410,
+        })
     }
 
     /// Creates a Google contact (`POST /v1/people:createContact`).
@@ -635,33 +627,15 @@ fn compute_surgical_update_mask(contact: &SavedContact) -> Vec<&'static str> {
     if contact.notes.is_some() {
         fields.push("biographies");
     }
-    if contact
-        .values
-        .iter()
-        .any(|v| v.kind == ContactValueKind::Email)
-    {
-        fields.push("emailAddresses");
-    }
-    if contact
-        .values
-        .iter()
-        .any(|v| v.kind == ContactValueKind::Phone)
-    {
-        fields.push("phoneNumbers");
-    }
-    if contact
-        .values
-        .iter()
-        .any(|v| v.kind == ContactValueKind::Address)
-    {
-        fields.push("addresses");
-    }
-    if contact
-        .values
-        .iter()
-        .any(|v| v.kind == ContactValueKind::Url)
-    {
-        fields.push("urls");
+    for (kind, field) in [
+        (ContactValueKind::Email, "emailAddresses"),
+        (ContactValueKind::Phone, "phoneNumbers"),
+        (ContactValueKind::Address, "addresses"),
+        (ContactValueKind::Url, "urls"),
+    ] {
+        if contact.values.iter().any(|v| v.kind == kind) {
+            fields.push(field);
+        }
     }
     fields
 }

@@ -333,9 +333,6 @@ impl JmapContactsDriver {
 
         let calls = vec![json!(["ContactCard/set", Value::Object(set_args), "cs0"])];
         let resp = self.jmap_call(ctx, &api_url, calls).await?;
-        if let Some(err_type) = find_jmap_error_type(&resp, "cs0") {
-            return Err(map_jmap_method_error(&err_type));
-        }
         let args = extract_method_args(&resp, "ContactCard/set", "cs0")?;
         let new_state = args
             .get("newState")
@@ -343,30 +340,10 @@ impl JmapContactsDriver {
             .map(ToOwned::to_owned);
 
         if let Some(id) = existing_jmap_id {
-            if let Some(not_updated) = args
-                .get("notUpdated")
-                .and_then(Value::as_object)
-                .and_then(|m| m.get(id))
-            {
-                let err_t = not_updated
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .unwrap_or("invalidArguments");
-                return Err(map_jmap_method_error(err_t));
-            }
+            check_jmap_set_rejection(args, "notUpdated", id, "invalidArguments")?;
             Ok((id.to_owned(), new_state))
         } else {
-            if let Some(not_created) = args
-                .get("notCreated")
-                .and_then(Value::as_object)
-                .and_then(|m| m.get("c0"))
-            {
-                let err_t = not_created
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .unwrap_or("invalidArguments");
-                return Err(map_jmap_method_error(err_t));
-            }
+            check_jmap_set_rejection(args, "notCreated", "c0", "invalidArguments")?;
             let created_id = args
                 .get("created")
                 .and_then(|c| c.get("c0"))
@@ -389,22 +366,8 @@ impl JmapContactsDriver {
             "cd0"
         ])];
         let resp = self.jmap_call(ctx, &api_url, calls).await?;
-        if let Some(err_type) = find_jmap_error_type(&resp, "cd0") {
-            return Err(map_jmap_method_error(&err_type));
-        }
         let args = extract_method_args(&resp, "ContactCard/set", "cd0")?;
-        if let Some(not_destroyed) = args
-            .get("notDestroyed")
-            .and_then(Value::as_object)
-            .and_then(|m| m.get(card_id))
-        {
-            let err_t = not_destroyed
-                .get("type")
-                .and_then(Value::as_str)
-                .unwrap_or("notFound");
-            return Err(map_jmap_method_error(err_t));
-        }
-        Ok(())
+        check_jmap_set_rejection(args, "notDestroyed", card_id, "notFound")
     }
 
     async fn full_contact_card_get(
@@ -618,11 +581,34 @@ fn extract_method_args<'a>(
     })
 }
 
+fn check_jmap_set_rejection(
+    args: &Value,
+    map_key: &str,
+    item_id: &str,
+    default_error: &str,
+) -> DriverResult<()> {
+    if let Some(rejected) = args
+        .get(map_key)
+        .and_then(Value::as_object)
+        .and_then(|m| m.get(item_id))
+    {
+        let err_t = rejected
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or(default_error);
+        return Err(map_jmap_method_error(err_t));
+    }
+    Ok(())
+}
+
 fn find_jmap_error_type(resp: &Value, call_id: &str) -> Option<String> {
     let responses = resp.get("methodResponses")?.as_array()?;
     for entry in responses {
-        let arr = entry.as_array()?;
-        if arr.len() >= 3 && arr[2].as_str() == Some(call_id) && arr[0].as_str() == Some("error") {
+        if let Some(arr) = entry.as_array()
+            && arr.len() >= 3
+            && arr[2].as_str() == Some(call_id)
+            && arr[0].as_str() == Some("error")
+        {
             return arr[1]
                 .get("type")
                 .and_then(Value::as_str)
