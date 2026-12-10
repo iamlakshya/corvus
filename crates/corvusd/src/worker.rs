@@ -75,26 +75,22 @@ impl WorkerLoop {
         let now = Utc::now();
         let mut report = WorkerTickReport::default();
 
-        // 1. Wake due thread snoozes.
         match wake_due_snoozes(&self.engine, now, 100).await {
             Ok(woken) => report.snoozes_woken = woken.len(),
             Err(err) => warn!(%err, "worker wake_due_snoozes failed"),
         }
 
-        // 2. Fire due "remind me if no reply" timers.
         match check_due_reminders(&self.engine, now, 100).await {
             Ok(fired) => report.reminders_triggered = fired.len(),
             Err(err) => warn!(%err, "worker check_due_reminders failed"),
         }
 
-        // 3. Drive coalesced sync for active accounts that have a registered MailDriver.
         match self.engine.storage().accounts.list_accounts(None).await {
             Ok(accounts) => {
                 for acc in accounts {
-                    if acc.status != AccountStatus::Active {
-                        continue;
-                    }
-                    if self.engine.drivers().mail_driver(acc.id).is_none() {
+                    if acc.status != AccountStatus::Active
+                        || self.engine.drivers().mail_driver(acc.id).is_none()
+                    {
                         continue;
                     }
                     match self.supervisor.sync_mail_account(acc.id).await {
@@ -109,7 +105,6 @@ impl WorkerLoop {
             Err(err) => warn!(%err, "worker list_accounts failed"),
         }
 
-        // 4. Fan out newly committed outbox events into webhook deliveries and live broadcaster.
         let after_seq = self.last_webhook_event_seq.load(Ordering::SeqCst);
         match self
             .engine
@@ -137,7 +132,6 @@ impl WorkerLoop {
             Err(err) => warn!(%err, "worker list_events_after failed"),
         }
 
-        // 5. Claim and dispatch due webhook deliveries (with exponential backoff & DLQ).
         match self
             .webhooks
             .process_due_deliveries(&self.worker_id, 50)

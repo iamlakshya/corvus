@@ -57,12 +57,7 @@ fn eval_jq_depth(expr: &str, input: &Value, depth: usize) -> Result<Vec<Value>, 
         let mut next = Vec::new();
         for val in &current {
             let produced = eval_stage(stage, val, depth)?;
-            if next.len().saturating_add(produced.len()) > MAX_JQ_VALUES {
-                return Err(JqError::LimitExceeded(format!(
-                    "result cardinality exceeds maximum of {MAX_JQ_VALUES} values"
-                )));
-            }
-            next.extend(produced);
+            extend_bounded(&mut next, produced)?;
         }
         current = next;
     }
@@ -133,8 +128,7 @@ fn eval_object_projection(inner: &str, val: &Value, depth: usize) -> Result<Valu
         }
         if let Some((k_raw, v_expr)) = entry.split_once(':') {
             let key = strip_quotes(k_raw.trim()).to_owned();
-            let projected = eval_jq_depth(v_expr.trim(), val, depth + 1)?;
-            let value = projected.into_iter().next().unwrap_or(Value::Null);
+            let value = eval_first(v_expr.trim(), val, depth + 1)?;
             map.insert(key, value);
         } else {
             // Shorthand `{id, subject}` -> `{id: .id, subject: .subject}`
@@ -146,6 +140,28 @@ fn eval_object_projection(inner: &str, val: &Value, depth: usize) -> Result<Valu
     Ok(Value::Object(map))
 }
 
+fn eval_first(expr: &str, val: &Value, depth: usize) -> Result<Value, JqError> {
+    Ok(eval_jq_depth(expr, val, depth)?
+        .into_iter()
+        .next()
+        .unwrap_or(Value::Null))
+}
+
+fn extend_bounded<I>(target: &mut Vec<Value>, items: I) -> Result<(), JqError>
+where
+    I: IntoIterator<Item = Value>,
+    I::IntoIter: ExactSizeIterator,
+{
+    let iter = items.into_iter();
+    if target.len().saturating_add(iter.len()) > MAX_JQ_VALUES {
+        return Err(JqError::LimitExceeded(format!(
+            "result cardinality exceeds maximum of {MAX_JQ_VALUES} values"
+        )));
+    }
+    target.extend(iter);
+    Ok(())
+}
+
 fn eval_predicate(pred: &str, val: &Value, depth: usize) -> Result<bool, JqError> {
     if depth > MAX_JQ_DEPTH {
         return Err(JqError::LimitExceeded(format!(
@@ -153,28 +169,19 @@ fn eval_predicate(pred: &str, val: &Value, depth: usize) -> Result<bool, JqError
         )));
     }
     if let Some((lhs, rhs)) = pred.split_once("==") {
-        let left = eval_jq_depth(lhs.trim(), val, depth + 1)?
-            .into_iter()
-            .next()
-            .unwrap_or(Value::Null);
+        let left = eval_first(lhs.trim(), val, depth + 1)?;
         let right = parse_literal(rhs.trim())?;
         return Ok(left == right);
     }
     if let Some((lhs, rhs)) = pred.split_once("!=") {
-        let left = eval_jq_depth(lhs.trim(), val, depth + 1)?
-            .into_iter()
-            .next()
-            .unwrap_or(Value::Null);
+        let left = eval_first(lhs.trim(), val, depth + 1)?;
         let right = parse_literal(rhs.trim())?;
         return Ok(left != right);
     }
     if let Some((lhs, rhs_part)) = pred.split_once("| contains(")
         && let Some(needle_raw) = rhs_part.strip_suffix(')')
     {
-        let left = eval_jq_depth(lhs.trim(), val, depth + 1)?
-            .into_iter()
-            .next()
-            .unwrap_or(Value::Null);
+        let left = eval_first(lhs.trim(), val, depth + 1)?;
         let needle = strip_quotes(needle_raw.trim());
         return Ok(left.as_str().is_some_and(|s| s.contains(needle)));
     }
@@ -186,11 +193,7 @@ fn eval_predicate(pred: &str, val: &Value, depth: usize) -> Result<bool, JqError
         return Ok(val.as_str().is_some_and(|s| s.contains(needle)));
     }
 
-    // Truthiness check (`select(.unread)`).
-    let res = eval_jq_depth(pred, val, depth + 1)?
-        .into_iter()
-        .next()
-        .unwrap_or(Value::Null);
+    let res = eval_first(pred, val, depth + 1)?;
     Ok(!matches!(res, Value::Null | Value::Bool(false)))
 }
 
@@ -252,21 +255,9 @@ fn eval_path(path: &str, root: &Value) -> Result<Vec<Value>, JqError> {
                 if inner_trim.is_empty() {
                     for v in values {
                         match v {
-                            Value::Array(items) => {
-                                if next_vals.len().saturating_add(items.len()) > MAX_JQ_VALUES {
-                                    return Err(JqError::LimitExceeded(format!(
-                                        "result cardinality exceeds maximum of {MAX_JQ_VALUES} values"
-                                    )));
-                                }
-                                next_vals.extend(items);
-                            }
+                            Value::Array(items) => extend_bounded(&mut next_vals, items)?,
                             Value::Object(map) => {
-                                if next_vals.len().saturating_add(map.len()) > MAX_JQ_VALUES {
-                                    return Err(JqError::LimitExceeded(format!(
-                                        "result cardinality exceeds maximum of {MAX_JQ_VALUES} values"
-                                    )));
-                                }
-                                next_vals.extend(map.into_values());
+                                extend_bounded(&mut next_vals, map.into_values())?;
                             }
                             _ => {}
                         }

@@ -4,15 +4,15 @@ use std::collections::BTreeSet;
 
 use chrono::{DateTime, Utc};
 use core_model::{
-    AccountId, AccountStatus, ActorKind, ConnectedAccount, ContainerId, ContentFraming, E2eePolicy,
-    GuardrailConfig, PermissionSet, Principal, Profile, ProfileId, ResourceScope, SendMode,
+    AccountId, AccountStatus, ActorKind, ConnectedAccount, ContainerId, GuardrailConfig, Principal,
+    Profile, ResourceScope, SendMode,
 };
 use engine::AccountCapabilitySummary;
 use serde::{Deserialize, Serialize};
 use storage_core::{BackendCapabilities, StorageHealth};
 use utoipa::ToSchema;
 
-use crate::dto::{PolicyLayerDto, parse_capability_list};
+use crate::dto::{PolicyLayerDto, capability_names_vec};
 use crate::problem::{ApiError, parse_id};
 
 /// Liveness probe response (`GET /healthz`).
@@ -141,12 +141,7 @@ impl From<ConnectedAccount> for AccountDto {
             provider_hint: a.provider_hint,
             status: account_status_to_str(a.status).to_owned(),
             policy: PolicyLayerDto::from(&a.policy),
-            grant_ceiling: a
-                .grant_ceiling
-                .capability_names()
-                .into_iter()
-                .map(ToOwned::to_owned)
-                .collect(),
+            grant_ceiling: capability_names_vec(a.grant_ceiling),
             profile_ids: a.profile_ids.into_iter().map(|p| p.to_string()).collect(),
             created_at: a.created_at,
             updated_at: a.updated_at,
@@ -246,40 +241,28 @@ impl From<&ResourceScope> for ResourceScopeDto {
 
 impl ResourceScopeDto {
     pub fn into_domain(&self) -> Result<ResourceScope, ApiError> {
-        let allowed_accounts = match &self.allowed_accounts {
-            Some(list) => Some(
-                list.iter()
-                    .map(|s| parse_id::<AccountId>(s))
-                    .collect::<Result<BTreeSet<_>, _>>()?,
-            ),
-            None => None,
-        };
-        let denied_accounts = self
-            .denied_accounts
-            .iter()
-            .map(|s| parse_id::<AccountId>(s))
-            .collect::<Result<BTreeSet<_>, _>>()?;
-        let allowed_containers = match &self.allowed_containers {
-            Some(list) => Some(
-                list.iter()
-                    .map(|s| parse_id::<ContainerId>(s))
-                    .collect::<Result<BTreeSet<_>, _>>()?,
-            ),
-            None => None,
-        };
-        let denied_containers = self
-            .denied_containers
-            .iter()
-            .map(|s| parse_id::<ContainerId>(s))
-            .collect::<Result<BTreeSet<_>, _>>()?;
-
         Ok(ResourceScope {
-            allowed_accounts,
-            denied_accounts,
-            allowed_containers,
-            denied_containers,
+            allowed_accounts: self
+                .allowed_accounts
+                .as_deref()
+                .map(parse_id_set::<AccountId>)
+                .transpose()?,
+            denied_accounts: parse_id_set::<AccountId>(&self.denied_accounts)?,
+            allowed_containers: self
+                .allowed_containers
+                .as_deref()
+                .map(parse_id_set::<ContainerId>)
+                .transpose()?,
+            denied_containers: parse_id_set::<ContainerId>(&self.denied_containers)?,
         })
     }
+}
+
+fn parse_id_set<T>(raw: &[String]) -> Result<BTreeSet<T>, ApiError>
+where
+    T: Ord + std::str::FromStr<Err = core_model::IdParseError>,
+{
+    raw.iter().map(|s| parse_id::<T>(s)).collect()
 }
 
 /// Outbound guardrail configuration wire representation.
@@ -458,26 +441,4 @@ pub fn parse_send_mode(raw: &str) -> Result<SendMode, ApiError> {
             ),
         )),
     }
-}
-
-/// Helper converting an optional capability list into a `PermissionSet` (defaulting to `all()`).
-pub fn parse_grant_ceiling(list: Option<&[String]>) -> Result<PermissionSet, ApiError> {
-    match list {
-        Some(names) => parse_capability_list(names),
-        None => Ok(PermissionSet::all()),
-    }
-}
-
-/// Helper parsing a list of profile IDs.
-pub fn parse_profile_ids(raw: &[String]) -> Result<Vec<ProfileId>, ApiError> {
-    raw.iter().map(|s| parse_id::<ProfileId>(s)).collect()
-}
-
-/// Default E2EE/content framing helpers for newly created principals.
-#[must_use]
-pub const fn default_e2ee_and_framing() -> (E2eePolicy, ContentFraming) {
-    (
-        E2eePolicy::DecryptIfConfigured,
-        ContentFraming::StructuredJson,
-    )
 }

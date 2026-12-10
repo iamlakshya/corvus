@@ -65,10 +65,8 @@ impl OpenedStorage {
                             _ = cancel.cancelled() => break,
                             recv = rx.recv() => {
                                 match recv {
-                                    Ok(_seq) => {
-                                        let _ = broadcaster.sync_from_outbox(outbox.as_ref()).await;
-                                    }
-                                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                    Ok(_)
+                                    | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                                         let _ = broadcaster.sync_from_outbox(outbox.as_ref()).await;
                                     }
                                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -264,11 +262,11 @@ fn sqlite_file_parent(url: &str) -> Option<&Path> {
     if is_in_memory_sqlite(url) {
         return None;
     }
-    let path_str = url
-        .trim()
+    let trimmed = url.trim();
+    let path_str = trimmed
         .strip_prefix("sqlite://")
-        .or_else(|| url.trim().strip_prefix("sqlite:"))
-        .unwrap_or(url.trim());
+        .or_else(|| trimmed.strip_prefix("sqlite:"))
+        .unwrap_or(trimmed);
     let path_only = path_str.split('?').next().unwrap_or(path_str);
     let p = Path::new(path_only);
     p.parent().filter(|parent| !parent.as_os_str().is_empty())

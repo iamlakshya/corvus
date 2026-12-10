@@ -3,12 +3,13 @@
 use axum::Json;
 use axum::extract::State;
 use chrono::Utc;
-use core_model::PolicyLayer;
+use core_model::{PermissionSet, PolicyLayer, PolicyLayerKind};
 
 use crate::auth::AuthContext;
 use crate::dto::{
     AccountCapabilityDto, BackendCapabilitiesDto, CapabilitiesResponse, HealthzResponse,
-    PolicyLayerDto, ReadyzResponse, UpdatePolicyRequest, actor_kind_to_str, send_mode_to_str,
+    PolicyLayerDto, ReadyzResponse, UpdatePolicyRequest, actor_kind_to_str, capability_names_vec,
+    parse_capability_list, parse_preset, send_mode_to_str,
 };
 use crate::problem::ApiError;
 use crate::state::AppState;
@@ -87,11 +88,8 @@ pub async fn get_capabilities(
     }
 
     let instance_policy = state.engine.instance_policy();
-    let principal_caps = (instance_policy.resolve() & auth.principal.policy.resolve())
-        .capability_names()
-        .into_iter()
-        .map(ToOwned::to_owned)
-        .collect();
+    let principal_caps =
+        capability_names_vec(instance_policy.resolve() & auth.principal.policy.resolve());
 
     Ok(Json(CapabilitiesResponse {
         principal_id: auth.principal.id.to_string(),
@@ -140,29 +138,26 @@ pub async fn update_policy(
     State(state): State<AppState>,
     Json(req): Json<UpdatePolicyRequest>,
 ) -> Result<Json<PolicyLayerDto>, ApiError> {
-    // Allow any admin principal (checked against principal policy so an operator can also
-    // recover L1 from a restrictive preset like `read_only` back to `standard` or `full`!).
+    // Checked against principal policy so an admin can also recover L1 from a restrictive preset.
     if !auth
         .principal
         .policy
         .resolve()
-        .contains(core_model::PermissionSet::ADMIN)
+        .contains(PermissionSet::ADMIN)
     {
         return Err(ApiError::forbidden(
             "policy.admin_required",
             "principal must hold the 'admin' capability to reconfigure L1 instance policy",
-            Some(core_model::PolicyLayerKind::Principal),
+            Some(PolicyLayerKind::Principal),
             Some("admin".to_owned()),
         ));
     }
 
-    let dto = PolicyLayerDto {
-        preset: req.preset,
-        allow_extra: req.allow_extra,
-        forbid: req.forbid,
-        resolved_capabilities: Vec::new(),
+    let next_policy = PolicyLayer {
+        preset: parse_preset(&req.preset)?,
+        allow_extra: parse_capability_list(&req.allow_extra)?,
+        forbid: parse_capability_list(&req.forbid)?,
     };
-    let next_policy: PolicyLayer = dto.into_domain()?;
     state.engine.set_instance_policy(next_policy.clone());
     Ok(Json(PolicyLayerDto::from(&next_policy)))
 }

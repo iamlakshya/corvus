@@ -4,7 +4,7 @@
 use axum::Json;
 use axum::body::{Body, to_bytes};
 use axum::extract::Request;
-use axum::http::header::{CONTENT_TYPE, RETRY_AFTER};
+use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE, RETRY_AFTER};
 use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -266,7 +266,7 @@ pub async fn enrich_problem_details_middleware(req: Request, next: Next) -> Resp
     let instance_path = req.uri().path().to_owned();
     let req_id_from_req = req
         .headers()
-        .get("x-request-id")
+        .get(crate::REQUEST_ID_HEADER)
         .and_then(|v| v.to_str().ok())
         .map(ToOwned::to_owned);
 
@@ -282,7 +282,7 @@ pub async fn enrich_problem_details_middleware(req: Request, next: Next) -> Resp
 
     let req_id = response
         .headers()
-        .get("x-request-id")
+        .get(crate::REQUEST_ID_HEADER)
         .and_then(|v| v.to_str().ok())
         .map(ToOwned::to_owned)
         .or(req_id_from_req);
@@ -304,7 +304,7 @@ pub async fn enrich_problem_details_middleware(req: Request, next: Next) -> Resp
 
     match serde_json::to_vec(&problem) {
         Ok(encoded) => {
-            parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+            parts.headers.remove(CONTENT_LENGTH);
             Response::from_parts(parts, Body::from(encoded))
         }
         Err(_) => Response::from_parts(parts, Body::from(bytes)),
@@ -318,6 +318,15 @@ where
 {
     raw.parse::<T>()
         .map_err(|err| ApiError::from(CorvusError::from(err)))
+}
+
+pub(crate) fn parse_optional_id<T>(raw: Option<&str>) -> Result<Option<T>, ApiError>
+where
+    T: std::str::FromStr<Err = core_model::IdParseError>,
+{
+    raw.filter(|s| !s.trim().is_empty())
+        .map(parse_id)
+        .transpose()
 }
 
 pub(crate) const fn policy_layer_name(layer: PolicyLayerKind) -> &'static str {

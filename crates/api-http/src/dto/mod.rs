@@ -35,26 +35,18 @@ impl From<&PolicyLayer> for PolicyLayerDto {
     fn from(layer: &PolicyLayer) -> Self {
         Self {
             preset: preset_to_str(layer.preset).to_owned(),
-            allow_extra: layer
-                .allow_extra
-                .capability_names()
-                .into_iter()
-                .map(ToOwned::to_owned)
-                .collect(),
-            forbid: layer
-                .forbid
-                .capability_names()
-                .into_iter()
-                .map(ToOwned::to_owned)
-                .collect(),
-            resolved_capabilities: layer
-                .resolve()
-                .capability_names()
-                .into_iter()
-                .map(ToOwned::to_owned)
-                .collect(),
+            allow_extra: capability_names_vec(layer.allow_extra),
+            forbid: capability_names_vec(layer.forbid),
+            resolved_capabilities: capability_names_vec(layer.resolve()),
         }
     }
+}
+
+pub(crate) fn capability_names_vec(set: PermissionSet) -> Vec<String> {
+    set.capability_names()
+        .into_iter()
+        .map(ToOwned::to_owned)
+        .collect()
 }
 
 impl PolicyLayerDto {

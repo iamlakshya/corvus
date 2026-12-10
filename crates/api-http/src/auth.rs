@@ -94,7 +94,7 @@ impl FromRequestParts<AppState> for AuthContext {
     ) -> Result<Self, Self::Rejection> {
         let request_id = parts
             .headers
-            .get("x-request-id")
+            .get(crate::REQUEST_ID_HEADER)
             .and_then(|v| v.to_str().ok())
             .map(ToOwned::to_owned);
         let instance = Some(parts.uri.path().to_owned());

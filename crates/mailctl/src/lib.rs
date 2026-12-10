@@ -270,19 +270,14 @@ async fn handle_auth(
                         "state": cb.state,
                     }))
                 }
-                OAuthMode::Manual => {
+                OAuthMode::Manual | OAuthMode::Headless => {
+                    let mode_name = if mode == OAuthMode::Manual {
+                        "manual"
+                    } else {
+                        "headless"
+                    };
                     let (prepared, _verifier) = prepare_pkce_flow(
-                        "manual",
-                        &auth_endpoint,
-                        &client_id,
-                        &redirect_uri,
-                        &scopes,
-                    )?;
-                    Ok(serde_json::to_value(prepared)?)
-                }
-                OAuthMode::Headless => {
-                    let (prepared, _verifier) = prepare_pkce_flow(
-                        "headless",
+                        mode_name,
                         &auth_endpoint,
                         &client_id,
                         &redirect_uri,
@@ -422,72 +417,26 @@ async fn handle_mail(action: MailCommand, client: &CorvusClient) -> Result<Value
             account,
             message_id,
             action,
-        } => match action {
-            TriageAction::Read => Ok(client
+        } => {
+            let (method, suffix, payload) = match action {
+                TriageAction::Read => (Method::POST, "read", Some(json!({ "read": true }))),
+                TriageAction::Unread => (Method::POST, "read", Some(json!({ "read": false }))),
+                TriageAction::Star => (Method::POST, "star", Some(json!({ "starred": true }))),
+                TriageAction::Unstar => (Method::POST, "star", Some(json!({ "starred": false }))),
+                TriageAction::Archive => (Method::POST, "archive", None),
+                TriageAction::Trash => (Method::POST, "trash", None),
+                TriageAction::Spam => (Method::POST, "spam", None),
+                TriageAction::Purge => (Method::DELETE, "purge", None),
+            };
+            Ok(client
                 .request_json(
-                    Method::POST,
-                    &format!("/v1/accounts/{account}/messages/{message_id}/read"),
-                    Some(&json!({ "read": true })),
+                    method,
+                    &format!("/v1/accounts/{account}/messages/{message_id}/{suffix}"),
+                    payload.as_ref(),
                     None,
                 )
-                .await?),
-            TriageAction::Unread => Ok(client
-                .request_json(
-                    Method::POST,
-                    &format!("/v1/accounts/{account}/messages/{message_id}/read"),
-                    Some(&json!({ "read": false })),
-                    None,
-                )
-                .await?),
-            TriageAction::Star => Ok(client
-                .request_json(
-                    Method::POST,
-                    &format!("/v1/accounts/{account}/messages/{message_id}/star"),
-                    Some(&json!({ "starred": true })),
-                    None,
-                )
-                .await?),
-            TriageAction::Unstar => Ok(client
-                .request_json(
-                    Method::POST,
-                    &format!("/v1/accounts/{account}/messages/{message_id}/star"),
-                    Some(&json!({ "starred": false })),
-                    None,
-                )
-                .await?),
-            TriageAction::Archive => Ok(client
-                .request_json(
-                    Method::POST,
-                    &format!("/v1/accounts/{account}/messages/{message_id}/archive"),
-                    None,
-                    None,
-                )
-                .await?),
-            TriageAction::Trash => Ok(client
-                .request_json(
-                    Method::POST,
-                    &format!("/v1/accounts/{account}/messages/{message_id}/trash"),
-                    None,
-                    None,
-                )
-                .await?),
-            TriageAction::Spam => Ok(client
-                .request_json(
-                    Method::POST,
-                    &format!("/v1/accounts/{account}/messages/{message_id}/spam"),
-                    None,
-                    None,
-                )
-                .await?),
-            TriageAction::Purge => Ok(client
-                .request_json(
-                    Method::DELETE,
-                    &format!("/v1/accounts/{account}/messages/{message_id}/purge"),
-                    None,
-                    None,
-                )
-                .await?),
-        },
+                .await?)
+        }
         MailCommand::Undo { audit_id } => Ok(client
             .request_json(
                 Method::POST,

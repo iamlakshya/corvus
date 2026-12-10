@@ -18,7 +18,7 @@ use crate::dto::{
     AuditEntryDto, AuditPageDto, BlockSenderRequest, BlockSenderResponse, DeleteResponse,
     ReplyReminderDto, SnoozeDto, SnoozeThreadRequest, parse_approval_status,
 };
-use crate::problem::{ApiError, parse_id};
+use crate::problem::{ApiError, parse_id, parse_optional_id};
 use crate::state::AppState;
 
 /// Optional query for `DELETE /v1/accounts/{acc}/threads/{id}/snooze`.
@@ -343,12 +343,7 @@ pub async fn list_approvals(
         .filter(|s| !s.trim().is_empty())
         .map(parse_approval_status)
         .transpose()?;
-    let account_id = query
-        .account_id
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .map(parse_id::<AccountId>)
-        .transpose()?;
+    let account_id: Option<AccountId> = parse_optional_id(query.account_id.as_deref())?;
     let limit = query.limit.unwrap_or(DEFAULT_PAGE_LIMIT).clamp(1, 200);
     let cursor = query.cursor.map(PageCursor::new);
 
@@ -440,32 +435,22 @@ pub async fn list_audit(
     auth: AuthContext,
     Query(query): Query<ListAuditQuery>,
 ) -> Result<Json<AuditPageDto>, ApiError> {
-    let requested_principal = query
-        .principal_id
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .map(parse_id::<PrincipalId>)
-        .transpose()?;
+    let requested_principal: Option<PrincipalId> =
+        parse_optional_id(query.principal_id.as_deref())?;
     let principal_id = if auth.require_admin().is_ok() {
         requested_principal
-    } else if let Some(pid) = requested_principal
-        && pid != auth.principal.id
-    {
-        return Err(ApiError::forbidden(
-            "policy.admin_required",
-            "non-admin principals may only query their own audit entries",
-            Some(PolicyLayerKind::Principal),
-            Some("admin".to_owned()),
-        ));
     } else {
+        if requested_principal.is_some_and(|pid| pid != auth.principal.id) {
+            return Err(ApiError::forbidden(
+                "policy.admin_required",
+                "non-admin principals may only query their own audit entries",
+                Some(PolicyLayerKind::Principal),
+                Some("admin".to_owned()),
+            ));
+        }
         Some(auth.principal.id)
     };
-    let account_id = query
-        .account_id
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .map(parse_id::<AccountId>)
-        .transpose()?;
+    let account_id: Option<AccountId> = parse_optional_id(query.account_id.as_deref())?;
     let limit = query.limit.unwrap_or(DEFAULT_PAGE_LIMIT).clamp(1, 200);
     let cursor = query.cursor.map(PageCursor::new);
 

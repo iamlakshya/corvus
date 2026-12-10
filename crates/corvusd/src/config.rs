@@ -176,12 +176,9 @@ impl CorvusConfig {
                 let access_key_id = env::var("CORVUS_S3_ACCESS_KEY_ID").ok();
                 let secret_access_key =
                     env::var("CORVUS_S3_SECRET_ACCESS_KEY").ok().map(Into::into);
-                let allow_http = env::var("CORVUS_S3_ALLOW_HTTP")
-                    .ok()
-                    .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes"));
-                let virtual_hosted_style_request = env::var("CORVUS_S3_VIRTUAL_HOSTED")
-                    .ok()
-                    .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes"));
+                let allow_http = parse_env_bool("CORVUS_S3_ALLOW_HTTP", false);
+                let virtual_hosted_style_request =
+                    parse_env_bool("CORVUS_S3_VIRTUAL_HOSTED", false);
                 let key_prefix = env::var("CORVUS_S3_PREFIX")
                     .unwrap_or_else(|_| blob_cas::DEFAULT_OBJECT_PREFIX.to_owned());
                 CasBackendConfig::S3(S3CasConfig {
@@ -238,10 +235,7 @@ impl CorvusConfig {
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from);
         let default_print = bootstrap_token.is_none() && bootstrap_token_file.is_none();
-        let print_bootstrap_token = match env::var("CORVUS_PRINT_BOOTSTRAP_TOKEN") {
-            Ok(v) => matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"),
-            Err(_) => default_print,
-        };
+        let print_bootstrap_token = parse_env_bool("CORVUS_PRINT_BOOTSTRAP_TOKEN", default_print);
 
         Ok(Self {
             bind_addr,
@@ -266,6 +260,13 @@ impl CorvusConfig {
     #[must_use]
     pub fn database_kind(&self) -> DatabaseKind {
         DatabaseKind::from_database_url(&self.database_url)
+    }
+}
+
+fn parse_env_bool(key: &str, default: bool) -> bool {
+    match env::var(key) {
+        Ok(v) => matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"),
+        Err(_) => default,
     }
 }
 

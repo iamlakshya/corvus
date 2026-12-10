@@ -14,7 +14,7 @@ use crate::dto::{
     ModifyContainersRequest, ModifyLabelsRequest, PurgeReceiptDto, StarRequest, ThreadContextDto,
     ThreadDto, ThreadPageDto, TriageReceiptDto,
 };
-use crate::problem::{ApiError, parse_id};
+use crate::problem::{ApiError, parse_id, parse_optional_id};
 use crate::state::AppState;
 
 /// Query parameters for `GET /v1/accounts/{acc}/threads`.
@@ -56,12 +56,7 @@ pub async fn list_threads(
     Query(query): Query<ListThreadsQuery>,
 ) -> Result<Json<ThreadPageDto>, ApiError> {
     let acc_id: AccountId = parse_id(&acc)?;
-    let container_id = query
-        .container_id
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .map(parse_id::<ContainerId>)
-        .transpose()?;
+    let container_id: Option<ContainerId> = parse_optional_id(query.container_id.as_deref())?;
     let filter = ThreadListFilter {
         account_ids: vec![acc_id],
         container_id,
@@ -151,18 +146,8 @@ pub async fn list_messages(
     Query(query): Query<ListMessagesQuery>,
 ) -> Result<Json<MessagePageDto>, ApiError> {
     let acc_id: AccountId = parse_id(&acc)?;
-    let container_id = query
-        .container_id
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .map(parse_id::<ContainerId>)
-        .transpose()?;
-    let thread_id = query
-        .thread_id
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .map(parse_id::<ThreadId>)
-        .transpose()?;
+    let container_id: Option<ContainerId> = parse_optional_id(query.container_id.as_deref())?;
+    let thread_id: Option<ThreadId> = parse_optional_id(query.thread_id.as_deref())?;
     let filter = MessageListFilter {
         account_ids: vec![acc_id],
         container_id,

@@ -5,8 +5,8 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use chrono::Utc;
 use core_model::{
-    AccountId, AccountStatus, ConnectedAccount, GuardrailConfig, PolicyLayer, Principal,
-    PrincipalId, Profile, ProfileId,
+    AccountId, AccountStatus, ConnectedAccount, ContentFraming, E2eePolicy, GuardrailConfig,
+    PermissionSet, PolicyLayer, Principal, PrincipalId, Profile, ProfileId,
 };
 use serde::Deserialize;
 use utoipa::IntoParams;
@@ -14,10 +14,10 @@ use utoipa::IntoParams;
 use crate::auth::{AuthContext, generate_bearer_token};
 use crate::dto::{
     AccountDto, CreateAccountRequest, CreatePrincipalRequest, CreatePrincipalResponse,
-    CreateProfileRequest, DeleteResponse, PrincipalDto, ProfileDto, default_e2ee_and_framing,
-    parse_actor_kind, parse_grant_ceiling, parse_profile_ids, parse_send_mode,
+    CreateProfileRequest, DeleteResponse, PrincipalDto, ProfileDto, parse_actor_kind,
+    parse_capability_list, parse_send_mode,
 };
-use crate::problem::{ApiError, parse_id};
+use crate::problem::{ApiError, parse_id, parse_optional_id};
 use crate::state::AppState;
 
 /// Query filter for `GET /v1/accounts`.
@@ -43,10 +43,7 @@ pub async fn list_accounts(
     auth: AuthContext,
     Query(query): Query<ListAccountsQuery>,
 ) -> Result<Json<Vec<AccountDto>>, ApiError> {
-    let profile_id = match query.profile_id.as_deref() {
-        Some(raw) if !raw.trim().is_empty() => Some(parse_id::<ProfileId>(raw)?),
-        _ => None,
-    };
+    let profile_id: Option<ProfileId> = parse_optional_id(query.profile_id.as_deref())?;
     let accounts = auth.workspace.accounts().list_accounts(profile_id).await?;
     Ok(Json(accounts.into_iter().map(AccountDto::from).collect()))
 }
@@ -79,8 +76,15 @@ pub async fn create_account(
         Some(dto) => dto.into_domain()?,
         None => PolicyLayer::default(),
     };
-    let grant_ceiling = parse_grant_ceiling(req.grant_ceiling.as_deref())?;
-    let profile_ids = parse_profile_ids(&req.profile_ids)?;
+    let grant_ceiling = match req.grant_ceiling.as_deref() {
+        Some(names) => parse_capability_list(names)?,
+        None => PermissionSet::all(),
+    };
+    let profile_ids = req
+        .profile_ids
+        .iter()
+        .map(|s| parse_id::<ProfileId>(s))
+        .collect::<Result<Vec<_>, _>>()?;
     let now = Utc::now();
 
     let account = ConnectedAccount {
@@ -271,7 +275,6 @@ pub async fn create_principal(
         .guardrails
         .map(GuardrailConfig::from)
         .unwrap_or_default();
-    let (e2ee_policy, content_framing) = default_e2ee_and_framing();
     let (bearer_token, token_hash) = generate_bearer_token();
     let now = Utc::now();
 
@@ -282,8 +285,8 @@ pub async fn create_principal(
         policy,
         scope,
         send_mode,
-        e2ee_policy,
-        content_framing,
+        e2ee_policy: E2eePolicy::DecryptIfConfigured,
+        content_framing: ContentFraming::StructuredJson,
         guardrails,
         token_hash,
         revoked: false,

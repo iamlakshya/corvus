@@ -146,14 +146,12 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
- "bytes",
  "chrono",
  "core-model",
  "engine",
  "futures",
  "hex",
  "hmac 0.12.1",
- "http",
  "mime-context",
  "rand 0.9.5",
  "reqwest 0.12.28",
@@ -166,7 +164,6 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-stream",
- "tower",
  "tower-http",
  "tracing",
  "url",
@@ -745,11 +742,9 @@ dependencies = [
  "core-model",
  "engine",
  "futures",
- "http",
  "rand 0.9.5",
  "reqwest 0.12.28",
  "runtime-net",
- "serde",
  "serde_json",
  "storage-core",
  "storage-postgres",
@@ -762,7 +757,6 @@ dependencies = [
  "tower",
  "tracing",
  "tracing-subscriber",
- "url",
  "uuid",
 ]
 
@@ -2399,7 +2393,6 @@ name = "mailctl"
 version = "0.1.0"
 dependencies = [
  "axum",
- "chrono",
  "clap",
  "clap_complete",
  "futures",

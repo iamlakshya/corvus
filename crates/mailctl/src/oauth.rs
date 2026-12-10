@@ -147,7 +147,7 @@ pub fn prepare_pkce_flow(
             )));
         }
     }
-    let _redirect = Url::parse(redirect_uri)
+    Url::parse(redirect_uri)
         .map_err(|e| OAuthHelperError::InvalidInput(format!("invalid redirect_uri: {e}")))?;
     let pkce = generate_pkce_s256();
     let state = generate_oauth_state();

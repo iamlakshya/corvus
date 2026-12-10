@@ -323,12 +323,21 @@ pub async fn events_ws(
         .on_upgrade(move |socket| handle_ws_connection(socket, state, scope)))
 }
 
+struct WsSubState {
+    accounts: HashSet<AccountId>,
+    event_types: HashSet<String>,
+    subscribed: bool,
+    last_sent_seq: u64,
+}
+
 async fn handle_ws_connection(mut socket: WebSocket, state: AppState, scope: ResourceScope) {
     let mut live_rx = state.events.subscribe();
-    let mut sub_accounts: HashSet<AccountId> = HashSet::new();
-    let mut sub_types: HashSet<String> = HashSet::new();
-    let mut subscribed = false;
-    let mut last_sent_seq = state.events.high_water_seq();
+    let mut sub = WsSubState {
+        accounts: HashSet::new(),
+        event_types: HashSet::new(),
+        subscribed: false,
+        last_sent_seq: state.events.high_water_seq(),
+    };
 
     let now_instant = tokio::time::Instant::now();
     let mut heartbeat = tokio::time::interval_at(
@@ -347,128 +356,8 @@ async fn handle_ws_connection(mut socket: WebSocket, state: AppState, scope: Res
             incoming = socket.next() => {
                 match incoming {
                     Some(Ok(WsMessage::Text(text))) => {
-                        match serde_json::from_str::<WsClientCommand>(&text) {
-                            Ok(WsClientCommand::Ping) => {
-                                let pong = WsServerFrame::Pong {
-                                    timestamp: Utc::now().to_rfc3339(),
-                                };
-                                if !send_ws_frame(&mut socket, &pong).await {
-                                    break;
-                                }
-                            }
-                            Ok(WsClientCommand::Subscribe {
-                                account_ids,
-                                event_types,
-                                after_seq,
-                            }) => {
-                                // Validate all account IDs & cardinality atomically before mutating state.
-                                let mut validated_accounts = Vec::with_capacity(account_ids.len());
-                                let mut parse_err = None;
-                                for raw in account_ids {
-                                    match raw.parse::<AccountId>() {
-                                        Ok(id) if scope.is_account_visible(id) => {
-                                            validated_accounts.push(id);
-                                        }
-                                        Ok(_) => {
-                                            parse_err = Some((
-                                                "resource.not_found",
-                                                format!("account '{raw}' is outside caller scope"),
-                                            ));
-                                            break;
-                                        }
-                                        Err(e) => {
-                                            parse_err = Some(("request.invalid_id", e.to_string()));
-                                            break;
-                                        }
-                                    }
-                                }
-                                let validated_types: Vec<String> = event_types
-                                    .into_iter()
-                                    .map(|et| et.trim().to_owned())
-                                    .filter(|et| !et.is_empty())
-                                    .collect();
-                                if parse_err.is_none()
-                                    && (sub_accounts.len() + validated_accounts.len() > MAX_WS_SUBSCRIPTION_ITEMS
-                                        || sub_types.len() + validated_types.len() > MAX_WS_SUBSCRIPTION_ITEMS)
-                                {
-                                    parse_err = Some((
-                                        "ws.subscription_limit_exceeded",
-                                        format!("maximum {MAX_WS_SUBSCRIPTION_ITEMS} subscription filters per connection"),
-                                    ));
-                                }
-                                if let Some((code, detail)) = parse_err {
-                                    let frame = WsServerFrame::Error {
-                                        code: code.to_owned(),
-                                        detail,
-                                    };
-                                    if !send_ws_frame(&mut socket, &frame).await {
-                                        break;
-                                    }
-                                    continue;
-                                }
-                                sub_accounts.extend(validated_accounts);
-                                sub_types.extend(validated_types);
-                                subscribed = true;
-                                if let Some(seq) = after_seq {
-                                    last_sent_seq = seq;
-                                }
-                                let ack = WsServerFrame::Subscribed {
-                                    after_seq: last_sent_seq,
-                                    account_ids: sub_accounts.iter().map(ToString::to_string).collect(),
-                                    event_types: sub_types.iter().cloned().collect(),
-                                };
-                                if !send_ws_frame(&mut socket, &ack).await {
-                                    break;
-                                }
-                                if !replay_ws_batch(
-                                    &state,
-                                    &scope,
-                                    &sub_accounts,
-                                    &sub_types,
-                                    &mut last_sent_seq,
-                                    &mut socket,
-                                )
-                                .await
-                                {
-                                    break;
-                                }
-                            }
-                            Ok(WsClientCommand::Unsubscribe {
-                                account_ids,
-                                event_types,
-                            }) => {
-                                if account_ids.is_empty() && event_types.is_empty() {
-                                    sub_accounts.clear();
-                                    sub_types.clear();
-                                    subscribed = false;
-                                } else {
-                                    for raw in account_ids {
-                                        if let Ok(id) = raw.parse::<AccountId>() {
-                                            sub_accounts.remove(&id);
-                                        }
-                                    }
-                                    for et in event_types {
-                                        sub_types.remove(et.trim());
-                                    }
-                                }
-                                let ack = WsServerFrame::Subscribed {
-                                    after_seq: last_sent_seq,
-                                    account_ids: sub_accounts.iter().map(ToString::to_string).collect(),
-                                    event_types: sub_types.iter().cloned().collect(),
-                                };
-                                if !send_ws_frame(&mut socket, &ack).await {
-                                    break;
-                                }
-                            }
-                            Err(err) => {
-                                let frame = WsServerFrame::Error {
-                                    code: "ws.invalid_frame".to_owned(),
-                                    detail: err.to_string(),
-                                };
-                                if !send_ws_frame(&mut socket, &frame).await {
-                                    break;
-                                }
-                            }
+                        if !handle_ws_text_command(&mut socket, &text, &state, &scope, &mut sub).await {
+                            break;
                         }
                     }
                     Some(Ok(WsMessage::Ping(payload))) => {
@@ -476,20 +365,19 @@ async fn handle_ws_connection(mut socket: WebSocket, state: AppState, scope: Res
                             break;
                         }
                     }
-                    Some(Ok(WsMessage::Close(_))) | None => break,
+                    Some(Ok(WsMessage::Close(_))) | Some(Err(_)) | None => break,
                     Some(Ok(_)) => {}
-                    Some(Err(_)) => break,
                 }
             }
-            recv = live_rx.recv(), if subscribed => {
+            recv = live_rx.recv(), if sub.subscribed => {
                 match recv {
                     Ok(event) => {
-                        if event.seq <= last_sent_seq {
+                        if event.seq <= sub.last_sent_seq {
                             continue;
                         }
-                        last_sent_seq = event.seq;
+                        sub.last_sent_seq = event.seq;
                         if event_visible_to_scope(&state, &event, &scope).await
-                            && ws_matches_filters(&event, &sub_accounts, &sub_types)
+                            && ws_matches_filters(&event, &sub.accounts, &sub.event_types)
                         {
                             let frame = WsServerFrame::Event {
                                 event: OutboxEventDto::from(event),
@@ -500,33 +388,15 @@ async fn handle_ws_connection(mut socket: WebSocket, state: AppState, scope: Res
                         }
                     }
                     Err(RecvError::Lagged(_)) => {
-                        if !replay_ws_batch(
-                            &state,
-                            &scope,
-                            &sub_accounts,
-                            &sub_types,
-                            &mut last_sent_seq,
-                            &mut socket,
-                        )
-                        .await
-                        {
+                        if !replay_ws_batch(&state, &scope, &mut sub, &mut socket).await {
                             break;
                         }
                     }
                     Err(RecvError::Closed) => break,
                 }
             }
-            _ = poll.tick(), if subscribed => {
-                if !replay_ws_batch(
-                    &state,
-                    &scope,
-                    &sub_accounts,
-                    &sub_types,
-                    &mut last_sent_seq,
-                    &mut socket,
-                )
-                .await
-                {
+            _ = poll.tick(), if sub.subscribed => {
+                if !replay_ws_batch(&state, &scope, &mut sub, &mut socket).await {
                     break;
                 }
             }
@@ -539,17 +409,135 @@ async fn handle_ws_connection(mut socket: WebSocket, state: AppState, scope: Res
     }
 }
 
+async fn handle_ws_text_command(
+    socket: &mut WebSocket,
+    text: &str,
+    state: &AppState,
+    scope: &ResourceScope,
+    sub: &mut WsSubState,
+) -> bool {
+    let cmd = match serde_json::from_str::<WsClientCommand>(text) {
+        Ok(cmd) => cmd,
+        Err(err) => {
+            let frame = WsServerFrame::Error {
+                code: "ws.invalid_frame".to_owned(),
+                detail: err.to_string(),
+            };
+            return send_ws_frame(socket, &frame).await;
+        }
+    };
+
+    match cmd {
+        WsClientCommand::Ping => {
+            let pong = WsServerFrame::Pong {
+                timestamp: Utc::now().to_rfc3339(),
+            };
+            send_ws_frame(socket, &pong).await
+        }
+        WsClientCommand::Subscribe {
+            account_ids,
+            event_types,
+            after_seq,
+        } => {
+            let validated_accounts = match parse_ws_accounts(&account_ids, scope) {
+                Ok(ids) => ids,
+                Err((code, detail)) => {
+                    let frame = WsServerFrame::Error {
+                        code: code.to_owned(),
+                        detail,
+                    };
+                    return send_ws_frame(socket, &frame).await;
+                }
+            };
+            let validated_types: Vec<String> = event_types
+                .into_iter()
+                .map(|et| et.trim().to_owned())
+                .filter(|et| !et.is_empty())
+                .collect();
+            if sub.accounts.len() + validated_accounts.len() > MAX_WS_SUBSCRIPTION_ITEMS
+                || sub.event_types.len() + validated_types.len() > MAX_WS_SUBSCRIPTION_ITEMS
+            {
+                let frame = WsServerFrame::Error {
+                    code: "ws.subscription_limit_exceeded".to_owned(),
+                    detail: format!(
+                        "maximum {MAX_WS_SUBSCRIPTION_ITEMS} subscription filters per connection"
+                    ),
+                };
+                return send_ws_frame(socket, &frame).await;
+            }
+
+            sub.accounts.extend(validated_accounts);
+            sub.event_types.extend(validated_types);
+            sub.subscribed = true;
+            if let Some(seq) = after_seq {
+                sub.last_sent_seq = seq;
+            }
+            if !send_ws_subscribed_ack(socket, sub).await {
+                return false;
+            }
+            replay_ws_batch(state, scope, sub, socket).await
+        }
+        WsClientCommand::Unsubscribe {
+            account_ids,
+            event_types,
+        } => {
+            if account_ids.is_empty() && event_types.is_empty() {
+                sub.accounts.clear();
+                sub.event_types.clear();
+                sub.subscribed = false;
+            } else {
+                for raw in account_ids {
+                    if let Ok(id) = raw.parse::<AccountId>() {
+                        sub.accounts.remove(&id);
+                    }
+                }
+                for et in event_types {
+                    sub.event_types.remove(et.trim());
+                }
+            }
+            send_ws_subscribed_ack(socket, sub).await
+        }
+    }
+}
+
+fn parse_ws_accounts(
+    raw_ids: &[String],
+    scope: &ResourceScope,
+) -> Result<Vec<AccountId>, (&'static str, String)> {
+    let mut validated = Vec::with_capacity(raw_ids.len());
+    for raw in raw_ids {
+        match raw.parse::<AccountId>() {
+            Ok(id) if scope.is_account_visible(id) => validated.push(id),
+            Ok(_) => {
+                return Err((
+                    "resource.not_found",
+                    format!("account '{raw}' is outside caller scope"),
+                ));
+            }
+            Err(err) => return Err(("request.invalid_id", err.to_string())),
+        }
+    }
+    Ok(validated)
+}
+
+async fn send_ws_subscribed_ack(socket: &mut WebSocket, sub: &WsSubState) -> bool {
+    let ack = WsServerFrame::Subscribed {
+        after_seq: sub.last_sent_seq,
+        account_ids: sub.accounts.iter().map(ToString::to_string).collect(),
+        event_types: sub.event_types.iter().cloned().collect(),
+    };
+    send_ws_frame(socket, &ack).await
+}
+
 async fn replay_ws_batch(
     state: &AppState,
     scope: &ResourceScope,
-    sub_accounts: &HashSet<AccountId>,
-    sub_types: &HashSet<String>,
-    last_sent_seq: &mut u64,
+    sub: &mut WsSubState,
     socket: &mut WebSocket,
 ) -> bool {
-    let visible = fetch_visible_events(state, scope, last_sent_seq).await;
+    let visible = fetch_visible_events(state, scope, &mut sub.last_sent_seq).await;
     for event in visible {
-        if ws_matches_filters(&event, sub_accounts, sub_types) {
+        if ws_matches_filters(&event, &sub.accounts, &sub.event_types) {
             let frame = WsServerFrame::Event {
                 event: OutboxEventDto::from(event),
             };
@@ -667,27 +655,19 @@ async fn event_visible_to_scope(
         }
     }
 
-    // 3. Canonical message / thread container membership check (fail-closed if missing).
-    let mail = &state.engine.storage().mail;
+    // Canonical message / thread container membership check (fail-closed if missing).
     match event.resource_kind.as_str() {
         "message" => {
             let Ok(msg_id) = event.resource_id.parse::<MessageId>() else {
                 return false;
             };
-            let Ok(Some(msg)) = mail.get_message(msg_id).await else {
-                return false;
-            };
-            msg.account_id == acc_id && scope.is_message_visible(&msg.container_ids, &virtual_ids)
+            is_message_visible_to_scope(state, acc_id, msg_id, scope, &virtual_ids).await
         }
         "thread" => {
             let Ok(thread_id) = event.resource_id.parse::<ThreadId>() else {
                 return false;
             };
-            let Ok(Some(thread)) = mail.get_thread(thread_id).await else {
-                return false;
-            };
-            thread.account_id == acc_id
-                && scope.is_message_visible(&thread.container_ids, &virtual_ids)
+            is_thread_visible_to_scope(state, acc_id, thread_id, scope, &virtual_ids).await
         }
         _ => {
             if let Some(msg_id) = event
@@ -696,11 +676,8 @@ async fn event_visible_to_scope(
                 .and_then(|v| v.as_str())
                 .and_then(|s| s.parse::<MessageId>().ok())
             {
-                let Ok(Some(msg)) = mail.get_message(msg_id).await else {
-                    return false;
-                };
-                return msg.account_id == acc_id
-                    && scope.is_message_visible(&msg.container_ids, &virtual_ids);
+                return is_message_visible_to_scope(state, acc_id, msg_id, scope, &virtual_ids)
+                    .await;
             }
             if let Some(thread_id) = event
                 .payload_json
@@ -708,15 +685,38 @@ async fn event_visible_to_scope(
                 .and_then(|v| v.as_str())
                 .and_then(|s| s.parse::<ThreadId>().ok())
             {
-                let Ok(Some(thread)) = mail.get_thread(thread_id).await else {
-                    return false;
-                };
-                return thread.account_id == acc_id
-                    && scope.is_message_visible(&thread.container_ids, &virtual_ids);
+                return is_thread_visible_to_scope(state, acc_id, thread_id, scope, &virtual_ids)
+                    .await;
             }
             true
         }
     }
+}
+
+async fn is_message_visible_to_scope(
+    state: &AppState,
+    acc_id: AccountId,
+    msg_id: MessageId,
+    scope: &ResourceScope,
+    virtual_ids: &BTreeSet<ContainerId>,
+) -> bool {
+    let Ok(Some(msg)) = state.engine.storage().mail.get_message(msg_id).await else {
+        return false;
+    };
+    msg.account_id == acc_id && scope.is_message_visible(&msg.container_ids, virtual_ids)
+}
+
+async fn is_thread_visible_to_scope(
+    state: &AppState,
+    acc_id: AccountId,
+    thread_id: ThreadId,
+    scope: &ResourceScope,
+    virtual_ids: &BTreeSet<ContainerId>,
+) -> bool {
+    let Ok(Some(thread)) = state.engine.storage().mail.get_thread(thread_id).await else {
+        return false;
+    };
+    thread.account_id == acc_id && scope.is_message_visible(&thread.container_ids, virtual_ids)
 }
 
 async fn load_virtual_container_ids(

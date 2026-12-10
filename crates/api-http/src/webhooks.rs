@@ -39,8 +39,6 @@ pub const DEFAULT_WEBHOOK_TOLERANCE_SECS: i64 = 300;
 pub enum WebhookError {
     #[error("invalid webhook signing secret: {0}")]
     InvalidSecret(String),
-    #[error("invalid webhook URL: {0}")]
-    InvalidUrl(String),
     #[error("webhook storage error: {0}")]
     Storage(#[from] storage_core::StorageError),
 }

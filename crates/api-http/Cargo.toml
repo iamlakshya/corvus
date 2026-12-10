@@ -13,14 +13,12 @@ workspace = true
 [dependencies]
 axum = { version = "0.8", features = ["ws", "macros"] }
 base64 = "0.22"
-bytes.workspace = true
 chrono.workspace = true
 core-model.workspace = true
 engine.workspace = true
 futures = "0.3"
 hex = "0.4"
 hmac = "0.12"
-http = "1"
 mime-context.workspace = true
 rand = "0.9"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "json"] }
@@ -33,13 +31,9 @@ subtle = "2.6"
 thiserror.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
-tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["cors", "limit", "request-id", "trace", "util"] }
 tracing = "0.1"
 url = "2"
 utoipa = { version = "5", features = ["axum_extras", "chrono", "uuid"] }
 utoipa-scalar = { version = "0.3", features = ["axum"] }
 uuid.workspace = true
-
-[dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "net"] }
