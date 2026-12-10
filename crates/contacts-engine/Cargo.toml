@@ -1,0 +1,37 @@
+[package]
+name = "contacts-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "Corvus Contacts Engine: vCard 2.1-4.0 codec, surgical line-indexed vCard patcher, CardDAV / Google People / Graph / JMAP Contacts drivers, 3-way ETag conflict resolution, prospective learned mail contacts, and bulk import/merge."
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+base64 = "0.22"
+bytes.workspace = true
+chrono.workspace = true
+core-model.workspace = true
+encoding_rs = "0.8"
+engine.workspace = true
+mime-context.workspace = true
+quick-xml = "0.41"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "stream"] }
+runtime-net.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+storage-core.workspace = true
+thiserror.workspace = true
+tokio = { version = "1", features = ["rt", "sync", "time"] }
+tracing = "0.1"
+url = { version = "2", features = ["serde"] }
+uuid.workspace = true
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }

@@ -50,6 +50,34 @@ pub fn shrink_jpeg_photo(
         .decode()
         .map_err(|e| MimeContextError::Image(format!("JPEG decode failed: {e}")))?;
 
+    reencode_rgb_jpeg(img, max_edge, quality, had_metadata)
+}
+
+/// Resize any supported contact photo (JPEG or PNG) to `<= 1600px` on its longest edge
+/// and re-encode fresh RGB8 pixels as an EXIF-stripped JPEG.
+pub fn shrink_contact_photo(input_bytes: &[u8]) -> Result<ShrunkPhoto, MimeContextError> {
+    let had_metadata = jpeg_contains_app_metadata(input_bytes);
+    let reader = ImageReader::new(Cursor::new(input_bytes))
+        .with_guessed_format()
+        .map_err(|e| MimeContextError::Image(format!("photo format probe failed: {e}")))?;
+    let img = reader
+        .decode()
+        .map_err(|e| MimeContextError::Image(format!("contact photo decode failed: {e}")))?;
+
+    reencode_rgb_jpeg(
+        img,
+        DEFAULT_MAX_PHOTO_EDGE,
+        DEFAULT_JPEG_QUALITY,
+        had_metadata,
+    )
+}
+
+fn reencode_rgb_jpeg(
+    img: image::DynamicImage,
+    max_edge: u32,
+    quality: u8,
+    had_metadata: bool,
+) -> Result<ShrunkPhoto, MimeContextError> {
     let original_width = img.width();
     let original_height = img.height();
     let longest = original_width.max(original_height);
