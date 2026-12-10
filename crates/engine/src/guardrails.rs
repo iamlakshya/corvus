@@ -357,7 +357,7 @@ impl GuardrailGate {
     /// Projects a verified [`OutboundSubmission`] witness into a [`RawMimePayload`] witness
     /// without allowing external code to fabricate a [`VerifiedOutbound`].
     #[must_use]
-    pub(crate) fn into_raw_mime_witness(
+    pub fn into_raw_mime_witness(
         verified: VerifiedOutbound<OutboundSubmission>,
     ) -> VerifiedOutbound<RawMimePayload> {
         VerifiedOutbound::new(
