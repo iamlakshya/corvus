@@ -356,3 +356,80 @@ async fn email_changes_chunked_get_cannot_calculate_fallback_and_blob_downloads(
     att_stream.read_to_end(&mut att_bytes).await.unwrap();
     assert_eq!(att_bytes, b"%PDF-1.7 mock-report-bytes");
 }
+
+#[tokio::test]
+async fn jmap_401_redacts_url_query_string_and_oversized_error_preserves_prefix() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // 1. HTTP 401 on a URL carrying query-string secrets must never leak the query string.
+    let listener_401 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port_401 = listener_401.local_addr().unwrap().port();
+    let srv_401 = tokio::spawn(async move {
+        let Ok((mut sock, _)) = listener_401.accept().await else {
+            return;
+        };
+        let mut buf = [0u8; 4096];
+        let _ = sock.read(&mut buf).await;
+        let _ = sock
+            .write_all(
+                b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+    });
+
+    let secret_query_url =
+        format!("http://127.0.0.1:{port_401}/.well-known/jmap?access_token=super_secret_qs_tok");
+    let driver_401 = build_driver(&secret_query_url, "bad-token");
+    let err_401 = driver_401.discover_session(&make_ctx()).await.unwrap_err();
+    match err_401 {
+        DriverError::AuthRequired { detail } => {
+            assert!(
+                detail.contains("/.well-known/jmap"),
+                "expected origin+path in 401 detail: {detail}"
+            );
+            assert!(
+                !detail.contains("super_secret_qs_tok") && !detail.contains("access_token"),
+                "query string leaked in 401 detail: {detail}"
+            );
+        }
+        other => panic!("expected AuthRequired, got {other:?}"),
+    }
+    srv_401.abort();
+
+    // 2. Oversized non-2xx error body (>64 KiB) preserves diagnostic prefix via read_truncated_bytes.
+    let listener_400 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port_400 = listener_400.local_addr().unwrap().port();
+    let srv_400 = tokio::spawn(async move {
+        let Ok((mut sock, _)) = listener_400.accept().await else {
+            return;
+        };
+        let mut buf = [0u8; 4096];
+        let _ = sock.read(&mut buf).await;
+        let prefix = "jmap diagnostic prefix: bad filter ";
+        let padding_len = 128 * 1024;
+        let total_len = prefix.len() + padding_len;
+        let hdr = format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: {total_len}\r\nConnection: close\r\n\r\n{prefix}"
+        );
+        let _ = sock.write_all(hdr.as_bytes()).await;
+        let pad = vec![b'z'; padding_len];
+        let _ = sock.write_all(&pad).await;
+    });
+
+    let driver_400 = build_driver(
+        &format!("http://127.0.0.1:{port_400}/.well-known/jmap"),
+        "test-token",
+    );
+    let err_400 = driver_400.discover_session(&make_ctx()).await.unwrap_err();
+    match err_400 {
+        DriverError::InvalidInput { detail } => {
+            assert!(
+                detail.contains("jmap diagnostic prefix: bad filter"),
+                "oversized 400 error body prefix was discarded: {detail}"
+            );
+        }
+        other => panic!("expected InvalidInput for 400, got {other:?}"),
+    }
+    srv_400.abort();
+}

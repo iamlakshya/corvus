@@ -15,7 +15,7 @@ use futures_util::TryStreamExt as _;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
 use reqwest::{Method, StatusCode};
 use runtime_net::compute_rate_limit_backoff;
-use runtime_net::http_util::{HttpUtilError, read_bounded_bytes};
+use runtime_net::http_util::{HttpUtilError, read_bounded_bytes, read_truncated_bytes};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::io::StreamReader;
 use url::Url;
@@ -575,9 +575,7 @@ impl JmapClient {
             // after wire dispatch MUST map strictly to AmbiguousSend with ZERO retries.
             if semantics == DispatchSemantics::SubmissionOnce && status.is_server_error() {
                 breaker.record_failure();
-                let err_body = read_bounded_bytes(resp, MAX_JMAP_ERROR_BODY_BYTES)
-                    .await
-                    .unwrap_or_default();
+                let err_body = read_truncated_bytes(resp, MAX_JMAP_ERROR_BODY_BYTES).await;
                 let snippet: String = String::from_utf8_lossy(&err_body)
                     .chars()
                     .take(160)
@@ -616,8 +614,9 @@ impl JmapClient {
                     continue;
                 }
                 breaker.record_auth_refusal();
+                let safe_url = format!("{}{}", url.origin().ascii_serialization(), url.path());
                 return Err(DriverError::AuthRequired {
-                    detail: format!("JMAP server returned HTTP 401 Unauthorized for {url}"),
+                    detail: format!("JMAP server returned HTTP 401 Unauthorized for {safe_url}"),
                 });
             }
 
@@ -663,9 +662,7 @@ impl JmapClient {
                 });
             }
 
-            let err_body = read_bounded_bytes(resp, MAX_JMAP_ERROR_BODY_BYTES)
-                .await
-                .unwrap_or_default();
+            let err_body = read_truncated_bytes(resp, MAX_JMAP_ERROR_BODY_BYTES).await;
             if status.is_server_error() {
                 breaker.record_failure();
             }

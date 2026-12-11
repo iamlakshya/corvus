@@ -2,7 +2,7 @@
 //! parser, 3-valued monotonic server-search algebra, provider-agnostic
 //! [`EmbeddingProvider`] implementations, and scoped Saved Searches.
 //!
-//! Strictly adheres to Corvus SOLID boundaries: zero SQL/DB-driver imports and
+//! Strictly adheres to the database-agnostic storage boundary: zero SQL/DB-driver imports and
 //! zero `match provider` logic. All persistence flows through
 //! [`storage_core::SearchAndVectorStore`] and [`storage_core::MailStore`], and
 //! remote search flows through [`crate::MailDriver::server_search`].

@@ -18,6 +18,9 @@ use crate::AiTranslateError;
 /// Maximum translation HTTP response body size (8 MiB).
 pub const MAX_TRANSLATE_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
+/// Maximum non-2xx error response body size buffered for diagnostics (64 KiB).
+const MAX_TRANSLATE_ERROR_BODY_BYTES: usize = 64 * 1024;
+
 /// Raw HTTP response returned by [`TranslationHttpTransport`].
 #[derive(Debug, Clone)]
 pub struct TranslationHttpResponse {
@@ -92,19 +95,25 @@ impl TranslationHttpTransport for RuntimeNetTranslationTransport {
             .await
             .map_err(|err| AiTranslateError::Transport(err.without_url().to_string()))?;
 
-        let status = resp.status().as_u16();
-        let buf = http_util::read_bounded_bytes(resp, MAX_TRANSLATE_RESPONSE_BYTES)
-            .await
-            .map_err(|err| match err {
-                HttpUtilError::ResponseTooLarge { limit } => {
-                    AiTranslateError::ResponseLimitExceeded { limit }
-                }
-                other => AiTranslateError::Transport(other.to_string()),
-            })?;
+        let status_code = resp.status();
+        let status = status_code.as_u16();
+        let body = if status_code.is_success() {
+            let buf = http_util::read_bounded_bytes(resp, MAX_TRANSLATE_RESPONSE_BYTES)
+                .await
+                .map_err(|err| match err {
+                    HttpUtilError::ResponseTooLarge { limit } => {
+                        AiTranslateError::ResponseLimitExceeded { limit }
+                    }
+                    other => AiTranslateError::Transport(other.to_string()),
+                })?;
 
-        let body = String::from_utf8(buf).map_err(|_| {
-            AiTranslateError::InvalidResponse("response body was not valid UTF-8".to_owned())
-        })?;
+            String::from_utf8(buf).map_err(|_| {
+                AiTranslateError::InvalidResponse("response body was not valid UTF-8".to_owned())
+            })?
+        } else {
+            let buf = http_util::read_truncated_bytes(resp, MAX_TRANSLATE_ERROR_BODY_BYTES).await;
+            String::from_utf8_lossy(&buf).into_owned()
+        };
         Ok(TranslationHttpResponse { status, body })
     }
 }

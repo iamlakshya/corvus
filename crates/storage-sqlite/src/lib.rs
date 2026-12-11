@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 
-//! Zero-daemon embedded SQLite SOLID storage adapter for Corvus.
+//! Zero-daemon embedded SQLite storage adapter for Corvus.
 //!
-//! Implements all 10 segregated [`storage_core`] ports over a single unified WAL-mode
+//! Implements all 10 [`storage_core`] storage traits over a single unified WAL-mode
 //! SQLite database (`FTS5`, cosine vector RRF `K = 60`, atomic fenced leases & jobs,
 //! monotonic outbox, and `blob-cas` vault/CAS integration).
 
@@ -132,7 +132,7 @@ impl SqliteStorage {
         self.outbox_seq_tx.subscribe()
     }
 
-    /// Wires all 10 segregated `storage-core` ports into a [`StorageBundle`].
+    /// Wires all 10 `storage-core` storage traits into a [`StorageBundle`].
     #[must_use]
     pub fn into_bundle(
         &self,

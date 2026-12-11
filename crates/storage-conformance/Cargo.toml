@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
-description = "Shared Liskov substitution conformance contract suite for Corvus storage-core adapters."
+description = "Shared storage conformance suite for Corvus storage-core adapters."
 
 [lints]
 workspace = true

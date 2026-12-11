@@ -9,7 +9,7 @@
   <a href="LICENSE-APACHE"><img src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-18181b?style=flat-square" alt="MIT OR Apache-2.0" /></a>
 </p>
 
-Corvus is a self-hosted Rust daemon (`corvusd`) and CLI (`mailctl`) that puts mail, calendars, contacts, files, and filtering rules behind one HTTP, WebSocket, SSE, webhook, and MCP interface.
+Corvus is a self-hosted Rust daemon (`corvusd`), CLI (`mailctl`), and embeddable MCP server crate (`api-mcp`) that puts mail, calendars, contacts, files, and filtering rules behind HTTP, WebSocket, SSE, webhook, and MCP interfaces.
 
 It is written clean-room in Rust 2024 (`#![forbid(unsafe_code)]`, dual-licensed MIT / Apache-2.0). The core engine does not import any database driver or branch on mail providers. Swap between embedded SQLite and PostgreSQL 17 / Neon with `DATABASE_URL`, and connect IMAP, JMAP, Gmail, Microsoft Graph, POP3, CalDAV, CardDAV, WebDAV, or ManageSieve accounts without rewriting callers.
 

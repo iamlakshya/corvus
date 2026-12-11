@@ -3,7 +3,7 @@ name = "storage-postgres"
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-description = "PostgreSQL 17 / Neon Serverless SOLID storage adapter with pgvector HNSW, tsvector+pg_trgm hybrid search, FOR UPDATE SKIP LOCKED, and LISTEN/NOTIFY."
+description = "PostgreSQL 17 / Neon Serverless storage adapter with pgvector HNSW, tsvector+pg_trgm hybrid search, FOR UPDATE SKIP LOCKED, and LISTEN/NOTIFY."
 
 [dependencies]
 async-trait = { workspace = true }

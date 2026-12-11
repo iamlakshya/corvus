@@ -1,11 +1,11 @@
 #![forbid(unsafe_code)]
 
-//! Database-agnostic SOLID storage ports for Corvus.
+//! Database-agnostic storage traits for Corvus.
 //!
 //! This crate has **zero** database-driver (`sqlx`, `rusqlite`) or network
 //! (`reqwest`, `tokio::net`) dependencies. Every storage adapter (`storage-sqlite`,
-//! `storage-postgres`, `blob-cas`) implements these segregated traits and is
-//! verified against the shared `storage-conformance` Liskov contract suite.
+//! `storage-postgres`, `blob-cas`) implements these storage traits and is
+//! verified against the shared `storage-conformance` suite.
 
 use std::sync::Arc;
 
@@ -104,7 +104,7 @@ impl From<StorageError> for CorvusError {
     }
 }
 
-/// Composition bundle wiring all 10 segregated storage ports into `crates/engine`.
+/// Composition bundle wiring all 10 storage traits into `crates/engine`.
 #[derive(Clone)]
 pub struct StorageBundle {
     pub capabilities: BackendCapabilities,

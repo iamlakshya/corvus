@@ -55,7 +55,7 @@ pub fn sanitize_header_value(raw: &str) -> String {
 /// `Auto-Submitted:` header (ignoring folded continuation lines and message body).
 #[must_use]
 pub fn has_auto_submitted_header(raw_mime: &[u8]) -> bool {
-    let (header_end, _) = find_header_body_split(raw_mime);
+    let (header_end, _) = core_model::find_rfc5322_header_body_split(raw_mime);
     let header_block = &raw_mime[..header_end];
 
     header_block.split(|&b| b == b'\n').any(|raw_line| {
@@ -84,11 +84,6 @@ pub fn ensure_auto_submitted_header(raw_mime: &[u8]) -> std::borrow::Cow<'_, [u8
     out.extend_from_slice(STAMP);
     out.extend_from_slice(raw_mime);
     std::borrow::Cow::Owned(out)
-}
-
-/// Returns `(header_end, separator_len)` for the earliest RFC 5322 header/body boundary.
-pub(crate) fn find_header_body_split(bytes: &[u8]) -> (usize, usize) {
-    core_model::find_rfc5322_header_body_split(bytes)
 }
 
 /// Zero-allocation O(n) ASCII case-insensitive substring search.
@@ -122,13 +117,13 @@ pub(crate) fn strip_prefix_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a 
 
 #[cfg(test)]
 mod header_split_tests {
-    use super::{ensure_auto_submitted_header, find_header_body_split, has_auto_submitted_header};
+    use super::{ensure_auto_submitted_header, has_auto_submitted_header};
     use crate::outbound::strip_bcc_headers;
 
     #[test]
     fn lf_headers_stop_before_later_crlf_delimiter_in_body() {
         let msg = b"From: a@example.com\nBcc: secret@example.com\n\nAuto-Submitted: no\r\nBcc: keep-in-body\r\n\r\ntrailing";
-        let (split, sep_len) = find_header_body_split(msg);
+        let (split, sep_len) = core_model::find_rfc5322_header_body_split(msg);
         assert_eq!(sep_len, 2);
         assert_eq!(
             &msg[..split],

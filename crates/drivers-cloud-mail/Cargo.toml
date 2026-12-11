@@ -25,7 +25,6 @@ sha2 = "0.10"
 tokio = { version = "1", features = ["io-util", "rt", "sync", "time"] }
 tracing = "0.1"
 url = { version = "2", features = ["serde"] }
-uuid.workspace = true
 
 [dev-dependencies]
 storage-core.workspace = true

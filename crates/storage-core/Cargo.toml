@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
-description = "Database-agnostic SOLID storage ports, RRF fusion, and coordination contracts for Corvus."
+description = "Database-agnostic storage traits, RRF fusion, and coordination contracts for Corvus."
 
 [lints]
 workspace = true

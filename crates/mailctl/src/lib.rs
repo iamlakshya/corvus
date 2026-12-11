@@ -121,9 +121,14 @@ pub async fn run_cli(cli: Cli, out: &mut dyn Write) -> Result<u8, CliError> {
         None => vec![value],
     };
     let rendered = render_values(&projected, cli.output)?;
-    out.write_all(rendered.as_bytes())?;
-    out.flush()?;
-    Ok(EXIT_OK)
+    match out
+        .write_all(rendered.as_bytes())
+        .and_then(|()| out.flush())
+    {
+        Ok(()) => Ok(EXIT_OK),
+        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => Ok(EXIT_OK),
+        Err(err) => Err(CliError::Io(err)),
+    }
 }
 
 async fn dispatch_command(

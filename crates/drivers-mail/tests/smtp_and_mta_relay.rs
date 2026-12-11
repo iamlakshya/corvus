@@ -436,3 +436,140 @@ async fn http_mta_relay_supports_resend_postmark_mailgun_ses_and_ssrf_defense() 
         "expected SSRF rejection, got: {ssrf_err:?}"
     );
 }
+
+#[tokio::test]
+async fn http_mta_relay_5xx_maps_to_ambiguous_send_and_oversized_4xx_is_not_ambiguous() {
+    let storage = InMemoryStorage::new().into_bundle();
+    let account_id = AccountId::new_v7();
+    let ctx = make_ctx(account_id);
+    let direct_http = Arc::new(DirectHttpTransport::new());
+
+    // 1. HTTP 502 on POST (send_raw) MUST map to AmbiguousSend with api_key redacted,
+    //    while HTTP 502 on GET (test_connection) maps to Transient with api_key redacted.
+    let secret = "sk_relay_secret_5xx_999";
+    let body_502 = format!("upstream gateway error for key={secret}");
+    let listener_502 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port_502 = listener_502.local_addr().unwrap().port();
+    let srv_502 = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener_502.accept().await else {
+                break;
+            };
+            let body = body_502.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16 * 1024];
+                let _ = socket.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.flush().await;
+            });
+        }
+    });
+
+    let relay_502 = HttpMtaRelay::with_transport(
+        HttpMtaConfig {
+            provider: HttpMtaProvider::Resend,
+            base_url: format!("http://127.0.0.1:{port_502}"),
+            api_key: secret.to_owned(),
+            domain: None,
+        },
+        direct_http.clone(),
+    );
+    let w_502 = mint_verified_outbound(
+        &storage,
+        account_id,
+        sample_raw_mime_payload("5xx Send", "Body", SentCopyPolicy::None),
+    )
+    .await;
+    let send_err = relay_502.send_raw(&ctx, w_502).await.unwrap_err();
+    match &send_err {
+        DriverError::AmbiguousSend { reason } => {
+            assert!(reason.contains("502"), "expected 502 in reason: {reason}");
+            assert!(
+                !reason.contains(secret),
+                "secret leaked in reason: {reason}"
+            );
+            assert!(
+                reason.contains("[REDACTED]"),
+                "expected redaction marker in reason: {reason}"
+            );
+        }
+        other => panic!("expected AmbiguousSend on HTTP 502 send_raw, got {other:?}"),
+    }
+
+    let health_err = relay_502.test_connection(&ctx).await.unwrap_err();
+    match &health_err {
+        DriverError::Transient { detail } => {
+            assert!(detail.contains("502"), "expected 502 in detail: {detail}");
+            assert!(
+                !detail.contains(secret),
+                "secret leaked in detail: {detail}"
+            );
+            assert!(
+                detail.contains("[REDACTED]"),
+                "expected redaction marker in detail: {detail}"
+            );
+        }
+        other => panic!("expected Transient on HTTP 502 test_connection, got {other:?}"),
+    }
+    srv_502.abort();
+
+    // 2. Oversized 422 response (>1 MiB, exceeding MAX_HTTP_RELAY_RESPONSE_BYTES) MUST NOT
+    //    be misclassified as AmbiguousSend; it must return InvalidInput with diagnostic prefix.
+    let listener_422 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port_422 = listener_422.local_addr().unwrap().port();
+    let srv_422 = tokio::spawn(async move {
+        let Ok((mut socket, _)) = listener_422.accept().await else {
+            return;
+        };
+        let mut buf = vec![0u8; 16 * 1024];
+        let _ = socket.read(&mut buf).await;
+        let prefix = "invalid recipient address: ";
+        let total_len = prefix.len() + 1_200_000;
+        let header = format!(
+            "HTTP/1.1 422 Unprocessable Entity\r\nContent-Type: text/plain\r\nContent-Length: {total_len}\r\nConnection: close\r\n\r\n{prefix}"
+        );
+        let _ = socket.write_all(header.as_bytes()).await;
+        let chunk = vec![b'x'; 64 * 1024];
+        let mut remaining = 1_200_000;
+        while remaining > 0 {
+            let n = remaining.min(chunk.len());
+            if socket.write_all(&chunk[..n]).await.is_err() {
+                break;
+            }
+            remaining -= n;
+        }
+    });
+
+    let relay_422 = HttpMtaRelay::with_transport(
+        HttpMtaConfig {
+            provider: HttpMtaProvider::Resend,
+            base_url: format!("http://127.0.0.1:{port_422}"),
+            api_key: "key_123".to_owned(),
+            domain: None,
+        },
+        direct_http,
+    );
+    let w_422 = mint_verified_outbound(
+        &storage,
+        account_id,
+        sample_raw_mime_payload("Oversized 422", "Body", SentCopyPolicy::None),
+    )
+    .await;
+    let err_422 = relay_422.send_raw(&ctx, w_422).await.unwrap_err();
+    match err_422 {
+        DriverError::InvalidInput { detail } => {
+            assert!(
+                detail.contains("422") && detail.contains("invalid recipient address"),
+                "expected 422 diagnostic prefix, got: {detail}"
+            );
+        }
+        other => {
+            panic!("oversized 422 MUST map to InvalidInput (not AmbiguousSend), got {other:?}")
+        }
+    }
+    srv_422.abort();
+}

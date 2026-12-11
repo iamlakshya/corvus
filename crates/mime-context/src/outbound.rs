@@ -17,9 +17,7 @@ use sha2::{Digest, Sha256};
 use crate::flowed::encode_flowed;
 use crate::inbound::EmailAddress;
 use crate::signals::Importance;
-use crate::{
-    MimeContextError, find_ascii_ci, find_header_body_split, hex_encode, strip_prefix_ascii_ci,
-};
+use crate::{MimeContextError, find_ascii_ci, hex_encode, strip_prefix_ascii_ci};
 
 /// Maximum number of Message-IDs retained in the `References` header (`[root, ..last19]`).
 pub const MAX_REFERENCES_LEN: usize = 20;
@@ -176,7 +174,7 @@ pub fn build_references_chain(
 /// Strip all top-level `Bcc:` header lines (including folded continuation lines) from raw MIME.
 #[must_use]
 pub fn strip_bcc_headers(raw_mime: &[u8]) -> Vec<u8> {
-    let (header_end, sep_len) = find_header_body_split(raw_mime);
+    let (header_end, sep_len) = core_model::find_rfc5322_header_body_split(raw_mime);
     let header_bytes = &raw_mime[..header_end];
     if header_bytes.is_empty() {
         return raw_mime.to_vec();

@@ -19,6 +19,8 @@ use url::Url;
 pub const MAX_HTTP_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum Sieve script blob size downloaded over HTTP (1 MiB).
 pub const MAX_SIEVE_BLOB_BYTES: usize = 1024 * 1024;
+/// Maximum diagnostic error response body size read for non-success responses (64 KiB).
+const MAX_HTTP_ERROR_BODY_BYTES: usize = 64 * 1024;
 
 /// Outbound HTTP transport selector.
 ///
@@ -162,16 +164,20 @@ pub async fn send_bounded(
     let status = resp.status();
     let headers = resp.headers().clone();
 
-    let buf = http_util::read_bounded_bytes(resp, max_bytes)
-        .await
-        .map_err(|err| match err {
-            HttpUtilError::ResponseTooLarge { limit } => DriverError::Transport {
-                detail: format!("{op} response body exceeded {limit} byte limit"),
-            },
-            other => DriverError::Transport {
-                detail: format!("{op} failed: {}", redact_secrets(&other.to_string())),
-            },
-        })?;
+    let buf = if status.is_success() || status == StatusCode::PERMANENT_REDIRECT {
+        http_util::read_bounded_bytes(resp, max_bytes)
+            .await
+            .map_err(|err| match err {
+                HttpUtilError::ResponseTooLarge { limit } => DriverError::Transport {
+                    detail: format!("{op} response body exceeded {limit} byte limit"),
+                },
+                other => DriverError::Transport {
+                    detail: format!("{op} failed: {}", redact_secrets(&other.to_string())),
+                },
+            })?
+    } else {
+        http_util::read_truncated_bytes(resp, MAX_HTTP_ERROR_BODY_BYTES).await
+    };
     Ok((status, headers, buf))
 }
 

@@ -1,7 +1,7 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-//! Minimal in-memory stubs for storage ports not exercised directly by PR-06
-//! mail/workflow tests (`SearchAndVectorStore`, `CalendarStore`, `ContactsStore`,
+//! Minimal in-memory stubs for auxiliary storage traits not exercised directly by
+//! mail and workflow tests (`SearchAndVectorStore`, `CalendarStore`, `ContactsStore`,
 //! `FilesStore`, `SecretVaultStore`).
 
 use async_trait::async_trait;

@@ -202,21 +202,31 @@ impl EmbeddingHttpTransport for RuntimeNetEmbeddingTransport {
                 detail: format!("embedding HTTP transport error: {}", err.without_url()),
             })?;
 
-        let status = resp.status().as_u16();
+        let status_code = resp.status();
+        let status = status_code.as_u16();
         let retry_after_secs = resp
             .headers()
             .get(reqwest::header::RETRY_AFTER)
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.trim().parse::<u64>().ok());
 
-        let buf = runtime_net::http_util::read_bounded_bytes(resp, MAX_EMBEDDING_RESPONSE_BYTES)
-            .await
-            .map_err(|err| CorvusError::Internal {
-                detail: format!("failed to read embedding response body: {err}"),
-            })?;
-        let body = String::from_utf8(buf).map_err(|_| CorvusError::Internal {
-            detail: "embedding response body was not valid UTF-8".to_owned(),
-        })?;
+        let body = if status_code.is_success() {
+            let buf =
+                runtime_net::http_util::read_bounded_bytes(resp, MAX_EMBEDDING_RESPONSE_BYTES)
+                    .await
+                    .map_err(|err| CorvusError::Internal {
+                        detail: format!("failed to read embedding response body: {err}"),
+                    })?;
+            String::from_utf8(buf).map_err(|_| CorvusError::Internal {
+                detail: "embedding response body was not valid UTF-8".to_owned(),
+            })?
+        } else {
+            const MAX_EMBEDDING_ERROR_BODY_BYTES: usize = 64 * 1024;
+            let buf =
+                runtime_net::http_util::read_truncated_bytes(resp, MAX_EMBEDDING_ERROR_BODY_BYTES)
+                    .await;
+            String::from_utf8_lossy(&buf).into_owned()
+        };
 
         Ok(EmbeddingHttpResponse {
             status,

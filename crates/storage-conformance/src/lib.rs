@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Backend-agnostic Liskov Substitution Principle (LSP) conformance suite for
+//! Backend-agnostic storage conformance suite for
 //! Corvus [`storage_core::StorageBundle`] adapters (`storage-sqlite`, `storage-postgres`).
 //!
 //! Every storage adapter MUST pass [`run_full_conformance_suite`] cleanly to prove
@@ -22,7 +22,7 @@ pub mod pim_files_suite;
 pub mod search_suite;
 pub mod workflows_outbox_suite;
 
-/// Executes every segregated `storage-core` contract sub-suite against `bundle`.
+/// Executes every `storage-core` conformance sub-suite against `bundle`.
 pub async fn run_full_conformance_suite(bundle: &StorageBundle) {
     accounts_suite::run_accounts_suite(bundle).await;
     mail_suite::run_mail_suite(bundle).await;

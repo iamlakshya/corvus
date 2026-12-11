@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! PostgreSQL 17 / Neon Serverless SOLID storage adapter implementing all 10
-//! segregated ports from [`storage_core`].
+//! PostgreSQL 17 / Neon Serverless storage adapter implementing all 10
+//! storage traits from [`storage_core`].
 //!
 //! Features:
 //! - Embedded forward-only SQL migrations (`sqlx::migrate!("./migrations")`).
@@ -213,7 +213,7 @@ impl PostgresStorage {
         capabilities_for_extensions(self.extensions)
     }
 
-    /// Wires all 10 segregated `storage-core` ports into a [`StorageBundle`].
+    /// Wires all 10 `storage-core` storage traits into a [`StorageBundle`].
     #[must_use]
     pub fn into_storage_bundle(self) -> StorageBundle {
         let capabilities = self.capabilities();

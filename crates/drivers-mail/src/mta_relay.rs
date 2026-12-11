@@ -27,6 +27,9 @@ use crate::transport::MailConnector;
 /// Maximum HTTP MTA relay response body bytes read into memory (1 MiB).
 const MAX_HTTP_RELAY_RESPONSE_BYTES: usize = 1024 * 1024;
 
+/// Maximum non-2xx HTTP MTA relay error response body bytes read for diagnostics (64 KiB).
+const MAX_HTTP_RELAY_ERROR_BYTES: usize = 64 * 1024;
+
 /// Maximum error response body excerpt included in `DriverError` diagnostics.
 const MAX_ERROR_BODY_EXCERPT_BYTES: usize = 512;
 
@@ -239,21 +242,25 @@ async fn execute_reqwest(
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<u64>().ok());
 
-    let raw_body = runtime_net::http_util::read_bounded_bytes(resp, MAX_HTTP_RELAY_RESPONSE_BYTES)
-        .await
-        .map_err(|err| {
-            if *method == reqwest::Method::POST {
-                DriverError::AmbiguousSend {
-                    reason: format!(
-                        "HTTP MTA relay response read failed after status {status}: {err}"
-                    ),
+    let raw_body = if (200..300).contains(&status) {
+        runtime_net::http_util::read_bounded_bytes(resp, MAX_HTTP_RELAY_RESPONSE_BYTES)
+            .await
+            .map_err(|err| {
+                if *method == reqwest::Method::POST {
+                    DriverError::AmbiguousSend {
+                        reason: format!(
+                            "HTTP MTA relay response read failed after status {status}: {err}"
+                        ),
+                    }
+                } else {
+                    DriverError::Transport {
+                        detail: format!("HTTP MTA relay response read failed: {err}"),
+                    }
                 }
-            } else {
-                DriverError::Transport {
-                    detail: format!("HTTP MTA relay response read failed: {err}"),
-                }
-            }
-        })?;
+            })?
+    } else {
+        runtime_net::http_util::read_truncated_bytes(resp, MAX_HTTP_RELAY_ERROR_BYTES).await
+    };
     let body = String::from_utf8_lossy(&raw_body).into_owned();
     Ok(HttpRelayResponse {
         status,
@@ -519,7 +526,7 @@ impl MtaRelayDriver for HttpMtaRelay {
             });
         }
 
-        Err(map_http_status_error(resp, &self.config.api_key))
+        Err(map_http_status_error(resp, &self.config.api_key, true))
     }
 
     async fn test_connection(&self, ctx: &DriverCtx) -> DriverResult<()> {
@@ -532,7 +539,7 @@ impl MtaRelayDriver for HttpMtaRelay {
         if (200..300).contains(&resp.status) {
             Ok(())
         } else {
-            Err(map_http_status_error(resp, &self.config.api_key))
+            Err(map_http_status_error(resp, &self.config.api_key, false))
         }
     }
 }
@@ -556,7 +563,11 @@ fn extract_http_submission_id(body: &str) -> Option<String> {
     None
 }
 
-fn map_http_status_error(resp: HttpRelayResponse, api_key: &str) -> DriverError {
+fn map_http_status_error(
+    resp: HttpRelayResponse,
+    api_key: &str,
+    is_submission: bool,
+) -> DriverError {
     let safe_body = redact_secret(&truncate_excerpt(&resp.body), api_key);
     match resp.status {
         401 | 403 => DriverError::AuthRequired {
@@ -572,6 +583,12 @@ fn map_http_status_error(resp: HttpRelayResponse, api_key: &str) -> DriverError 
         400 | 404 | 422 => DriverError::InvalidInput {
             detail: format!(
                 "HTTP MTA relay rejected request ({}): {safe_body}",
+                resp.status
+            ),
+        },
+        500..=599 if is_submission => DriverError::AmbiguousSend {
+            reason: format!(
+                "HTTP MTA relay server error ({}) after POST dispatch: {safe_body}",
                 resp.status
             ),
         },

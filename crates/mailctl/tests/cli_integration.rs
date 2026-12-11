@@ -430,13 +430,30 @@ async fn watch_events_handles_broken_pipe_and_caps_sse_line_length() {
     }
 
     let base_url = start_mock_server("cvk_secret_test").await;
-    let client = mailctl::CorvusClient::new(base_url, Some("cvk_secret_test".to_owned())).unwrap();
+    let client =
+        mailctl::CorvusClient::new(base_url.clone(), Some("cvk_secret_test".to_owned())).unwrap();
     let mut broken = BrokenPipeWriter;
     let count = client
         .watch_events(None, None, None, Some(2), &mut broken)
         .await
         .unwrap();
     assert_eq!(count, 0, "BrokenPipe should exit cleanly with 0 written");
+
+    // Non-SSE commands (e.g. `mailctl status | head`) also exit cleanly on BrokenPipe.
+    let cli_status = Cli::try_parse_from([
+        "mailctl",
+        "--url",
+        &base_url,
+        "--token",
+        "cvk_secret_test",
+        "status",
+    ])
+    .unwrap();
+    let mut broken_non_sse = BrokenPipeWriter;
+    assert_eq!(
+        run_cli(cli_status, &mut broken_non_sse).await.unwrap(),
+        EXIT_OK
+    );
 
     // Oversized SSE line (>4 MiB without newline) must error cleanly instead of OOMing.
     let app = Router::new().route(

@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
-description = "Zero-daemon embedded SQLite SOLID storage adapter (WAL, FTS5, cosine RRF, atomic leases) for Corvus."
+description = "Zero-daemon embedded SQLite storage adapter (WAL, FTS5, cosine RRF, atomic leases) for Corvus."
 
 [lints]
 workspace = true
