@@ -1,328 +1,227 @@
-<div align="center">
-
-<picture>
-  <img src="docs/assets/corvus-banner.svg" alt="Corvus — Clean-room, provider-agnostic, database-agnostic headless communications & context engine in Rust" width="100%" />
-</picture>
-
-<br />
-
-[![Rust 1.95+](https://img.shields.io/badge/Rust-1.95%2B%20(Edition%202024)-F97316?style=for-the-badge&logo=rust&logoColor=white)](rust-toolchain.toml)
-[![Safety](https://img.shields.io/badge/unsafe__code-forbid-22C55E?style=for-the-badge&logo=shield&logoColor=white)](Cargo.toml)
-[![Workspace](https://img.shields.io/badge/Workspace-22%20Crates-38BDF8?style=for-the-badge)](Cargo.toml)
-[![Tests](https://img.shields.io/badge/Tests-436%20Passing-10B981?style=for-the-badge&logo=checkmarx&logoColor=white)](.github/workflows/ci.yml)
-[![OpenAPI 3.1](https://img.shields.io/badge/OpenAPI-3.1%20%2B%20Scalar-818CF8?style=for-the-badge&logo=openapiinitiative&logoColor=white)](openapi/openapi.v1.json)
-[![MCP](https://img.shields.io/badge/MCP-rmcp%20stdio%20%2B%20HTTP-6366F1?style=for-the-badge)](docs/endpoints/ai-mcp-and-operations.md)
-[![License](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-0EA5E9?style=for-the-badge)](LICENSE-APACHE)
-
 <p align="center">
-  <strong>Clean-room, provider-agnostic, database-agnostic headless communications, PIM &amp; context engine in Rust.</strong><br />
-  One self-hosted daemon (<code>corvusd</code>) and fast operator CLI (<code>mailctl</code>) unifying <strong>Mail</strong>, <strong>Calendars</strong>, <strong>Contacts</strong>, <strong>Files</strong>, <strong>Rules</strong>, and <strong>AI/MCP</strong>—with zero database lock-in and zero hardcoded <code>read_only</code> lockouts.
+  <img src="docs/assets/corvus-header.png" alt="Corvus — headless communications engine in Rust" width="100%" />
 </p>
 
 <p align="center">
-  <a href="#quickstart">Quickstart</a> ·
-  <a href="#architecture">Architecture</a> ·
-  <a href="#security--guardrails">Security &amp; Guardrails</a> ·
-  <a href="#feature-matrix">Feature Matrix</a> ·
-  <a href="#workspace-topology">22-Crate Topology</a> ·
-  <a href="docs/README.md">Documentation Hub</a>
+  <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/rust-1.95%2B-18181b?style=flat-square" alt="Rust 1.95+" /></a>
+  <a href="Cargo.toml"><img src="https://img.shields.io/badge/unsafe__code-forbid-18181b?style=flat-square" alt="forbid unsafe_code" /></a>
+  <a href="openapi/openapi.v1.json"><img src="https://img.shields.io/badge/openapi-3.1-18181b?style=flat-square" alt="OpenAPI 3.1" /></a>
+  <a href="LICENSE-APACHE"><img src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-18181b?style=flat-square" alt="MIT OR Apache-2.0" /></a>
 </p>
 
-</div>
+Corvus is a self-hosted Rust daemon (`corvusd`) and CLI (`mailctl`) that puts mail, calendars, contacts, files, and filtering rules behind one HTTP, WebSocket, SSE, webhook, and MCP interface.
 
----
-
-## Why Corvus?
-
-Modern mail, calendar, contact, and file ecosystems are fragmented across incompatible wire protocols, undocumented provider quirks, and fragile client-side state. **Corvus** isolates all of that behind a strict SOLID Rust core:
-
-| Pillar | What Corvus Guarantees |
-| --- | --- |
-| **Database-Agnostic (SOLID)** | Switch between embedded zero-daemon **SQLite** (`WAL` + `FTS5` + cosine RRF) and horizontally scalable **PostgreSQL 17 / Neon** (`pgvector` HNSW + `LZ4` + `FOR UPDATE SKIP LOCKED` + `LISTEN/NOTIFY`) using a single `DATABASE_URL` env var. All 14 non-storage crates have **zero** `sqlx`/SQLite/Postgres dependencies. |
-| **Provider-Agnostic** | Five coarse domain-slice driver traits (`MailDriver`, `CalendarDriver`, `ContactsDriver`, `FilesDriver`, `ServerRulesDriver`) + `MtaRelayDriver`. Zero `match provider` branches inside `crates/engine`. |
-| **Compile-Time Outbound Safety** | Every outbound mutation (`send_raw`, iMIP scheduling, cloud share links) requires a single-use, non-`Clone` linear `VerifiedOutbound<T>` witness minted exclusively by `GuardrailGate`. |
-| **Configurable Policy (`standard` Default)** | Four-layer `(Preset \| AllowExtra) & !Forbid` `u128` bitmask (`full`, `standard`, `triage_and_draft`, `triage_only`, `read_only`, `custom`), strict container `ResourceScope` intersection, `SendMode::{Disabled, ApprovalQueue, Autonomous}`, and 7-day reversible action undo. |
-| **Agent-Ready & Human-Ready Surfaces** | OpenAPI 3.1 REST (`/v1/*`) + embedded **Scalar** docs (`/docs`) + **SSE** (`/v1/events/stream`) + **WebSockets** (`/v1/ws`) + **Standard Webhooks v1** + **MCP (`rmcp` stdio + Streamable HTTP `/mcp`)** with CSPRNG prompt-injection spotlighting + **`mailctl`** CLI. |
-| **Clean-Room & Memory-Safe** | `#![forbid(unsafe_code)]`, `unwrap_used = "deny"`, `expect_used = "deny"`, every `.rs` file strictly `< 1,000` lines, dual-licensed `MIT OR Apache-2.0`, enforced via `cargo deny check` (zero LGPL/GPL/AGPL crates). |
-
----
-
-## Live Preview
-
-<div align="center">
-  <img src="docs/assets/corvus-terminal.svg" alt="Corvus daemon and mailctl CLI interactive preview" width="88%" />
-</div>
+It is written clean-room in Rust 2024 (`#![forbid(unsafe_code)]`, dual-licensed MIT / Apache-2.0). The core engine does not import any database driver or branch on mail providers. Swap between embedded SQLite and PostgreSQL 17 / Neon with `DATABASE_URL`, and connect IMAP, JMAP, Gmail, Microsoft Graph, POP3, CalDAV, CardDAV, WebDAV, or ManageSieve accounts without rewriting callers.
 
 ---
 
 ## Architecture
 
-### System Overview
-
 ```mermaid
 flowchart TB
-    subgraph Surfaces["Headless Surfaces (Zero DB Dependencies)"]
-        HTTP["api-http · Axum 0.8 + OpenAPI 3.1 + Scalar /docs + SSE + WS + Standard Webhooks v1"]
-        MCP["api-mcp · rmcp stdio + Streamable HTTP /mcp + Dynamic RBAC + CSPRNG Spotlighting"]
-        CLI["mailctl · Clap 4.5 + Completions + Embedded --jq + 3-Path PKCE OAuth"]
+    subgraph Surfaces
+        HTTP["api-http (REST, Scalar, SSE, WS, Webhooks)"]
+        MCP["api-mcp (rmcp stdio & /mcp)"]
+        CLI["mailctl CLI"]
     end
 
-    subgraph Composition["Composition Root"]
-        Daemon["corvusd · DATABASE_URL Runtime Selector (SQLite | Postgres 17/Neon) + CORVUS_ROLE"]
+    Daemon["corvusd (DATABASE_URL composition root)"]
+
+    subgraph Core["Engine & domain crates (0 DB deps)"]
+        Engine["engine (ScopedWorkspace, VerifiedOutbound, search)"]
+        Domains["rules · calendar · contacts · files · ai-translate · migration"]
+        Drivers["drivers-mail · drivers-jmap · drivers-cloud-mail"]
     end
 
-    subgraph Engines["Domain & Orchestration Engines (Zero DB Dependencies · Zero match provider)"]
-        Engine["engine · ScopedWorkspace + VerifiedOutbound<T> + Threading + Workflows + Hybrid Search"]
-        Rules["rules-engine · 2-Phase Sorter + Sieve/Cloud Offload + 5-Backend OOO + Cloud Links"]
-        Cal["calendar-engine · iCalendar/JSCalendar + Bounded RRULE + Surgical Patch + AnswerRoute iMIP"]
-        Contacts["contacts-engine · vCard 2.1–4.0 Patcher + 3-Way ETag Merge + Learned Directory"]
-        Files["files-engine · WebDAV LOCK/If/ACL + JMAP FileNode + Uncertain WAL + Attachment Drive"]
-        AI["ai-translate · DOM-Safe Translation + Streaming AI + Hallucination Diff + 4-Tier Routing"]
-        Mig["migration-snapshots · mboxrd/Maildir/Thunderbird/K-9/emlx/zip + SHA-256 Snapshots"]
+    subgraph Storage["Interchangeable storage (storage-core traits)"]
+        SQLite["storage-sqlite (WAL, FTS5, cosine RRF)"]
+        PG["storage-postgres (PG 17 / Neon, pgvector, SKIP LOCKED)"]
+        CAS["blob-cas (POSIX / S3) + KeyringVault"]
     end
 
-    subgraph Drivers["Protocol Drivers (Backed by runtime-net::EndpointRuntime)"]
-        Classic["drivers-mail · IMAP4rev2/M365 Shared · SMTP data_dot_sent · MTA Relays · POP3 · Archive"]
-        JMAP["drivers-jmap · RFC 8620/8621 · EventSource SSE · HOLDFOR · Wildcard Identities"]
-        Cloud["drivers-cloud-mail · Gmail REST v1 (Quota + history.list) · MS Graph (ImmutableId)"]
-    end
-
-    subgraph Foundations["Pure Core, Security, MIME & Interchangeable Storage"]
-        Core["core-model + storage-core (10 Segregated Async Ports)"]
-        NetMime["runtime-net (4-Vector SSRF · OAuth · Proxies · Autoconfig) + mime-context (DOM Slicer · rPGP/S-MIME)"]
-        SQLite["storage-sqlite · WAL + FTS5 + Cosine RRF"]
-        PG["storage-postgres · PG 17/Neon + pgvector HNSW + LZ4 + SKIP LOCKED + LISTEN/NOTIFY"]
-        CAS["blob-cas · Streaming SHA-256 (POSIX / S3) + HKDF AES-256-GCM Vault"]
-    end
-
-    Surfaces --> Engine
+    HTTP & MCP --> Engine
+    CLI --> HTTP
     Daemon --> HTTP & MCP & SQLite & PG & CAS
-    Engines --> Engine & Core & NetMime
-    Engine --> Drivers & Core
-    SQLite & PG --> Core & CAS
+    Domains --> Engine
+    Engine --> Drivers
+    SQLite & PG --> CAS
 ```
+
+Every crate outside `storage-sqlite`, `storage-postgres`, and `corvusd` depends only on the 10 async repository traits in [`crates/storage-core`](crates/storage-core). Both storage backends run against the shared Liskov conformance suite in [`crates/storage-conformance`](crates/storage-conformance).
 
 ---
 
-## Security & Guardrails
+## Outbound safety and permissions
 
-<div align="center">
-  <img src="docs/assets/corvus-pipeline.svg" alt="Corvus VerifiedOutbound security pipeline and SOLID database-agnostic storage switch" width="100%" />
-</div>
+Corvus defaults to the `standard` permission preset rather than locking instances into `read_only`. Permissions evaluate in four layers as `(Preset | AllowExtra) & !Forbid`, intersected with per-principal container scopes.
 
-### Outbound Dispatch & Approval Sequence
+Any code path that sends mail, dispatches an iMIP calendar reply, or mints an external cloud share link must consume a single-use, non-`Clone` `VerifiedOutbound<T>` witness produced by `GuardrailGate`. Drivers cannot be called directly with raw payloads.
 
 ```mermaid
 sequenceDiagram
-    autonumber
-    participant Caller as REST / MCP / mailctl
+    participant Caller as REST / MCP / CLI
     participant WS as ScopedWorkspace
     participant Gate as GuardrailGate
-    participant CAS as BlobCasStore & Storage
-    participant Driver as MailDriver / MtaRelay
+    participant Store as Storage & CAS
+    participant Driver as Driver
 
     Caller->>WS: send_message(req, Idempotency-Key)
-    WS->>WS: Evaluate 4-Layer EffectivePermissions & ResourceScope
-    WS->>Gate: verify_mail_outbound(canonical_payload_sha256)
-    Gate->>CAS: Reserve Idempotency-Key & check sliding-window rate caps + domain policy + RFC 3834
+    WS->>Gate: verify_mail_outbound(payload_sha256)
+    Gate->>Store: reserve idempotency key, check rate caps & RFC 3834
     alt SendMode::ApprovalQueue
-        Gate->>CAS: Persist MIME payload in CAS & create ApprovalRequest
-        Gate-->>Caller: 202 PendingApproval (apr_019...)
-        Note over Caller,WS: Distinct principal approves (self-approval blocked)
-        Caller->>WS: approve_send(apr_019...)
-        WS->>Gate: Mint single-use VerifiedOutbound<RawMimePayload>
+        Gate->>Store: store MIME blob & open ApprovalRequest
+        Gate-->>Caller: 202 PendingApproval
+        Caller->>WS: approve_send (must be a distinct principal)
+        WS->>Gate: mint VerifiedOutbound
     else SendMode::Autonomous
-        Gate->>WS: Mint single-use VerifiedOutbound<RawMimePayload>
+        Gate-->>WS: mint VerifiedOutbound
     end
-    WS->>Driver: send_raw(VerifiedOutbound) [stamp Auto-Submitted if non-human]
-    alt Post-dispatch I/O drop (SMTP post-dot / HTTP 5xx / timeout)
-        Driver-->>WS: DriverError::AmbiguousSend (zero retries)
-        WS->>CAS: Park AutomationState::MaybeSent + AuditEntry
-    else Confirmed
-        Driver-->>WS: ProviderReceipt (or JMAP HOLDFOR receipt)
-        WS->>CAS: Complete idempotency, file Sent copy, append 7d AuditEntry & EventOutbox
+    WS->>Driver: send_raw(VerifiedOutbound)
+    alt post-dispatch drop (post-dot SMTP / HTTP 5xx / timeout)
+        Driver-->>WS: AmbiguousSend (never retried)
+        WS->>Store: park MaybeSent + audit record
+    else accepted
+        Driver-->>WS: receipt (or JMAP HOLDFOR id)
+        WS->>Store: complete idempotency, append 7d undo audit & outbox event
     end
 ```
 
-### Permission Presets & Outbound Send Modes
+Presets can be changed live via `PUT /v1/policy` or `mailctl policy set`:
 
-Corvus defaults to **`PermissionPreset::Standard`** and supports live reconfiguration via `PUT /v1/policy` or `mailctl policy set` with zero daemon restart:
-
-| Preset | Read Mail/PIM/Files | Triage & Drafts | Send Mail / Invite | Manage Rules / Admin |
-| --- | :---: | :---: | :---: | :---: |
+| Preset | Read | Triage & drafts | Outbound send | Admin |
+| --- | --- | --- | --- | --- |
 | `full` | Yes | Yes | Yes | Yes |
-| `standard` *(default)* | Yes | Yes | Yes *(subject to `SendMode`)* | Account-scoped |
+| `standard` (default) | Yes | Yes | Subject to `SendMode` | Account-scoped |
 | `triage_and_draft` | Yes | Yes | No | No |
 | `triage_only` | Yes | Triage only | No | No |
 | `read_only` | Yes | No | No | No |
-| `custom` | Explicit `AllowExtra` & `Forbid` bitmask | Explicit | Explicit | Explicit |
+| `custom` | Explicit bitmask | Explicit | Explicit | Explicit |
 
 ---
 
-## Feature Matrix
+## What is implemented
 
-<details open>
-<summary><strong>Mail Protocols, Context Engineering &amp; Cryptography</strong></summary>
+### Mail, context, and search
+- **Classic protocols (`drivers-mail`):** IMAP4rev2/rev1 (`QRESYNC`, `CONDSTORE`, `IDLE` renewal, `LIST-STATUS`, selective `BODYSTRUCTURE`, Exchange/Gmail/Proton/Dovecot quirk profiles, M365 delegated shared mailboxes), SMTP with a `data_dot_sent` crash fence, standalone SMTP and HTTP MTA relays (Resend, Postmark, Mailgun, SES), POP3 (`UIDL` + pre-`QUIT` fence), and an offline local archive driver.
+- **JMAP (`drivers-jmap`):** RFC 8620/8621 session discovery, `#resultOf` batching, `Email/changes` with `cannotCalculateChanges` recovery, wildcard identities (`*@domain`), `HOLDFOR` delayed sends and cancellation, and `EventSource` SSE push.
+- **Cloud APIs (`drivers-cloud-mail`):** Gmail REST v1 (quota-unit pacing, `history.list` draft-churn coalescing, `404` recovery, Pub/Sub watch decoding) and Microsoft Graph Mail (`Prefer: IdType="ImmutableId"`, shared mailboxes, delta sync, upload sessions for messages over 3 MiB).
+- **MIME and cryptography (`mime-context`):** Selective `BODYSTRUCTURE` planning, RFC 3676 `format=flowed`, a four-stage HTML DOM slicer that strips hidden-CSS prompt injections while preserving inline replies as Markdown segments, pure-Rust OpenPGP/MIME (`pgp`) and S/MIME inspection, `Authentication-Results` vouching, zero-regex OTP extraction, RFC 8058 one-click unsubscribe verification, and EXIF-stripping photo downscaling.
+- **Hybrid search (`engine/src/search`):** Gmail-syntax query parser, three-valued monotonic server-search compiler (`All | Nothing | Some`) targeting IMAP, JMAP, Gmail, and Graph with exact local post-filtering, BM25 + vector RRF fusion, OpenAI-compatible and local embedders, and scoped saved searches.
 
-- **IMAP4rev2 / rev1 (`drivers-mail`):** `QRESYNC`/`VANISHED`, `CONDSTORE`, `IDLE` with 14-min renewal, `LIST-STATUS`, `UIDPLUS`, selective `BODYSTRUCTURE` -> `MimePlan`, server quirk profiles (Exchange Online, Gmail IMAP, Proton Bridge, Dovecot, Fastmail/Cyrus), and **M365 Delegated Shared Mailboxes**.
-- **JMAP (`drivers-jmap`):** RFC 8620/8621 session discovery, `#resultOf` batching, `Email/changes`, `cannotCalculateChanges` recovery, wildcard identity matching (`*@domain`), RFC 8621 **`HOLDFOR`** delayed send + cancellation, and WHATWG **`EventSource` SSE** push.
-- **Gmail REST & Microsoft Graph (`drivers-cloud-mail`):** Gmail quota-unit pacing, `history.list` draft-churn coalescing, `404` reconciliation, Pub/Sub `users.watch` decoder; native MS Graph with mandatory **`Prefer: IdType="ImmutableId"`**, `/me` + `/users/{shared}` shared mailboxes, delta sync (`410 Gone` recovery), and `>3 MiB` upload sessions.
-- **SMTP, Standalone MTA Relays, POP3 & Archive (`drivers-mail`):** RFC 5321 dot-stuffing + **`data_dot_sent`** crash fence (`AmbiguousSend`), `SmtpMtaRelay` + `HttpMtaRelay` (Resend, Postmark, Mailgun, SES), POP3 `UIDL` + pre-`QUIT` fence, and offline `LocalArchiveDriver`.
-- **MIME, DOM Slicer & Crypto (`mime-context`):** 4-stage DOM slicer stripping **0DIN hidden-CSS** prompt injections while preserving interleaved inline replies as GFM Markdown `segments[]`, `format=flowed` (RFC 3676), pure-Rust **OpenPGP/MIME (`pgp` `rPGP`)** & **S/MIME** detection, statistical `Authentication-Results` vouching, zero-regex multilingual OTP trie, DKIM-verified RFC 8058 One-Click Unsubscribe, DSN/ARF/MDN signals, and EXIF-stripping `<=1600px` JPEG shrinker.
-
-</details>
-
-<details>
-<summary><strong>Hybrid Search, Rules, ManageSieve, 5-Backend OOO &amp; Cloud Links</strong></summary>
-
-- **Hybrid BM25+Vector Search (`engine/src/search`):** Bounded Gmail-syntax AST parser (`from:`, `to:`, `cc:`, `bcc:`, `subject:`, `has:attachment`, `is:unread|starred`, `after:`/`older_than:`, `larger:`, `rfc822msgid:`), **3-valued monotonic server-search algebra** (`All | Nothing | Some`) compiling to IMAP/JMAP/Gmail/Graph with zero false negatives under negation, OpenAI-compatible & deterministic local embedders, Reciprocal Rank Fusion (RRF), and tenant-isolated Saved Searches.
-- **Rules & Offload (`rules-engine`):** Pure 2-phase local sync sorter, **longest-prefix capability partitioning** compiling rules to RFC 5228 Sieve, Gmail Filters, or MS Graph `messageRule`s while preserving exact priority semantics, hardened ManageSieve (RFC 5804) & JMAP Sieve (RFC 9661) drivers, and a bounded pure-Rust local Sieve evaluator.
-- **5-Backend Vacation/OOO & Cloud Links (`rules-engine`):** JMAP `VacationResponse`, Gmail Vacation, MS Graph Automatic Replies, ManageSieve RFC 5230 `vacation`, and RFC 3834 loop-proof Local Fallback; SSRF-safe Google Drive, OneDrive, and Nextcloud (`OCS-APIRequest`) share links guarded by `VerifiedOutbound`.
-
-</details>
-
-<details>
-<summary><strong>Calendars, iMIP Invitations, Contacts &amp; Unified Files</strong></summary>
-
-- **Calendars & Invitations (`calendar-engine`):** RFC 5545 iCalendar & RFC 8984 JSCalendar codecs, Exchange `GlobalObjectId` `series_uid` normalization, bounded O(1)-fast-forwarding `RRULE` expander, surgical `.ics` & 6-bit Graph `EditedFields` `PATCH`, CalDAV / Google Calendar / Graph / JMAP drivers, RFC 9074 / MS-OXORMDR reminders, and **`AnswerRoute`** (`NativeCalendarApi`, `ImipEmailReply`, `NativeAndImip`, `LocalOnly`) iMIP coordinator.
-- **Contacts & Directory (`contacts-engine`):** vCard 2.1/3.0/4.0 codec (QP, `ITEMn.X-ABLabel`, JSContact), **surgical line-indexed vCard patcher** preserving untouched `X-*` properties byte-for-byte, CardDAV / Google People / Graph / JMAP drivers, **3-way ETag `412` conflict merge**, prospective **Learned Contacts** autocomplete (`tokio::try_join!`), and bulk `.vcf` deduplicating import.
-- **Unified Files & Attachment Drive (`files-engine`):** WebDAV (`PROPFIND`, RFC 3744 ACLs, `LOCK`/`If`/`UNLOCK`, `MOVE`/`COPY`) + JMAP `FileNode` (`SubmissionOnce`), crash-safe **`uncertain` WAL recovery** reconciling mid-wire drops without clobbering, and a scoped read-only **Mail Attachment Full-Text Virtual Drive** (`/by-date/`, `/by-sender/`, `/by-thread/`, `/by-type/`).
-
-</details>
-
-<details>
-<summary><strong>AI, DOM-Safe Translation, MCP Server, Imports &amp; Snapshots</strong></summary>
-
-- **Translation & AI (`ai-translate`):** AST-level DOM-safe HTML/Markdown translation preserving `<a href>`, `<code>`, `<pre>`, URLs, and emails with CSPRNG collision-free PII redaction and 15-day content-hashed caching (DeepL, LibreTranslate, OpenAI-compatible LLM); streaming SSE `/v1/chat/completions`, **hallucination URL/email/phone diffing** against source threads, and **4-tier inbox routing**.
-- **MCP Server (`api-mcp` on `rmcp 3.13`):** Dual **stdio** and **Streamable HTTP (`/mcp`)** server dynamically filtering `tools/list` & `tools/call` by `EffectivePermissions` & `SendMode`, with per-response 128-bit OS CSPRNG **prompt-injection spotlighting** and fixed-point delimiter-spoofing neutralization.
-- **Migration & Snapshots (`migration-snapshots`):** Streaming `mboxrd` (RFC 4155), Maildir (`:2,DFPRST`), Thunderbird, K-9 `.k9s`, Apple Mail `.emlx`, `.eml`, and zip-slip/zip-bomb-hardened `.zip` importers, plus atomic SHA-256 manifest-verified DB+CAS backup & restore snapshots.
-
-</details>
+### PIM, rules, files, AI, and MCP
+- **Rules, OOO, and share links (`rules-engine`):** Two-phase rule evaluation, longest-prefix offloading to ManageSieve (RFC 5804), JMAP Sieve (RFC 9661), Gmail Filters, and MS Graph rules with a pure-Rust local Sieve fallback, five-backend vacation responders (including an RFC 3834 local fallback), and Google Drive, OneDrive, and Nextcloud share links.
+- **Calendars (`calendar-engine`):** iCalendar and JSCalendar codecs, Exchange `GlobalObjectId` normalization, bounded `RRULE` expansion, surgical `.ics` and 6-bit Graph `EditedFields` patching, CalDAV/Google/Graph/JMAP drivers, RFC 9074 reminders, and `AnswerRoute` iMIP/iTIP replies.
+- **Contacts (`contacts-engine`):** vCard 2.1, 3.0, and 4.0 parsing with a line-indexed surgical patcher that leaves unknown `X-*` and Apple `ITEMn.X-ABLabel` properties untouched, CardDAV/Google People/Graph/JMAP drivers, three-way ETag `412` conflict merging, learned contact autocomplete, and bulk `.vcf` deduplication.
+- **Files (`files-engine`):** WebDAV (`PROPFIND`, RFC 3744 ACLs, `LOCK`/`If`/`UNLOCK`, `MOVE`/`COPY`), JMAP `FileNode`, a crash-safe `uncertain` WAL reconciler for dropped writes, and a read-only full-text virtual drive over scoped mail attachments.
+- **Translation, AI, MCP, and migration (`ai-translate`, `api-mcp`, `migration-snapshots`):** DOM-safe translation (DeepL, LibreTranslate, OpenAI-compatible) with PII redaction and 15-day caching, streaming `/v1/chat/completions` with hallucinated URL/email/phone diffing and four-tier routing, an `rmcp` MCP server over stdio and `/mcp` with per-caller tool filtering and CSPRNG prompt spotlighting, `mboxrd`/Maildir/Thunderbird/K-9/`.emlx`/`.zip` importers, and SHA-256 manifest-verified DB+CAS snapshots.
 
 ---
 
 ## Quickstart
 
-### 1. Run `corvusd` Locally (Zero-Daemon SQLite)
+### Run `corvusd` locally
+
+With embedded SQLite (zero external services):
 
 ```bash
-# Default: embedded SQLite (WAL + FTS5 + cosine RRF) & PermissionPreset::Standard
 DATABASE_URL="sqlite://./data/corvus.db" cargo run -p corvusd
 ```
 
-Switch to **PostgreSQL 17 / Neon Serverless (`pgvector`)** with zero code changes:
+With PostgreSQL 17 / Neon (`pgvector`):
 
 ```bash
 DATABASE_URL="postgres://user:pass@ep-example.neon.tech/corvus?sslmode=require" \
   cargo run -p corvusd
 ```
 
-Explore the live **OpenAPI 3.1 Scalar UI** at **`http://127.0.0.1:8080/docs`** (and raw schema at `/openapi.json`).
+Interactive OpenAPI 3.1 docs (Scalar) are served at `http://127.0.0.1:8080/docs` and the raw spec at `/openapi.json`.
 
-### 2. Operate with `mailctl`
+### Use `mailctl`
 
 ```bash
-# Save your Bearer token securely (0600 credentials file)
 cargo run -p mailctl -- auth set-token --bearer-token "cvk_..."
-
-# Check daemon health, storage backend, and caller capabilities
 cargo run -p mailctl -- status --output table
-
-# Inspect or live-update L1 instance policy (standard default, zero restart)
-cargo run -p mailctl -- policy get
 cargo run -p mailctl -- policy set --preset standard
-
-# List accounts & query mail with built-in pure-Rust --jq filtering
 cargo run -p mailctl -- accounts list --output table
 cargo run -p mailctl -- mail list --account acc_019... --jq '.items[] | .subject'
-
-# Review outbound approval queue or tail real-time SSE events
 cargo run -p mailctl -- approvals list
 cargo run -p mailctl -- events watch
 ```
 
-### 3. Deploy with Docker Compose
+### Run with Docker Compose
 
 ```bash
 cp deploy/.env.example deploy/.env
 
-# Profile A: Zero-daemon SQLite (single container)
+# Single-container SQLite profile
 docker compose -f deploy/compose.yaml --profile sqlite up -d
 
-# Profile B: Horizontally scaled PostgreSQL 17 (pgvector) + separate server & worker roles
+# PostgreSQL 17 (pgvector) + split server and worker roles
 docker compose -f deploy/compose.yaml --profile postgres up -d
 ```
 
 ---
 
-## Workspace Topology
+## Workspace layout
 
-Corvus is organized as **22 modular Rust 2024 crates** (`394` `.rs` files, `169,283` LOC, every file `<= 903` lines) with strict dependency inversion verified by `cargo tree`:
+The workspace contains 22 crates. Fourteen of them have zero database driver dependencies.
 
-| Layer | Crate | Responsibility | DB Deps |
-| --- | --- | --- | :---: |
-| **Core** | [`crates/core-model`](crates/core-model) | 25 typed UUIDv7 IDs, 5 domain models, 4-layer `PermissionSet`, guardrails, RFC 9457 errors | `0` |
-| **Core** | [`crates/storage-core`](crates/storage-core) | 10 segregated async storage & coordination ports (`StorageBundle`) + RRF fusion | `0` |
-| **Infra** | [`crates/blob-cas`](crates/blob-cas) | Streaming SHA-256 `LocalPosixCas` & S3 `ObjectStoreCas` + HKDF AES-256-GCM `KeyringVault` | `0` |
-| **Infra** | [`crates/runtime-net`](crates/runtime-net) | `EndpointRuntime`, 4-vector SSRF DNS, greeting-safe proxies, OAuth broker, autoconfig, watchdogs | `0` |
-| **Infra** | [`crates/mime-context`](crates/mime-context) | MIME parser, 4-stage DOM slicer, rPGP/S-MIME, OTP trie, signals, composer, photo shrinker | `0` |
-| **Storage** | [`crates/storage-conformance`](crates/storage-conformance) | 6 backend-agnostic Liskov Substitution conformance suites verifying all 10 ports | `0` |
-| **Storage** | [`crates/storage-sqlite`](crates/storage-sqlite) | Embedded SQLite 3.54+ (`sqlx 0.9`) adapter: WAL, FTS5, cosine RRF, atomic leases | `sqlite` |
-| **Storage** | [`crates/storage-postgres`](crates/storage-postgres) | PostgreSQL 17 / Neon (`sqlx 0.9`) adapter: `pgvector`, `lz4`, `SKIP LOCKED`, `LISTEN/NOTIFY` | `postgres` |
-| **Engine** | [`crates/engine`](crates/engine) | `ScopedWorkspace`, linear `VerifiedOutbound<T>`, 5 driver traits, threading, workflows, hybrid search | `0` |
-| **Drivers** | [`crates/drivers-mail`](crates/drivers-mail) | IMAP4rev2/M365 Shared Mailboxes, SMTP (`data_dot_sent`), MTA relays, POP3, Local Archive | `0` |
-| **Drivers** | [`crates/drivers-jmap`](crates/drivers-jmap) | JMAP RFC 8620/8621 MailDriver (`Email/changes`, `EventSource` SSE, `HOLDFOR`, wildcards) | `0` |
-| **Drivers** | [`crates/drivers-cloud-mail`](crates/drivers-cloud-mail) | Gmail REST v1 (quota pacing, `history.list`, watch) & MS Graph (`ImmutableId`, delta sync) | `0` |
-| **Domains** | [`crates/rules-engine`](crates/rules-engine) | 2-phase sorter, longest-prefix Sieve/Gmail/Graph offload, 5-backend OOO, Cloud Share Links | `0` |
-| **Domains** | [`crates/calendar-engine`](crates/calendar-engine) | iCalendar/JSCalendar, bounded `RRULE`, surgical patch, 4 calendar drivers, reminders, iMIP | `0` |
-| **Domains** | [`crates/contacts-engine`](crates/contacts-engine) | Surgical vCard 2.1–4.0 patcher, 4 contacts drivers, 3-way ETag merge, learned directory | `0` |
-| **Domains** | [`crates/files-engine`](crates/files-engine) | WebDAV (`LOCK`/`If`/ACL), JMAP `FileNode`, `uncertain` WAL recovery, Attachment Virtual Drive | `0` |
-| **AI & Mig** | [`crates/ai-translate`](crates/ai-translate) | DOM-safe translation (DeepL/LibreTranslate/LLM), streaming AI, hallucination diff, 4-tier routing | `0` |
-| **AI & Mig** | [`crates/migration-snapshots`](crates/migration-snapshots) | `mboxrd`/Maildir/Thunderbird/K-9/`.emlx`/`.zip` importers & SHA-256 DB+CAS snapshots | `0` |
-| **Surfaces** | [`crates/api-http`](crates/api-http) | Axum 0.8 OpenAPI 3.1 REST + Scalar `/docs` + SSE + WebSockets + Standard Webhooks v1 | `0` |
-| **Surfaces** | [`crates/api-mcp`](crates/api-mcp) | `rmcp` stdio + Streamable HTTP `/mcp` server with dynamic RBAC & CSPRNG spotlighting | `0` |
-| **Surfaces** | [`crates/mailctl`](crates/mailctl) | Operator CLI (`clap 4.5`, completions, `--jq`, JSON/YAML/table, 3-path PKCE OAuth) | `0` |
-| **Root** | [`crates/corvusd`](crates/corvusd) | Composition root binary (`DATABASE_URL`, `CORVUS_ROLE=all\|server\|worker\|mcp`, worker loop) | `both` |
+| Crate | Purpose |
+| --- | --- |
+| [`core-model`](crates/core-model) | Typed UUIDv7 IDs, domain models, 4-layer `PermissionSet`, guardrails, RFC 9457 errors |
+| [`storage-core`](crates/storage-core) | 10 segregated async storage ports (`StorageBundle`) and RRF fusion |
+| [`blob-cas`](crates/blob-cas) | Streaming SHA-256 POSIX / S3 CAS and HKDF AES-256-GCM `KeyringVault` |
+| [`runtime-net`](crates/runtime-net) | SSRF DNS policy, greeting-safe HTTP/SOCKS5 proxies, OAuth broker, autoconfig, watchdogs |
+| [`mime-context`](crates/mime-context) | MIME parser, DOM slicer, OpenPGP/S-MIME, OTP scanner, signals, composer, photo shrinker |
+| [`storage-conformance`](crates/storage-conformance) | Shared Liskov conformance suites verifying all 10 storage ports |
+| [`storage-sqlite`](crates/storage-sqlite) | SQLite (`sqlx 0.9`) adapter with WAL, FTS5, cosine RRF, and atomic leases |
+| [`storage-postgres`](crates/storage-postgres) | PostgreSQL 17 / Neon (`sqlx 0.9`) adapter with `pgvector`, `lz4`, `SKIP LOCKED`, `LISTEN/NOTIFY` |
+| [`engine`](crates/engine) | `ScopedWorkspace`, `VerifiedOutbound`, driver traits, threading, workflows, hybrid search |
+| [`drivers-mail`](crates/drivers-mail) | IMAP4rev2 (including M365 shared mailboxes), SMTP, MTA relays, POP3, local archive |
+| [`drivers-jmap`](crates/drivers-jmap) | JMAP RFC 8620/8621 driver (`Email/changes`, `EventSource` SSE, `HOLDFOR`, wildcards) |
+| [`drivers-cloud-mail`](crates/drivers-cloud-mail) | Gmail REST v1 and Microsoft Graph Mail (`ImmutableId`) drivers |
+| [`rules-engine`](crates/rules-engine) | Two-phase sorter, Sieve/Gmail/Graph offload, local Sieve, 5-backend OOO, cloud links |
+| [`calendar-engine`](crates/calendar-engine) | iCalendar/JSCalendar, bounded `RRULE`, surgical patching, 4 drivers, reminders, iMIP |
+| [`contacts-engine`](crates/contacts-engine) | Surgical vCard 2.1–4.0 patcher, 4 drivers, 3-way ETag merge, learned contacts |
+| [`files-engine`](crates/files-engine) | WebDAV, JMAP `FileNode`, `uncertain` WAL recovery, virtual mail attachment drive |
+| [`ai-translate`](crates/ai-translate) | DOM-safe translation, streaming OpenAI-compatible client, hallucination diff, routing |
+| [`migration-snapshots`](crates/migration-snapshots) | Foreign mail/account importers and SHA-256 DB+CAS snapshots |
+| [`api-http`](crates/api-http) | Axum 0.8 OpenAPI 3.1 REST, Scalar `/docs`, SSE, WebSockets, Standard Webhooks v1 |
+| [`api-mcp`](crates/api-mcp) | `rmcp` stdio and Streamable HTTP `/mcp` server with RBAC filtering and spotlighting |
+| [`mailctl`](crates/mailctl) | Operator CLI (`clap 4.5`, completions, `--jq`, 3-path PKCE OAuth) |
+| [`corvusd`](crates/corvusd) | Daemon binary wiring storage, CAS, HTTP/MCP servers, and background workers |
 
 ---
 
-## Configuration Reference
+## Configuration
 
-Core environment variables for `corvusd` (see [`deploy/.env.example`](deploy/.env.example) for the complete list):
+Core environment variables for `corvusd` (full annotated list in [`deploy/.env.example`](deploy/.env.example)):
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `DATABASE_URL` | `sqlite://./data/corvus.db` | Selects `SqliteStorage` (`sqlite://`) or `PostgresStorage` (`postgres://` / `postgresql://`) |
-| `CORVUS_BIND_ADDR` | `127.0.0.1:8080` | HTTP / Scalar / SSE / WebSocket / MCP listen address |
-| `CORVUS_ROLE` | `all` | Process role: `all`, `server`, `worker`, or `mcp` |
-| `CORVUS_INITIAL_PRESET` | `standard` | Initial L1 policy preset (`full`, `standard`, `triage_and_draft`, `triage_only`, `read_only`) |
-| `CORVUS_CAS_BACKEND` | `local` | Blob CAS backend: `local` (POSIX) or `s3` (`object_store` S3-compatible) |
-| `CORVUS_VAULT_KEY_HEX` | *(auto `0600` file)* | 256-bit master key for `KeyringVault` (or `CORVUS_VAULT_KEY_BASE64`) |
-| `CORVUS_BOOTSTRAP_TOKEN_FILE` | *(optional)* | Atomic `0600` path to write first-run bootstrap admin token |
+| `DATABASE_URL` | `sqlite://./data/corvus.db` | Backend selector (`sqlite://` or `postgres://`) |
+| `CORVUS_BIND_ADDR` | `127.0.0.1:8080` | HTTP, Scalar, SSE, WebSocket, and MCP bind address |
+| `CORVUS_ROLE` | `all` | Process role (`all`, `server`, `worker`, `mcp`) |
+| `CORVUS_INITIAL_PRESET` | `standard` | Initial L1 preset (`full`, `standard`, `triage_and_draft`, `triage_only`, `read_only`) |
+| `CORVUS_CAS_BACKEND` | `local` | Blob CAS storage (`local` or `s3`) |
+| `CORVUS_VAULT_KEY_HEX` | auto-generated `0600` key file | 256-bit vault master key (or `CORVUS_VAULT_KEY_BASE64`) |
+| `CORVUS_BOOTSTRAP_TOKEN_FILE` | unset | Path to write first-run bootstrap admin token with `0600` perms |
 
 ---
 
-## Verification & Quality Gates
-
-Every commit on `main` passes all six local and CI gates:
+## Development and verification
 
 ```bash
-# 1. Hard <= 999 LOC ceiling across all 394 Rust files
 ./scripts/check_file_lengths.sh --max-lines 999
-
-# 2. Strict Rust formatting
 cargo fmt --all -- --check
-
-# 3. Zero-warning Clippy across all crates and targets (#![forbid(unsafe_code)])
 cargo clippy --workspace --all-targets -- -D warnings
-
-# 4. Supply-chain & permissive-license audit (zero advisories, zero LGPL/GPL/AGPL)
 cargo deny check
-
-# 5. Full workspace unit, mock-protocol, security-regression, and OpenAPI zero-drift tests (436 passing)
 cargo nextest run --workspace
+```
 
-# 6. Optional: run shared storage-conformance suite against live PostgreSQL 17 / Neon
+To run the shared storage conformance suite against a live PostgreSQL 17 / Neon database:
+
+```bash
 TEST_POSTGRES_URL="postgres://user:pass@localhost:5432/corvus_test" \
   cargo nextest run -p storage-postgres -- --ignored
 ```
@@ -331,23 +230,15 @@ TEST_POSTGRES_URL="postgres://user:pass@localhost:5432/corvus_test" \
 
 ## Documentation
 
-Start at the **[Documentation Hub (`docs/README.md`)](docs/README.md)** for full links to:
+See [`docs/README.md`](docs/README.md) for the complete index, including:
 
-- **[SPEC.md](SPEC.md)** — Locked v1 architecture, permission matrix & API specification
-- **[GLOSSARY.md](GLOSSARY.md)** — Canonical ubiquitous domain language
-- **[docs/operations.md](docs/operations.md)** — Deployment, backup/snapshot, key rotation & monitoring runbook
-- **[docs/adr/](docs/adr/)** — Architecture Decision Records (`0001`–`0003`)
-- **[docs/endpoints/](docs/endpoints/)** — 16 endpoint, protocol, and wire-contract references
-- **[docs/prds/](docs/prds/)** — 18 subsystem PRDs with Mermaid data-flow diagrams
-- **[openapi/openapi.v1.json](openapi/openapi.v1.json)** — Committed OpenAPI 3.1.0 contract
-
----
+- [`SPEC.md`](SPEC.md) and [`GLOSSARY.md`](GLOSSARY.md)
+- [`docs/operations.md`](docs/operations.md)
+- [`docs/adr/`](docs/adr/) (ADRs `0001`–`0003`)
+- [`docs/endpoints/`](docs/endpoints/) (16 endpoint and protocol specs)
+- [`docs/prds/`](docs/prds/) (18 subsystem PRDs)
+- [`openapi/openapi.v1.json`](openapi/openapi.v1.json)
 
 ## License
 
-Dual-licensed under either of:
-
-- **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APACHE))
-- **MIT License** ([LICENSE-MIT](LICENSE-MIT))
-
-at your option.
+Dual-licensed under [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option.
