@@ -2,8 +2,6 @@
 //! same-origin & path-segment guards, bounded response reading, secret redaction,
 //! and `NetError`/`StatusCode` -> `DriverError` mapping.
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use chrono::Utc;
 use core_model::{AccountId, RuleId};
 use engine::{DriverCtx, DriverError, DriverResult};
@@ -101,30 +99,14 @@ impl HttpAuth {
     /// RFC 7617 delimiter injection.
     pub fn apply(&self, builder: RequestBuilder) -> DriverResult<RequestBuilder> {
         let raw = match self {
-            Self::Bearer(token) => {
-                if token.is_empty() || token.bytes().any(|b| b <= 0x20 || b == 0x7f) {
-                    return Err(DriverError::InvalidInput {
-                        detail: "Bearer token is empty or contains forbidden whitespace/control characters"
-                            .to_owned(),
-                    });
-                }
-                format!("Bearer {token}")
-            }
+            Self::Bearer(token) => http_util::build_bearer_auth_header(token),
             Self::Basic { username, password } => {
-                if username.contains(':')
-                    || username.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n')
-                    || password.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n')
-                {
-                    return Err(DriverError::InvalidInput {
-                        detail:
-                            "HTTP Basic credentials contain forbidden ':' or control characters"
-                                .to_owned(),
-                    });
-                }
-                let encoded = BASE64_STANDARD.encode(format!("{username}:{password}"));
-                format!("Basic {encoded}")
+                http_util::build_basic_auth_header(username, password)
             }
-        };
+        }
+        .map_err(|err| DriverError::InvalidInput {
+            detail: err.to_string(),
+        })?;
         let value = HeaderValue::from_str(&raw).map_err(|_| DriverError::InvalidInput {
             detail: "invalid Authorization header value".to_owned(),
         })?;

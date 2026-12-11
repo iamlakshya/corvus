@@ -22,7 +22,7 @@ use crate::transport::{
 const MAX_SMTP_REPLY_LINES: usize = 512;
 
 /// SMTP authentication mechanism and credentials.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SmtpAuth {
     None,
@@ -38,6 +38,29 @@ pub enum SmtpAuth {
         username: String,
         access_token: String,
     },
+}
+
+impl std::fmt::Debug for SmtpAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::None => f.write_str("None"),
+            Self::Plain { username, .. } => f
+                .debug_struct("Plain")
+                .field("username", username)
+                .field("password", &"[REDACTED]")
+                .finish(),
+            Self::Login { username, .. } => f
+                .debug_struct("Login")
+                .field("username", username)
+                .field("password", &"[REDACTED]")
+                .finish(),
+            Self::XOAuth2 { username, .. } => f
+                .debug_struct("XOAuth2")
+                .field("username", username)
+                .field("access_token", &"[REDACTED]")
+                .finish(),
+        }
+    }
 }
 
 /// Connection & protocol configuration for an SMTP submission endpoint.

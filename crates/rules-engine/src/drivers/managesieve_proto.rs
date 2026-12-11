@@ -269,22 +269,16 @@ pub fn encode_sasl_plain(username: &str, password: &str) -> DriverResult<String>
 
 /// Builds Google/Microsoft SASL `XOAUTH2` base64 initial response.
 pub fn encode_sasl_xoauth2(username: &str, access_token: &str) -> DriverResult<String> {
-    if username.is_empty()
-        || access_token.is_empty()
-        || username
-            .bytes()
-            .any(|b| b == 0 || b == 1 || b == b'\r' || b == b'\n')
-        || access_token
-            .bytes()
-            .any(|b| b == 0 || b == 1 || b == b'\r' || b == b'\n')
-    {
+    if username.as_bytes().contains(&0) || access_token.as_bytes().contains(&0) {
         return Err(DriverError::InvalidInput {
-            detail: "SASL XOAUTH2 inputs are empty or contain forbidden control characters"
-                .to_owned(),
+            detail: "SASL XOAUTH2 inputs must not contain NUL bytes".to_owned(),
         });
     }
-    let raw = format!("user={username}\x01auth=Bearer {access_token}\x01\x01");
-    Ok(BASE64_STANDARD.encode(raw.as_bytes()))
+    runtime_net::build_xoauth2_initial_response(username, access_token).map_err(|err| {
+        DriverError::InvalidInput {
+            detail: err.to_string(),
+        }
+    })
 }
 
 fn parse_status_line(line: &str) -> Option<(ResponseStatus, Option<String>, String)> {

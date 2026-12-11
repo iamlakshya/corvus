@@ -115,13 +115,53 @@ impl std::fmt::Debug for HttpMtaConfig {
 }
 
 /// Outbound HTTP request built by [`HttpMtaRelay`] for transport execution.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct HttpRelayRequest {
     pub method: reqwest::Method,
     pub url: Url,
     pub headers: BTreeMap<String, String>,
     pub content_type: String,
     pub body: Vec<u8>,
+}
+
+fn is_sensitive_relay_header(name: &str) -> bool {
+    [
+        "authorization",
+        "x-postmark-server-token",
+        "x-api-key",
+        "api-key",
+        "proxy-authorization",
+    ]
+    .iter()
+    .any(|sensitive| name.eq_ignore_ascii_case(sensitive))
+}
+
+struct RedactedRelayHeaders<'a>(&'a BTreeMap<String, String>);
+
+impl std::fmt::Debug for RedactedRelayHeaders<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut map = f.debug_map();
+        for (name, val) in self.0 {
+            if is_sensitive_relay_header(name) {
+                map.entry(name, &"[REDACTED]");
+            } else {
+                map.entry(name, val);
+            }
+        }
+        map.finish()
+    }
+}
+
+impl std::fmt::Debug for HttpRelayRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpRelayRequest")
+            .field("method", &self.method)
+            .field("url", &self.url)
+            .field("headers", &RedactedRelayHeaders(&self.headers))
+            .field("content_type", &self.content_type)
+            .field("body_len", &self.body.len())
+            .finish()
+    }
 }
 
 /// Raw HTTP response returned by an [`HttpRelayTransport`].

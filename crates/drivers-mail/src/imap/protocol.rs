@@ -40,7 +40,7 @@ const MAX_AUTH_CONTINUATIONS: usize = 8;
 const MAX_FETCH_LITERALS_PER_ITEM: usize = 64;
 
 /// Authentication credentials for an IMAP session.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ImapAuth {
     /// Traditional username + password (`LOGIN`).
@@ -50,6 +50,23 @@ pub enum ImapAuth {
         username: String,
         access_token: String,
     },
+}
+
+impl std::fmt::Debug for ImapAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Password { username, .. } => f
+                .debug_struct("Password")
+                .field("username", username)
+                .field("password", &"[REDACTED]")
+                .finish(),
+            Self::XOAuth2 { username, .. } => f
+                .debug_struct("XOAuth2")
+                .field("username", username)
+                .field("access_token", &"[REDACTED]")
+                .finish(),
+        }
+    }
 }
 
 /// Connection & protocol configuration for an IMAP endpoint.

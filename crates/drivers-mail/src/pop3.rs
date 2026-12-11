@@ -33,7 +33,7 @@ const MAX_POP3_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_POP3_MULTILINE_COUNT: usize = 200_000;
 
 /// POP3 authentication method.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Pop3Auth {
     UserPass {
@@ -44,6 +44,23 @@ pub enum Pop3Auth {
         username: String,
         access_token: String,
     },
+}
+
+impl std::fmt::Debug for Pop3Auth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UserPass { username, .. } => f
+                .debug_struct("UserPass")
+                .field("username", username)
+                .field("password", &"[REDACTED]")
+                .finish(),
+            Self::XOAuth2 { username, .. } => f
+                .debug_struct("XOAuth2")
+                .field("username", username)
+                .field("access_token", &"[REDACTED]")
+                .finish(),
+        }
+    }
 }
 
 /// Configuration for [`Pop3MailDriver`].

@@ -2,7 +2,7 @@
 
 mod common;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -23,11 +23,11 @@ use drivers_mail::imap::parse::{
 };
 use drivers_mail::{
     DelegatedMailboxAuthMode, DetectedQuirkProfile, DirectHttpTransport, HttpMtaConfig,
-    HttpMtaProvider, HttpMtaRelay, ImapAuth, ImapEndpointConfig, ImapMessageLocator,
-    ImapMessageSink, ImapSession, ImapSmtpMailDriver, LineStream, LocalArchiveDriver, MailStream,
-    Pop3Auth, Pop3Config, Pop3MailDriver, ServerVendor, SmtpAuth, SmtpClient, SmtpConfig,
-    SmtpMtaRelay, SyncedImapMessage, TransportSecurity, build_delegated_xoauth2_initial_response,
-    compile_imap_search,
+    HttpMtaProvider, HttpMtaRelay, HttpRelayRequest, ImapAuth, ImapEndpointConfig,
+    ImapMessageLocator, ImapMessageSink, ImapSession, ImapSmtpMailDriver, LineStream,
+    LocalArchiveDriver, MailStream, Pop3Auth, Pop3Config, Pop3MailDriver, ServerVendor, SmtpAuth,
+    SmtpClient, SmtpConfig, SmtpMtaRelay, SyncedImapMessage, TransportSecurity,
+    build_delegated_xoauth2_initial_response, compile_imap_search,
 };
 use engine::{
     DriverError, DriverResult, GuardrailGate, MailDriver, MailOutboundVerifyInput, MessageMutation,
@@ -854,4 +854,113 @@ async fn local_archive_enforces_account_isolation_and_decrements_all_cas_refs() 
             .ref_count,
         0
     );
+}
+
+#[test]
+fn auth_and_relay_debug_impls_redact_secrets() {
+    let imap_pw = ImapAuth::Password {
+        username: "imap-user@example.com".to_owned(),
+        password: "imap-super-secret-password".to_owned(),
+    };
+    let imap_pw_dbg = format!("{imap_pw:?}");
+    assert!(imap_pw_dbg.contains("imap-user@example.com"));
+    assert!(imap_pw_dbg.contains("[REDACTED]"));
+    assert!(!imap_pw_dbg.contains("imap-super-secret-password"));
+
+    let imap_oauth = ImapAuth::XOAuth2 {
+        username: "imap-oauth@example.com".to_owned(),
+        access_token: "imap-secret-bearer-token".to_owned(),
+    };
+    let imap_oauth_dbg = format!("{imap_oauth:?}");
+    assert!(imap_oauth_dbg.contains("imap-oauth@example.com"));
+    assert!(imap_oauth_dbg.contains("[REDACTED]"));
+    assert!(!imap_oauth_dbg.contains("imap-secret-bearer-token"));
+
+    let pop3_pw = Pop3Auth::UserPass {
+        username: "pop3-user@example.com".to_owned(),
+        password: "pop3-super-secret-password".to_owned(),
+    };
+    let pop3_pw_dbg = format!("{pop3_pw:?}");
+    assert!(pop3_pw_dbg.contains("pop3-user@example.com"));
+    assert!(pop3_pw_dbg.contains("[REDACTED]"));
+    assert!(!pop3_pw_dbg.contains("pop3-super-secret-password"));
+
+    let pop3_oauth = Pop3Auth::XOAuth2 {
+        username: "pop3-oauth@example.com".to_owned(),
+        access_token: "pop3-secret-bearer-token".to_owned(),
+    };
+    let pop3_oauth_dbg = format!("{pop3_oauth:?}");
+    assert!(pop3_oauth_dbg.contains("pop3-oauth@example.com"));
+    assert!(pop3_oauth_dbg.contains("[REDACTED]"));
+    assert!(!pop3_oauth_dbg.contains("pop3-secret-bearer-token"));
+
+    assert_eq!(format!("{:?}", SmtpAuth::None), "None");
+
+    let smtp_plain = SmtpAuth::Plain {
+        username: "smtp-plain@example.com".to_owned(),
+        password: "smtp-plain-secret-password".to_owned(),
+    };
+    let smtp_plain_dbg = format!("{smtp_plain:?}");
+    assert!(smtp_plain_dbg.contains("smtp-plain@example.com"));
+    assert!(smtp_plain_dbg.contains("[REDACTED]"));
+    assert!(!smtp_plain_dbg.contains("smtp-plain-secret-password"));
+
+    let smtp_login = SmtpAuth::Login {
+        username: "smtp-login@example.com".to_owned(),
+        password: "smtp-login-secret-password".to_owned(),
+    };
+    let smtp_login_dbg = format!("{smtp_login:?}");
+    assert!(smtp_login_dbg.contains("smtp-login@example.com"));
+    assert!(smtp_login_dbg.contains("[REDACTED]"));
+    assert!(!smtp_login_dbg.contains("smtp-login-secret-password"));
+
+    let smtp_oauth = SmtpAuth::XOAuth2 {
+        username: "smtp-oauth@example.com".to_owned(),
+        access_token: "smtp-secret-bearer-token".to_owned(),
+    };
+    let smtp_oauth_dbg = format!("{smtp_oauth:?}");
+    assert!(smtp_oauth_dbg.contains("smtp-oauth@example.com"));
+    assert!(smtp_oauth_dbg.contains("[REDACTED]"));
+    assert!(!smtp_oauth_dbg.contains("smtp-secret-bearer-token"));
+
+    let mut headers = BTreeMap::new();
+    headers.insert(
+        "Authorization".to_owned(),
+        "Bearer resend-secret-1".to_owned(),
+    );
+    headers.insert(
+        "X-Postmark-Server-Token".to_owned(),
+        "pm-server-secret-2".to_owned(),
+    );
+    headers.insert("X-API-Key".to_owned(), "x-api-secret-3".to_owned());
+    headers.insert("Api-Key".to_owned(), "api-key-secret-4".to_owned());
+    headers.insert(
+        "PROXY-AUTHORIZATION".to_owned(),
+        "Basic proxy-secret-5".to_owned(),
+    );
+    headers.insert("X-Request-Id".to_owned(), "req-safe-visible".to_owned());
+
+    let req = HttpRelayRequest {
+        method: reqwest::Method::POST,
+        url: url::Url::parse("https://api.example.com/emails").unwrap(),
+        headers,
+        content_type: "application/json".to_owned(),
+        body: b"{\"secret_body\":true}".to_vec(),
+    };
+    let req_dbg = format!("{req:?}");
+    for secret in [
+        "resend-secret-1",
+        "pm-server-secret-2",
+        "x-api-secret-3",
+        "api-key-secret-4",
+        "proxy-secret-5",
+    ] {
+        assert!(
+            !req_dbg.contains(secret),
+            "HttpRelayRequest Debug leaked sensitive header secret '{secret}': {req_dbg}"
+        );
+    }
+    assert!(req_dbg.contains("[REDACTED]"));
+    assert!(req_dbg.contains("X-Request-Id"));
+    assert!(req_dbg.contains("req-safe-visible"));
 }

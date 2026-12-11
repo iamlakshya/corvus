@@ -3,13 +3,10 @@
 
 use std::sync::Arc;
 
-use async_trait::async_trait;
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use engine::{DriverCtx, DriverError, DriverResult};
 use reqwest::Method;
 use reqwest::header::HeaderValue;
-use runtime_net::{NetError, TokenBroker, TokenRefreshBackend};
+use runtime_net::http_util::{build_basic_auth_header, build_bearer_auth_header};
 use url::Url;
 
 use crate::session::validate_http_url;
@@ -18,47 +15,7 @@ use crate::session::validate_http_url;
 pub const MAX_LAST_EVENT_ID_BYTES: usize = 4096;
 
 /// Object-safe bridge to [`runtime_net::TokenBroker`] for single-flight OAuth token refresh.
-#[async_trait]
-pub trait JmapTokenProvider: Send + Sync {
-    /// Returns a fresh OAuth access token for `(account_key, audience_key)`.
-    async fn get_access_token(
-        &self,
-        account_key: &str,
-        audience_key: &str,
-    ) -> Result<String, NetError>;
-
-    /// Invalidates `rejected_token` (if still cached) and mints a replacement token.
-    async fn refresh_after_rejection(
-        &self,
-        account_key: &str,
-        audience_key: &str,
-        rejected_token: &str,
-    ) -> Result<String, NetError>;
-}
-
-#[async_trait]
-impl<B: TokenRefreshBackend + 'static> JmapTokenProvider for TokenBroker<B> {
-    async fn get_access_token(
-        &self,
-        account_key: &str,
-        audience_key: &str,
-    ) -> Result<String, NetError> {
-        let grant = self.get_token(account_key, audience_key).await?;
-        Ok(grant.access_token)
-    }
-
-    async fn refresh_after_rejection(
-        &self,
-        account_key: &str,
-        audience_key: &str,
-        rejected_token: &str,
-    ) -> Result<String, NetError> {
-        let grant =
-            TokenBroker::refresh_after_rejection(self, account_key, audience_key, rejected_token)
-                .await?;
-        Ok(grant.access_token)
-    }
-}
+pub use runtime_net::OAuthTokenProvider as JmapTokenProvider;
 
 /// Authentication strategy for JMAP HTTP and EventSource requests.
 #[derive(Clone)]
@@ -102,11 +59,20 @@ impl JmapAuth {
     /// for single-flight `401` invalidation.
     pub(crate) async fn build_header(&self) -> DriverResult<(HeaderValue, Option<String>)> {
         let (header_str, oauth_token) = match self {
-            Self::Bearer(token) => (format!("Bearer {token}"), None),
-            Self::Basic { username, password } => {
-                let encoded = BASE64_STANDARD.encode(format!("{username}:{password}"));
-                (format!("Basic {encoded}"), None)
-            }
+            Self::Bearer(token) => (
+                build_bearer_auth_header(token).map_err(|err| DriverError::InvalidInput {
+                    detail: err.to_string(),
+                })?,
+                None,
+            ),
+            Self::Basic { username, password } => (
+                build_basic_auth_header(username, password).map_err(|err| {
+                    DriverError::InvalidInput {
+                        detail: err.to_string(),
+                    }
+                })?,
+                None,
+            ),
             Self::OAuth {
                 broker,
                 account_key,
@@ -116,7 +82,11 @@ impl JmapAuth {
                     .get_access_token(account_key, audience_key)
                     .await
                     .map_err(DriverError::from)?;
-                (format!("Bearer {token}"), Some(token))
+                let header =
+                    build_bearer_auth_header(&token).map_err(|err| DriverError::InvalidInput {
+                        detail: err.to_string(),
+                    })?;
+                (header, Some(token))
             }
         };
         let value =
@@ -217,5 +187,65 @@ impl JmapHttpTransport for DirectReqwestTransport {
     ) -> DriverResult<reqwest::RequestBuilder> {
         validate_http_url(url, "endpoint")?;
         Ok(self.client.request(method, url.clone()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn basic_auth_enforces_rfc7617_and_rejects_control_chars() {
+        let (hdr, oauth) = JmapAuth::Basic {
+            username: "alice".to_owned(),
+            password: "s3cr3t".to_owned(),
+        }
+        .build_header()
+        .await
+        .expect("valid Basic credentials should succeed");
+        assert_eq!(hdr.to_str().unwrap(), "Basic YWxpY2U6czNjcjN0");
+        assert!(oauth.is_none());
+
+        for (username, password) in [
+            ("alice:bob", "pass"),
+            ("", "pass"),
+            ("alice\r\nX-Injected: 1", "pass"),
+            ("alice\0", "pass"),
+            ("alice", "pass\r\nX-Injected: 1"),
+            ("alice", "pass\0"),
+        ] {
+            let err = JmapAuth::Basic {
+                username: username.to_owned(),
+                password: password.to_owned(),
+            }
+            .build_header()
+            .await
+            .expect_err("invalid Basic credentials must be rejected");
+            assert!(
+                matches!(err, DriverError::InvalidInput { .. }),
+                "expected InvalidInput for ({username:?}, {password:?}), got {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bearer_auth_rejects_empty_whitespace_and_control_chars() {
+        let (hdr, oauth) = JmapAuth::Bearer("tok_123".to_owned())
+            .build_header()
+            .await
+            .expect("valid Bearer token should succeed");
+        assert_eq!(hdr.to_str().unwrap(), "Bearer tok_123");
+        assert!(oauth.is_none());
+
+        for bad in ["", "tok with space", "tok\r\nX-Evil: 1", "tok\0"] {
+            let err = JmapAuth::Bearer(bad.to_owned())
+                .build_header()
+                .await
+                .expect_err("invalid Bearer token must be rejected");
+            assert!(
+                matches!(err, DriverError::InvalidInput { .. }),
+                "expected InvalidInput for Bearer({bad:?}), got {err:?}"
+            );
+        }
     }
 }
