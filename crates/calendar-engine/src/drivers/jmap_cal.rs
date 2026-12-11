@@ -20,7 +20,7 @@ use serde_json::{Map, Value, json};
 use url::Url;
 
 use crate::drivers::{
-    HttpTransport, MAX_RESPONSE_BYTES, body_snippet, check_cancelled, deterministic_calendar_id,
+    HttpTransport, MAX_RESPONSE_BYTES, body_snippet, deterministic_calendar_id,
     deterministic_event_id, map_http_status, parse_base_url, read_bounded_bytes,
 };
 use crate::ical::parse_ics;
@@ -105,7 +105,7 @@ impl JmapCalendarDriver {
         calendar_remote_id: &str,
         since_state: Option<&str>,
     ) -> DriverResult<JmapCalendarSyncOutcome> {
-        check_cancelled(ctx)?;
+        ctx.check_cancelled()?;
         let cal_id = deterministic_calendar_id("jmap_cal", ctx.account_id, calendar_remote_id);
 
         if let Some(state) = since_state.filter(|s| !s.trim().is_empty()) {
@@ -190,7 +190,7 @@ impl JmapCalendarDriver {
         event: &CalendarEvent,
         edited: EditedFields,
     ) -> DriverResult<String> {
-        check_cancelled(ctx)?;
+        ctx.check_cancelled()?;
         let patch = build_jscalendar_patch(event, edited);
         let mut updates = Map::new();
         updates.insert(event_remote_id.to_owned(), Value::Object(patch));
@@ -314,7 +314,7 @@ impl CalendarDriver for JmapCalendarDriver {
     }
 
     async fn sync_calendars(&self, ctx: &DriverCtx) -> DriverResult<Vec<Calendar>> {
-        check_cancelled(ctx)?;
+        ctx.check_cancelled()?;
         let req_body = json!({
             "using": [JMAP_CORE_CAP, JMAP_CALENDARS_CAP],
             "methodCalls": [[
@@ -388,7 +388,7 @@ impl CalendarDriver for JmapCalendarDriver {
         calendar_remote_id: &str,
         event: &CalendarEvent,
     ) -> DriverResult<String> {
-        check_cancelled(ctx)?;
+        ctx.check_cancelled()?;
         if !event.edited_fields.is_empty() && !event.series_uid.is_empty() {
             return self
                 .patch_event_surgical(ctx, &event.series_uid, event, event.edited_fields)
@@ -434,7 +434,7 @@ impl CalendarDriver for JmapCalendarDriver {
         _calendar_remote_id: &str,
         event_remote_id: &str,
     ) -> DriverResult<()> {
-        check_cancelled(ctx)?;
+        ctx.check_cancelled()?;
         let req_body = json!({
             "using": [JMAP_CORE_CAP, JMAP_CALENDARS_CAP],
             "methodCalls": [[
@@ -456,7 +456,7 @@ impl CalendarDriver for JmapCalendarDriver {
         ctx: &DriverCtx,
         outbound: VerifiedOutbound<SchedulingPayload>,
     ) -> DriverResult<()> {
-        check_cancelled(ctx)?;
+        ctx.check_cancelled()?;
         let payload = outbound.into_payload();
         let cal = parse_ics(&payload.ics_content)?;
         let ev = cal

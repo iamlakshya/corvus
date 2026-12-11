@@ -374,15 +374,6 @@ pub(crate) fn append_path_segments(base: &Url, segments: &[&str]) -> DriverResul
     Ok(url)
 }
 
-pub(crate) fn check_cancelled(ctx: &DriverCtx) -> DriverResult<()> {
-    if ctx.cancel.is_cancelled() {
-        return Err(DriverError::Transient {
-            detail: "contacts operation cancelled".to_owned(),
-        });
-    }
-    Ok(())
-}
-
 pub(crate) fn map_http_status(
     status: StatusCode,
     headers: &HeaderMap,
@@ -432,7 +423,7 @@ pub(crate) async fn send_authenticated(
     ctx: &DriverCtx,
     request: AuthHttpRequest<'_>,
 ) -> DriverResult<reqwest::Response> {
-    check_cancelled(ctx)?;
+    ctx.check_cancelled()?;
     let breaker = ctx.runtime.circuit_breaker(endpoint_key);
     breaker.check_allowed().map_err(DriverError::from)?;
 
@@ -440,7 +431,7 @@ pub(crate) async fn send_authenticated(
     let mut refreshed = false;
 
     loop {
-        check_cancelled(ctx)?;
+        ctx.check_cancelled()?;
         let mut req = transport
             .build_request(ctx, request.method.clone(), request.url)?
             .header(reqwest::header::AUTHORIZATION, auth_header.clone());

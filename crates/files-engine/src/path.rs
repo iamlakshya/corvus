@@ -373,13 +373,8 @@ fn derive_deterministic_uuid(
     hasher.update(namespace.as_bytes());
     hasher.update(b":");
     hasher.update(key.as_bytes());
-    let digest = hasher.finalize();
-    let mut bytes = [0u8; 16];
-    bytes.copy_from_slice(&digest[..16]);
-    // Stamp RFC 4122 version 5 + variant 1 bits.
-    bytes[6] = (bytes[6] & 0x0f) | 0x50;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    Uuid::from_bytes(bytes)
+    let digest: [u8; 32] = hasher.finalize().into();
+    core_model::uuid_v5_from_sha256(&digest)
 }
 
 #[cfg(test)]

@@ -25,9 +25,9 @@ use crate::drivers::google_models::{
     GoogleCalendarListResponse, GoogleEventsListResponse, google_event_to_model,
 };
 use crate::drivers::{
-    HttpTransport, MAX_RESPONSE_BYTES, body_snippet, build_api_url, check_cancelled,
-    deterministic_calendar_id, encode_path_segment, map_http_status, parse_base_url,
-    read_bounded_bytes, validate_path_segment,
+    HttpTransport, MAX_RESPONSE_BYTES, body_snippet, build_api_url, deterministic_calendar_id,
+    encode_path_segment, map_http_status, parse_base_url, read_bounded_bytes,
+    validate_path_segment,
 };
 use crate::edit_ics::build_google_event_patch;
 use crate::ical::parse_ics;
@@ -135,7 +135,7 @@ impl GoogleCalendarHybridDriver {
         calendar_remote_id: &str,
         sync_token: Option<&str>,
     ) -> DriverResult<GoogleCalendarSyncOutcome> {
-        check_cancelled(ctx)?;
+        ctx.check_cancelled()?;
         match self
             .fetch_events_pages(ctx, calendar_remote_id, sync_token)
             .await
@@ -163,7 +163,7 @@ impl GoogleCalendarHybridDriver {
         event: &CalendarEvent,
         edited: EditedFields,
     ) -> DriverResult<String> {
-        check_cancelled(ctx)?;
+        ctx.check_cancelled()?;
         validate_path_segment("Google calendar ID", calendar_remote_id)?;
         validate_path_segment("Google event ID", event_remote_id)?;
         let url = build_api_url(
@@ -209,7 +209,7 @@ impl GoogleCalendarHybridDriver {
         let mut deleted_remote_ids = Vec::new();
 
         loop {
-            check_cancelled(ctx).map_err(EventsSyncError::Driver)?;
+            ctx.check_cancelled().map_err(EventsSyncError::Driver)?;
             let mut query: Vec<(&str, &str)> = Vec::with_capacity(2);
             if let Some(st) = sync_token.filter(|s| !s.trim().is_empty()) {
                 query.push(("syncToken", st));
@@ -347,13 +347,13 @@ impl CalendarDriver for GoogleCalendarHybridDriver {
     }
 
     async fn sync_calendars(&self, ctx: &DriverCtx) -> DriverResult<Vec<Calendar>> {
-        check_cancelled(ctx)?;
+        ctx.check_cancelled()?;
         let now = Utc::now();
         let mut calendars = Vec::new();
         let mut pager = PageTokenGuard::new("Google calendarList", 50);
 
         loop {
-            check_cancelled(ctx)?;
+            ctx.check_cancelled()?;
             let query: Vec<(&str, &str)> = pager
                 .current()
                 .map(|pt| vec![("pageToken", pt)])
@@ -412,7 +412,7 @@ impl CalendarDriver for GoogleCalendarHybridDriver {
         calendar_remote_id: &str,
         event: &CalendarEvent,
     ) -> DriverResult<String> {
-        check_cancelled(ctx)?;
+        ctx.check_cancelled()?;
         if !event.edited_fields.is_empty() && !event.series_uid.is_empty() {
             return self
                 .patch_event_surgical(
@@ -459,7 +459,7 @@ impl CalendarDriver for GoogleCalendarHybridDriver {
         calendar_remote_id: &str,
         event_remote_id: &str,
     ) -> DriverResult<()> {
-        check_cancelled(ctx)?;
+        ctx.check_cancelled()?;
         validate_path_segment("Google calendar ID", calendar_remote_id)?;
         validate_path_segment("Google event ID", event_remote_id)?;
         let url = build_api_url(
@@ -489,7 +489,7 @@ impl CalendarDriver for GoogleCalendarHybridDriver {
         ctx: &DriverCtx,
         outbound: VerifiedOutbound<SchedulingPayload>,
     ) -> DriverResult<()> {
-        check_cancelled(ctx)?;
+        ctx.check_cancelled()?;
         let payload = outbound.into_payload();
         let cal = parse_ics(&payload.ics_content)?;
         let ev = cal

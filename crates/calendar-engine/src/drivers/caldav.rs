@@ -24,7 +24,7 @@ use url::Url;
 use crate::drivers::caldav_xml::{parse_multistatus, parse_multistatus_with_token};
 
 use crate::drivers::{
-    HttpTransport, MAX_ERROR_BODY_BYTES, MAX_RESPONSE_BYTES, body_snippet, check_cancelled,
+    HttpTransport, MAX_ERROR_BODY_BYTES, MAX_RESPONSE_BYTES, body_snippet,
     deterministic_calendar_id, deterministic_event_id, encode_path_segment, map_http_status,
     parse_base_url, read_bounded_bytes, validate_caldav_href, validate_header_value,
     validate_path_segment,
@@ -126,7 +126,7 @@ impl CalDavDriver {
     /// Runs `PROPFIND Depth: 0` discovery for `current-user-principal`, `calendar-home-set`,
     /// and RFC 6638 `schedule-outbox-URL`.
     pub async fn discover_home_and_outbox(&self, ctx: &DriverCtx) -> DriverResult<CalDavDiscovery> {
-        check_cancelled(ctx)?;
+        ctx.check_cancelled()?;
         let body = r#"<?xml version="1.0" encoding="utf-8"?>
 <D:propfind xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
   <D:prop>
@@ -212,7 +212,7 @@ impl CalDavDriver {
         calendar_href: &str,
         sync_token: Option<&str>,
     ) -> DriverResult<CalDavSyncOutcome> {
-        check_cancelled(ctx)?;
+        ctx.check_cancelled()?;
         let cal_url = self.resolve_href(calendar_href)?;
         let calendar_id = deterministic_calendar_id("caldav", ctx.account_id, calendar_href);
 
@@ -286,7 +286,7 @@ impl CalDavDriver {
         raw_ics: &str,
         if_match_etag: Option<&str>,
     ) -> DriverResult<Option<String>> {
-        check_cancelled(ctx)?;
+        ctx.check_cancelled()?;
         let url = self.resolve_href(event_href)?;
         let mut req = self
             .prepare_authenticated(ctx, Method::PUT, &url)?
@@ -477,7 +477,7 @@ impl CalendarDriver for CalDavDriver {
         calendar_remote_id: &str,
         event: &CalendarEvent,
     ) -> DriverResult<String> {
-        check_cancelled(ctx)?;
+        ctx.check_cancelled()?;
         let _ = self.resolve_href(calendar_remote_id)?;
         validate_path_segment("event UID", &event.series_uid)?;
         let base = calendar_remote_id.trim_end_matches('/');
@@ -507,7 +507,7 @@ impl CalendarDriver for CalDavDriver {
         calendar_remote_id: &str,
         event_remote_id: &str,
     ) -> DriverResult<()> {
-        check_cancelled(ctx)?;
+        ctx.check_cancelled()?;
         let href = if event_remote_id.starts_with('/') || event_remote_id.starts_with("http") {
             event_remote_id.to_owned()
         } else {
@@ -539,7 +539,7 @@ impl CalendarDriver for CalDavDriver {
         ctx: &DriverCtx,
         outbound: VerifiedOutbound<SchedulingPayload>,
     ) -> DriverResult<()> {
-        check_cancelled(ctx)?;
+        ctx.check_cancelled()?;
         let outbox_href = {
             let guard = self
                 .cached_outbox

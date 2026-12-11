@@ -200,16 +200,8 @@ pub(crate) async fn read_body_capped(
 }
 
 /// Reads at most 8 KiB of an HTTP error response body as a lossy UTF-8 diagnostic string.
-pub(crate) async fn read_error_snippet(mut resp: reqwest::Response) -> String {
-    let mut out = Vec::new();
-    while let Ok(Some(chunk)) = resp.chunk().await {
-        let remaining = MAX_ERROR_BODY_BYTES.saturating_sub(out.len());
-        let take = chunk.len().min(remaining);
-        out.extend_from_slice(&chunk[..take]);
-        if out.len() >= MAX_ERROR_BODY_BYTES {
-            break;
-        }
-    }
+pub(crate) async fn read_error_snippet(resp: reqwest::Response) -> String {
+    let out = http_util::read_truncated_bytes(resp, MAX_ERROR_BODY_BYTES).await;
     String::from_utf8_lossy(&out).into_owned()
 }
 

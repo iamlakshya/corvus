@@ -83,13 +83,8 @@ fn extract_eml_str(
 }
 
 fn split_rfc5322_headers_and_body(raw: &str) -> (&str, &str) {
-    if let Some(idx) = raw.find("\r\n\r\n") {
-        (&raw[..idx], &raw[idx + 4..])
-    } else if let Some(idx) = raw.find("\n\n") {
-        (&raw[..idx], &raw[idx + 2..])
-    } else {
-        (raw, "")
-    }
+    let (header_end, sep_len) = core_model::find_rfc5322_header_body_split(raw.as_bytes());
+    (&raw[..header_end], &raw[header_end + sep_len..])
 }
 
 fn parse_unfolded_headers(block: &str) -> Vec<(String, String)> {
@@ -170,4 +165,31 @@ fn decode_quoted_printable(input: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_handles_lf_headers_with_crlf_in_body_mixed_and_leading_blank_line() {
+        let lf_with_crlf_body = "Subject: Alpha\nFrom: a@example.com\n\nLine 1\r\n\r\nLine 2";
+        let (h, b) = split_rfc5322_headers_and_body(lf_with_crlf_body);
+        assert_eq!(h, "Subject: Alpha\nFrom: a@example.com");
+        assert_eq!(b, "Line 1\r\n\r\nLine 2");
+
+        let mixed = "Subject: Mixed\r\n\nBody text";
+        let (h, b) = split_rfc5322_headers_and_body(mixed);
+        assert_eq!(h, "Subject: Mixed");
+        assert_eq!(b, "Body text");
+
+        let leading_blank = "\r\nBody without headers";
+        let (h, b) = split_rfc5322_headers_and_body(leading_blank);
+        assert_eq!(h, "");
+        assert_eq!(b, "Body without headers");
+
+        let extracted = extract_eml_text(lf_with_crlf_body.as_bytes(), 4096);
+        assert!(extracted.contains("Subject: Alpha\n"));
+        assert!(extracted.contains("Line 1\r\n\r\nLine 2"));
+    }
 }

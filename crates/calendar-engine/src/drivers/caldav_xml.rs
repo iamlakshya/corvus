@@ -6,6 +6,7 @@ use quick_xml::events::Event;
 
 const MAX_CALDAV_XML_DEPTH: usize = 64;
 const MAX_CALDAV_XML_TEXT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CALDAV_RESPONSES: usize = 100_000;
 
 #[derive(Debug, Default)]
 pub(crate) struct DavResponse {
@@ -169,6 +170,13 @@ pub(crate) fn parse_multistatus_with_token(
                 if local == "response"
                     && let Some(finished) = cur.take()
                 {
+                    if responses.len() >= MAX_CALDAV_RESPONSES {
+                        return Err(DriverError::InvalidInput {
+                            detail: format!(
+                                "CalDAV multistatus exceeded {MAX_CALDAV_RESPONSES} responses"
+                            ),
+                        });
+                    }
                     responses.push(finished);
                 }
                 let _ = stack.pop();
@@ -226,6 +234,20 @@ mod tests {
         assert!(matches!(
             parse_multistatus(&huge_text),
             Err(DriverError::InvalidInput { ref detail }) if detail.contains("exceeded")
+        ));
+    }
+
+    #[test]
+    fn rejects_excessive_response_count() {
+        let mut xml = String::with_capacity(64 + (MAX_CALDAV_RESPONSES + 1) * 21);
+        xml.push_str("<D:multistatus>");
+        for _ in 0..=MAX_CALDAV_RESPONSES {
+            xml.push_str("<response></response>");
+        }
+        xml.push_str("</D:multistatus>");
+        assert!(matches!(
+            parse_multistatus(&xml),
+            Err(DriverError::InvalidInput { ref detail }) if detail.contains("responses")
         ));
     }
 }

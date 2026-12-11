@@ -82,16 +82,6 @@ impl HttpTransport {
     }
 }
 
-/// Checks cancellation token on `ctx`.
-pub fn check_cancelled(ctx: &DriverCtx) -> DriverResult<()> {
-    if ctx.cancel.is_cancelled() {
-        return Err(DriverError::Transient {
-            detail: "calendar driver operation cancelled".to_owned(),
-        });
-    }
-    Ok(())
-}
-
 /// Validates and parses an HTTP(S) base URL without embedded credentials.
 pub fn parse_base_url(provider: &str, raw: &str) -> DriverResult<Url> {
     http_util::parse_http_base_url(raw).map_err(|err| DriverError::InvalidInput {
@@ -252,12 +242,8 @@ fn derive_v5_uuid(provider: &str, account_id: AccountId, kind: &str, remote_id: 
     hasher.update(account_id.as_uuid().as_bytes());
     hasher.update(b":");
     hasher.update(remote_id.as_bytes());
-    let digest = hasher.finalize();
-    let mut bytes = [0u8; 16];
-    bytes.copy_from_slice(&digest[..16]);
-    bytes[6] = (bytes[6] & 0x0f) | 0x50;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    Uuid::from_bytes(bytes)
+    let digest: [u8; 32] = hasher.finalize().into();
+    core_model::uuid_v5_from_sha256(&digest)
 }
 
 /// Extracts a bounded UTF-8 error snippet (<= 256 chars) from an HTTP response body.

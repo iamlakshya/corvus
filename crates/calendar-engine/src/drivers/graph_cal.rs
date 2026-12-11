@@ -27,9 +27,9 @@ use crate::drivers::graph_models::{
     GraphCalendarsResponse, GraphDeltaResponse, graph_event_to_model,
 };
 use crate::drivers::{
-    HttpTransport, MAX_RESPONSE_BYTES, body_snippet, build_api_url, check_cancelled,
-    deterministic_calendar_id, encode_path_segment, map_http_status, parse_base_url,
-    read_bounded_bytes, validate_path_segment, validate_same_origin,
+    HttpTransport, MAX_RESPONSE_BYTES, body_snippet, build_api_url, deterministic_calendar_id,
+    encode_path_segment, map_http_status, parse_base_url, read_bounded_bytes,
+    validate_path_segment, validate_same_origin,
 };
 use crate::edit_ics::build_graph_event_patch;
 use crate::ical::parse_ics;
@@ -158,7 +158,7 @@ impl GraphCalendarDriver {
         calendar_remote_id: &str,
         delta_link: Option<&str>,
     ) -> DriverResult<GraphCalendarSyncOutcome> {
-        check_cancelled(ctx)?;
+        ctx.check_cancelled()?;
         match self
             .run_delta_loop(ctx, calendar_remote_id, delta_link)
             .await
@@ -184,7 +184,7 @@ impl GraphCalendarDriver {
         event: &CalendarEvent,
         edited: EditedFields,
     ) -> DriverResult<String> {
-        check_cancelled(ctx)?;
+        ctx.check_cancelled()?;
         validate_path_segment("Graph event ID", event_remote_id)?;
         let url = build_api_url(
             &self.base_url,
@@ -223,7 +223,7 @@ impl GraphCalendarDriver {
         comment: Option<&str>,
         send_response: bool,
     ) -> DriverResult<()> {
-        check_cancelled(ctx)?;
+        ctx.check_cancelled()?;
         validate_path_segment("Graph event ID", event_remote_id)?;
         let url = build_api_url(
             &self.base_url,
@@ -298,7 +298,7 @@ impl GraphCalendarDriver {
         let mut finished = false;
 
         for _ in 0..200 {
-            check_cancelled(ctx).map_err(DeltaError::Driver)?;
+            ctx.check_cancelled().map_err(DeltaError::Driver)?;
             let resp = self
                 .config
                 .transport
@@ -443,7 +443,7 @@ impl CalendarDriver for GraphCalendarDriver {
     }
 
     async fn sync_calendars(&self, ctx: &DriverCtx) -> DriverResult<Vec<Calendar>> {
-        check_cancelled(ctx)?;
+        ctx.check_cancelled()?;
         let now = Utc::now();
         let mut calendars = Vec::new();
         let mut next_url = build_api_url(
@@ -455,7 +455,7 @@ impl CalendarDriver for GraphCalendarDriver {
         let mut finished = false;
 
         for _ in 0..50 {
-            check_cancelled(ctx)?;
+            ctx.check_cancelled()?;
             let bytes = self
                 .send_json(ctx, Method::GET, &next_url, None, "calendar", "calendars")
                 .await?;
@@ -525,7 +525,7 @@ impl CalendarDriver for GraphCalendarDriver {
         calendar_remote_id: &str,
         event: &CalendarEvent,
     ) -> DriverResult<String> {
-        check_cancelled(ctx)?;
+        ctx.check_cancelled()?;
         if !event.edited_fields.is_empty() && !event.series_uid.is_empty() {
             return self
                 .patch_event_surgical(ctx, &event.series_uid, event, event.edited_fields)
@@ -566,7 +566,7 @@ impl CalendarDriver for GraphCalendarDriver {
         _calendar_remote_id: &str,
         event_remote_id: &str,
     ) -> DriverResult<()> {
-        check_cancelled(ctx)?;
+        ctx.check_cancelled()?;
         validate_path_segment("Graph event ID", event_remote_id)?;
         let url = build_api_url(
             &self.base_url,
@@ -595,7 +595,7 @@ impl CalendarDriver for GraphCalendarDriver {
         ctx: &DriverCtx,
         outbound: VerifiedOutbound<SchedulingPayload>,
     ) -> DriverResult<()> {
-        check_cancelled(ctx)?;
+        ctx.check_cancelled()?;
         let payload = outbound.into_payload();
         let cal = parse_ics(&payload.ics_content)?;
         let ev = cal

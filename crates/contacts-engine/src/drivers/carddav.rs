@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::drivers::carddav_xml::{
-    DavResponse, extract_etag, parse_multistatus_xml, parse_top_level_sync_token,
+    DavResponse, extract_etag, parse_multistatus_with_token, parse_multistatus_xml,
 };
 
 use crate::drivers::{
@@ -538,8 +538,8 @@ impl CardDavDriver {
                 book_url.path(),
             )));
         }
-        let next_token = parse_top_level_sync_token(&xml);
-        let items = parse_multistatus_xml(&xml).map_err(SyncCollectionErr::Driver)?;
+        let (items, next_token) =
+            parse_multistatus_with_token(&xml).map_err(SyncCollectionErr::Driver)?;
         Ok((items, next_token))
     }
 
