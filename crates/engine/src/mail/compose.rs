@@ -454,7 +454,7 @@ impl ScopedMail {
         .await
     }
 
-    /// Sends an existing mutable [`Draft`] and removes it once dispatched.
+    /// Sends an existing mutable [`core_model::Draft`] and removes it once dispatched.
     pub async fn send_draft(
         &self,
         draft_id: DraftId,

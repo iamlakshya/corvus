@@ -429,6 +429,24 @@ pub(crate) async fn send_authenticated(
     let breaker = ctx.runtime.circuit_breaker(endpoint_key);
     breaker.check_allowed().map_err(DriverError::from)?;
 
+    let mut validated_headers = Vec::with_capacity(request.headers.len());
+    for (k, v) in request.headers {
+        let name = reqwest::header::HeaderName::from_bytes(k.as_bytes()).map_err(|err| {
+            DriverError::InvalidInput {
+                detail: format!("invalid contacts HTTP header name '{k}': {err}"),
+            }
+        })?;
+        http_util::validate_header_value("contacts header", v).map_err(|err| {
+            DriverError::InvalidInput {
+                detail: err.to_string(),
+            }
+        })?;
+        let val = HeaderValue::from_str(v).map_err(|err| DriverError::InvalidInput {
+            detail: format!("invalid contacts HTTP header value for '{k}': {err}"),
+        })?;
+        validated_headers.push((name, val));
+    }
+
     let (mut auth_header, oauth_token) = auth.authorization_header().await?;
     let mut refreshed = false;
 
@@ -437,14 +455,19 @@ pub(crate) async fn send_authenticated(
         let mut req = transport
             .build_request(ctx, request.method.clone(), request.url)?
             .header(reqwest::header::AUTHORIZATION, auth_header.clone());
-        for (k, v) in request.headers {
-            req = req.header(*k, *v);
+        for (name, val) in &validated_headers {
+            req = req.header(name.clone(), val.clone());
         }
         if let Some(payload) = &request.body {
             req = req.body(payload.clone());
         }
 
         let resp = req.send().await.map_err(|err| {
+            if err.is_builder() {
+                return DriverError::InvalidInput {
+                    detail: format!("invalid contacts HTTP request: {}", err.without_url()),
+                };
+            }
             breaker.record_failure();
             DriverError::Transport {
                 detail: format!("contacts HTTP transport error: {}", err.without_url()),

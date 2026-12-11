@@ -56,7 +56,7 @@ pub struct WebDavConfig {
     pub base_url: String,
     /// Space root path containment boundary (defaults to `base_url`'s path if omitted).
     pub root_path: Option<String>,
-    /// Human-readable name for the mounted [`FileSpace`].
+    /// Human-readable name for the mounted [`core_model::FileSpace`].
     pub space_name: String,
     /// Authentication strategy (`Basic`, `Bearer`, `OAuth`, or `None`).
     pub auth: FilesAuth,
@@ -135,7 +135,7 @@ impl WebDavConfig {
     }
 }
 
-/// RFC 4918 / RFC 3744 WebDAV driver implementing [`FilesDriver`] and [`ExtendedFilesDriver`].
+/// RFC 4918 / RFC 3744 WebDAV driver implementing [`engine::FilesDriver`] and [`ExtendedFilesDriver`].
 #[derive(Clone)]
 pub struct WebDavFilesDriver {
     pub(crate) base_url: Url,

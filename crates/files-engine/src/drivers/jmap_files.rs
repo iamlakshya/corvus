@@ -1,5 +1,5 @@
 //! JMAP `FileNode` (`urn:ietf:params:jmap:filenode` / `urn:ietf:params:jmap:blob`)
-//! [`engine::FilesDriver`] and [`ExtendedFilesDriver`] implementation.
+//! [`engine::FilesDriver`] and [`crate::drivers::ExtendedFilesDriver`] implementation.
 //!
 //! Supports `FileNode/changes` (with `cannotCalculateChanges` fallback), `FileNode/get`,
 //! `FileNode/query`, `FileNode/set` (folder/file creation, move, rename, `blobId`-dedup copy,
@@ -139,7 +139,7 @@ pub struct JmapFileNodeChanges {
     pub destroyed: Vec<String>,
 }
 
-/// JMAP `FileNode` driver implementing [`FilesDriver`] and [`ExtendedFilesDriver`].
+/// JMAP `FileNode` driver implementing [`engine::FilesDriver`] and [`crate::drivers::ExtendedFilesDriver`].
 #[derive(Debug, Clone)]
 pub struct JmapFilesDriver {
     pub(crate) client: Arc<JmapClient>,

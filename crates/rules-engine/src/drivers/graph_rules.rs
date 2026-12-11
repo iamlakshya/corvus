@@ -156,7 +156,7 @@ impl GraphRulesDriver {
     }
 
     /// Lists inbox message rules via `GET /v1.0/me/mailFolders/inbox/messageRules`,
-    /// following same-origin `@odata.nextLink` pages within [`MAX_GRAPH_RULE_PAGES`].
+    /// following same-origin `@odata.nextLink` pages within `MAX_GRAPH_RULE_PAGES`.
     pub async fn list_raw_rules(
         &self,
         ctx: &DriverCtx,

@@ -1,7 +1,7 @@
 //! Dynamic permission-filtered MCP tool catalog and execution handlers over [`ScopedWorkspace`].
 //!
 //! Every tool advertised by `tools/list` is dynamically gated by the caller's
-//! resolved [`EffectivePermissions`] and [`SendMode`], and every tool returning
+//! resolved [`core_model::EffectivePermissions`] and [`SendMode`], and every tool returning
 //! untrusted email data wraps it in per-response CSPRNG spotlighting delimiters.
 
 use core_model::{

@@ -42,6 +42,8 @@ pub struct RemoteProblem {
 /// Client error returned by `mailctl` API operations.
 #[derive(Debug, Error)]
 pub enum ApiClientError {
+    #[error("invalid client input: {0}")]
+    InvalidInput(String),
     #[error("HTTP transport error: {0}")]
     Transport(String),
     #[error("API error {status} ({error_code}): {detail}")]
@@ -69,6 +71,7 @@ impl ApiClientError {
                 409 | 429 => EXIT_CONFLICT_OR_RATE_LIMIT,
                 _ => EXIT_SERVER_OR_TRANSPORT,
             },
+            Self::InvalidInput(_) => EXIT_USAGE_OR_VALIDATION,
             Self::Transport(_) | Self::Json(_) | Self::Io(_) => EXIT_SERVER_OR_TRANSPORT,
         }
     }
@@ -112,7 +115,9 @@ impl CorvusClient {
         let url = format!("{}{path}", self.base_url);
         let mut req = self.http.request(method, &url);
         if let Some(tok) = &self.token {
-            req = req.bearer_auth(tok);
+            let auth_val = runtime_net::http_util::build_bearer_auth_header_value(tok)
+                .map_err(|e| ApiClientError::InvalidInput(e.to_string()))?;
+            req = req.header(reqwest::header::AUTHORIZATION, auth_val);
         }
         if let Some(key) = idempotency_key {
             req = req.header("Idempotency-Key", key);
@@ -189,7 +194,9 @@ impl CorvusClient {
             .query(&query_pairs)
             .header("Accept", "text/event-stream");
         if let Some(tok) = &self.token {
-            req = req.bearer_auth(tok);
+            let auth_val = runtime_net::http_util::build_bearer_auth_header_value(tok)
+                .map_err(|e| ApiClientError::InvalidInput(e.to_string()))?;
+            req = req.header(reqwest::header::AUTHORIZATION, auth_val);
         }
         if let Some(seq) = after_seq {
             req = req.header("Last-Event-ID", seq.to_string());

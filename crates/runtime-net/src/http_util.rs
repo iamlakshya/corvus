@@ -214,10 +214,7 @@ pub fn validate_header_value(label: &'static str, value: &str) -> Result<(), Htt
             detail: "must not be empty".to_owned(),
         });
     }
-    if value
-        .bytes()
-        .any(|b| b == b'\r' || b == b'\n' || b == 0 || (b < 0x20 && b != b'\t') || b == 0x7f)
-    {
+    if value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
         return Err(HttpUtilError::InvalidHeaderValue {
             label,
             detail: "control characters are forbidden".to_owned(),
@@ -318,9 +315,7 @@ pub fn build_bearer_auth_header_value(
 /// Strips ASCII control characters (`< 0x20` or `0x7f`) from untrusted strings.
 #[must_use]
 pub fn strip_control_chars(raw: &str) -> String {
-    raw.chars()
-        .filter(|&c| !c.is_control() && c != '\0')
-        .collect()
+    raw.chars().filter(|&c| !c.is_control()).collect()
 }
 
 /// Streams an HTTP response body into memory while enforcing a hard byte cap

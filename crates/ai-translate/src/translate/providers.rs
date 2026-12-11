@@ -201,11 +201,7 @@ impl DeepLProvider {
         transport: Arc<dyn TranslationHttpTransport>,
     ) -> Result<Self, AiTranslateError> {
         validate_base_url(&config.base_url)?;
-        if config.api_key.trim().is_empty() {
-            return Err(AiTranslateError::InvalidInput(
-                "DeepL api_key must not be empty".to_owned(),
-            ));
-        }
+        validate_deepl_api_key(&config.api_key)?;
         Ok(Self { config, transport })
     }
 }
@@ -272,6 +268,7 @@ impl TranslationProvider for DeepLProvider {
             );
         }
 
+        validate_deepl_api_key(&self.config.api_key)?;
         let headers = vec![(
             "Authorization".to_owned(),
             format!("DeepL-Auth-Key {}", self.config.api_key),
@@ -649,21 +646,23 @@ fn ensure_batch_len(
     Ok(())
 }
 
-pub(crate) fn validate_base_url(base: &str) -> Result<Url, AiTranslateError> {
-    let url = Url::parse(base.trim())
-        .map_err(|err| AiTranslateError::InvalidInput(format!("invalid base URL: {err}")))?;
-    if !matches!(url.scheme(), "http" | "https") {
-        return Err(AiTranslateError::InvalidInput(format!(
-            "unsupported URL scheme '{}'",
-            url.scheme()
-        )));
-    }
-    if url.host().is_none() {
+fn validate_deepl_api_key(api_key: &str) -> Result<(), AiTranslateError> {
+    if api_key.is_empty() {
         return Err(AiTranslateError::InvalidInput(
-            "base URL must include a host".to_owned(),
+            "DeepL api_key must not be empty".to_owned(),
         ));
     }
-    Ok(url)
+    if api_key.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err(AiTranslateError::InvalidInput(
+            "DeepL api_key must not contain whitespace or control characters".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_base_url(base: &str) -> Result<Url, AiTranslateError> {
+    runtime_net::http_util::parse_http_base_url(base.trim())
+        .map_err(|err| AiTranslateError::InvalidInput(err.to_string()))
 }
 
 /// Returns `true` iff `url_str` targets a strictly local/self-hosted endpoint

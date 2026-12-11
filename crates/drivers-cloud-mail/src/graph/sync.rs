@@ -78,7 +78,7 @@ pub struct GraphDeltaPage {
     pub recovered_from_410: bool,
 }
 
-/// Structured Graph message metadata returned by [`GraphMailDriver::fetch_message_metadata`].
+/// Structured Graph message metadata returned by [`crate::graph::GraphMailDriver::fetch_message_metadata`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GraphMessageMetadata {
     pub id: String,

@@ -1,4 +1,4 @@
-//! RFC 8620 JMAP HTTP client built on `runtime-net`'s [`EndpointRuntime`]:
+//! RFC 8620 JMAP HTTP client built on `runtime-net`'s [`runtime_net::EndpointRuntime`]:
 //! SSRF-validated transport, session endpoint origin/downgrade validation,
 //! Bearer / Basic / OAuth `TokenBroker` auth with single-flight 401 refresh,
 //! circuit-breaker & quota pacing, RFC 9110 `Retry-After` handling, blob upload/streaming
@@ -495,6 +495,22 @@ impl JmapClient {
             _ => None,
         };
 
+        let validated_content_type = match &payload {
+            RequestPayload::Post { content_type, .. } => {
+                runtime_net::http_util::validate_header_value("content-type", content_type)
+                    .map_err(|e| DriverError::InvalidInput {
+                        detail: e.to_string(),
+                    })?;
+                let hdr = reqwest::header::HeaderValue::from_str(content_type).map_err(|e| {
+                    DriverError::InvalidInput {
+                        detail: format!("invalid JMAP Content-Type header: {e}"),
+                    }
+                })?;
+                Some(hdr)
+            }
+            _ => None,
+        };
+
         let mut auth_refreshed = false;
         let mut rate_limit_attempt = 0u32;
 
@@ -521,8 +537,11 @@ impl JmapClient {
 
             match &payload {
                 RequestPayload::Get => {}
-                RequestPayload::Post { content_type, body } => {
-                    req = req.header(CONTENT_TYPE, *content_type).body(body.clone());
+                RequestPayload::Post { body, .. } => {
+                    if let Some(ref ct) = validated_content_type {
+                        req = req.header(CONTENT_TYPE, ct.clone());
+                    }
+                    req = req.body(body.clone());
                 }
                 RequestPayload::EventStream { .. } => {
                     req = req.header(ACCEPT, "text/event-stream");
@@ -550,7 +569,13 @@ impl JmapClient {
             let resp = match send_res {
                 Ok(r) => r,
                 Err(err) => {
+                    let is_builder = err.is_builder();
                     let err = err.without_url();
+                    if is_builder {
+                        return Err(DriverError::InvalidInput {
+                            detail: format!("invalid JMAP HTTP request: {err}"),
+                        });
+                    }
                     breaker.record_failure();
                     if semantics == DispatchSemantics::SubmissionOnce {
                         return Err(DriverError::AmbiguousSend {

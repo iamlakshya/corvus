@@ -5,8 +5,8 @@
 //! Provides:
 //! - RFC 8620 session discovery (`/.well-known/jmap` or explicit session URL), capability
 //!   introspection, RFC 6570 URI template expansion, and `#resultOf` batched method calls.
-//! - Hardened networking on `runtime-net` [`EndpointRuntime`] (SSRF-enforced HTTP client,
-//!   Bearer/Basic/OAuth [`TokenBroker`] auth, circuit breakers, quota pacing, and `Retry-After`).
+//! - Hardened networking on `runtime-net` [`runtime_net::EndpointRuntime`] (SSRF-enforced HTTP client,
+//!   Bearer/Basic/OAuth [`runtime_net::TokenBroker`] auth, circuit breakers, quota pacing, and `Retry-After`).
 //! - RFC 8621 `Mailbox/get`/`set`/`changes` hierarchy + role mapping, `Email/changes` delta sync
 //!   with `cannotCalculateChanges` fallback, chunked `Email/get` with MIME `bodyStructure` /
 //!   attachments / blob streaming, `Email/set` keyword & `mailboxIds` mutations, and `Email/query`
@@ -14,7 +14,7 @@
 //! - RFC 8621 `Identity/get` discovery with exact-match precedence + strict domain-boundary
 //!   wildcard matching (`*@example.com`), `EmailSubmission/set` with atomic `onSuccessUpdateEmail`,
 //!   `HOLDFOR` delayed sends (clamped to `maxDelayedSend`) + cancellation, and crash-safe
-//!   [`DriverError::AmbiguousSend`] handling.
+//!   [`engine::DriverError::AmbiguousSend`] handling.
 //! - RFC 8620 `EventSource` SSE push stream emitting `StateChange` wakeups with exponential
 //!   backoff + jitter and `Last-Event-ID` resumption.
 
@@ -96,7 +96,7 @@ impl JmapDriverConfig {
         }
     }
 
-    /// Creates a [`JmapDriverConfig`] authenticated via `runtime-net` [`TokenBroker`].
+    /// Creates a [`JmapDriverConfig`] authenticated via `runtime-net` [`runtime_net::TokenBroker`].
     #[must_use]
     pub fn oauth(
         session_url: impl Into<String>,
