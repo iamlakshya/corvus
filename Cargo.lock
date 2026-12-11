@@ -1264,7 +1264,6 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
- "uuid",
 ]
 
 [[package]]
@@ -1289,7 +1288,6 @@ dependencies = [
  "tokio",
  "tokio-util",
  "url",
- "uuid",
 ]
 
 [[package]]
