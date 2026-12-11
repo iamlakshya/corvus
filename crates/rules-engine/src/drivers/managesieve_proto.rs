@@ -269,11 +269,6 @@ pub fn encode_sasl_plain(username: &str, password: &str) -> DriverResult<String>
 
 /// Builds Google/Microsoft SASL `XOAUTH2` base64 initial response.
 pub fn encode_sasl_xoauth2(username: &str, access_token: &str) -> DriverResult<String> {
-    if username.as_bytes().contains(&0) || access_token.as_bytes().contains(&0) {
-        return Err(DriverError::InvalidInput {
-            detail: "SASL XOAUTH2 inputs must not contain NUL bytes".to_owned(),
-        });
-    }
     runtime_net::build_xoauth2_initial_response(username, access_token).map_err(|err| {
         DriverError::InvalidInput {
             detail: err.to_string(),

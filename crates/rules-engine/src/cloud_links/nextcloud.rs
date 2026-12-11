@@ -15,8 +15,8 @@ use crate::cloud_links::{
     CloudLinkProvider, encode_relative_segments, sanitize_filename, sanitize_relative_folder_path,
 };
 use crate::transport::{
-    HttpAuth, MAX_HTTP_RESPONSE_BYTES, RulesHttpTransport, encode_safe_path_segment, join_base_url,
-    send_checked,
+    HttpAuth, MAX_HTTP_RESPONSE_BYTES, RulesHttpTransport, encode_safe_path_segment,
+    endpoint_key_for_url, join_base_url, send_checked,
 };
 
 /// Configuration for [`NextcloudLinkProvider`].
@@ -129,7 +129,10 @@ impl CloudLinkProvider for NextcloudLinkProvider {
             .apply(put_req)?
             .header(CONTENT_TYPE, content_type)
             .body(payload);
+        let endpoint_key = endpoint_key_for_url("nextcloud", &self.config.base_url);
         send_checked(
+            ctx,
+            &endpoint_key,
             authed_put,
             MAX_HTTP_RESPONSE_BYTES,
             "Nextcloud WebDAV PUT",
@@ -172,6 +175,8 @@ impl CloudLinkProvider for NextcloudLinkProvider {
             .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
             .body(form_body);
         let (_, ocs_bytes) = send_checked(
+            ctx,
+            &endpoint_key,
             authed_ocs,
             MAX_HTTP_RESPONSE_BYTES,
             "Nextcloud OCS share creation",
@@ -233,7 +238,10 @@ impl CloudLinkProvider for NextcloudLinkProvider {
             .apply(req)?
             .header("OCS-APIRequest", "true")
             .header(ACCEPT, "application/json");
+        let endpoint_key = endpoint_key_for_url("nextcloud", &self.config.base_url);
         send_checked(
+            ctx,
+            &endpoint_key,
             authed,
             MAX_HTTP_RESPONSE_BYTES,
             "Nextcloud OCS delete share",

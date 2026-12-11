@@ -15,9 +15,11 @@ use std::sync::Arc;
 use bytes::Bytes;
 use chrono::Utc;
 use engine::{DriverCtx, DriverError, DriverResult};
-use reqwest::header::HeaderMap;
+use reqwest::header::{AUTHORIZATION, HeaderMap};
 use reqwest::{Method, StatusCode};
-use runtime_net::http_util::{HttpUtilError, read_bounded_bytes, read_truncated_bytes};
+use runtime_net::http_util::{
+    HttpUtilError, build_bearer_auth_header_value, read_bounded_bytes, read_truncated_bytes,
+};
 use runtime_net::{TokenBroker, TokenRefreshBackend, compute_rate_limit_backoff};
 use tracing::{debug, warn};
 use url::Url;
@@ -124,6 +126,15 @@ impl<B: TokenRefreshBackend> CloudAuthClient<B> {
             let resp = match req.send().await {
                 Ok(resp) => resp,
                 Err(err) => {
+                    if err.is_builder() {
+                        let err = err.without_url();
+                        return Err(DriverError::InvalidInput {
+                            detail: format!(
+                                "{} HTTP request build error: {err}",
+                                self.provider_name
+                            ),
+                        });
+                    }
                     breaker.record_failure();
                     if self
                         .maybe_backoff_transient(ctx, &mut retry_attempt)
@@ -271,7 +282,9 @@ impl<B: TokenRefreshBackend> CloudAuthClient<B> {
             let resp = match req.send().await {
                 Ok(resp) => resp,
                 Err(err) => {
-                    breaker.record_failure();
+                    if !err.is_builder() {
+                        breaker.record_failure();
+                    }
                     return Err(classify_outbound_send_error(err));
                 }
             };
@@ -356,10 +369,15 @@ impl<B: TokenRefreshBackend> CloudAuthClient<B> {
             .await
             .map_err(DriverError::from)?;
 
+        let auth_header = build_bearer_auth_header_value(&token.access_token).map_err(|err| {
+            DriverError::InvalidInput {
+                detail: format!("invalid {} OAuth access token: {err}", self.provider_name),
+            }
+        })?;
         let mut req = self
             .transport
             .prepare_request(ctx, method, url)?
-            .bearer_auth(&token.access_token);
+            .header(AUTHORIZATION, auth_header);
         for (name, value) in headers {
             req = req.header(*name, *value);
         }

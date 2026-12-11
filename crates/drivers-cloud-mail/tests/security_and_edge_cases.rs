@@ -16,7 +16,8 @@ use core_model::{
     SearchFilterField, SearchMode, SearchQueryAst, SendMode,
 };
 use drivers_cloud_mail::common::{
-    encode_path_segment, ensure_auto_submitted_header, validate_same_origin,
+    classify_outbound_send_error, encode_path_segment, ensure_auto_submitted_header,
+    validate_same_origin,
 };
 use drivers_cloud_mail::gmail::history::{
     GmailHistoryLabelEvent, GmailHistoryMessageEvent, GmailHistoryRecord, GmailMessageRef,
@@ -887,5 +888,101 @@ async fn oversized_4xx_error_pages_map_via_http_status_not_transport_or_ambiguou
         storage.maybe_sent_count(),
         0,
         "oversized 400 MUST NOT transition to MaybeSent"
+    );
+}
+
+#[tokio::test]
+async fn invalid_bearer_token_and_builder_errors_fail_eagerly_with_invalid_input_never_ambiguous() {
+    use async_trait::async_trait;
+    use runtime_net::{NetError, OAuthTokenGrant, TokenBroker, TokenRefreshBackend};
+
+    struct FixedTokenBackend(String);
+
+    #[async_trait]
+    impl TokenRefreshBackend for FixedTokenBackend {
+        async fn refresh_token(
+            &self,
+            _account_key: &str,
+            _audience_key: &str,
+        ) -> Result<OAuthTokenGrant, NetError> {
+            Ok(OAuthTokenGrant::from_raw(
+                self.0.clone(),
+                Utc::now() + chrono::Duration::hours(1),
+                Some("mail.send"),
+                None,
+            ))
+        }
+    }
+
+    let server = MockHttpServer::start(|_req| MockResponse::json(200, serde_json::json!({}))).await;
+
+    for bad_token in ["", "tok with space", "tok\r\nX-Injected: 1", "tok\0nul"] {
+        let broker = Arc::new(TokenBroker::new(Arc::new(FixedTokenBackend(
+            bad_token.to_owned(),
+        ))));
+        let driver = Arc::new(
+            GmailRestDriver::with_http_client(
+                GmailConfig::new("acc-bad-tok")
+                    .with_base_url(server.base_url())
+                    .with_retry_policy(RetryPolicy {
+                        max_retries: 0,
+                        max_inline_sleep: Duration::from_millis(10),
+                        transient_base_delay: Duration::from_millis(10),
+                    }),
+                broker,
+                make_http_client(),
+            )
+            .unwrap(),
+        );
+        let ctx = make_driver_ctx();
+
+        // 1. Idempotent request fails eagerly with InvalidInput without touching server.
+        let list_err = driver.sync_containers(&ctx).await.unwrap_err();
+        assert!(
+            matches!(list_err, DriverError::InvalidInput { .. }),
+            "expected InvalidInput on idempotent call for token {bad_token:?}, got {list_err:?}"
+        );
+
+        // 2. Non-idempotent outbound send fails eagerly with InvalidInput, NEVER AmbiguousSend/MaybeSent.
+        let (engine, storage, account, principal) =
+            make_engine_with_driver(Arc::clone(&driver) as Arc<dyn MailDriver>).await;
+        let mail = engine.scope(&principal).mail(account.id).await.unwrap();
+        let send_err = mail
+            .send_message(SendMailRequest {
+                to: vec![EmailAddress::new("bob@example.com")],
+                subject: "Bad token test".to_owned(),
+                body_markdown: "Should fail before dispatch".to_owned(),
+                ..SendMailRequest::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            !send_err.to_string().contains("ambiguous"),
+            "invalid token {bad_token:?} must never be misclassified as AmbiguousSend: {send_err:?}"
+        );
+        assert_eq!(
+            storage.maybe_sent_count(),
+            0,
+            "invalid token {bad_token:?} must NEVER transition to MaybeSent"
+        );
+    }
+
+    assert!(
+        server.recorded_requests().is_empty(),
+        "invalid bearer tokens must be rejected before any HTTP request is transmitted"
+    );
+
+    // 3. Direct regression on classify_outbound_send_error for reqwest builder errors.
+    let builder_err = make_http_client()
+        .post("http://127.0.0.1:1/send")
+        .header("X-Bad", "val\r\nInjected: 1")
+        .send()
+        .await
+        .unwrap_err();
+    assert!(builder_err.is_builder());
+    let classified = classify_outbound_send_error(builder_err);
+    assert!(
+        matches!(classified, DriverError::InvalidInput { .. }),
+        "builder error must map to InvalidInput, never AmbiguousSend; got {classified:?}"
     );
 }

@@ -196,16 +196,19 @@ impl HttpRelayTransport for RuntimeNetHttpTransport {
         request: HttpRelayRequest,
     ) -> DriverResult<HttpRelayResponse> {
         let method = request.method.clone();
-        let mut builder = ctx
+        let builder = ctx
             .runtime
             .http_client()
             .request(request.method, &request.url)
             .map_err(DriverError::from)?;
-        builder = builder.header(reqwest::header::CONTENT_TYPE, request.content_type);
-        for (name, val) in request.headers {
-            builder = builder.header(name, val);
-        }
-        execute_reqwest(builder, &method, request.body).await
+        execute_reqwest(
+            builder,
+            &method,
+            &request.content_type,
+            request.headers,
+            request.body,
+        )
+        .await
     }
 }
 
@@ -246,25 +249,59 @@ impl HttpRelayTransport for DirectHttpTransport {
         request: HttpRelayRequest,
     ) -> DriverResult<HttpRelayResponse> {
         let method = request.method.clone();
-        let mut builder = self
-            .client
-            .request(request.method, request.url)
-            .header(reqwest::header::CONTENT_TYPE, request.content_type);
-        for (name, val) in request.headers {
-            builder = builder.header(name, val);
-        }
-        execute_reqwest(builder, &method, request.body).await
+        let builder = self.client.request(request.method, request.url);
+        execute_reqwest(
+            builder,
+            &method,
+            &request.content_type,
+            request.headers,
+            request.body,
+        )
+        .await
     }
 }
 
 async fn execute_reqwest(
     builder: reqwest::RequestBuilder,
     method: &reqwest::Method,
+    content_type: &str,
+    headers: BTreeMap<String, String>,
     body: Vec<u8>,
 ) -> DriverResult<HttpRelayResponse> {
-    let resp = match builder.body(body).send().await {
+    let mut header_map = reqwest::header::HeaderMap::new();
+    let ct_val = reqwest::header::HeaderValue::from_str(content_type).map_err(|err| {
+        DriverError::InvalidInput {
+            detail: format!("invalid HTTP MTA relay Content-Type header: {err}"),
+        }
+    })?;
+    header_map.insert(reqwest::header::CONTENT_TYPE, ct_val);
+    for (name, val) in headers {
+        let header_name =
+            reqwest::header::HeaderName::from_bytes(name.as_bytes()).map_err(|err| {
+                DriverError::InvalidInput {
+                    detail: format!("invalid HTTP MTA relay header name '{name}': {err}"),
+                }
+            })?;
+        let mut header_val = reqwest::header::HeaderValue::from_str(&val).map_err(|err| {
+            DriverError::InvalidInput {
+                detail: format!("invalid HTTP MTA relay header '{name}': {err}"),
+            }
+        })?;
+        if is_sensitive_relay_header(&name) {
+            header_val.set_sensitive(true);
+        }
+        header_map.insert(header_name, header_val);
+    }
+
+    let resp = match builder.headers(header_map).body(body).send().await {
         Ok(resp) => resp,
         Err(err) => {
+            if err.is_builder() {
+                let err = err.without_url();
+                return Err(DriverError::InvalidInput {
+                    detail: format!("HTTP MTA relay request build failed: {err}"),
+                });
+            }
             let is_connect = err.is_connect();
             let is_timeout = err.is_timeout();
             let err = err.without_url();
@@ -344,13 +381,14 @@ impl HttpMtaRelay {
         Self { config, transport }
     }
 
-    fn insert_auth_header(&self, headers: &mut BTreeMap<String, String>) {
+    fn insert_auth_header(&self, headers: &mut BTreeMap<String, String>) -> DriverResult<()> {
         match self.config.provider {
             HttpMtaProvider::Resend | HttpMtaProvider::SesCompatible => {
-                headers.insert(
-                    "Authorization".to_owned(),
-                    format!("Bearer {}", self.config.api_key),
-                );
+                let auth = runtime_net::http_util::build_bearer_auth_header(&self.config.api_key)
+                    .map_err(|err| DriverError::AuthRequired {
+                    detail: format!("invalid HTTP MTA relay API key: {err}"),
+                })?;
+                headers.insert("Authorization".to_owned(), auth);
             }
             HttpMtaProvider::Postmark => {
                 headers.insert(
@@ -359,10 +397,15 @@ impl HttpMtaRelay {
                 );
             }
             HttpMtaProvider::Mailgun => {
-                let basic = BASE64_STANDARD.encode(format!("api:{}", self.config.api_key));
-                headers.insert("Authorization".to_owned(), format!("Basic {basic}"));
+                let auth =
+                    runtime_net::http_util::build_basic_auth_header("api", &self.config.api_key)
+                        .map_err(|err| DriverError::AuthRequired {
+                            detail: format!("invalid HTTP MTA relay API key: {err}"),
+                        })?;
+                headers.insert("Authorization".to_owned(), auth);
             }
         }
+        Ok(())
     }
 
     fn build_send_request(
@@ -384,7 +427,7 @@ impl HttpMtaRelay {
 
         let base = self.config.base_url.trim_end_matches('/');
         let mut headers = BTreeMap::new();
-        self.insert_auth_header(&mut headers);
+        self.insert_auth_header(&mut headers)?;
         let include_auto_submitted =
             stamp_auto_submitted || mime_context::has_auto_submitted_header(&payload.raw_mime);
 
@@ -530,7 +573,7 @@ impl HttpMtaRelay {
         validate_http_api_key(&self.config.api_key)?;
         let base = self.config.base_url.trim_end_matches('/');
         let mut headers = BTreeMap::new();
-        self.insert_auth_header(&mut headers);
+        self.insert_auth_header(&mut headers)?;
         let endpoint = match self.config.provider {
             HttpMtaProvider::Resend => format!("{base}/domains"),
             HttpMtaProvider::Postmark => format!("{base}/server"),
@@ -653,12 +696,11 @@ fn map_http_status_error(
 }
 
 fn validate_http_api_key(api_key: &str) -> DriverResult<()> {
-    if api_key.is_empty() || api_key.bytes().any(|b| b <= 0x1f || b == 0x7f) {
-        return Err(DriverError::AuthRequired {
-            detail: "HTTP MTA relay API key is empty or contains forbidden control characters"
-                .to_owned(),
-        });
-    }
+    runtime_net::http_util::build_bearer_auth_header(api_key).map_err(|err| {
+        DriverError::AuthRequired {
+            detail: format!("invalid HTTP MTA relay API key: {err}"),
+        }
+    })?;
     Ok(())
 }
 

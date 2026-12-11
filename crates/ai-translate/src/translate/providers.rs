@@ -583,7 +583,12 @@ impl TranslationProvider for OpenAiTranslateProvider {
         if let Some(key) = &self.config.api_key
             && !key.is_empty()
         {
-            headers.push(("Authorization".to_owned(), format!("Bearer {key}")));
+            let auth = http_util::build_bearer_auth_header(key).map_err(|err| {
+                AiTranslateError::InvalidInput(format!(
+                    "OpenAI API key contains invalid HTTP header characters: {err}"
+                ))
+            })?;
+            headers.push(("Authorization".to_owned(), auth));
         }
 
         let resp = self.transport.post_json(&url, &headers, &payload).await?;

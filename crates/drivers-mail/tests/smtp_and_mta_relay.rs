@@ -572,4 +572,51 @@ async fn http_mta_relay_5xx_maps_to_ambiguous_send_and_oversized_4xx_is_not_ambi
         }
     }
     srv_422.abort();
+
+    // 3. Whitespace/CRLF API keys must fail with AuthRequired across all providers,
+    //    and invalid request headers in DirectHttpTransport must fail with InvalidInput (never AmbiguousSend).
+    let transport = DirectHttpTransport::new();
+    for provider in [
+        HttpMtaProvider::Resend,
+        HttpMtaProvider::Postmark,
+        HttpMtaProvider::Mailgun,
+        HttpMtaProvider::SesCompatible,
+    ] {
+        for bad_key in ["", "key with space", "key\r\nX-Evil: 1", "key\0nul"] {
+            let relay = HttpMtaRelay::with_transport(
+                HttpMtaConfig {
+                    provider,
+                    base_url: "http://127.0.0.1:1".to_owned(),
+                    api_key: bad_key.to_owned(),
+                    domain: Some("example.com".to_owned()),
+                },
+                Arc::new(transport.clone()),
+            );
+            let err = relay.test_connection(&ctx).await.unwrap_err();
+            assert!(
+                matches!(err, DriverError::AuthRequired { .. }),
+                "expected AuthRequired for {provider:?} key {bad_key:?}, got {err:?}"
+            );
+        }
+    }
+
+    let mut bad_headers = std::collections::BTreeMap::new();
+    bad_headers.insert(
+        "Authorization".to_owned(),
+        "Bearer tok\r\nEvil: 1".to_owned(),
+    );
+    let bad_req = drivers_mail::HttpRelayRequest {
+        method: reqwest::Method::POST,
+        url: url::Url::parse("http://127.0.0.1:1/emails").unwrap(),
+        headers: bad_headers,
+        content_type: "application/json".to_owned(),
+        body: b"{}".to_vec(),
+    };
+    let build_err = drivers_mail::HttpRelayTransport::execute(&transport, &ctx, bad_req)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(build_err, DriverError::InvalidInput { .. }),
+        "invalid header must return InvalidInput, never AmbiguousSend; got {build_err:?}"
+    );
 }

@@ -1,4 +1,4 @@
-//! JMAP authentication strategies (`Bearer`, `Basic`, `runtime-net` OAuth [`TokenBroker`]),
+//! JMAP authentication strategies (`Bearer`, `Basic`, `runtime-net` OAuth [`runtime_net::TokenBroker`]),
 //! `Last-Event-ID` header sanitization, and pluggable SSRF-hardened HTTP transports.
 
 use std::sync::Arc;
@@ -6,7 +6,7 @@ use std::sync::Arc;
 use engine::{DriverCtx, DriverError, DriverResult};
 use reqwest::Method;
 use reqwest::header::HeaderValue;
-use runtime_net::http_util::{build_basic_auth_header, build_bearer_auth_header};
+use runtime_net::http_util::{build_basic_auth_header_value, build_bearer_auth_header_value};
 use url::Url;
 
 use crate::session::validate_http_url;
@@ -24,7 +24,7 @@ pub enum JmapAuth {
     Bearer(String),
     /// HTTP Basic credentials (RFC 7617), common on Cyrus and Stalwart deployments.
     Basic { username: String, password: String },
-    /// Managed OAuth 2.0 credentials backed by `runtime-net` [`TokenBroker`].
+    /// Managed OAuth 2.0 credentials backed by `runtime-net` [`runtime_net::TokenBroker`].
     OAuth {
         broker: Arc<dyn JmapTokenProvider>,
         account_key: String,
@@ -58,21 +58,23 @@ impl JmapAuth {
     /// Builds the HTTP `Authorization` header value and returns the raw OAuth token (if any)
     /// for single-flight `401` invalidation.
     pub(crate) async fn build_header(&self) -> DriverResult<(HeaderValue, Option<String>)> {
-        let (header_str, oauth_token) = match self {
-            Self::Bearer(token) => (
-                build_bearer_auth_header(token).map_err(|err| DriverError::InvalidInput {
-                    detail: err.to_string(),
-                })?,
-                None,
-            ),
-            Self::Basic { username, password } => (
-                build_basic_auth_header(username, password).map_err(|err| {
+        match self {
+            Self::Bearer(token) => {
+                let value = build_bearer_auth_header_value(token).map_err(|err| {
                     DriverError::InvalidInput {
                         detail: err.to_string(),
                     }
-                })?,
-                None,
-            ),
+                })?;
+                Ok((value, None))
+            }
+            Self::Basic { username, password } => {
+                let value = build_basic_auth_header_value(username, password).map_err(|err| {
+                    DriverError::InvalidInput {
+                        detail: err.to_string(),
+                    }
+                })?;
+                Ok((value, None))
+            }
             Self::OAuth {
                 broker,
                 account_key,
@@ -82,18 +84,14 @@ impl JmapAuth {
                     .get_access_token(account_key, audience_key)
                     .await
                     .map_err(DriverError::from)?;
-                let header =
-                    build_bearer_auth_header(&token).map_err(|err| DriverError::InvalidInput {
+                let value = build_bearer_auth_header_value(&token).map_err(|err| {
+                    DriverError::InvalidInput {
                         detail: err.to_string(),
-                    })?;
-                (header, Some(token))
+                    }
+                })?;
+                Ok((value, Some(token)))
             }
-        };
-        let value =
-            HeaderValue::from_str(&header_str).map_err(|err| DriverError::InvalidInput {
-                detail: format!("invalid JMAP Authorization header value: {err}"),
-            })?;
-        Ok((value, oauth_token))
+        }
     }
 }
 
@@ -204,6 +202,7 @@ mod tests {
         .await
         .expect("valid Basic credentials should succeed");
         assert_eq!(hdr.to_str().unwrap(), "Basic YWxpY2U6czNjcjN0");
+        assert!(hdr.is_sensitive());
         assert!(oauth.is_none());
 
         for (username, password) in [
@@ -235,6 +234,7 @@ mod tests {
             .await
             .expect("valid Bearer token should succeed");
         assert_eq!(hdr.to_str().unwrap(), "Bearer tok_123");
+        assert!(hdr.is_sensitive());
         assert!(oauth.is_none());
 
         for bad in ["", "tok with space", "tok\r\nX-Evil: 1", "tok\0"] {

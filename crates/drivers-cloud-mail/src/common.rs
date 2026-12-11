@@ -218,15 +218,21 @@ pub fn validate_same_origin(base_url: &Url, candidate: &Url) -> DriverResult<()>
 
 /// Classifies a `reqwest::Error` raised during outbound mail transmission.
 ///
-/// Only non-timeout connection-refused errors prior to writing request bytes are
+/// Request-builder errors fail before any socket activity ([`DriverError::InvalidInput`])
+/// and non-timeout connection-refused errors prior to writing request bytes are
 /// unambiguously unsent ([`DriverError::Transport`]); timeouts, broken pipes, EOFs,
 /// or response decode failures are mapped strictly to [`DriverError::AmbiguousSend`]
 /// so the engine transitions to `AutomationState::MaybeSent` instead of risking duplicates.
 #[must_use]
 pub fn classify_outbound_send_error(err: reqwest::Error) -> DriverError {
+    let is_builder = err.is_builder();
     let is_pre_send_connect = err.is_connect() && !err.is_timeout();
     let sanitized = err.without_url();
-    if is_pre_send_connect {
+    if is_builder {
+        DriverError::InvalidInput {
+            detail: format!("failed to build outbound request before sending: {sanitized}"),
+        }
+    } else if is_pre_send_connect {
         DriverError::Transport {
             detail: format!("failed to connect before sending outbound message: {sanitized}"),
         }

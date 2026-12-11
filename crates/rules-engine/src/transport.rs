@@ -5,7 +5,7 @@
 use chrono::Utc;
 use core_model::{AccountId, RuleId};
 use engine::{DriverCtx, DriverError, DriverResult};
-use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue, RETRY_AFTER};
+use reqwest::header::{AUTHORIZATION, HeaderMap, RETRY_AFTER};
 use reqwest::{Method, RequestBuilder, StatusCode};
 use runtime_net::NetError;
 use runtime_net::http_util::{self, HttpUtilError};
@@ -95,23 +95,26 @@ impl std::fmt::Debug for HttpAuth {
 }
 
 impl HttpAuth {
-    /// Attaches the `Authorization` header to `builder`, rejecting control-char or
+    /// Attaches a sensitive `Authorization` header to `builder`, rejecting control-char or
     /// RFC 7617 delimiter injection.
     pub fn apply(&self, builder: RequestBuilder) -> DriverResult<RequestBuilder> {
-        let raw = match self {
-            Self::Bearer(token) => http_util::build_bearer_auth_header(token),
+        let value = match self {
+            Self::Bearer(token) => http_util::build_bearer_auth_header_value(token),
             Self::Basic { username, password } => {
-                http_util::build_basic_auth_header(username, password)
+                http_util::build_basic_auth_header_value(username, password)
             }
         }
         .map_err(|err| DriverError::InvalidInput {
             detail: err.to_string(),
         })?;
-        let value = HeaderValue::from_str(&raw).map_err(|_| DriverError::InvalidInput {
-            detail: "invalid Authorization header value".to_owned(),
-        })?;
         Ok(builder.header(AUTHORIZATION, value))
     }
+}
+
+/// Derives a stable per-endpoint circuit-breaker key scoped by driver namespace and URL origin.
+#[must_use]
+pub(crate) fn endpoint_key_for_url(namespace: &str, url: &Url) -> String {
+    format!("{namespace}:{}", url.origin().ascii_serialization())
 }
 
 /// Validates that `url` uses `http` or `https` and has a host with no embedded credentials.
@@ -132,47 +135,77 @@ pub fn validate_same_origin_url(base_url: &Url, candidate: &Url) -> DriverResult
     })
 }
 
-/// Executes a prepared HTTP request and reads the response body bounded strictly to `max_bytes`,
-/// redacting any secrets/tokens from transport error messages.
+/// Executes a prepared HTTP request gated by cancellation and `ctx.runtime`'s per-endpoint
+/// circuit breaker, reading the response body bounded strictly to `max_bytes` and redacting
+/// any secrets/tokens from transport error messages.
 pub async fn send_bounded(
+    ctx: &DriverCtx,
+    endpoint_key: &str,
     req: RequestBuilder,
     max_bytes: usize,
     op: &str,
 ) -> DriverResult<(StatusCode, HeaderMap, Vec<u8>)> {
-    let resp = req
-        .send()
-        .await
-        .map_err(|err| sanitize_reqwest_error(op, &err))?;
+    ctx.check_cancelled()?;
+    let breaker = ctx.runtime.circuit_breaker(endpoint_key);
+    breaker.check_allowed().map_err(map_net_error)?;
+
+    let resp = match req.send().await {
+        Ok(resp) => resp,
+        Err(err) => {
+            if err.is_builder() {
+                return Err(DriverError::InvalidInput {
+                    detail: format!(
+                        "{op} request build failed: {}",
+                        sanitize_reqwest_detail(&err)
+                    ),
+                });
+            }
+            breaker.record_failure();
+            return Err(sanitize_reqwest_error(op, &err));
+        }
+    };
     let status = resp.status();
     let headers = resp.headers().clone();
 
     let buf = if status.is_success() || status == StatusCode::PERMANENT_REDIRECT {
-        http_util::read_bounded_bytes(resp, max_bytes)
+        let buf = http_util::read_bounded_bytes(resp, max_bytes)
             .await
-            .map_err(|err| match err {
-                HttpUtilError::ResponseTooLarge { limit } => DriverError::Transport {
-                    detail: format!("{op} response body exceeded {limit} byte limit"),
-                },
-                other => DriverError::Transport {
-                    detail: format!("{op} failed: {}", redact_secrets(&other.to_string())),
-                },
-            })?
+            .map_err(|err| {
+                breaker.record_failure();
+                match err {
+                    HttpUtilError::ResponseTooLarge { limit } => DriverError::Transport {
+                        detail: format!("{op} response body exceeded {limit} byte limit"),
+                    },
+                    other => DriverError::Transport {
+                        detail: format!("{op} failed: {}", redact_secrets(&other.to_string())),
+                    },
+                }
+            })?;
+        breaker.record_success();
+        buf
     } else {
+        if status == StatusCode::UNAUTHORIZED {
+            let _ = breaker.record_auth_refusal();
+        } else if status.is_server_error() {
+            breaker.record_failure();
+        }
         http_util::read_truncated_bytes(resp, MAX_HTTP_ERROR_BODY_BYTES).await
     };
     Ok((status, headers, buf))
 }
 
-/// Executes a prepared HTTP request with a bounded response body and maps any non-2xx
-/// status into a canonical [`DriverError`].
+/// Executes a prepared HTTP request gated by `ctx.runtime`'s per-endpoint circuit breaker
+/// with a bounded response body and maps any non-2xx status into a canonical [`DriverError`].
 pub(crate) async fn send_checked(
+    ctx: &DriverCtx,
+    endpoint_key: &str,
     req: RequestBuilder,
     max_bytes: usize,
     op: &str,
     resource: &'static str,
     resource_id: &str,
 ) -> DriverResult<(HeaderMap, Vec<u8>)> {
-    let (status, headers, body) = send_bounded(req, max_bytes, op).await?;
+    let (status, headers, body) = send_bounded(ctx, endpoint_key, req, max_bytes, op).await?;
     if !status.is_success() {
         return Err(map_http_status_with_headers(
             status,
@@ -185,10 +218,7 @@ pub(crate) async fn send_checked(
     Ok((headers, body))
 }
 
-/// Maps a `reqwest::Error` to [`DriverError::Transport`] without leaking URL query strings
-/// (which may carry API keys or pre-signed tokens) or credentials.
-#[must_use]
-pub fn sanitize_reqwest_error(op: &str, err: &reqwest::Error) -> DriverError {
+fn sanitize_reqwest_detail(err: &reqwest::Error) -> String {
     let raw = err.to_string();
     let stripped = if let Some(url) = err.url() {
         let safe = format!("{}{}", url.origin().ascii_serialization(), url.path());
@@ -196,8 +226,15 @@ pub fn sanitize_reqwest_error(op: &str, err: &reqwest::Error) -> DriverError {
     } else {
         raw
     };
+    redact_secrets(&stripped)
+}
+
+/// Maps a `reqwest::Error` to [`DriverError::Transport`] without leaking URL query strings
+/// (which may carry API keys or pre-signed tokens) or credentials.
+#[must_use]
+pub fn sanitize_reqwest_error(op: &str, err: &reqwest::Error) -> DriverError {
     DriverError::Transport {
-        detail: format!("{op} failed: {}", redact_secrets(&stripped)),
+        detail: format!("{op} failed: {}", sanitize_reqwest_detail(err)),
     }
 }
 
@@ -393,4 +430,40 @@ pub fn extract_sieve_rule_mirrors(
         }
     }
     mirrors
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http_auth_apply_marks_authorization_header_sensitive() {
+        let client = reqwest::Client::new();
+        let bearer_req = HttpAuth::Bearer("tok_secret_123".to_owned())
+            .apply(client.get("https://example.com"))
+            .expect("valid bearer")
+            .build()
+            .expect("build bearer request");
+        let bearer_hdr = bearer_req
+            .headers()
+            .get(AUTHORIZATION)
+            .expect("Authorization header present");
+        assert!(bearer_hdr.is_sensitive());
+        assert_eq!(bearer_hdr.to_str().unwrap(), "Bearer tok_secret_123");
+
+        let basic_req = HttpAuth::Basic {
+            username: "alice".to_owned(),
+            password: "s3cr3t".to_owned(),
+        }
+        .apply(client.get("https://example.com"))
+        .expect("valid basic")
+        .build()
+        .expect("build basic request");
+        let basic_hdr = basic_req
+            .headers()
+            .get(AUTHORIZATION)
+            .expect("Authorization header present");
+        assert!(basic_hdr.is_sensitive());
+        assert_eq!(basic_hdr.to_str().unwrap(), "Basic YWxpY2U6czNjcjN0");
+    }
 }

@@ -16,8 +16,8 @@ use crate::cloud_links::{
     upload_resumable_chunks,
 };
 use crate::transport::{
-    HttpAuth, MAX_HTTP_RESPONSE_BYTES, RulesHttpTransport, encode_safe_path_segment, join_base_url,
-    send_checked, validate_same_origin_url,
+    HttpAuth, MAX_HTTP_RESPONSE_BYTES, RulesHttpTransport, encode_safe_path_segment,
+    endpoint_key_for_url, join_base_url, send_checked, validate_same_origin_url,
 };
 
 /// Configuration for [`GoogleDriveLinkProvider`].
@@ -113,7 +113,10 @@ impl CloudLinkProvider for GoogleDriveLinkProvider {
             .header("X-Upload-Content-Type", content_type)
             .header("X-Upload-Content-Length", total_len.to_string())
             .body(meta_bytes);
+        let endpoint_key = endpoint_key_for_url("gdrive", &self.config.api_base_url);
         let (init_headers, _) = send_checked(
+            ctx,
+            &endpoint_key,
             authed_init,
             MAX_HTTP_RESPONSE_BYTES,
             "Google Drive upload session init",
@@ -138,6 +141,7 @@ impl CloudLinkProvider for GoogleDriveLinkProvider {
             ctx,
             &ResumableUploadSpec {
                 transport: &self.config.transport,
+                endpoint_key: &endpoint_key,
                 auth: Some(&self.config.auth),
                 upload_url: &session_url,
                 content_type,
@@ -173,6 +177,8 @@ impl CloudLinkProvider for GoogleDriveLinkProvider {
             .header(CONTENT_TYPE, "application/json")
             .body(perm_body);
         let (_, perm_bytes) = send_checked(
+            ctx,
+            &endpoint_key,
             authed_perm,
             MAX_HTTP_RESPONSE_BYTES,
             "Google Drive permissions create",
@@ -225,7 +231,10 @@ impl CloudLinkProvider for GoogleDriveLinkProvider {
             .transport
             .prepare_request(ctx, Method::DELETE, &url)?;
         let authed = self.config.auth.apply(req)?;
+        let endpoint_key = endpoint_key_for_url("gdrive", &self.config.api_base_url);
         send_checked(
+            ctx,
+            &endpoint_key,
             authed,
             MAX_HTTP_RESPONSE_BYTES,
             "Google Drive revoke permission",

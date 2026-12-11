@@ -17,7 +17,7 @@ use crate::compiler::{
 };
 use crate::transport::{
     HttpAuth, MAX_HTTP_RESPONSE_BYTES, RulesHttpTransport, deterministic_rule_id,
-    encode_safe_path_segment, join_base_url, send_checked, sha256_hex,
+    encode_safe_path_segment, endpoint_key_for_url, join_base_url, send_checked, sha256_hex,
 };
 
 /// Configuration for [`GmailFiltersDriver`].
@@ -109,8 +109,17 @@ impl GmailFiltersDriver {
         if let Some(body) = json_body {
             authed = authed.header(CONTENT_TYPE, "application/json").body(body);
         }
-        let (_, bytes) =
-            send_checked(authed, MAX_HTTP_RESPONSE_BYTES, op, resource, resource_id).await?;
+        let endpoint_key = endpoint_key_for_url("gmail_filters", &self.config.base_url);
+        let (_, bytes) = send_checked(
+            ctx,
+            &endpoint_key,
+            authed,
+            MAX_HTTP_RESPONSE_BYTES,
+            op,
+            resource,
+            resource_id,
+        )
+        .await?;
         Ok(bytes)
     }
 

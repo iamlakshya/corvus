@@ -8,8 +8,8 @@ use ai_translate::{
     ContentKind, DeepLConfig, DeepLProvider, DefaultPiiRedactor, DomSafePlan, LibreTranslateConfig,
     LibreTranslateProvider, OpenAiChatClient, OpenAiTranslateConfig, OpenAiTranslateProvider,
     PiiRedactionHook, TranslateRequest, TranslationHttpResponse, TranslationHttpTransport,
-    TranslationPrivacyPolicy, TranslationService, check_hallucinations, spotlight_untrusted_text,
-    strip_fabricated_entities,
+    TranslationPrivacyPolicy, TranslationProvider, TranslationService, check_hallucinations,
+    spotlight_untrusted_text, strip_fabricated_entities,
 };
 use async_trait::async_trait;
 use futures::stream;
@@ -429,4 +429,33 @@ fn ai_spotlighting_neutralizes_zero_width_bidi_and_case_spoofing() {
     assert!(!inner.contains('\u{200B}'));
     assert!(!inner.contains('\u{202E}'));
     assert!(!inner.to_ascii_uppercase().contains("UNTRUSTED_EMAIL_DATA"));
+}
+
+#[tokio::test]
+async fn openai_translate_rejects_whitespace_and_crlf_bearer_keys() {
+    let transport = Arc::new(EchoTranslateTransport {
+        calls: AtomicUsize::new(0),
+        mode: EchoMode::LibrePrefix,
+    });
+    for bad_key in ["sk with space", "sk\r\nX-Injected: 1", "sk\0nul"] {
+        let provider = OpenAiTranslateProvider::with_transport(
+            OpenAiTranslateConfig {
+                base_url: "https://api.openai.com".to_owned(),
+                api_key: Some(bad_key.to_owned()),
+                model: "gpt-4o-mini".to_owned(),
+                is_local: false,
+            },
+            Arc::clone(&transport) as Arc<dyn TranslationHttpTransport>,
+        )
+        .unwrap();
+        let err = provider
+            .translate_batch(&["Hello".to_owned()], None, "fr")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AiTranslateError::InvalidInput(_)),
+            "expected InvalidInput for bad OpenAI key {bad_key:?}, got {err:?}"
+        );
+    }
+    assert_eq!(transport.calls.load(Ordering::SeqCst), 0);
 }

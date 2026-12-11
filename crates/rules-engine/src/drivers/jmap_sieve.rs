@@ -23,8 +23,8 @@ use crate::compiler::{
 };
 use crate::transport::{
     HttpAuth, MAX_HTTP_RESPONSE_BYTES, MAX_SIEVE_BLOB_BYTES, RulesHttpTransport,
-    encode_safe_path_segment, extract_sieve_rule_mirrors, send_checked, sha256_hex,
-    validate_same_origin_url,
+    encode_safe_path_segment, endpoint_key_for_url, extract_sieve_rule_mirrors, send_checked,
+    sha256_hex, validate_same_origin_url,
 };
 
 /// RFC 8620 core capability URN.
@@ -127,7 +127,10 @@ impl JmapSieveDriver {
             .apply(req)?
             .header(CONTENT_TYPE, "application/sieve")
             .body(script.as_bytes().to_vec());
+        let endpoint_key = endpoint_key_for_url("jmap_sieve", &self.config.api_url);
         let (_, body) = send_checked(
+            ctx,
+            &endpoint_key,
             authed,
             MAX_HTTP_RESPONSE_BYTES,
             "JMAP Sieve blob upload",
@@ -177,7 +180,10 @@ impl JmapSieveDriver {
             .transport
             .prepare_request(ctx, Method::GET, &url)?;
         let authed = self.config.auth.apply(req)?;
+        let endpoint_key = endpoint_key_for_url("jmap_sieve", &self.config.api_url);
         let (_, body) = send_checked(
+            ctx,
+            &endpoint_key,
             authed,
             MAX_SIEVE_BLOB_BYTES,
             "JMAP Sieve blob download",
@@ -353,7 +359,10 @@ impl JmapSieveDriver {
             .apply(req)?
             .header(CONTENT_TYPE, "application/json")
             .body(body_bytes);
+        let endpoint_key = endpoint_key_for_url("jmap_sieve", &self.config.api_url);
         let (_, bytes) = send_checked(
+            ctx,
+            &endpoint_key,
             authed,
             MAX_HTTP_RESPONSE_BYTES,
             "JMAP HTTP request",

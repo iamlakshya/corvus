@@ -174,12 +174,12 @@ impl ChatHttpTransport for RuntimeNetChatTransport {
         if let Some(token) = bearer_token
             && !token.is_empty()
         {
-            let mut val = HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| {
-                AiTranslateError::InvalidInput(
-                    "AI API key contains invalid HTTP header characters".to_owned(),
-                )
-            })?;
-            val.set_sensitive(true);
+            let val =
+                runtime_net::http_util::build_bearer_auth_header_value(token).map_err(|err| {
+                    AiTranslateError::InvalidInput(format!(
+                        "AI API key contains invalid HTTP header characters: {err}"
+                    ))
+                })?;
             hdrs.insert(AUTHORIZATION, val);
         }
 

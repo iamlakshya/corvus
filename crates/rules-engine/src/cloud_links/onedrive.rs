@@ -16,8 +16,8 @@ use crate::cloud_links::{
     sanitize_filename, sanitize_relative_folder_path, upload_resumable_chunks,
 };
 use crate::transport::{
-    HttpAuth, MAX_HTTP_RESPONSE_BYTES, RulesHttpTransport, encode_safe_path_segment, join_base_url,
-    send_checked, validate_same_origin_url,
+    HttpAuth, MAX_HTTP_RESPONSE_BYTES, RulesHttpTransport, encode_safe_path_segment,
+    endpoint_key_for_url, join_base_url, send_checked, validate_same_origin_url,
 };
 
 /// Configuration for [`OneDriveLinkProvider`].
@@ -151,7 +151,10 @@ impl CloudLinkProvider for OneDriveLinkProvider {
             .apply(init_req)?
             .header(CONTENT_TYPE, "application/json")
             .body(init_body);
+        let endpoint_key = endpoint_key_for_url("onedrive", &self.config.base_url);
         let (_, init_bytes) = send_checked(
+            ctx,
+            &endpoint_key,
             authed_init,
             MAX_HTTP_RESPONSE_BYTES,
             "OneDrive createUploadSession",
@@ -173,6 +176,7 @@ impl CloudLinkProvider for OneDriveLinkProvider {
             ctx,
             &ResumableUploadSpec {
                 transport: &self.config.transport,
+                endpoint_key: &endpoint_key,
                 auth: None,
                 upload_url: &upload_url,
                 content_type,
@@ -215,6 +219,8 @@ impl CloudLinkProvider for OneDriveLinkProvider {
             .header(CONTENT_TYPE, "application/json")
             .body(link_body);
         let (_, link_bytes) = send_checked(
+            ctx,
+            &endpoint_key,
             authed_link,
             MAX_HTTP_RESPONSE_BYTES,
             "OneDrive createLink",
@@ -262,7 +268,10 @@ impl CloudLinkProvider for OneDriveLinkProvider {
             .transport
             .prepare_request(ctx, Method::DELETE, &url)?;
         let authed = self.config.auth.apply(req)?;
+        let endpoint_key = endpoint_key_for_url("onedrive", &self.config.base_url);
         send_checked(
+            ctx,
+            &endpoint_key,
             authed,
             MAX_HTTP_RESPONSE_BYTES,
             "OneDrive revoke link",

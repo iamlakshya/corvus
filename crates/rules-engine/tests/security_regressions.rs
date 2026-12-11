@@ -11,7 +11,9 @@ use core_model::{
     AccountId, ActorKind, AutoReplyConfig, EmailAddress, FileNodeId, FileSpaceId, PermissionPreset,
     RuleAction, RuleCondition, RuleField, RuleOp,
 };
-use engine::{GuardrailGate, ServerRulesCapabilities, ServerRulesDriver, ShareLinkRequest};
+use engine::{
+    DriverError, GuardrailGate, ServerRulesCapabilities, ServerRulesDriver, ShareLinkRequest,
+};
 use rules_engine::transport::{redact_secrets, validate_same_origin_url};
 use rules_engine::{
     CloudLinkProvider, CompilerError, GmailFiltersConfig, GmailFiltersDriver, GoogleDriveConfig,
@@ -671,4 +673,107 @@ fn ooo_rfc3834_own_from_with_external_reply_to_and_sorter_oversized_regex_blocke
     let err =
         TwoPhaseSorter::evaluate_phase1(&[huge_rule], &SortMessageContext::new(&msg2)).unwrap_err();
     assert!(matches!(err, SortError::InvalidRegex { .. }));
+}
+
+#[tokio::test]
+async fn http_drivers_gate_requests_via_circuit_breaker_on_401_and_5xx() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let ctx = test_ctx(AccountId::new_v7());
+
+    // 1. Repeated 401 triggers AuthLockedOut -> DriverError::AuthRequired without hitting server again.
+    let auth_hits = Arc::new(AtomicUsize::new(0));
+    let auth_hits_bg = Arc::clone(&auth_hits);
+    let auth_srv = MockHttpServer::start(move |_req| {
+        auth_hits_bg.fetch_add(1, Ordering::SeqCst);
+        MockResponse::json(
+            401,
+            &json!({ "error": { "message": "invalid credentials" } }),
+        )
+    })
+    .await;
+    let mut auth_cfg =
+        GmailFiltersConfig::new(auth_srv.base_url.clone(), HttpAuth::Bearer("tok_1".into()));
+    auth_cfg.transport = loopback_transport();
+    let auth_driver = GmailFiltersDriver::new(auth_cfg);
+
+    let first_err = auth_driver.list_raw_filters(&ctx).await.unwrap_err();
+    assert!(
+        matches!(first_err, DriverError::AuthRequired { .. }),
+        "expected AuthRequired on 401, got {first_err:?}"
+    );
+    assert_eq!(auth_hits.load(Ordering::SeqCst), 1);
+
+    let locked_err = auth_driver.list_raw_filters(&ctx).await.unwrap_err();
+    assert!(
+        matches!(locked_err, DriverError::AuthRequired { .. }),
+        "expected AuthRequired (AuthLockedOut) on subsequent call, got {locked_err:?}"
+    );
+    assert_eq!(
+        auth_hits.load(Ordering::SeqCst),
+        1,
+        "AuthLockedOut must short-circuit before making another HTTP request"
+    );
+
+    // 2. Repeated 5xx trips CircuitOpen -> DriverError::RateLimited without hitting server again.
+    let outage_hits = Arc::new(AtomicUsize::new(0));
+    let outage_hits_bg = Arc::clone(&outage_hits);
+    let outage_srv = MockHttpServer::start(move |_req| {
+        outage_hits_bg.fetch_add(1, Ordering::SeqCst);
+        MockResponse::json(503, &json!({ "error": { "message": "backend down" } }))
+    })
+    .await;
+    let mut outage_cfg = GraphRulesConfig::new(
+        outage_srv.base_url.clone(),
+        HttpAuth::Bearer("tok_2".into()),
+    );
+    outage_cfg.transport = loopback_transport();
+    let outage_driver = GraphRulesDriver::new(outage_cfg);
+
+    for attempt in 1..=5 {
+        let err = outage_driver.list_raw_rules(&ctx).await.unwrap_err();
+        assert!(
+            matches!(err, DriverError::Transient { .. }),
+            "expected Transient on 503 attempt {attempt}, got {err:?}"
+        );
+    }
+    assert_eq!(outage_hits.load(Ordering::SeqCst), 5);
+
+    let open_err = outage_driver.list_raw_rules(&ctx).await.unwrap_err();
+    assert!(
+        matches!(open_err, DriverError::RateLimited { .. }),
+        "expected RateLimited (CircuitOpen) after 5 consecutive 5xx failures, got {open_err:?}"
+    );
+    assert_eq!(
+        outage_hits.load(Ordering::SeqCst),
+        5,
+        "CircuitOpen must short-circuit before making another HTTP request"
+    );
+
+    // 3. Neutral 4xx (e.g. 404 Not Found) must NOT trip the circuit breaker.
+    let nf_hits = Arc::new(AtomicUsize::new(0));
+    let nf_hits_bg = Arc::clone(&nf_hits);
+    let not_found_srv = MockHttpServer::start(move |_req| {
+        nf_hits_bg.fetch_add(1, Ordering::SeqCst);
+        MockResponse::json(404, &json!({ "error": { "message": "not found" } }))
+    })
+    .await;
+    let mut nf_cfg = GmailFiltersConfig::new(
+        not_found_srv.base_url.clone(),
+        HttpAuth::Bearer("tok_3".into()),
+    );
+    nf_cfg.transport = loopback_transport();
+    let nf_driver = GmailFiltersDriver::new(nf_cfg);
+    for attempt in 1..=6 {
+        let err = nf_driver.list_raw_filters(&ctx).await.unwrap_err();
+        assert!(
+            matches!(err, DriverError::NotFound { .. }),
+            "expected NotFound on 404 attempt {attempt}, got {err:?}"
+        );
+    }
+    assert_eq!(
+        nf_hits.load(Ordering::SeqCst),
+        6,
+        "neutral 404 responses must not trip circuit breaker"
+    );
 }

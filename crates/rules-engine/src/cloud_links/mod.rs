@@ -111,6 +111,7 @@ pub(crate) fn compute_chunks(total_len: usize, chunk_size: usize) -> Vec<(usize,
 
 pub(crate) struct ResumableUploadSpec<'a> {
     pub transport: &'a RulesHttpTransport,
+    pub endpoint_key: &'a str,
     pub auth: Option<&'a HttpAuth>,
     pub upload_url: &'a Url,
     pub content_type: &'a str,
@@ -143,6 +144,8 @@ pub(crate) async fn upload_resumable_chunks<T: DeserializeOwned>(
         .body(Vec::<u8>::new());
 
         let (status, headers, bytes) = send_bounded(
+            ctx,
+            spec.endpoint_key,
             req,
             MAX_HTTP_RESPONSE_BYTES,
             &format!("{} empty upload", spec.provider_label),
@@ -177,6 +180,8 @@ pub(crate) async fn upload_resumable_chunks<T: DeserializeOwned>(
         .body(payload.slice(*start..=*end));
 
         let (status, headers, bytes) = send_bounded(
+            ctx,
+            spec.endpoint_key,
             req,
             MAX_HTTP_RESPONSE_BYTES,
             &format!("{} chunk upload", spec.provider_label),
