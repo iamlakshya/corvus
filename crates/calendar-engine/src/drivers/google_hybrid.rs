@@ -11,27 +11,25 @@
 use std::collections::HashSet;
 
 use async_trait::async_trait;
-use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
-use core_model::{
-    AccountId, Attendee, Calendar, CalendarEvent, CalendarId, EditedFields, EmailAddress,
-    EventStatus, EventTransparency, PartStat,
-};
+use chrono::Utc;
+use core_model::{Calendar, CalendarEvent, EditedFields, PartStat};
 use engine::{
     CalendarCapabilities, CalendarDriver, DriverCtx, DriverError, DriverResult, SchedulingPayload,
     SyncBatch, VerifiedOutbound,
 };
 use reqwest::{Method, StatusCode};
-use serde::Deserialize;
 use serde_json::{Value, json};
 use url::Url;
 
+use crate::drivers::google_models::{
+    GoogleCalendarListResponse, GoogleEventsListResponse, google_event_to_model,
+};
 use crate::drivers::{
     HttpTransport, MAX_RESPONSE_BYTES, body_snippet, build_api_url, check_cancelled,
-    deterministic_calendar_id, deterministic_event_id, encode_path_segment, map_http_status,
-    parse_base_url, read_bounded_bytes, validate_path_segment,
+    deterministic_calendar_id, encode_path_segment, map_http_status, parse_base_url,
+    read_bounded_bytes, validate_path_segment,
 };
 use crate::edit_ics::build_google_event_patch;
-use crate::global_obj_id::normalize_series_uid;
 use crate::ical::parse_ics;
 
 /// Default Google Calendar REST API v3 base URL.
@@ -205,13 +203,12 @@ impl GoogleCalendarHybridDriver {
         validate_path_segment("Google calendar ID", calendar_remote_id)
             .map_err(EventsSyncError::Driver)?;
         let cal_id = deterministic_calendar_id("google_cal", ctx.account_id, calendar_remote_id);
-        let mut page_token: Option<String> = None;
-        let mut seen_tokens: HashSet<String> = HashSet::new();
+        let mut pager = PageTokenGuard::new("Google Calendar events.list", 200);
         let mut next_sync_token: Option<String> = None;
         let mut upserted = Vec::new();
         let mut deleted_remote_ids = Vec::new();
 
-        for _ in 0..200 {
+        loop {
             check_cancelled(ctx).map_err(EventsSyncError::Driver)?;
             let mut query: Vec<(&str, &str)> = Vec::with_capacity(2);
             if let Some(st) = sync_token.filter(|s| !s.trim().is_empty()) {
@@ -219,7 +216,7 @@ impl GoogleCalendarHybridDriver {
             } else {
                 query.push(("showDeleted", "true"));
             }
-            if let Some(pt) = page_token.as_deref() {
+            if let Some(pt) = pager.current() {
                 query.push(("pageToken", pt));
             }
 
@@ -233,22 +230,8 @@ impl GoogleCalendarHybridDriver {
             )
             .map_err(EventsSyncError::Driver)?;
 
-            let resp = self
-                .config
-                .transport
-                .prepare_request(ctx, Method::GET, &url)
-                .map_err(EventsSyncError::Driver)?
-                .bearer_auth(&self.config.access_token)
-                .send()
-                .await
-                .map_err(|err| {
-                    EventsSyncError::Driver(DriverError::Transport {
-                        detail: format!("Google Calendar events.list failed: {err}"),
-                    })
-                })?;
-
-            let status = resp.status();
-            let bytes = read_bounded_bytes(resp, MAX_RESPONSE_BYTES, "Google Calendar events.list")
+            let (status, bytes) = self
+                .send_raw(ctx, Method::GET, &url, None, "Google Calendar events.list")
                 .await
                 .map_err(EventsSyncError::Driver)?;
 
@@ -285,21 +268,12 @@ impl GoogleCalendarHybridDriver {
             if let Some(tok) = page.next_sync_token {
                 next_sync_token = Some(tok);
             }
-            page_token = page.next_page_token;
-            match page_token.as_deref() {
-                None => break,
-                Some(tok) if !seen_tokens.insert(tok.to_owned()) => {
-                    return Err(EventsSyncError::Driver(DriverError::Transport {
-                        detail: "Google Calendar events.list pagination cycle detected".to_owned(),
-                    }));
-                }
-                Some(_) => {}
+            if !pager
+                .advance(page.next_page_token)
+                .map_err(EventsSyncError::Driver)?
+            {
+                break;
             }
-        }
-        if page_token.is_some() {
-            return Err(EventsSyncError::Driver(DriverError::Transport {
-                detail: "Google Calendar events.list exceeded 200-page safety limit".to_owned(),
-            }));
         }
 
         Ok(GoogleCalendarSyncOutcome {
@@ -310,15 +284,14 @@ impl GoogleCalendarHybridDriver {
         })
     }
 
-    async fn send_json(
+    async fn send_raw(
         &self,
         ctx: &DriverCtx,
         method: Method,
         url: &Url,
         body: Option<&Value>,
-        resource: &'static str,
-        id: &str,
-    ) -> DriverResult<Vec<u8>> {
+        context: &str,
+    ) -> DriverResult<(StatusCode, Vec<u8>)> {
         let mut req = self
             .config
             .transport
@@ -331,10 +304,25 @@ impl GoogleCalendarHybridDriver {
             req = req.header("Content-Type", "application/json").body(encoded);
         }
         let resp = req.send().await.map_err(|err| DriverError::Transport {
-            detail: format!("Google Calendar HTTP error: {err}"),
+            detail: format!("{context} HTTP error: {}", err.without_url()),
         })?;
         let status = resp.status();
-        let bytes = read_bounded_bytes(resp, MAX_RESPONSE_BYTES, "Google Calendar").await?;
+        let bytes = read_bounded_bytes(resp, MAX_RESPONSE_BYTES, context).await?;
+        Ok((status, bytes))
+    }
+
+    async fn send_json(
+        &self,
+        ctx: &DriverCtx,
+        method: Method,
+        url: &Url,
+        body: Option<&Value>,
+        resource: &'static str,
+        id: &str,
+    ) -> DriverResult<Vec<u8>> {
+        let (status, bytes) = self
+            .send_raw(ctx, method, url, body, "Google Calendar")
+            .await?;
         if status.is_success() {
             return Ok(bytes);
         }
@@ -362,13 +350,12 @@ impl CalendarDriver for GoogleCalendarHybridDriver {
         check_cancelled(ctx)?;
         let now = Utc::now();
         let mut calendars = Vec::new();
-        let mut page_token: Option<String> = None;
-        let mut seen_tokens: HashSet<String> = HashSet::new();
+        let mut pager = PageTokenGuard::new("Google calendarList", 50);
 
-        for _ in 0..50 {
+        loop {
             check_cancelled(ctx)?;
-            let query: Vec<(&str, &str)> = page_token
-                .as_deref()
+            let query: Vec<(&str, &str)> = pager
+                .current()
                 .map(|pt| vec![("pageToken", pt)])
                 .unwrap_or_default();
             let url = build_api_url(&self.base_url, "users/me/calendarList", &query)?;
@@ -395,21 +382,9 @@ impl CalendarDriver for GoogleCalendarHybridDriver {
                     updated_at: now,
                 });
             }
-            page_token = list.next_page_token;
-            match page_token.as_deref() {
-                None => break,
-                Some(tok) if !seen_tokens.insert(tok.to_owned()) => {
-                    return Err(DriverError::Transport {
-                        detail: "Google calendarList pagination cycle detected".to_owned(),
-                    });
-                }
-                Some(_) => {}
+            if !pager.advance(list.next_page_token)? {
+                break;
             }
-        }
-        if page_token.is_some() {
-            return Err(DriverError::Transport {
-                detail: "Google calendarList exceeded 50-page safety limit".to_owned(),
-            });
         }
         Ok(calendars)
     }
@@ -561,6 +536,53 @@ impl CalendarDriver for GoogleCalendarHybridDriver {
     }
 }
 
+struct PageTokenGuard {
+    next_token: Option<String>,
+    seen: HashSet<String>,
+    max_pages: usize,
+    pages_fetched: usize,
+    label: &'static str,
+}
+
+impl PageTokenGuard {
+    fn new(label: &'static str, max_pages: usize) -> Self {
+        Self {
+            next_token: None,
+            seen: HashSet::new(),
+            max_pages,
+            pages_fetched: 0,
+            label,
+        }
+    }
+
+    fn current(&self) -> Option<&str> {
+        self.next_token.as_deref()
+    }
+
+    fn advance(&mut self, next_page_token: Option<String>) -> DriverResult<bool> {
+        self.pages_fetched += 1;
+        let Some(tok) = next_page_token else {
+            self.next_token = None;
+            return Ok(false);
+        };
+        if !self.seen.insert(tok.clone()) {
+            return Err(DriverError::Transport {
+                detail: format!("{} pagination cycle detected", self.label),
+            });
+        }
+        if self.pages_fetched >= self.max_pages {
+            return Err(DriverError::Transport {
+                detail: format!(
+                    "{} exceeded {}-page safety limit",
+                    self.label, self.max_pages
+                ),
+            });
+        }
+        self.next_token = Some(tok);
+        Ok(true)
+    }
+}
+
 enum EventsSyncError {
     SyncTokenExpired,
     Driver(DriverError),
@@ -575,218 +597,4 @@ impl EventsSyncError {
             Self::Driver(err) => err,
         }
     }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct GoogleCalendarListResponse {
-    #[serde(default)]
-    items: Vec<GoogleCalendarItem>,
-    next_page_token: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct GoogleCalendarItem {
-    id: String,
-    summary: Option<String>,
-    description: Option<String>,
-    background_color: Option<String>,
-    time_zone: Option<String>,
-    access_role: Option<String>,
-    primary: Option<bool>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct GoogleEventsListResponse {
-    #[serde(default)]
-    items: Vec<GoogleEventItem>,
-    next_page_token: Option<String>,
-    next_sync_token: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct GoogleEventItem {
-    id: String,
-    #[serde(rename = "iCalUID")]
-    ical_uid: Option<String>,
-    status: Option<String>,
-    summary: Option<String>,
-    description: Option<String>,
-    location: Option<String>,
-    start: Option<GoogleEventTime>,
-    end: Option<GoogleEventTime>,
-    transparency: Option<String>,
-    organizer: Option<GooglePerson>,
-    #[serde(default)]
-    attendees: Vec<GoogleAttendee>,
-    #[serde(default)]
-    recurrence: Vec<String>,
-    sequence: Option<u32>,
-    hangout_link: Option<String>,
-    conference_data: Option<GoogleConferenceData>,
-    created: Option<DateTime<Utc>>,
-    updated: Option<DateTime<Utc>>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct GoogleEventTime {
-    date_time: Option<String>,
-    date: Option<String>,
-    time_zone: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct GooglePerson {
-    email: Option<String>,
-    display_name: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct GoogleAttendee {
-    email: String,
-    display_name: Option<String>,
-    response_status: Option<String>,
-    organizer: Option<bool>,
-    optional: Option<bool>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct GoogleConferenceData {
-    #[serde(default)]
-    entry_points: Vec<GoogleEntryPoint>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct GoogleEntryPoint {
-    entry_point_type: Option<String>,
-    uri: Option<String>,
-}
-
-fn google_event_to_model(
-    item: GoogleEventItem,
-    calendar_id: CalendarId,
-    account_id: AccountId,
-) -> Option<CalendarEvent> {
-    let (starts_at, all_day, timezone) = parse_google_time(item.start.as_ref())?;
-    let (ends_at, _, _) = parse_google_time(item.end.as_ref()).unwrap_or_else(|| {
-        (
-            starts_at
-                .checked_add_signed(chrono::Duration::hours(1))
-                .unwrap_or(starts_at),
-            all_day,
-            timezone.clone(),
-        )
-    });
-
-    let join_url = item
-        .conference_data
-        .as_ref()
-        .and_then(|cd| {
-            cd.entry_points
-                .iter()
-                .find(|ep| {
-                    ep.entry_point_type
-                        .as_deref()
-                        .is_some_and(|t| t.eq_ignore_ascii_case("video"))
-                })
-                .and_then(|ep| ep.uri.clone())
-        })
-        .or(item.hangout_link);
-
-    let rrule = item
-        .recurrence
-        .iter()
-        .find_map(|r| r.strip_prefix("RRULE:").map(ToOwned::to_owned));
-
-    let organizer = item.organizer.and_then(|o| {
-        o.email.map(|address| EmailAddress {
-            name: o.display_name,
-            address,
-        })
-    });
-
-    let attendees = item
-        .attendees
-        .into_iter()
-        .map(|a| Attendee {
-            email: a.email,
-            name: a.display_name,
-            part_stat: match a.response_status.as_deref().unwrap_or("needsAction") {
-                "accepted" => PartStat::Accepted,
-                "declined" => PartStat::Declined,
-                "tentative" => PartStat::Tentative,
-                _ => PartStat::NeedsAction,
-            },
-            is_organizer: a.organizer.unwrap_or(false),
-            optional: a.optional.unwrap_or(false),
-        })
-        .collect();
-
-    let status = match item.status.as_deref().unwrap_or("confirmed") {
-        "tentative" => EventStatus::Tentative,
-        "cancelled" => EventStatus::Cancelled,
-        _ => EventStatus::Confirmed,
-    };
-
-    let transparency = if item
-        .transparency
-        .as_deref()
-        .is_some_and(|t| t.eq_ignore_ascii_case("transparent"))
-    {
-        EventTransparency::Transparent
-    } else {
-        EventTransparency::Opaque
-    };
-
-    let series_uid = normalize_series_uid(item.ical_uid.as_deref().unwrap_or(&item.id));
-    let now = Utc::now();
-
-    Some(CalendarEvent {
-        id: deterministic_event_id("google_cal", account_id, &item.id),
-        calendar_id,
-        account_id,
-        series_uid,
-        recurrence_id: None,
-        rrule,
-        summary: item.summary.unwrap_or_default(),
-        description: item.description,
-        location: item.location,
-        join_url,
-        starts_at,
-        ends_at,
-        all_day,
-        timezone,
-        status,
-        transparency,
-        organizer,
-        attendees,
-        edited_fields: EditedFields::empty(),
-        sequence: item.sequence.unwrap_or(0),
-        created_at: item.created.unwrap_or(now),
-        updated_at: item.updated.unwrap_or(now),
-    })
-}
-
-fn parse_google_time(t: Option<&GoogleEventTime>) -> Option<(DateTime<Utc>, bool, Option<String>)> {
-    let t = t?;
-    if let Some(dt_str) = &t.date_time
-        && let Ok(parsed) = DateTime::parse_from_rfc3339(dt_str)
-    {
-        return Some((parsed.with_timezone(&Utc), false, t.time_zone.clone()));
-    }
-    if let Some(d_str) = &t.date
-        && let Ok(date) = NaiveDate::parse_from_str(d_str, "%Y-%m-%d")
-    {
-        let dt = DateTime::<Utc>::from_naive_utc_and_offset(date.and_time(NaiveTime::MIN), Utc);
-        return Some((dt, true, t.time_zone.clone()));
-    }
-    None
 }

@@ -310,7 +310,7 @@ impl GraphCalendarDriver {
                 .await
                 .map_err(|err| {
                     DeltaError::Driver(DriverError::Transport {
-                        detail: format!("Graph calendarView/delta failed: {err}"),
+                        detail: format!("Graph calendarView/delta failed: {}", err.without_url()),
                     })
                 })?;
 
@@ -408,7 +408,7 @@ impl GraphCalendarDriver {
             req = req.header("Content-Type", "application/json").body(encoded);
         }
         let resp = req.send().await.map_err(|err| DriverError::Transport {
-            detail: format!("Graph Calendar HTTP error: {err}"),
+            detail: format!("Graph Calendar HTTP error: {}", err.without_url()),
         })?;
         let status = resp.status();
         let bytes = read_bounded_bytes(resp, MAX_RESPONSE_BYTES, "Graph Calendar").await?;

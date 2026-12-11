@@ -14,7 +14,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::Utc;
-use core_model::{AddressBook, AddressBookId, SavedContact};
+use core_model::{AddressBook, AddressBookId, SavedContact, escape_xml_text};
 use engine::{
     ContactsCapabilities, ContactsDriver, DriverCtx, DriverError, DriverResult, SyncBatch,
 };
@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::drivers::carddav_xml::{
-    DavResponse, extract_etag, parse_multistatus_xml, parse_top_level_sync_token, xml_escape,
+    DavResponse, extract_etag, parse_multistatus_xml, parse_top_level_sync_token,
 };
 
 use crate::drivers::{
@@ -330,7 +330,7 @@ impl CardDavDriver {
             );
             for href in chunk {
                 body.push_str("  <D:href>");
-                body.push_str(&xml_escape(href));
+                body.push_str(&escape_xml_text(href));
                 body.push_str("</D:href>\n");
             }
             body.push_str("</C:addressbook-multiget>");
@@ -507,7 +507,7 @@ impl CardDavDriver {
         book_url: &Url,
         sync_token: Option<&str>,
     ) -> Result<(Vec<DavResponse>, Option<String>), SyncCollectionErr> {
-        let token_xml = sync_token.map(xml_escape).unwrap_or_default();
+        let token_xml = sync_token.map(escape_xml_text).unwrap_or_default();
         let body = format!(
             r#"<?xml version="1.0" encoding="utf-8"?>
 <D:sync-collection xmlns:D="DAV:">

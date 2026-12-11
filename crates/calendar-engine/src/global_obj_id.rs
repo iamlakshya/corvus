@@ -179,20 +179,11 @@ fn decode_hex(input: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(raw.len() / 2);
     let (chunks, _) = raw.as_chunks::<2>();
     for chunk in chunks {
-        let hi = hex_nibble(chunk[0])?;
-        let lo = hex_nibble(chunk[1])?;
+        let hi = core_model::hex_nibble(chunk[0])?;
+        let lo = core_model::hex_nibble(chunk[1])?;
         out.push((hi << 4) | lo);
     }
     Some(out)
-}
-
-const fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 fn encode_upper_hex(bytes: &[u8]) -> String {

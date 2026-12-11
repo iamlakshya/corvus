@@ -9,7 +9,7 @@ use chrono::Utc;
 use core_model::{
     CloudShareLink, CloudShareProvider, FileNode, FileNodeKind, FileSpace, FileSpaceKind,
 };
-use drivers_jmap::Invocation;
+use drivers_jmap::{Invocation, JmapSession};
 use engine::{
     BoxAsyncRead, DriverCtx, DriverError, DriverResult, FilesCapabilities, FilesDriver,
     ShareLinkRequest, VerifiedOutbound,
@@ -511,59 +511,31 @@ impl ExtendedFilesDriver for JmapFilesDriver {
         overwrite: OverwritePolicy,
         _lock_token: Option<&str>,
     ) -> DriverResult<FileNode> {
-        let src_norm = normalize_relative_path(source_path)?;
-        let dst_norm = normalize_relative_path(dest_path)?;
-        if src_norm == dst_norm {
-            return Err(DriverError::InvalidInput {
-                detail: format!("cannot move JMAP FileNode '{src_norm}' onto itself"),
-            });
-        }
-        let (dst_parent_path, dst_name) = split_parent_and_name(&dst_norm)?;
-
-        let (session, jmap_acc, nodes, path_by_id) = self.load_tree_index(ctx).await?;
-        let src_node = nodes
-            .iter()
-            .find(|n| path_by_id.get(&n.id).is_some_and(|p| p == &src_norm))
-            .cloned()
-            .ok_or_else(|| DriverError::NotFound {
-                resource: "file_node",
-                id: src_norm.clone(),
-            })?;
-        let existing_dst = nodes
-            .iter()
-            .find(|n| path_by_id.get(&n.id).is_some_and(|p| p == &dst_norm))
-            .cloned();
-        if existing_dst.is_some() && overwrite == OverwritePolicy::Forbid {
-            return Err(DriverError::PreconditionFailed {
-                detail: format!(
-                    "destination '{dst_norm}' already exists and overwrite is forbidden"
-                ),
-            });
-        }
-        let dst_parent_id = Self::resolve_parent_id(&nodes, &path_by_id, &dst_parent_path)?;
-        let destroy = existing_dst.map(|d| vec![d.id]);
+        let tx = self
+            .prepare_transfer(ctx, "move", source_path, dest_path, overwrite)
+            .await?;
 
         let _ = self
             .filenode_set(
                 ctx,
-                &session,
-                &jmap_acc,
+                &tx.session,
+                &tx.jmap_acc,
                 None,
                 Some(json!({
-                    src_node.id.clone(): {
-                        "parentId": dst_parent_id,
-                        "name": dst_name,
+                    tx.src_node.id.clone(): {
+                        "parentId": tx.dst_parent_id,
+                        "name": tx.dst_name,
                     }
                 })),
-                destroy,
+                tx.destroy,
             )
             .await?;
 
-        let mut moved = src_node;
-        moved.parent_id = dst_parent_id;
-        moved.name = dst_name;
+        let mut moved = tx.src_node;
+        moved.parent_id = tx.dst_parent_id;
+        moved.name = tx.dst_name;
         moved.modified = Some(Utc::now());
-        Ok(self.to_core_node(ctx.account_id, &jmap_acc, &moved, &dst_norm, None))
+        Ok(self.to_core_node(ctx.account_id, &tx.jmap_acc, &moved, &tx.dst_norm, None))
     }
 
     async fn copy_node(
@@ -574,62 +546,36 @@ impl ExtendedFilesDriver for JmapFilesDriver {
         dest_path: &str,
         overwrite: OverwritePolicy,
     ) -> DriverResult<FileNode> {
-        let src_norm = normalize_relative_path(source_path)?;
-        let dst_norm = normalize_relative_path(dest_path)?;
-        if src_norm == dst_norm {
-            return Err(DriverError::InvalidInput {
-                detail: format!("cannot copy JMAP FileNode '{src_norm}' onto itself"),
-            });
-        }
-        let (dst_parent_path, dst_name) = split_parent_and_name(&dst_norm)?;
-
-        let (session, jmap_acc, nodes, path_by_id) = self.load_tree_index(ctx).await?;
-        let src_node = nodes
-            .iter()
-            .find(|n| path_by_id.get(&n.id).is_some_and(|p| p == &src_norm))
-            .cloned()
-            .ok_or_else(|| DriverError::NotFound {
-                resource: "file_node",
-                id: src_norm.clone(),
-            })?;
-        let blob_id = src_node
+        let tx = self
+            .prepare_transfer(ctx, "copy", source_path, dest_path, overwrite)
+            .await?;
+        let blob_id = tx
+            .src_node
             .blob_id
             .clone()
             .ok_or_else(|| DriverError::InvalidInput {
                 detail: format!(
-                    "JMAP blobId-dedup copy requires a file node, got directory '{src_norm}'"
+                    "JMAP blobId-dedup copy requires a file node, got directory '{}'",
+                    tx.src_norm
                 ),
             })?;
-        let existing_dst = nodes
-            .iter()
-            .find(|n| path_by_id.get(&n.id).is_some_and(|p| p == &dst_norm))
-            .cloned();
-        if existing_dst.is_some() && overwrite == OverwritePolicy::Forbid {
-            return Err(DriverError::PreconditionFailed {
-                detail: format!(
-                    "destination '{dst_norm}' already exists and overwrite is forbidden"
-                ),
-            });
-        }
-        let dst_parent_id = Self::resolve_parent_id(&nodes, &path_by_id, &dst_parent_path)?;
-        let destroy = existing_dst.map(|d| vec![d.id]);
 
         let set_resp = self
             .filenode_set(
                 ctx,
-                &session,
-                &jmap_acc,
+                &tx.session,
+                &tx.jmap_acc,
                 Some(json!({
                     "copy0": {
-                        "parentId": dst_parent_id,
-                        "name": dst_name,
+                        "parentId": tx.dst_parent_id,
+                        "name": tx.dst_name,
                         "blobId": blob_id,
-                        "type": src_node.mime_type,
-                        "size": src_node.size,
+                        "type": tx.src_node.mime_type,
+                        "size": tx.src_node.size,
                     }
                 })),
                 None,
-                destroy,
+                tx.destroy,
             )
             .await?;
 
@@ -645,18 +591,18 @@ impl ExtendedFilesDriver for JmapFilesDriver {
         let now = Utc::now();
         let copied = JmapFileNode {
             id: new_id,
-            parent_id: dst_parent_id,
+            parent_id: tx.dst_parent_id,
             blob_id: Some(blob_id),
-            size: src_node.size,
-            name: dst_name,
-            mime_type: src_node.mime_type,
+            size: tx.src_node.size,
+            name: tx.dst_name,
+            mime_type: tx.src_node.mime_type,
             created: Some(now),
             modified: Some(now),
             accessed: None,
-            executable: src_node.executable,
-            etag: src_node.etag,
+            executable: tx.src_node.executable,
+            etag: tx.src_node.etag,
         };
-        Ok(self.to_core_node(ctx.account_id, &jmap_acc, &copied, &dst_norm, None))
+        Ok(self.to_core_node(ctx.account_id, &tx.jmap_acc, &copied, &tx.dst_norm, None))
     }
 
     async fn delete_node_conditional(
@@ -766,5 +712,70 @@ impl ExtendedFilesDriver for JmapFilesDriver {
             return Ok(Box::pin(io::Cursor::new(slice)));
         }
         Ok(Box::pin(CappedAsyncRead::new(stream, max_bytes)))
+    }
+}
+
+struct PreparedTransfer {
+    session: JmapSession,
+    jmap_acc: String,
+    src_norm: String,
+    dst_norm: String,
+    dst_parent_id: Option<String>,
+    dst_name: String,
+    src_node: JmapFileNode,
+    destroy: Option<Vec<String>>,
+}
+
+impl JmapFilesDriver {
+    async fn prepare_transfer(
+        &self,
+        ctx: &DriverCtx,
+        op: &'static str,
+        source_path: &str,
+        dest_path: &str,
+        overwrite: OverwritePolicy,
+    ) -> DriverResult<PreparedTransfer> {
+        let src_norm = normalize_relative_path(source_path)?;
+        let dst_norm = normalize_relative_path(dest_path)?;
+        if src_norm == dst_norm {
+            return Err(DriverError::InvalidInput {
+                detail: format!("cannot {op} JMAP FileNode '{src_norm}' onto itself"),
+            });
+        }
+        let (dst_parent_path, dst_name) = split_parent_and_name(&dst_norm)?;
+
+        let (session, jmap_acc, nodes, path_by_id) = self.load_tree_index(ctx).await?;
+        let src_node = nodes
+            .iter()
+            .find(|n| path_by_id.get(&n.id).is_some_and(|p| p == &src_norm))
+            .cloned()
+            .ok_or_else(|| DriverError::NotFound {
+                resource: "file_node",
+                id: src_norm.clone(),
+            })?;
+        let existing_dst = nodes
+            .iter()
+            .find(|n| path_by_id.get(&n.id).is_some_and(|p| p == &dst_norm))
+            .cloned();
+        if existing_dst.is_some() && overwrite == OverwritePolicy::Forbid {
+            return Err(DriverError::PreconditionFailed {
+                detail: format!(
+                    "destination '{dst_norm}' already exists and overwrite is forbidden"
+                ),
+            });
+        }
+        let dst_parent_id = Self::resolve_parent_id(&nodes, &path_by_id, &dst_parent_path)?;
+        let destroy = existing_dst.map(|d| vec![d.id]);
+
+        Ok(PreparedTransfer {
+            session,
+            jmap_acc,
+            src_norm,
+            dst_norm,
+            dst_parent_id,
+            dst_name,
+            src_node,
+            destroy,
+        })
     }
 }

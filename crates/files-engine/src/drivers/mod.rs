@@ -19,7 +19,6 @@ use drivers_jmap::JmapTokenProvider;
 use engine::{BoxAsyncRead, DriverCtx, DriverError, DriverResult, FilesDriver};
 use reqwest::header::HeaderValue;
 use reqwest::{Method, StatusCode};
-use runtime_net::NetError;
 use runtime_net::http_util::{self, HttpUtilError};
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -90,7 +89,7 @@ impl FilesAuth {
                 let token = broker
                     .get_access_token(account_key, audience_key)
                     .await
-                    .map_err(map_net_error)?;
+                    .map_err(DriverError::from)?;
                 (format!("Bearer {token}"), Some(token))
             }
         };
@@ -125,7 +124,10 @@ pub struct RuntimeNetFilesTransport;
 
 impl FilesHttpTransport for RuntimeNetFilesTransport {
     fn validate_url(&self, ctx: &DriverCtx, url: &Url) -> DriverResult<()> {
-        ctx.runtime.policy().verify_url(url).map_err(map_net_error)
+        ctx.runtime
+            .policy()
+            .verify_url(url)
+            .map_err(DriverError::from)
     }
 
     fn build_request(
@@ -137,7 +139,7 @@ impl FilesHttpTransport for RuntimeNetFilesTransport {
         ctx.runtime
             .http_client()
             .request(method, url)
-            .map_err(map_net_error)
+            .map_err(DriverError::from)
     }
 }
 
@@ -167,25 +169,9 @@ impl FilesHttpTransport for DirectReqwestFilesTransport {
 }
 
 pub(crate) fn validate_http_scheme(url: &Url) -> DriverResult<()> {
-    match url.scheme() {
-        "http" | "https" => {}
-        other => {
-            return Err(DriverError::InvalidInput {
-                detail: format!("disallowed URL scheme '{other}'"),
-            });
-        }
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err(DriverError::InvalidInput {
-            detail: "embedded credentials in URL are forbidden".to_owned(),
-        });
-    }
-    if url.host_str().is_none() {
-        return Err(DriverError::InvalidInput {
-            detail: "URL is missing a host".to_owned(),
-        });
-    }
-    Ok(())
+    http_util::validate_http_url(url).map_err(|err| DriverError::InvalidInput {
+        detail: err.to_string(),
+    })
 }
 
 /// Maximum bytes read from an upstream HTTP error response body for diagnostic snippets.
@@ -415,31 +401,6 @@ pub trait ExtendedFilesDriver: FilesDriver {
         Err(DriverError::NotSupported {
             detail: "driver does not support file locks".to_owned(),
         })
-    }
-}
-
-/// Maps `runtime-net` [`NetError`] into canonical [`DriverError`].
-#[must_use]
-pub fn map_net_error(err: NetError) -> DriverError {
-    match err {
-        NetError::SsrfBlocked { reason } | NetError::InvalidUrl(reason) => {
-            DriverError::InvalidInput {
-                detail: format!("network URL blocked: {reason}"),
-            }
-        }
-        NetError::CircuitOpen { endpoint, .. } => DriverError::Transient {
-            detail: format!("circuit breaker open for '{endpoint}'"),
-        },
-        NetError::Timeout(detail) | NetError::ConnectionFailed(detail) => {
-            DriverError::Transport { detail }
-        }
-        NetError::OAuthError(detail)
-        | NetError::AuthLockedOut {
-            endpoint: detail, ..
-        } => DriverError::AuthRequired { detail },
-        other => DriverError::Transport {
-            detail: other.to_string(),
-        },
     }
 }
 

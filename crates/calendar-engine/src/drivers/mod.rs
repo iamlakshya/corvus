@@ -5,7 +5,9 @@
 //! - [`jmap_cal::JmapCalendarDriver`] (RFC 8984 / JMAP Calendars)
 
 pub mod caldav;
+mod caldav_xml;
 pub mod google_hybrid;
+mod google_models;
 pub mod graph_cal;
 mod graph_models;
 pub mod jmap_cal;
@@ -13,7 +15,6 @@ pub mod jmap_cal;
 use core_model::{AccountId, CalendarId, EventId};
 use engine::{DriverCtx, DriverError, DriverResult};
 use reqwest::{Method, StatusCode};
-use runtime_net::NetError;
 use runtime_net::http_util::{self, HttpUtilError};
 use sha2::{Digest, Sha256};
 use url::Url;
@@ -75,7 +76,7 @@ impl HttpTransport {
                 .runtime
                 .http_client()
                 .request(method, url)
-                .map_err(map_net_error),
+                .map_err(DriverError::from),
             Self::Custom(client) => Ok(client.request(method, url.clone())),
         }
     }
@@ -91,57 +92,11 @@ pub fn check_cancelled(ctx: &DriverCtx) -> DriverResult<()> {
     Ok(())
 }
 
-/// Maps a [`runtime_net::NetError`] to [`DriverError`].
-#[must_use]
-pub fn map_net_error(err: NetError) -> DriverError {
-    match err {
-        NetError::CircuitOpen {
-            endpoint,
-            retry_after_secs,
-        } => DriverError::RateLimited {
-            detail: format!("circuit breaker open for '{endpoint}'"),
-            retry_after_secs: Some(retry_after_secs),
-        },
-        NetError::AuthLockedOut {
-            endpoint,
-            retry_after_secs,
-        } => DriverError::AuthRequired {
-            detail: format!("auth locked out for '{endpoint}' ({retry_after_secs}s)"),
-        },
-        NetError::OAuthError(detail) | NetError::InvalidXoauth2Input(detail) => {
-            DriverError::AuthRequired { detail }
-        }
-        NetError::InvalidUrl(detail) => DriverError::InvalidInput { detail },
-        NetError::SsrfBlocked { reason } => DriverError::InvalidInput {
-            detail: format!("SSRF policy blocked request: {reason}"),
-        },
-        NetError::QuotaExhausted(detail) => DriverError::RateLimited {
-            detail,
-            retry_after_secs: None,
-        },
-        NetError::Timeout(detail) => DriverError::Transient { detail },
-        other => DriverError::Transport {
-            detail: other.to_string(),
-        },
-    }
-}
-
 /// Validates and parses an HTTP(S) base URL without embedded credentials.
 pub fn parse_base_url(provider: &str, raw: &str) -> DriverResult<Url> {
-    let url = Url::parse(raw).map_err(|err| DriverError::InvalidInput {
-        detail: format!("invalid {provider} base URL '{raw}': {err}"),
-    })?;
-    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
-        return Err(DriverError::InvalidInput {
-            detail: format!("{provider} base URL must use http or https with host"),
-        });
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err(DriverError::InvalidInput {
-            detail: format!("{provider} base URL must not contain embedded userinfo"),
-        });
-    }
-    Ok(url)
+    http_util::parse_http_base_url(raw).map_err(|err| DriverError::InvalidInput {
+        detail: format!("{provider} base URL rejected: {err}"),
+    })
 }
 
 fn map_http_util_error(err: HttpUtilError) -> DriverError {

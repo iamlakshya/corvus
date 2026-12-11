@@ -130,6 +130,95 @@ END:VCALENDAR</C:calendar-data>
 }
 
 #[tokio::test]
+async fn caldav_rejects_xxe_doctype_malformed_xml_and_excessive_nesting_depth() {
+    let deep_xml = format!(
+        r#"<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:">{}<leaf/>{}</D:multistatus>"#,
+        "<a>".repeat(70),
+        "</a>".repeat(70),
+    );
+    let server =
+        MockHttpServer::start(
+            move |req, _idx| match (req.method.as_str(), req.path.as_str()) {
+                ("PROPFIND", "/xxe/") => MockResponse::xml(
+                    207,
+                    r#"<?xml version="1.0" encoding="utf-8"?>
+<!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>
+<D:multistatus xmlns:D="DAV:"><D:response><D:href>/xxe/</D:href></D:response></D:multistatus>"#,
+                ),
+                ("REPORT", "/dav/calendars/alice/xxe/") => MockResponse::xml(
+                    207,
+                    r#"<?xml version="1.0" encoding="utf-8"?>
+<!DOCTYPE multistatus [<!ENTITY boom "lol">]>
+<D:multistatus xmlns:D="DAV:"/>"#,
+                ),
+                ("REPORT", "/dav/calendars/alice/malformed/") => MockResponse::xml(
+                    207,
+                    r#"<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:"><D:response><D:href>/a.ics</D:mismatched></D:multistatus>"#,
+                ),
+                ("REPORT", "/dav/calendars/alice/deep/") => {
+                    MockResponse::xml(207, deep_xml.clone())
+                }
+                _ => MockResponse::empty(404),
+            },
+        )
+        .await;
+
+    let ctx = make_driver_ctx(AccountId::new_v7());
+
+    // 1. DOCTYPE in PROPFIND discovery must be rejected with InvalidInput.
+    let xxe_discovery = CalDavDriver::new(
+        CalDavConfig::new(format!("{}/xxe/", server.base_url()), CalDavAuth::None)
+            .with_transport(HttpTransport::Custom(reqwest::Client::new())),
+    )
+    .unwrap();
+    let err = xxe_discovery
+        .discover_home_and_outbox(&ctx)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, DriverError::InvalidInput { ref detail } if detail.contains("DOCTYPE")),
+        "expected DOCTYPE InvalidInput error, got: {err:?}"
+    );
+
+    let driver = CalDavDriver::new(
+        CalDavConfig::new(format!("{}/dav/", server.base_url()), CalDavAuth::None)
+            .with_transport(HttpTransport::Custom(reqwest::Client::new())),
+    )
+    .unwrap();
+
+    // 2. DOCTYPE in REPORT sync must be rejected.
+    let err = driver
+        .sync_events_detailed(&ctx, "/dav/calendars/alice/xxe/", None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, DriverError::InvalidInput { ref detail } if detail.contains("DOCTYPE")),
+        "expected DOCTYPE InvalidInput error, got: {err:?}"
+    );
+
+    // 3. Malformed XML must return an error rather than silently returning an empty result.
+    let err = driver
+        .sync_events_detailed(&ctx, "/dav/calendars/alice/malformed/", None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, DriverError::InvalidInput { .. }),
+        "expected malformed XML InvalidInput error, got: {err:?}"
+    );
+
+    // 4. Excessive XML nesting depth (> 64) must be rejected.
+    let err = driver
+        .sync_events_detailed(&ctx, "/dav/calendars/alice/deep/", None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, DriverError::InvalidInput { ref detail } if detail.contains("depth")),
+        "expected nesting depth InvalidInput error, got: {err:?}"
+    );
+}
+
+#[tokio::test]
 async fn google_and_graph_reject_dot_segments_cross_origin_links_and_pagination_cycles() {
     let base_holder = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
     let base_for_handler = std::sync::Arc::clone(&base_holder);

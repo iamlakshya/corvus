@@ -452,7 +452,10 @@ fn decode_quoted_printable_bytes(input: &str) -> Vec<u8> {
     while i < bytes.len() {
         if bytes[i] == b'=' {
             if i + 2 < bytes.len()
-                && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+                && let (Some(hi), Some(lo)) = (
+                    core_model::hex_nibble(bytes[i + 1]),
+                    core_model::hex_nibble(bytes[i + 2]),
+                )
             {
                 out.push((hi << 4) | lo);
                 i += 3;
@@ -471,15 +474,6 @@ fn decode_quoted_printable_bytes(input: &str) -> Vec<u8> {
         i += 1;
     }
     out
-}
-
-const fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 fn push_unescaped_char(out: &mut String, next: Option<char>) {

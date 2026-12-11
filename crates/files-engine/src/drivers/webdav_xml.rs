@@ -168,22 +168,7 @@ pub fn build_lock_xml(owner: &str, exclusive: bool) -> String {
 
 /// Escapes special XML characters and drops XML 1.0 illegal control characters for safe
 /// element text interpolation.
-#[must_use]
-pub fn escape_xml_text(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            c if (c as u32) < 0x20 && !matches!(c, '\t' | '\n' | '\r') => {}
-            other => out.push(other),
-        }
-    }
-    out
-}
+pub use core_model::escape_xml_text;
 
 /// Parses a WebDAV `207 Multi-Status` XML body into [`WebDavEntry`] items.
 ///

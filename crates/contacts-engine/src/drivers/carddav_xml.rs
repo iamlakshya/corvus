@@ -249,12 +249,3 @@ pub(crate) fn extract_etag(headers: &reqwest::header::HeaderMap) -> Option<Strin
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
 }
-
-pub(crate) fn xml_escape(input: &str) -> String {
-    input
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
-}

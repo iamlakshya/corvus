@@ -156,7 +156,10 @@ fn decode_quoted_printable(input: &str) -> String {
                 continue;
             }
             if i + 2 < bytes.len()
-                && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+                && let (Some(hi), Some(lo)) = (
+                    core_model::hex_nibble(bytes[i + 1]),
+                    core_model::hex_nibble(bytes[i + 2]),
+                )
             {
                 out.push((hi << 4) | lo);
                 i += 3;
@@ -167,13 +170,4 @@ fn decode_quoted_printable(input: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
-}
-
-const fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }

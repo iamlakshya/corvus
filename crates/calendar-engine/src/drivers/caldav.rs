@@ -13,15 +13,15 @@ use std::sync::RwLock;
 
 use async_trait::async_trait;
 use chrono::Utc;
-use core_model::{Calendar, CalendarEvent};
+use core_model::{Calendar, CalendarEvent, escape_xml_text};
 use engine::{
     CalendarCapabilities, CalendarDriver, DriverCtx, DriverError, DriverResult, SchedulingPayload,
     SyncBatch, VerifiedOutbound,
 };
-use quick_xml::Reader;
-use quick_xml::events::Event;
 use reqwest::{Method, StatusCode};
 use url::Url;
+
+use crate::drivers::caldav_xml::{parse_multistatus, parse_multistatus_with_token};
 
 use crate::drivers::{
     HttpTransport, MAX_ERROR_BODY_BYTES, MAX_RESPONSE_BYTES, body_snippet, check_cancelled,
@@ -139,7 +139,7 @@ impl CalDavDriver {
         let xml = self
             .send_dav_xml(ctx, "PROPFIND", &self.base_url, Some("0"), body)
             .await?;
-        let responses = parse_multistatus(&xml);
+        let responses = parse_multistatus(&xml)?;
 
         let mut discovery = CalDavDiscovery {
             principal_href: None,
@@ -170,7 +170,7 @@ impl CalDavDriver {
             let p_xml = self
                 .send_dav_xml(ctx, "PROPFIND", &principal_url, Some("0"), body)
                 .await?;
-            for resp in &parse_multistatus(&p_xml) {
+            for resp in &parse_multistatus(&p_xml)? {
                 if discovery.calendar_home_set.is_none() {
                     discovery
                         .calendar_home_set
@@ -227,7 +227,7 @@ impl CalDavDriver {
     <C:calendar-data/>
   </D:prop>
 </D:sync-collection>"#,
-                escape_xml(token)
+                escape_xml_text(token)
             );
             match self
                 .send_dav_xml(ctx, "REPORT", &cal_url, Some("1"), &sync_body)
@@ -244,7 +244,7 @@ impl CalDavDriver {
             self.calendar_query_xml(ctx, &cal_url).await?
         };
 
-        let (responses, next_token) = parse_multistatus_with_token(&xml);
+        let (responses, next_token) = parse_multistatus_with_token(&xml)?;
         let mut upserted = Vec::new();
         let mut deleted_hrefs = Vec::new();
 
@@ -301,7 +301,7 @@ impl CalDavDriver {
         }
 
         let resp = req.send().await.map_err(|err| DriverError::Transport {
-            detail: format!("CalDAV PUT failed: {err}"),
+            detail: format!("CalDAV PUT failed: {}", err.without_url()),
         })?;
         let status = resp.status();
         let new_etag = resp
@@ -313,23 +313,7 @@ impl CalDavDriver {
         if status.is_success() {
             return Ok(new_etag);
         }
-        let bytes = read_bounded_bytes(resp, MAX_ERROR_BODY_BYTES, "CalDAV PUT")
-            .await
-            .unwrap_or_default();
-        if status == StatusCode::PRECONDITION_FAILED {
-            return Err(DriverError::PreconditionFailed {
-                detail: format!(
-                    "CalDAV ETag mismatch (412 Precondition Failed) for '{event_href}': {}",
-                    body_snippet(&bytes)
-                ),
-            });
-        }
-        Err(map_http_status(
-            status,
-            format!("CalDAV PUT HTTP {status}: {}", body_snippet(&bytes)),
-            "calendar_event",
-            event_href,
-        ))
+        Err(map_error_response(resp, "CalDAV PUT", "calendar_event", event_href).await)
     }
 
     async fn calendar_query_xml(&self, ctx: &DriverCtx, cal_url: &Url) -> DriverResult<String> {
@@ -370,7 +354,10 @@ impl CalDavDriver {
             req = req.header("Depth", d);
         }
         let resp = req.send().await.map_err(|err| DriverError::Transport {
-            detail: format!("CalDAV {method_name} transport error: {err}"),
+            detail: format!(
+                "CalDAV {method_name} transport error: {}",
+                err.without_url()
+            ),
         })?;
         let status = resp.status();
         let bytes =
@@ -442,7 +429,7 @@ impl CalendarDriver for CalDavDriver {
             .await?;
         let now = Utc::now();
         let mut calendars = Vec::new();
-        for resp in parse_multistatus(&xml) {
+        for resp in parse_multistatus(&xml)? {
             if !resp.is_calendar {
                 continue;
             }
@@ -506,21 +493,12 @@ impl CalendarDriver for CalDavDriver {
             .send()
             .await
             .map_err(|err| DriverError::Transport {
-                detail: format!("CalDAV upsert PUT failed: {err}"),
+                detail: format!("CalDAV upsert PUT failed: {}", err.without_url()),
             })?;
-        let status = resp.status();
-        if status.is_success() {
+        if resp.status().is_success() {
             return Ok(event_href);
         }
-        let bytes = read_bounded_bytes(resp, MAX_ERROR_BODY_BYTES, "CalDAV PUT")
-            .await
-            .unwrap_or_default();
-        Err(map_http_status(
-            status,
-            format!("CalDAV PUT HTTP {status}: {}", body_snippet(&bytes)),
-            "calendar_event",
-            &event_href,
-        ))
+        Err(map_error_response(resp, "CalDAV PUT", "calendar_event", &event_href).await)
     }
 
     async fn delete_event(
@@ -547,21 +525,13 @@ impl CalendarDriver for CalDavDriver {
             .send()
             .await
             .map_err(|err| DriverError::Transport {
-                detail: format!("CalDAV DELETE failed: {err}"),
+                detail: format!("CalDAV DELETE failed: {}", err.without_url()),
             })?;
         let status = resp.status();
         if status.is_success() || status == StatusCode::NOT_FOUND {
             return Ok(());
         }
-        let bytes = read_bounded_bytes(resp, MAX_ERROR_BODY_BYTES, "CalDAV DELETE")
-            .await
-            .unwrap_or_default();
-        Err(map_http_status(
-            status,
-            format!("CalDAV DELETE HTTP {status}: {}", body_snippet(&bytes)),
-            "calendar_event",
-            &href,
-        ))
+        Err(map_error_response(resp, "CalDAV DELETE", "calendar_event", &href).await)
     }
 
     async fn send_scheduling(
@@ -616,173 +586,35 @@ impl CalendarDriver for CalDavDriver {
         }
 
         let resp = req.send().await.map_err(|err| DriverError::Transport {
-            detail: format!("CalDAV schedule-outbox POST failed: {err}"),
+            detail: format!("CalDAV schedule-outbox POST failed: {}", err.without_url()),
         })?;
-        let status = resp.status();
-        if status.is_success() {
+        if resp.status().is_success() {
             return Ok(());
         }
-        let bytes = read_bounded_bytes(resp, MAX_ERROR_BODY_BYTES, "CalDAV schedule-outbox")
-            .await
-            .unwrap_or_default();
-        Err(map_http_status(
-            status,
-            format!(
-                "CalDAV schedule-outbox HTTP {status}: {}",
-                body_snippet(&bytes)
-            ),
+        Err(map_error_response(
+            resp,
+            "CalDAV schedule-outbox",
             "schedule_outbox",
             &outbox_href,
-        ))
+        )
+        .await)
     }
 }
 
-#[derive(Debug, Default)]
-struct DavResponse {
-    href: String,
-    status: Option<String>,
-    displayname: Option<String>,
-    description: Option<String>,
-    color: Option<String>,
-    timezone: Option<String>,
-    etag: Option<String>,
-    calendar_data: Option<String>,
-    is_calendar: bool,
-    principal_href: Option<String>,
-    calendar_home_set: Option<String>,
-    schedule_outbox_url: Option<String>,
-}
-
-impl DavResponse {
-    fn is_deleted(&self) -> bool {
-        self.status
-            .as_deref()
-            .is_some_and(|s| s.contains(" 404 ") || s.contains("404 Not Found"))
-    }
-}
-
-fn parse_multistatus(xml: &str) -> Vec<DavResponse> {
-    parse_multistatus_with_token(xml).0
-}
-
-fn parse_multistatus_with_token(xml: &str) -> (Vec<DavResponse>, Option<String>) {
-    let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(false);
-
-    let mut responses = Vec::new();
-    let mut sync_token: Option<String> = None;
-    let mut cur: Option<DavResponse> = None;
-    let mut stack: Vec<String> = Vec::new();
-    let mut text_buf = String::new();
-
-    loop {
-        match reader.read_event() {
-            Ok(Event::Start(e)) => {
-                let local = local_name(e.name().as_ref());
-                if local == "response" {
-                    cur = Some(DavResponse::default());
-                } else if local == "calendar"
-                    && stack.iter().any(|s| s == "resourcetype")
-                    && let Some(r) = cur.as_mut()
-                {
-                    r.is_calendar = true;
-                }
-                stack.push(local);
-                text_buf.clear();
-            }
-            Ok(Event::Empty(e)) => {
-                let local = local_name(e.name().as_ref());
-                if local == "calendar"
-                    && stack.iter().any(|s| s == "resourcetype")
-                    && let Some(r) = cur.as_mut()
-                {
-                    r.is_calendar = true;
-                }
-            }
-            Ok(Event::Text(e)) => {
-                if let Ok(decoded) = e.decode() {
-                    text_buf.push_str(&decoded);
-                }
-            }
-            Ok(Event::CData(e)) => {
-                if let Ok(decoded) = e.decode() {
-                    text_buf.push_str(&decoded);
-                }
-            }
-            Ok(Event::GeneralRef(e)) => {
-                if let Ok(Some(ch)) = e.resolve_char_ref() {
-                    text_buf.push(ch);
-                } else if let Ok(name) = e.decode()
-                    && let Some(resolved) = quick_xml::escape::resolve_xml_entity(&name)
-                {
-                    text_buf.push_str(resolved);
-                }
-            }
-            Ok(Event::End(e)) => {
-                let local = local_name(e.name().as_ref());
-                let val = text_buf.trim().to_owned();
-                let parent = stack
-                    .len()
-                    .checked_sub(2)
-                    .and_then(|i| stack.get(i))
-                    .map(String::as_str);
-
-                if local == "sync-token" && !val.is_empty() && cur.is_none() {
-                    sync_token = Some(val);
-                } else if let Some(r) = cur.as_mut() {
-                    match (parent, local.as_str()) {
-                        (Some("response"), "href") => r.href = val,
-                        (Some("response"), "status") => r.status = Some(val),
-                        (Some("current-user-principal"), "href") if !val.is_empty() => {
-                            r.principal_href = Some(val);
-                        }
-                        (Some("calendar-home-set"), "href") if !val.is_empty() => {
-                            r.calendar_home_set = Some(val);
-                        }
-                        (Some("schedule-outbox-url"), "href") if !val.is_empty() => {
-                            r.schedule_outbox_url = Some(val);
-                        }
-                        (_, "displayname") if !val.is_empty() => r.displayname = Some(val),
-                        (_, "calendar-description") if !val.is_empty() => {
-                            r.description = Some(val);
-                        }
-                        (_, "calendar-color") if !val.is_empty() => r.color = Some(val),
-                        (_, "calendar-timezone") if !val.is_empty() => r.timezone = Some(val),
-                        (_, "getetag") if !val.is_empty() => r.etag = Some(val),
-                        (_, "calendar-data") if !val.is_empty() => r.calendar_data = Some(val),
-                        _ => {}
-                    }
-                }
-
-                if local == "response"
-                    && let Some(finished) = cur.take()
-                {
-                    responses.push(finished);
-                }
-                let _ = stack.pop();
-                text_buf.clear();
-            }
-            Ok(Event::Eof) | Err(_) => break,
-            _ => {}
-        }
-    }
-
-    (responses, sync_token)
-}
-
-fn local_name(raw: &[u8]) -> String {
-    let slice = match raw.iter().rposition(|&b| b == b':') {
-        Some(pos) => &raw[pos + 1..],
-        None => raw,
-    };
-    String::from_utf8_lossy(slice).to_ascii_lowercase()
-}
-
-fn escape_xml(input: &str) -> String {
-    input
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
+async fn map_error_response(
+    resp: reqwest::Response,
+    op: &str,
+    resource: &'static str,
+    id: &str,
+) -> DriverError {
+    let status = resp.status();
+    let bytes = read_bounded_bytes(resp, MAX_ERROR_BODY_BYTES, op)
+        .await
+        .unwrap_or_default();
+    map_http_status(
+        status,
+        format!("{op} HTTP {status}: {}", body_snippet(&bytes)),
+        resource,
+        id,
+    )
 }

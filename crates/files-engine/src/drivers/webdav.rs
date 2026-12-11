@@ -23,7 +23,7 @@ use crate::drivers::webdav_xml::{
 };
 use crate::drivers::{
     ConditionalUpload, ExtendedFilesDriver, FilesAuth, FilesHttpTransport, LockRequest,
-    OverwritePolicy, RuntimeNetFilesTransport, map_http_status, map_net_error, read_body_capped,
+    OverwritePolicy, RuntimeNetFilesTransport, map_http_status, read_body_capped,
     read_error_snippet, validate_header_value, validate_http_scheme, validate_lock_token,
 };
 use crate::path::{
@@ -182,7 +182,7 @@ impl WebDavFilesDriver {
         let share_base_url = config
             .share_base_url
             .as_deref()
-            .map(|raw| {
+            .map(|raw| -> DriverResult<Url> {
                 let parsed = Url::parse(raw).map_err(|err| DriverError::InvalidInput {
                     detail: format!("invalid WebDAV share_base_url '{raw}': {err}"),
                 })?;
@@ -564,7 +564,7 @@ impl WebDavFilesDriver {
         self.transport.validate_url(ctx, url)?;
         let endpoint_key = format!("webdav:{}", self.base_url.host_str().unwrap_or("unknown"));
         let breaker = ctx.runtime.circuit_breaker(&endpoint_key);
-        breaker.check_allowed().map_err(map_net_error)?;
+        breaker.check_allowed().map_err(DriverError::from)?;
 
         let auth_info = self.auth.build_header().await?;
         let mut req = self.transport.build_request(ctx, method.clone(), url)?;
@@ -578,7 +578,11 @@ impl WebDavFilesDriver {
             Err(err) => {
                 breaker.record_failure();
                 return Err(DriverError::Transport {
-                    detail: format!("WebDAV {method} '{}' transport error: {err}", url.path()),
+                    detail: format!(
+                        "WebDAV {method} '{}' transport error: {}",
+                        url.path(),
+                        err.without_url()
+                    ),
                 });
             }
         };
@@ -594,7 +598,7 @@ impl WebDavFilesDriver {
             let refreshed = broker
                 .refresh_after_rejection(account_key, audience_key, rejected)
                 .await
-                .map_err(map_net_error)?;
+                .map_err(DriverError::from)?;
             let retry_hdr = HeaderValue::from_str(&format!("Bearer {refreshed}")).map_err(|e| {
                 DriverError::InvalidInput {
                     detail: format!("invalid refreshed Bearer header: {e}"),
@@ -608,7 +612,10 @@ impl WebDavFilesDriver {
             let retry_resp = retry_req.send().await.map_err(|err| {
                 breaker.record_failure();
                 DriverError::Transport {
-                    detail: format!("WebDAV {method} retry transport error: {err}"),
+                    detail: format!(
+                        "WebDAV {method} retry transport error: {}",
+                        err.without_url()
+                    ),
                 }
             })?;
             if retry_resp.status().is_server_error() {

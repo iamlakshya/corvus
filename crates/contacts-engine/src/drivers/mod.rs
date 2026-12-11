@@ -141,7 +141,7 @@ impl ContactsAuth {
                 let tok = broker
                     .get_access_token(account_key, audience_key)
                     .await
-                    .map_err(map_net_error)?;
+                    .map_err(DriverError::from)?;
                 (format!("Bearer {tok}"), Some(tok))
             }
         };
@@ -161,7 +161,7 @@ impl ContactsAuth {
                 let fresh = broker
                     .refresh_after_rejection(account_key, audience_key, rejected_token)
                     .await
-                    .map_err(map_net_error)?;
+                    .map_err(DriverError::from)?;
                 HeaderValue::from_str(&format!("Bearer {fresh}")).map_err(|err| {
                     DriverError::InvalidInput {
                         detail: format!("invalid refreshed Authorization header: {err}"),
@@ -201,7 +201,7 @@ impl ContactsHttpTransport for RuntimeNetContactsTransport {
         ctx.runtime
             .http_client()
             .request(method, url)
-            .map_err(map_net_error)
+            .map_err(DriverError::from)
     }
 }
 
@@ -248,15 +248,13 @@ fn map_http_util_error(err: HttpUtilError) -> DriverError {
     }
 }
 
-/// Reads an HTTP response body while enforcing a strict streaming byte cap (`max_bytes`).
-pub(crate) async fn read_bounded_bytes(
+async fn read_bounded_vec(
     resp: reqwest::Response,
     max_bytes: usize,
     context: &str,
-) -> DriverResult<bytes::Bytes> {
+) -> DriverResult<Vec<u8>> {
     http_util::read_bounded_bytes(resp, max_bytes)
         .await
-        .map(bytes::Bytes::from)
         .map_err(|err| match err {
             HttpUtilError::Transport(detail) => DriverError::Transport {
                 detail: format!("failed reading {context} response body: {detail}"),
@@ -267,14 +265,25 @@ pub(crate) async fn read_bounded_bytes(
         })
 }
 
+/// Reads an HTTP response body while enforcing a strict streaming byte cap (`max_bytes`).
+pub(crate) async fn read_bounded_bytes(
+    resp: reqwest::Response,
+    max_bytes: usize,
+    context: &str,
+) -> DriverResult<bytes::Bytes> {
+    read_bounded_vec(resp, max_bytes, context)
+        .await
+        .map(bytes::Bytes::from)
+}
+
 /// Reads a UTF-8 HTTP response body while enforcing a strict streaming byte cap (`max_bytes`).
 pub(crate) async fn read_bounded_text(
     resp: reqwest::Response,
     max_bytes: usize,
     context: &str,
 ) -> DriverResult<String> {
-    let bytes = read_bounded_bytes(resp, max_bytes, context).await?;
-    String::from_utf8(bytes.to_vec()).map_err(|err| DriverError::InvalidInput {
+    let bytes = read_bounded_vec(resp, max_bytes, context).await?;
+    String::from_utf8(bytes).map_err(|err| DriverError::InvalidInput {
         detail: format!("{context} response is not valid UTF-8: {err}"),
     })
 }
@@ -297,22 +306,7 @@ pub(crate) fn sanitize_error_detail(raw: &str) -> String {
 }
 
 pub(crate) fn validate_http_url(url: &Url) -> DriverResult<()> {
-    if !matches!(url.scheme(), "http" | "https") {
-        return Err(DriverError::InvalidInput {
-            detail: format!("disallowed URL scheme '{}'", url.scheme()),
-        });
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err(DriverError::InvalidInput {
-            detail: "embedded credentials in URL are forbidden".to_owned(),
-        });
-    }
-    if url.host().is_none() {
-        return Err(DriverError::InvalidInput {
-            detail: "URL is missing a host".to_owned(),
-        });
-    }
-    Ok(())
+    http_util::validate_http_url(url).map_err(map_http_util_error)
 }
 
 /// Verifies that a server-supplied pagination/endpoint URL shares the exact origin
@@ -389,33 +383,6 @@ pub(crate) fn check_cancelled(ctx: &DriverCtx) -> DriverResult<()> {
     Ok(())
 }
 
-pub(crate) fn map_net_error(err: NetError) -> DriverError {
-    match err {
-        NetError::SsrfBlocked { reason } | NetError::InvalidUrl(reason) => {
-            DriverError::InvalidInput { detail: reason }
-        }
-        NetError::CircuitOpen {
-            endpoint,
-            retry_after_secs,
-        } => DriverError::RateLimited {
-            detail: format!("circuit breaker open for '{endpoint}'"),
-            retry_after_secs: Some(retry_after_secs),
-        },
-        NetError::OAuthError(detail) => DriverError::AuthRequired { detail },
-        NetError::AuthLockedOut {
-            endpoint,
-            retry_after_secs,
-        } => DriverError::AuthRequired {
-            detail: format!(
-                "auth lockout active for '{endpoint}' (retry after {retry_after_secs}s)"
-            ),
-        },
-        other => DriverError::Transport {
-            detail: other.to_string(),
-        },
-    }
-}
-
 pub(crate) fn map_http_status(
     status: StatusCode,
     headers: &HeaderMap,
@@ -467,7 +434,7 @@ pub(crate) async fn send_authenticated(
 ) -> DriverResult<reqwest::Response> {
     check_cancelled(ctx)?;
     let breaker = ctx.runtime.circuit_breaker(endpoint_key);
-    breaker.check_allowed().map_err(map_net_error)?;
+    breaker.check_allowed().map_err(DriverError::from)?;
 
     let (mut auth_header, oauth_token) = auth.authorization_header().await?;
     let mut refreshed = false;
@@ -487,7 +454,7 @@ pub(crate) async fn send_authenticated(
         let resp = req.send().await.map_err(|err| {
             breaker.record_failure();
             DriverError::Transport {
-                detail: format!("contacts HTTP transport error: {err}"),
+                detail: format!("contacts HTTP transport error: {}", err.without_url()),
             }
         })?;
 

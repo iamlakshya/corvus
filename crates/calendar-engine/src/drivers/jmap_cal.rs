@@ -284,7 +284,7 @@ impl JmapCalendarDriver {
             .send()
             .await
             .map_err(|err| DriverError::Transport {
-                detail: format!("JMAP Calendar HTTP error: {err}"),
+                detail: format!("JMAP Calendar HTTP error: {}", err.without_url()),
             })?;
         let status = resp.status();
         let bytes = read_bounded_bytes(resp, MAX_RESPONSE_BYTES, "JMAP Calendar").await?;

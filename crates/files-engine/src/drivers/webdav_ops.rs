@@ -360,9 +360,12 @@ impl ExtendedFilesDriver for WebDavFilesDriver {
             });
         }
 
-        let byte_stream = resp
-            .bytes_stream()
-            .map_err(|err| io::Error::other(format!("WebDAV download stream error: {err}")));
+        let byte_stream = resp.bytes_stream().map_err(|err| {
+            io::Error::other(format!(
+                "WebDAV download stream error: {}",
+                err.without_url()
+            ))
+        });
         let reader = StreamReader::new(byte_stream);
         Ok(Box::pin(CappedAsyncRead::new(reader, effective_cap)))
     }
