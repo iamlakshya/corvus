@@ -21,6 +21,9 @@ pub const MAX_WEBDAV_XML_DEPTH: usize = 32;
 /// Maximum permitted text bytes accumulated inside a single XML element (1 MiB).
 const MAX_XML_ELEMENT_TEXT_BYTES: usize = 1024 * 1024;
 
+/// Maximum permitted `<response>` entries parsed from a single `207 Multi-Status` body.
+pub const MAX_WEBDAV_RESPONSES: usize = 100_000;
+
 /// RFC 4918 `Depth` header values supported by Corvus WebDAV `PROPFIND`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WebDavDepth {
@@ -209,7 +212,7 @@ pub fn parse_multistatus_xml(xml_bytes: &[u8]) -> DriverResult<Vec<WebDavEntry>>
                 &mut st.cur_response,
                 &mut st.cur_propstat,
                 &mut st.entries,
-            );
+            )
         },
     )?;
 
@@ -236,6 +239,7 @@ pub fn parse_lock_response_xml(xml_bytes: &[u8]) -> DriverResult<Option<WebDavAc
             if let Some(active) = lock.as_mut() {
                 apply_lock_text(stack, closing, value, active);
             }
+            Ok(())
         },
     )?;
 
@@ -251,7 +255,7 @@ fn drive_xml_events<S, OnOpen, OnClose>(
 ) -> DriverResult<()>
 where
     OnOpen: FnMut(&mut S, &[String], &str, bool),
-    OnClose: FnMut(&mut S, &[String], &str, &str),
+    OnClose: FnMut(&mut S, &[String], &str, &str) -> DriverResult<()>,
 {
     validate_xml_size(xml_bytes)?;
 
@@ -298,17 +302,12 @@ where
             }
             Ok(Event::GeneralRef(ref e)) => {
                 append_general_ref(&mut text_buf, e)?;
-                if text_buf.len() > MAX_XML_ELEMENT_TEXT_BYTES {
-                    return Err(DriverError::InvalidInput {
-                        detail: "WebDAV XML element text exceeds maximum allowed length".to_owned(),
-                    });
-                }
             }
             Ok(Event::End(_)) => {
                 let closing = stack.last().cloned().unwrap_or_default();
                 let value = text_buf.trim().to_owned();
                 text_buf.clear();
-                on_close(state, &stack, &closing, &value);
+                on_close(state, &stack, &closing, &value)?;
                 let _ = stack.pop();
             }
             Ok(Event::Eof) => break,
@@ -512,15 +511,22 @@ fn apply_closing_tag(
     cur_response: &mut Option<ResponseAcc>,
     cur_propstat: &mut Option<PropstatAcc>,
     entries: &mut Vec<WebDavEntry>,
-) {
+) -> DriverResult<()> {
     if closing == "response" {
         if let Some(resp) = cur_response.take()
             && let Some(entry) = resp.into_entry()
         {
+            if entries.len() >= MAX_WEBDAV_RESPONSES {
+                return Err(DriverError::InvalidInput {
+                    detail: format!(
+                        "WebDAV multistatus response count exceeds limit of {MAX_WEBDAV_RESPONSES}"
+                    ),
+                });
+            }
             entries.push(entry);
         }
         *cur_propstat = None;
-        return;
+        return Ok(());
     }
     if closing == "propstat" {
         if let (Some(resp), Some(ps)) = (cur_response.as_mut(), cur_propstat.take())
@@ -528,7 +534,7 @@ fn apply_closing_tag(
         {
             resp.merge_ok_propstat(ps);
         }
-        return;
+        return Ok(());
     }
     if closing == "href" && stack_parent_is(stack, "response") {
         if let Some(resp) = cur_response.as_mut()
@@ -536,23 +542,23 @@ fn apply_closing_tag(
         {
             resp.href = Some(value.to_owned());
         }
-        return;
+        return Ok(());
     }
     let Some(ps) = cur_propstat.as_mut() else {
-        return;
+        return Ok(());
     };
     if closing == "status" && stack_parent_is(stack, "propstat") {
         ps.status_ok = Some(is_http_2xx_status(value));
-        return;
+        return Ok(());
     }
     if stack_contains(stack, "activelock") {
         if let Some(lock) = ps.active_lock.as_mut() {
             apply_lock_text(stack, closing, value, lock);
         }
-        return;
+        return Ok(());
     }
     if !stack_contains(stack, "prop") || value.is_empty() {
-        return;
+        return Ok(());
     }
     match closing {
         "displayname" => ps.display_name = Some(value.to_owned()),
@@ -576,6 +582,7 @@ fn apply_closing_tag(
         }
         _ => {}
     }
+    Ok(())
 }
 
 fn apply_lock_text(stack: &[String], closing: &str, value: &str, lock: &mut WebDavActiveLock) {
@@ -650,28 +657,25 @@ fn is_http_2xx_status(status_line: &str) -> bool {
 }
 
 fn append_general_ref(buf: &mut String, entity: &BytesRef<'_>) -> DriverResult<()> {
-    if let Ok(Some(ch)) = entity.resolve_char_ref() {
-        buf.push(ch);
-        return Ok(());
+    if let Some(ch) = entity
+        .resolve_char_ref()
+        .map_err(|err| DriverError::InvalidInput {
+            detail: format!("invalid WebDAV XML character reference: {err}"),
+        })?
+    {
+        let mut tmp = [0u8; 4];
+        return append_bounded_text(buf, ch.encode_utf8(&mut tmp));
     }
     let name = entity
         .xml10_content()
-        .map_err(|err| DriverError::Transient {
+        .map_err(|err| DriverError::InvalidInput {
             detail: format!("WebDAV XML entity decode error: {err}"),
         })?;
-    match name.as_ref() {
-        "amp" => buf.push('&'),
-        "lt" => buf.push('<'),
-        "gt" => buf.push('>'),
-        "quot" => buf.push('"'),
-        "apos" => buf.push('\''),
-        other => {
-            buf.push('&');
-            buf.push_str(other);
-            buf.push(';');
-        }
-    }
-    Ok(())
+    let resolved =
+        quick_xml::escape::resolve_xml_entity(&name).ok_or_else(|| DriverError::InvalidInput {
+            detail: format!("unknown WebDAV XML entity '&{name};'"),
+        })?;
+    append_bounded_text(buf, resolved)
 }
 
 #[cfg(test)]

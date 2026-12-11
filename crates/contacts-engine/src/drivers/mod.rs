@@ -236,6 +236,9 @@ pub(crate) const MAX_API_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 /// Hard cap on downloaded contact photo binary responses (`photo/$value`, 16 MiB).
 pub(crate) const MAX_PHOTO_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
+/// Hard cap on non-success error response bodies (64 KiB) to prevent OOM or status masking.
+pub(crate) const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+
 /// Maximum characters preserved from upstream error response bodies in `DriverError`.
 const MAX_ERROR_DETAIL_CHARS: usize = 512;
 
@@ -286,6 +289,48 @@ pub(crate) async fn read_bounded_text(
     String::from_utf8(bytes).map_err(|err| DriverError::InvalidInput {
         detail: format!("{context} response is not valid UTF-8: {err}"),
     })
+}
+
+/// Streams up to [`MAX_ERROR_BODY_BYTES`] from a non-success response body as lossy UTF-8 text.
+pub(crate) async fn read_truncated_error_text(resp: reqwest::Response) -> String {
+    let bytes = http_util::read_truncated_bytes(resp, MAX_ERROR_BODY_BYTES).await;
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// Checks HTTP status BEFORE reading the body: returns bounded success bytes on `2xx`, or reads a
+/// truncated error body and maps it via [`map_http_status`].
+pub(crate) async fn read_bytes_or_error(
+    resp: reqwest::Response,
+    max_bytes: usize,
+    context: &str,
+    resource: &'static str,
+    id: &str,
+) -> DriverResult<bytes::Bytes> {
+    let status = resp.status();
+    if status.is_success() {
+        return read_bounded_bytes(resp, max_bytes, context).await;
+    }
+    let headers = resp.headers().clone();
+    let text = read_truncated_error_text(resp).await;
+    Err(map_http_status(status, &headers, text, resource, id))
+}
+
+/// Checks HTTP status BEFORE reading the body: returns bounded UTF-8 text on `2xx`, or reads a
+/// truncated error body and maps it via [`map_http_status`].
+pub(crate) async fn read_text_or_error(
+    resp: reqwest::Response,
+    max_bytes: usize,
+    context: &str,
+    resource: &'static str,
+    id: &str,
+) -> DriverResult<String> {
+    let status = resp.status();
+    if status.is_success() {
+        return read_bounded_text(resp, max_bytes, context).await;
+    }
+    let headers = resp.headers().clone();
+    let text = read_truncated_error_text(resp).await;
+    Err(map_http_status(status, &headers, text, resource, id))
 }
 
 /// Truncates and strips control characters from upstream error response snippets.

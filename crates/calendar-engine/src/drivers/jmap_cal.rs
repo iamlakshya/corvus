@@ -20,8 +20,8 @@ use serde_json::{Map, Value, json};
 use url::Url;
 
 use crate::drivers::{
-    HttpTransport, MAX_RESPONSE_BYTES, body_snippet, deterministic_calendar_id,
-    deterministic_event_id, map_http_status, parse_base_url, read_bounded_bytes,
+    HttpTransport, MAX_RESPONSE_BYTES, deterministic_calendar_id, deterministic_event_id,
+    parse_base_url, read_response_or_error,
 };
 use crate::ical::parse_ics;
 use crate::jscalendar::{
@@ -286,16 +286,15 @@ impl JmapCalendarDriver {
             .map_err(|err| DriverError::Transport {
                 detail: format!("JMAP Calendar HTTP error: {}", err.without_url()),
             })?;
-        let status = resp.status();
-        let bytes = read_bounded_bytes(resp, MAX_RESPONSE_BYTES, "JMAP Calendar").await?;
-        if !status.is_success() {
-            return Err(map_http_status(
-                status,
-                format!("JMAP Calendar HTTP {status}: {}", body_snippet(&bytes)),
-                "jmap_calendar",
-                &self.config.account_id,
-            ));
-        }
+        let bytes = read_response_or_error(
+            resp,
+            MAX_RESPONSE_BYTES,
+            false,
+            "JMAP Calendar",
+            "jmap_calendar",
+            &self.config.account_id,
+        )
+        .await?;
         serde_json::from_slice(&bytes).map_err(|err| DriverError::Transport {
             detail: format!("invalid JMAP Calendar response JSON: {err}"),
         })

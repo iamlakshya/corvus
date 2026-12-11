@@ -32,8 +32,8 @@ use crate::drivers::graph_contacts_model::{
 use crate::drivers::{
     AuthHttpRequest, ContactsAuth, ContactsHttpTransport, MAX_API_RESPONSE_BYTES,
     MAX_PHOTO_RESPONSE_BYTES, RuntimeNetContactsTransport, append_path_segments,
-    ensure_same_origin, map_http_status, read_bounded_bytes, read_bounded_text, send_authenticated,
-    validate_http_url, validate_path_segment,
+    ensure_same_origin, map_http_status, read_bounded_bytes, read_bytes_or_error,
+    read_truncated_error_text, send_authenticated, validate_http_url, validate_path_segment,
 };
 
 const DEFAULT_GRAPH_BASE_URL: &str = "https://graph.microsoft.com/v1.0";
@@ -340,23 +340,17 @@ impl GraphContactsDriver {
             },
         )
         .await?;
-        let status = resp.status();
-        let headers = resp.headers().clone();
-        if status == StatusCode::NOT_FOUND {
+        if resp.status() == StatusCode::NOT_FOUND {
             return Ok(None);
         }
-        let bytes =
-            read_bounded_bytes(resp, MAX_PHOTO_RESPONSE_BYTES, "Graph photo/$value").await?;
-        if !status.is_success() {
-            let text = String::from_utf8_lossy(&bytes).into_owned();
-            return Err(map_http_status(
-                status,
-                &headers,
-                text,
-                "contact_photo",
-                &clean_id,
-            ));
-        }
+        let bytes = read_bytes_or_error(
+            resp,
+            MAX_PHOTO_RESPONSE_BYTES,
+            "Graph photo/$value",
+            "contact_photo",
+            &clean_id,
+        )
+        .await?;
         Ok(Some(bytes))
     }
 
@@ -389,11 +383,9 @@ impl GraphContactsDriver {
         )
         .await?;
         let status = resp.status();
-        let headers = resp.headers().clone();
-        let body = read_bounded_text(resp, MAX_API_RESPONSE_BYTES, "Graph photo upload")
-            .await
-            .unwrap_or_default();
         if !status.is_success() {
+            let headers = resp.headers().clone();
+            let body = read_truncated_error_text(resp).await;
             return Err(map_http_status(
                 status,
                 &headers,
@@ -435,16 +427,12 @@ impl GraphContactsDriver {
             .map_err(DeltaFetchErr::Driver)?;
 
             let status = resp.status();
-            let headers = resp.headers().clone();
-            let bytes = read_bounded_bytes(resp, MAX_API_RESPONSE_BYTES, "Graph delta")
-                .await
-                .map_err(DeltaFetchErr::Driver)?;
-
             if status == StatusCode::GONE {
                 return Err(DeltaFetchErr::Expired);
             }
             if !status.is_success() {
-                let text = String::from_utf8_lossy(&bytes).into_owned();
+                let headers = resp.headers().clone();
+                let text = read_truncated_error_text(resp).await;
                 if text.contains("syncStateNotFound") || text.contains("SyncStateInvalid") {
                     return Err(DeltaFetchErr::Expired);
                 }
@@ -456,6 +444,9 @@ impl GraphContactsDriver {
                     url.path(),
                 )));
             }
+            let bytes = read_bounded_bytes(resp, MAX_API_RESPONSE_BYTES, "Graph delta")
+                .await
+                .map_err(DeltaFetchErr::Driver)?;
 
             let page: GraphContactDeltaPage = serde_json::from_slice(&bytes).map_err(|err| {
                 DeltaFetchErr::Driver(DriverError::InvalidInput {
@@ -545,14 +536,7 @@ impl GraphContactsDriver {
             },
         )
         .await?;
-        let status = resp.status();
-        let resp_headers = resp.headers().clone();
-        let bytes = read_bounded_bytes(resp, MAX_API_RESPONSE_BYTES, "Graph Contacts").await?;
-        if !status.is_success() {
-            let text = String::from_utf8_lossy(&bytes).into_owned();
-            return Err(map_http_status(status, &resp_headers, text, resource, id));
-        }
-        Ok(bytes)
+        read_bytes_or_error(resp, MAX_API_RESPONSE_BYTES, "Graph Contacts", resource, id).await
     }
 
     fn endpoint_segments(&self, segments: &[&str]) -> DriverResult<Url> {

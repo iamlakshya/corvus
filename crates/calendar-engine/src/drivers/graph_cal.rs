@@ -28,8 +28,8 @@ use crate::drivers::graph_models::{
 };
 use crate::drivers::{
     HttpTransport, MAX_RESPONSE_BYTES, body_snippet, build_api_url, deterministic_calendar_id,
-    encode_path_segment, map_http_status, parse_base_url, read_bounded_bytes,
-    validate_path_segment, validate_same_origin,
+    encode_path_segment, map_http_status, parse_base_url, read_body_by_status,
+    read_response_or_error, validate_path_segment, validate_same_origin,
 };
 use crate::edit_ics::build_graph_event_patch;
 use crate::ical::parse_ics;
@@ -314,10 +314,10 @@ impl GraphCalendarDriver {
                     })
                 })?;
 
-            let status = resp.status();
-            let bytes = read_bounded_bytes(resp, MAX_RESPONSE_BYTES, "Graph calendarView/delta")
-                .await
-                .map_err(DeltaError::Driver)?;
+            let (status, bytes) =
+                read_body_by_status(resp, MAX_RESPONSE_BYTES, false, "Graph calendarView/delta")
+                    .await
+                    .map_err(DeltaError::Driver)?;
 
             if status == StatusCode::GONE || is_sync_state_not_found(status, &bytes) {
                 return Err(DeltaError::Expired);
@@ -410,17 +410,15 @@ impl GraphCalendarDriver {
         let resp = req.send().await.map_err(|err| DriverError::Transport {
             detail: format!("Graph Calendar HTTP error: {}", err.without_url()),
         })?;
-        let status = resp.status();
-        let bytes = read_bounded_bytes(resp, MAX_RESPONSE_BYTES, "Graph Calendar").await?;
-        if status.is_success() {
-            return Ok(bytes);
-        }
-        Err(map_http_status(
-            status,
-            format!("Graph Calendar HTTP {status}: {}", body_snippet(&bytes)),
+        read_response_or_error(
+            resp,
+            MAX_RESPONSE_BYTES,
+            false,
+            "Graph Calendar",
             resource,
             id,
-        ))
+        )
+        .await
     }
 
     fn mailbox_prefix(&self) -> String {

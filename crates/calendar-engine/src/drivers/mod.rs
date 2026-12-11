@@ -172,6 +172,67 @@ pub async fn read_bounded_bytes(
         })
 }
 
+/// Inspects the HTTP status code BEFORE reading the response body:
+/// - Success statuses (`2xx`, plus `207 Multi-Status` when `allow_multistatus` is `true`) are
+///   read via [`read_bounded_bytes`] up to `max_bytes`.
+/// - Non-success error bodies are read via [`http_util::read_truncated_bytes`] up to
+///   [`MAX_ERROR_BODY_BYTES`] so oversized upstream error pages cannot OOM or mask the status.
+pub async fn read_body_by_status(
+    resp: reqwest::Response,
+    max_bytes: usize,
+    allow_multistatus: bool,
+    context: &str,
+) -> DriverResult<(StatusCode, Vec<u8>)> {
+    let status = resp.status();
+    let is_ok = status.is_success() || (allow_multistatus && status == StatusCode::MULTI_STATUS);
+    let bytes = if is_ok {
+        read_bounded_bytes(resp, max_bytes, context).await?
+    } else {
+        http_util::read_truncated_bytes(resp, MAX_ERROR_BODY_BYTES).await
+    };
+    Ok((status, bytes))
+}
+
+/// Checks the HTTP status BEFORE reading the body, returning bounded success bytes or mapping a
+/// truncated non-success error body via [`map_http_status`].
+pub async fn read_response_or_error(
+    resp: reqwest::Response,
+    max_bytes: usize,
+    allow_multistatus: bool,
+    context: &str,
+    resource: &'static str,
+    id: &str,
+) -> DriverResult<Vec<u8>> {
+    let (status, bytes) = read_body_by_status(resp, max_bytes, allow_multistatus, context).await?;
+    if status.is_success() || (allow_multistatus && status == StatusCode::MULTI_STATUS) {
+        return Ok(bytes);
+    }
+    Err(map_http_status(
+        status,
+        format!("{context} HTTP {status}: {}", body_snippet(&bytes)),
+        resource,
+        id,
+    ))
+}
+
+/// Reads a truncated diagnostic snippet from a non-success response and maps it via
+/// [`map_http_status`].
+pub async fn read_error_response(
+    resp: reqwest::Response,
+    op: &str,
+    resource: &'static str,
+    id: &str,
+) -> DriverError {
+    let status = resp.status();
+    let bytes = http_util::read_truncated_bytes(resp, MAX_ERROR_BODY_BYTES).await;
+    map_http_status(
+        status,
+        format!("{op} HTTP {status}: {}", body_snippet(&bytes)),
+        resource,
+        id,
+    )
+}
+
 fn check_no_dot_segments_in_raw_path(raw_href: &str) -> DriverResult<()> {
     let before_query = raw_href.split(['?', '#']).next().unwrap_or(raw_href);
     let raw_path = if let Some((_, after_scheme)) = before_query.split_once("://") {

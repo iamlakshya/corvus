@@ -393,3 +393,60 @@ async fn jmap_contacts_rejects_cross_origin_api_url_and_recovers_cannot_calculat
     assert_eq!(synced.upserted.len(), 1);
     assert_eq!(synced.upserted[0].full_name, "Recovered User");
 }
+
+#[tokio::test]
+async fn contacts_drivers_preserve_status_and_truncate_oversized_error_bodies() {
+    let huge_prefix = "CONTACTS_UPSTREAM_ERR:";
+    let huge_body = format!("{huge_prefix}{}", "X".repeat(128 * 1024));
+    let huge_clone = huge_body.clone();
+
+    let server = MockHttpServer::start(move |req: &CapturedRequest| {
+        if req.path.starts_with("/v1/people/me/connections") {
+            if req.path.contains("syncToken=old") {
+                MockResponse::status_text(410, "text/plain", huge_clone.clone())
+            } else {
+                MockResponse::ok_json(&json!({
+                    "connections": [],
+                    "nextSyncToken": "fresh-sync"
+                }))
+            }
+        } else if req.path == "/jmap-session" {
+            MockResponse::status_text(500, "text/plain", huge_clone.clone())
+        } else {
+            MockResponse::status_text(404, "text/plain", "not found")
+        }
+    })
+    .await;
+
+    let ctx = make_ctx();
+
+    // 1. Google People 410 Gone with oversized body recovers without reading full body into memory.
+    let google = GooglePeopleDriver::with_transport(
+        GooglePeopleConfig::bearer("tok").with_base_url(server.base_url()),
+        direct_transport(),
+    )
+    .unwrap();
+    let res = google
+        .sync_connections_detailed(&ctx, Some("old"))
+        .await
+        .unwrap();
+    assert!(res.recovered_from_410);
+    assert_eq!(res.batch.next_checkpoint.as_deref(), Some("fresh-sync"));
+
+    // 2. JMAP Contacts 500 with oversized error body maps to Transient with truncated snippet.
+    let jmap = JmapContactsDriver::with_transport(
+        JmapContactsConfig::bearer(format!("{}/jmap-session", server.base_url()), "tok"),
+        direct_transport(),
+    )
+    .unwrap();
+    let err = jmap.discover_session(&ctx).await.unwrap_err();
+    match err {
+        DriverError::Transient { detail } => {
+            assert!(
+                detail.contains(huge_prefix),
+                "expected truncated error prefix, got: {detail}"
+            );
+        }
+        other => panic!("expected DriverError::Transient, got {other:?}"),
+    }
+}

@@ -24,10 +24,9 @@ use url::Url;
 use crate::drivers::caldav_xml::{parse_multistatus, parse_multistatus_with_token};
 
 use crate::drivers::{
-    HttpTransport, MAX_ERROR_BODY_BYTES, MAX_RESPONSE_BYTES, body_snippet,
-    deterministic_calendar_id, deterministic_event_id, encode_path_segment, map_http_status,
-    parse_base_url, read_bounded_bytes, validate_caldav_href, validate_header_value,
-    validate_path_segment,
+    HttpTransport, MAX_RESPONSE_BYTES, deterministic_calendar_id, deterministic_event_id,
+    encode_path_segment, parse_base_url, read_error_response, read_response_or_error,
+    validate_caldav_href, validate_header_value, validate_path_segment,
 };
 use crate::ical::{emit_ics_from_event, parse_ics, vevent_to_calendar_event};
 
@@ -313,7 +312,7 @@ impl CalDavDriver {
         if status.is_success() {
             return Ok(new_etag);
         }
-        Err(map_error_response(resp, "CalDAV PUT", "calendar_event", event_href).await)
+        Err(read_error_response(resp, "CalDAV PUT", "calendar_event", event_href).await)
     }
 
     async fn calendar_query_xml(&self, ctx: &DriverCtx, cal_url: &Url) -> DriverResult<String> {
@@ -359,21 +358,11 @@ impl CalDavDriver {
                 err.without_url()
             ),
         })?;
-        let status = resp.status();
+        let op = format!("CalDAV {method_name}");
         let bytes =
-            read_bounded_bytes(resp, MAX_RESPONSE_BYTES, &format!("CalDAV {method_name}")).await?;
-        if status.is_success() || status == StatusCode::MULTI_STATUS {
-            return Ok(String::from_utf8_lossy(&bytes).into_owned());
-        }
-        Err(map_http_status(
-            status,
-            format!(
-                "CalDAV {method_name} HTTP {status}: {}",
-                body_snippet(&bytes)
-            ),
-            "caldav",
-            url.path(),
-        ))
+            read_response_or_error(resp, MAX_RESPONSE_BYTES, true, &op, "caldav", url.path())
+                .await?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
     fn prepare_authenticated(
@@ -498,7 +487,7 @@ impl CalendarDriver for CalDavDriver {
         if resp.status().is_success() {
             return Ok(event_href);
         }
-        Err(map_error_response(resp, "CalDAV PUT", "calendar_event", &event_href).await)
+        Err(read_error_response(resp, "CalDAV PUT", "calendar_event", &event_href).await)
     }
 
     async fn delete_event(
@@ -531,7 +520,7 @@ impl CalendarDriver for CalDavDriver {
         if status.is_success() || status == StatusCode::NOT_FOUND {
             return Ok(());
         }
-        Err(map_error_response(resp, "CalDAV DELETE", "calendar_event", &href).await)
+        Err(read_error_response(resp, "CalDAV DELETE", "calendar_event", &href).await)
     }
 
     async fn send_scheduling(
@@ -591,7 +580,7 @@ impl CalendarDriver for CalDavDriver {
         if resp.status().is_success() {
             return Ok(());
         }
-        Err(map_error_response(
+        Err(read_error_response(
             resp,
             "CalDAV schedule-outbox",
             "schedule_outbox",
@@ -599,22 +588,4 @@ impl CalendarDriver for CalDavDriver {
         )
         .await)
     }
-}
-
-async fn map_error_response(
-    resp: reqwest::Response,
-    op: &str,
-    resource: &'static str,
-    id: &str,
-) -> DriverError {
-    let status = resp.status();
-    let bytes = read_bounded_bytes(resp, MAX_ERROR_BODY_BYTES, op)
-        .await
-        .unwrap_or_default();
-    map_http_status(
-        status,
-        format!("{op} HTTP {status}: {}", body_snippet(&bytes)),
-        resource,
-        id,
-    )
 }

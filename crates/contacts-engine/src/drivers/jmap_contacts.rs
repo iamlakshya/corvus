@@ -31,8 +31,8 @@ pub use crate::drivers::jscontact::{
 
 use crate::drivers::{
     AuthHttpRequest, ContactsAuth, ContactsHttpTransport, MAX_API_RESPONSE_BYTES,
-    RuntimeNetContactsTransport, ensure_same_origin, map_http_status, read_bounded_bytes,
-    send_authenticated, validate_http_url,
+    RuntimeNetContactsTransport, ensure_same_origin, read_bytes_or_error, send_authenticated,
+    validate_http_url,
 };
 
 pub const CAPABILITY_CORE: &str = "urn:ietf:params:jmap:core";
@@ -184,19 +184,14 @@ impl JmapContactsDriver {
             },
         )
         .await?;
-        let status = resp.status();
-        let headers = resp.headers().clone();
-        let bytes = read_bounded_bytes(resp, MAX_API_RESPONSE_BYTES, "JMAP session").await?;
-        if !status.is_success() {
-            let text = String::from_utf8_lossy(&bytes).into_owned();
-            return Err(map_http_status(
-                status,
-                &headers,
-                text,
-                "jmap_session",
-                "discover",
-            ));
-        }
+        let bytes = read_bytes_or_error(
+            resp,
+            MAX_API_RESPONSE_BYTES,
+            "JMAP session",
+            "jmap_session",
+            "discover",
+        )
+        .await?;
         let session: JmapContactsSession =
             serde_json::from_slice(&bytes).map_err(|err| DriverError::InvalidInput {
                 detail: format!("invalid JMAP session JSON: {err}"),
@@ -444,19 +439,14 @@ impl JmapContactsDriver {
             },
         )
         .await?;
-        let status = resp.status();
-        let headers = resp.headers().clone();
-        let bytes = read_bounded_bytes(resp, MAX_API_RESPONSE_BYTES, "JMAP API").await?;
-        if !status.is_success() {
-            let text = String::from_utf8_lossy(&bytes).into_owned();
-            return Err(map_http_status(
-                status,
-                &headers,
-                text,
-                "jmap_contacts",
-                "api",
-            ));
-        }
+        let bytes = read_bytes_or_error(
+            resp,
+            MAX_API_RESPONSE_BYTES,
+            "JMAP API",
+            "jmap_contacts",
+            "api",
+        )
+        .await?;
         serde_json::from_slice(&bytes).map_err(|err| DriverError::InvalidInput {
             detail: format!("invalid JMAP response JSON: {err}"),
         })

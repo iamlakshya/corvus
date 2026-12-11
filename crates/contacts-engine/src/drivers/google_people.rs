@@ -32,8 +32,8 @@ use crate::drivers::google_people_model::{
 use crate::drivers::{
     AuthHttpRequest, ContactsAuth, ContactsHttpTransport, MAX_API_RESPONSE_BYTES,
     RuntimeNetContactsTransport, append_path_segments, ensure_same_origin, map_http_status,
-    read_bounded_bytes, sanitize_error_detail, send_authenticated, validate_http_url,
-    validate_path_segment,
+    read_bounded_bytes, read_bytes_or_error, read_truncated_error_text, sanitize_error_detail,
+    send_authenticated, validate_http_url, validate_path_segment,
 };
 
 const DEFAULT_PEOPLE_BASE_URL: &str = "https://people.googleapis.com";
@@ -289,12 +289,9 @@ impl GooglePeopleDriver {
         .await?;
 
         let status = resp.status();
-        let headers = resp.headers().clone();
-        let bytes =
-            read_bounded_bytes(resp, MAX_API_RESPONSE_BYTES, "Google updateContact").await?;
-
         if !status.is_success() {
-            let text = String::from_utf8_lossy(&bytes).into_owned();
+            let headers = resp.headers().clone();
+            let text = read_truncated_error_text(resp).await;
             if status == StatusCode::PRECONDITION_FAILED
                 || (status == StatusCode::BAD_REQUEST
                     && (text.contains("etag") || text.contains("FAILED_PRECONDITION")))
@@ -307,6 +304,8 @@ impl GooglePeopleDriver {
                 status, &headers, text, "contact", &clean_res,
             ));
         }
+        let bytes =
+            read_bounded_bytes(resp, MAX_API_RESPONSE_BYTES, "Google updateContact").await?;
 
         let updated: GooglePerson =
             serde_json::from_slice(&bytes).map_err(|err| DriverError::InvalidInput {
@@ -378,16 +377,12 @@ impl GooglePeopleDriver {
             .map_err(ConnectionsFetchErr::Driver)?;
 
             let status = resp.status();
-            let headers = resp.headers().clone();
-            let bytes = read_bounded_bytes(resp, MAX_API_RESPONSE_BYTES, "Google connections")
-                .await
-                .map_err(ConnectionsFetchErr::Driver)?;
-
             if status == StatusCode::GONE {
                 return Err(ConnectionsFetchErr::ExpiredSyncToken);
             }
             if !status.is_success() {
-                let text = String::from_utf8_lossy(&bytes).into_owned();
+                let headers = resp.headers().clone();
+                let text = read_truncated_error_text(resp).await;
                 if status == StatusCode::BAD_REQUEST && text.contains("EXPIRED_SYNC_TOKEN") {
                     return Err(ConnectionsFetchErr::ExpiredSyncToken);
                 }
@@ -399,6 +394,9 @@ impl GooglePeopleDriver {
                     "me",
                 )));
             }
+            let bytes = read_bounded_bytes(resp, MAX_API_RESPONSE_BYTES, "Google connections")
+                .await
+                .map_err(ConnectionsFetchErr::Driver)?;
 
             let page: ConnectionsResponse = serde_json::from_slice(&bytes).map_err(|err| {
                 ConnectionsFetchErr::Driver(DriverError::InvalidInput {
@@ -478,14 +476,7 @@ impl GooglePeopleDriver {
             },
         )
         .await?;
-        let status = resp.status();
-        let resp_headers = resp.headers().clone();
-        let bytes = read_bounded_bytes(resp, MAX_API_RESPONSE_BYTES, "Google People").await?;
-        if !status.is_success() {
-            let text = String::from_utf8_lossy(&bytes).into_owned();
-            return Err(map_http_status(status, &resp_headers, text, resource, id));
-        }
-        Ok(bytes)
+        read_bytes_or_error(resp, MAX_API_RESPONSE_BYTES, "Google People", resource, id).await
     }
 
     fn build_url(&self, path: &str, query: &[(&str, &str)]) -> DriverResult<Url> {

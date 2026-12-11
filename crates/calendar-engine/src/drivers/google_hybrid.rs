@@ -26,7 +26,7 @@ use crate::drivers::google_models::{
 };
 use crate::drivers::{
     HttpTransport, MAX_RESPONSE_BYTES, body_snippet, build_api_url, deterministic_calendar_id,
-    encode_path_segment, map_http_status, parse_base_url, read_bounded_bytes,
+    encode_path_segment, map_http_status, parse_base_url, read_body_by_status,
     validate_path_segment,
 };
 use crate::edit_ics::build_google_event_patch;
@@ -306,9 +306,7 @@ impl GoogleCalendarHybridDriver {
         let resp = req.send().await.map_err(|err| DriverError::Transport {
             detail: format!("{context} HTTP error: {}", err.without_url()),
         })?;
-        let status = resp.status();
-        let bytes = read_bounded_bytes(resp, MAX_RESPONSE_BYTES, context).await?;
-        Ok((status, bytes))
+        read_body_by_status(resp, MAX_RESPONSE_BYTES, false, context).await
     }
 
     async fn send_json(

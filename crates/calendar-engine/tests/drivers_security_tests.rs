@@ -413,3 +413,74 @@ async fn jmap_cannot_calculate_changes_recovers_and_other_errors_propagate() {
         .unwrap_err();
     assert!(matches!(err, DriverError::Transport { .. }));
 }
+
+#[tokio::test]
+async fn calendar_drivers_preserve_status_and_truncate_oversized_error_bodies() {
+    let huge_err_prefix = "UPSTREAM_ERR_MARKER:";
+    let huge_body = format!("{huge_err_prefix}{}", "E".repeat(128 * 1024));
+    let huge_body_clone = huge_body.clone();
+
+    let server = MockHttpServer::start(move |req, _idx| match req.path.as_str() {
+        "/caldav/e1.ics" => MockResponse::xml(503, huge_body_clone.clone()),
+        "/google/calendars/primary/events" => {
+            if req.query.contains("syncToken=stale") {
+                MockResponse::xml(410, huge_body_clone.clone())
+            } else {
+                MockResponse::json(200, json!({ "items": [], "nextSyncToken": "fresh" }))
+            }
+        }
+        "/jmap" => MockResponse::xml(401, huge_body_clone.clone()),
+        _ => MockResponse::empty(404),
+    })
+    .await;
+
+    let ctx = make_driver_ctx(AccountId::new_v7());
+
+    // 1. CalDAV PUT receiving >64 KiB 503 preserves Transient status and non-empty truncated snippet.
+    let caldav = CalDavDriver::new(
+        CalDavConfig::new(server.base_url(), CalDavAuth::Bearer("tok".into()))
+            .with_transport(HttpTransport::Custom(reqwest::Client::new())),
+    )
+    .unwrap();
+    let caldav_err = caldav
+        .put_event_if_match(
+            &ctx,
+            "/caldav/e1.ics",
+            "BEGIN:VCALENDAR\r\nEND:VCALENDAR",
+            None,
+        )
+        .await
+        .unwrap_err();
+    match caldav_err {
+        DriverError::Transient { detail } => {
+            assert!(
+                detail.contains(huge_err_prefix),
+                "truncated error body must preserve diagnostic prefix, got: {detail}"
+            );
+        }
+        other => panic!("expected DriverError::Transient, got {other:?}"),
+    }
+
+    // 2. Google Calendar 410 Gone with oversized error body still recovers transparently.
+    let google = GoogleCalendarHybridDriver::new(
+        GoogleCalendarConfig::new("tok")
+            .with_base_url(format!("{}/google", server.base_url()))
+            .with_transport(HttpTransport::Custom(reqwest::Client::new())),
+    )
+    .unwrap();
+    let recovered = google
+        .sync_events_detailed(&ctx, "primary", Some("stale"))
+        .await
+        .unwrap();
+    assert!(recovered.recovered_from_410);
+    assert_eq!(recovered.next_sync_token.as_deref(), Some("fresh"));
+
+    // 3. JMAP Calendar 401 with oversized error body maps to AuthRequired with truncated snippet.
+    let jmap = JmapCalendarDriver::new(
+        JmapCalendarConfig::new(format!("{}/jmap", server.base_url()), "acc1", "tok")
+            .with_transport(HttpTransport::Custom(reqwest::Client::new())),
+    )
+    .unwrap();
+    let jmap_err = jmap.sync_calendars(&ctx).await.unwrap_err();
+    assert!(matches!(jmap_err, DriverError::AuthRequired { .. }));
+}

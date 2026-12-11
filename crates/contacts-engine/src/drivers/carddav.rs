@@ -29,8 +29,8 @@ use crate::drivers::carddav_xml::{
 use crate::drivers::{
     AuthHttpRequest, ContactsAuth, ContactsHttpTransport, MAX_API_RESPONSE_BYTES,
     RuntimeNetContactsTransport, append_path_segments, ensure_same_origin, map_http_status,
-    read_bounded_text, send_authenticated, validate_href_no_traversal, validate_http_url,
-    validate_path_segment,
+    read_bounded_text, read_text_or_error, read_truncated_error_text, send_authenticated,
+    validate_href_no_traversal, validate_http_url, validate_path_segment,
 };
 use crate::vcard::{VcardDocument, VcardVersion};
 use crate::vcard_patch::patch_vcard;
@@ -378,15 +378,15 @@ impl CardDavDriver {
         )
         .await?;
 
-        let status = resp.status();
-        let headers = resp.headers().clone();
-        let etag = extract_etag(&headers);
-        let body = read_bounded_text(resp, MAX_API_RESPONSE_BYTES, "CardDAV GET").await?;
-        if !status.is_success() {
-            return Err(map_http_status(
-                status, &headers, body, "contact", card_href,
-            ));
-        }
+        let etag = extract_etag(resp.headers());
+        let body = read_text_or_error(
+            resp,
+            MAX_API_RESPONSE_BYTES,
+            "CardDAV GET",
+            "contact",
+            card_href,
+        )
+        .await?;
         Ok((body, etag))
     }
 
@@ -426,9 +426,6 @@ impl CardDavDriver {
         let status = resp.status();
         let resp_headers = resp.headers().clone();
         let new_etag = extract_etag(&resp_headers);
-        let body = read_bounded_text(resp, MAX_API_RESPONSE_BYTES, "CardDAV PUT")
-            .await
-            .unwrap_or_default();
 
         if status == StatusCode::PRECONDITION_FAILED {
             let (remote_vcard, remote_etag) = match self.get_vcard(ctx, card_href).await {
@@ -443,6 +440,7 @@ impl CardDavDriver {
         }
 
         if !status.is_success() {
+            let body = read_truncated_error_text(resp).await;
             return Err(map_http_status(
                 status,
                 &resp_headers,
@@ -485,11 +483,9 @@ impl CardDavDriver {
         .await?;
 
         let status = resp.status();
-        let resp_headers = resp.headers().clone();
-        let body = read_bounded_text(resp, MAX_API_RESPONSE_BYTES, "CardDAV DELETE")
-            .await
-            .unwrap_or_default();
         if !status.is_success() {
+            let resp_headers = resp.headers().clone();
+            let body = read_truncated_error_text(resp).await;
             return Err(map_http_status(
                 status,
                 &resp_headers,
@@ -598,7 +594,11 @@ impl CardDavDriver {
 
         let status = resp.status();
         let resp_headers = resp.headers().clone();
-        let text = read_bounded_text(resp, MAX_API_RESPONSE_BYTES, "CardDAV XML").await?;
+        let text = if status.is_success() || status == StatusCode::MULTI_STATUS {
+            read_bounded_text(resp, MAX_API_RESPONSE_BYTES, "CardDAV XML").await?
+        } else {
+            read_truncated_error_text(resp).await
+        };
         Ok((status, resp_headers, text))
     }
 

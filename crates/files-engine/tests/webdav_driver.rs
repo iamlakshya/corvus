@@ -400,3 +400,165 @@ async fn webdav_blocks_header_injection_cross_origin_href_and_multi_encoded_trav
         .expect_err("cross-origin href in multistatus must be rejected");
     assert!(matches!(cross_origin_err, DriverError::InvalidInput { .. }));
 }
+
+#[tokio::test]
+async fn webdav_repeated_401_triggers_circuit_breaker_auth_lockout() {
+    let state = MockWebDavState {
+        expected_auth: Some("Bearer valid-token".to_owned()),
+        ..MockWebDavState::default()
+    };
+    let server = MockWebDavServer::start(state).await;
+
+    let driver = WebDavFilesDriver::with_transport(
+        WebDavConfig::bearer(server.base_url(), "invalid-token"),
+        make_loopback_files_transport(),
+    )
+    .expect("build driver");
+    let ctx = make_ctx(AccountId::new_v7());
+
+    // First 401 records an auth refusal instead of recording success.
+    let first_err = driver
+        .list_spaces(&ctx)
+        .await
+        .expect_err("401 must fail with AuthRequired");
+    assert!(matches!(first_err, DriverError::AuthRequired { .. }));
+
+    let breaker = ctx.runtime.circuit_breaker("webdav:127.0.0.1");
+    assert!(matches!(
+        breaker.check_allowed(),
+        Err(runtime_net::NetError::AuthLockedOut { .. })
+    ));
+
+    // Subsequent call is immediately short-circuited by AuthLockedOut.
+    let second_err = driver
+        .list_spaces(&ctx)
+        .await
+        .expect_err("locked-out breaker must block subsequent call");
+    match second_err {
+        DriverError::AuthRequired { detail } => {
+            assert!(
+                detail.contains("authentication locked out"),
+                "expected auth lockout detail, got: {detail}"
+            );
+        }
+        other => panic!("expected DriverError::AuthRequired lockout, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn webdav_oauth_post_refresh_401_triggers_auth_lockout() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct AlwaysRejectedOAuth(AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl drivers_jmap::JmapTokenProvider for AlwaysRejectedOAuth {
+        async fn get_access_token(
+            &self,
+            _account_key: &str,
+            _audience_key: &str,
+        ) -> Result<String, runtime_net::NetError> {
+            Ok("stale-tok".to_owned())
+        }
+
+        async fn refresh_after_rejection(
+            &self,
+            _account_key: &str,
+            _audience_key: &str,
+            _rejected_token: &str,
+        ) -> Result<String, runtime_net::NetError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok("still-bad-tok".to_owned())
+        }
+    }
+
+    let state = MockWebDavState {
+        expected_auth: Some("Bearer valid-token".to_owned()),
+        ..MockWebDavState::default()
+    };
+    let server = MockWebDavServer::start(state).await;
+
+    let provider = Arc::new(AlwaysRejectedOAuth(AtomicUsize::new(0)));
+    let mut cfg = WebDavConfig::bearer(server.base_url(), "unused");
+    cfg.auth = files_engine::FilesAuth::OAuth {
+        broker: provider.clone(),
+        account_key: "acct".to_owned(),
+        audience_key: "webdav".to_owned(),
+    };
+    let driver = WebDavFilesDriver::with_transport(cfg, make_loopback_files_transport())
+        .expect("build oauth driver");
+    let ctx = make_ctx(AccountId::new_v7());
+
+    let err = driver
+        .list_spaces(&ctx)
+        .await
+        .expect_err("post-refresh 401 must return AuthRequired");
+    assert!(matches!(err, DriverError::AuthRequired { .. }));
+    assert_eq!(provider.0.load(Ordering::SeqCst), 1);
+
+    // Retry branch must have recorded auth refusal, locking out the endpoint.
+    let breaker = ctx.runtime.circuit_breaker("webdav:127.0.0.1");
+    assert!(matches!(
+        breaker.check_allowed(),
+        Err(runtime_net::NetError::AuthLockedOut { .. })
+    ));
+}
+
+#[test]
+fn webdav_xml_enforces_response_count_cap_and_rejects_bad_entities() {
+    use files_engine::drivers::webdav_xml::{
+        MAX_WEBDAV_RESPONSES, parse_lock_response_xml, parse_multistatus_xml,
+    };
+
+    // 1. Unknown XML entity must be rejected as InvalidInput (not echoed verbatim).
+    let unknown_entity = br#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/a</d:href><d:propstat><d:prop><d:displayname>&evil_entity;</d:displayname></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#;
+    let err_unknown =
+        parse_multistatus_xml(unknown_entity).expect_err("unknown XML entity must be rejected");
+    assert!(matches!(err_unknown, DriverError::InvalidInput { .. }));
+
+    let unknown_lock_entity = br#"<?xml version="1.0"?><d:prop xmlns:d="DAV:"><d:lockdiscovery><d:activelock><d:owner>&nope;</d:owner></d:activelock></d:lockdiscovery></d:prop>"#;
+    let err_lock_unknown = parse_lock_response_xml(unknown_lock_entity)
+        .expect_err("unknown XML entity in LOCK response must be rejected");
+    assert!(matches!(err_lock_unknown, DriverError::InvalidInput { .. }));
+
+    // 2. Invalid character references (out-of-range / surrogate / non-numeric) must fail with InvalidInput.
+    for bad_char_ref in [
+        "&#x110000;", // above Unicode max
+        "&#xD800;",   // UTF-16 surrogate
+        "&#99999999;",
+        "&#xZZ;",
+    ] {
+        let xml = format!(
+            r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/a</d:href><d:propstat><d:prop><d:displayname>{bad_char_ref}</d:displayname></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#
+        );
+        let err = parse_multistatus_xml(xml.as_bytes())
+            .expect_err("invalid character reference must be rejected");
+        assert!(
+            matches!(err, DriverError::InvalidInput { .. }),
+            "expected InvalidInput for '{bad_char_ref}', got {err:?}"
+        );
+    }
+
+    // Valid numeric character ref & standard XML entities still decode properly.
+    let valid_xml = br#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/a</d:href><d:propstat><d:prop><d:displayname>A &#x26; B &lt;C&gt; &quot;D&quot; &apos;E&apos;</d:displayname></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#;
+    let parsed = parse_multistatus_xml(valid_xml).expect("valid entities must parse");
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(
+        parsed[0].display_name.as_deref(),
+        Some("A & B <C> \"D\" 'E'")
+    );
+
+    // 3. Response-count cap (MAX_WEBDAV_RESPONSES) rejects payloads with > 100,000 responses
+    // even when total XML byte size is well below MAX_WEBDAV_XML_BYTES (16 MiB).
+    let item = "<response><href>/</href></response>";
+    let mut big_xml = String::with_capacity(64 + item.len() * (MAX_WEBDAV_RESPONSES + 1));
+    big_xml.push_str("<multistatus>");
+    for _ in 0..=MAX_WEBDAV_RESPONSES {
+        big_xml.push_str(item);
+    }
+    big_xml.push_str("</multistatus>");
+    let err_cap = parse_multistatus_xml(big_xml.as_bytes())
+        .expect_err("response count exceeding MAX_WEBDAV_RESPONSES must fail");
+    assert!(matches!(err_cap, DriverError::InvalidInput { .. }));
+}

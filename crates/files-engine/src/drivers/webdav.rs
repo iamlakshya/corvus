@@ -618,19 +618,11 @@ impl WebDavFilesDriver {
                     ),
                 }
             })?;
-            if retry_resp.status().is_server_error() {
-                breaker.record_failure();
-            } else {
-                breaker.record_success();
-            }
+            record_breaker_outcome(&breaker, retry_resp.status());
             return Ok(retry_resp);
         }
 
-        if resp.status().is_server_error() {
-            breaker.record_failure();
-        } else {
-            breaker.record_success();
-        }
+        record_breaker_outcome(&breaker, resp.status());
         Ok(resp)
     }
 
@@ -712,6 +704,16 @@ struct WebDavNodeSpec<'a> {
     locked_by: Option<String>,
     lock_expires_at: Option<DateTime<Utc>>,
     modified_at: DateTime<Utc>,
+}
+
+fn record_breaker_outcome(breaker: &runtime_net::CircuitBreaker, status: StatusCode) {
+    if status == StatusCode::UNAUTHORIZED {
+        let _ = breaker.record_auth_refusal();
+    } else if status.is_server_error() {
+        breaker.record_failure();
+    } else if status.is_success() || status == StatusCode::MULTI_STATUS {
+        breaker.record_success();
+    }
 }
 
 /// Validates a lock token against RFC 4918 `If:` clause/header injection and builds a `HeaderValue`.
