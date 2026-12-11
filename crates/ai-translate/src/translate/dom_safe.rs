@@ -511,7 +511,7 @@ fn find_protected_entity_spans(text: &str) -> Vec<(usize, usize)> {
             i = end;
             continue;
         }
-        if let Some(end) = match_email_at(text, i) {
+        if let Some(end) = match_email_span(text, i, false) {
             spans.push((i, end));
             i = end;
             continue;
@@ -545,10 +545,21 @@ fn match_url_at(text: &str, start: usize) -> Option<usize> {
         }
         end = start + rel + ch.len_utf8();
     }
+    let end = trim_trailing_url_punctuation(text, start, end, false);
+    (end > start + 7).then_some(end)
+}
+
+pub(crate) fn trim_trailing_url_punctuation(
+    text: &str,
+    start: usize,
+    mut end: usize,
+    strip_colon: bool,
+) -> usize {
     while end > start {
         let last = text.as_bytes()[end - 1];
         let strip = match last {
             b'.' | b',' | b';' | b'!' | b'?' => true,
+            b':' => strip_colon,
             b')' => {
                 let slice = &text[start..end];
                 slice.bytes().filter(|&b| b == b')').count()
@@ -567,17 +578,21 @@ fn match_url_at(text: &str, start: usize) -> Option<usize> {
             break;
         }
     }
-    (end > start + 7).then_some(end)
+    end
 }
 
 pub(crate) fn starts_with_ignore_ascii_case(haystack: &[u8], prefix: &[u8]) -> bool {
     haystack.len() >= prefix.len() && haystack[..prefix.len()].eq_ignore_ascii_case(prefix)
 }
 
-fn match_email_at(text: &str, start: usize) -> Option<usize> {
+pub(crate) fn match_email_span(
+    text: &str,
+    start: usize,
+    reject_preceding_slash: bool,
+) -> Option<usize> {
     if start > 0 {
         let prev = text.as_bytes()[start - 1];
-        if is_email_local_byte(prev) || prev == b'@' {
+        if is_email_local_byte(prev) || prev == b'@' || (reject_preceding_slash && prev == b'/') {
             return None;
         }
     }

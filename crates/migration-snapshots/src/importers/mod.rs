@@ -359,5 +359,5 @@ fn build_snippet(text: &str) -> Option<String> {
 }
 
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
+    core_model::hex_encode(&Sha256::digest(bytes))
 }

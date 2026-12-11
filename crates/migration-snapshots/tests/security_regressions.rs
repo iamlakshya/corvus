@@ -272,7 +272,7 @@ async fn snapshot_rejects_traversal_extra_files_symlinks_and_corrupt_jsonl_witho
     std::fs::write(&db_path, &bad_db).unwrap();
     let mut patched_manifest: SnapshotManifest =
         serde_json::from_slice(&orig_manifest_bytes).unwrap();
-    patched_manifest.db_export_sha256 = hex::encode(Sha256::digest(&bad_db));
+    patched_manifest.db_export_sha256 = core_model::hex_encode(&Sha256::digest(&bad_db));
     patched_manifest.total_records += 1;
     std::fs::write(
         &manifest_path,

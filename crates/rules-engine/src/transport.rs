@@ -2,33 +2,24 @@
 //! same-origin & path-segment guards, bounded response reading, secret redaction,
 //! and `NetError`/`StatusCode` -> `DriverError` mapping.
 
-use std::fmt::Write as _;
-
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use chrono::Utc;
 use core_model::{AccountId, RuleId};
 use engine::{DriverCtx, DriverError, DriverResult};
-use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue, RETRY_AFTER};
 use reqwest::{Method, RequestBuilder, StatusCode};
 use runtime_net::NetError;
+use runtime_net::http_util::{self, HttpUtilError};
 use sha2::{Digest, Sha256};
 use storage_core::ServerRuleMirror;
-use url::{Origin, Url};
+use url::Url;
 use uuid::Uuid;
 
 /// Default maximum HTTP response body size read by rules/cloud-link drivers (16 MiB).
 pub const MAX_HTTP_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum Sieve script blob size downloaded over HTTP (1 MiB).
 pub const MAX_SIEVE_BLOB_BYTES: usize = 1024 * 1024;
-
-/// RFC 3986 unreserved characters (`ALPHA / DIGIT / "-" / "." / "_" / "~"`).
-const PATH_SEGMENT_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
-    .remove(b'-')
-    .remove(b'.')
-    .remove(b'_')
-    .remove(b'~');
 
 /// Outbound HTTP transport selector.
 ///
@@ -166,33 +157,9 @@ pub fn validate_http_scheme(url: &Url) -> DriverResult<()> {
 /// 2. Never downgrades `https://` to `http://`
 /// 3. Shares the exact same origin (`scheme`, `host`, effective `port`) as `base_url`
 pub fn validate_same_origin_url(base_url: &Url, candidate: &Url) -> DriverResult<()> {
-    validate_http_scheme(candidate)?;
-    if base_url.scheme().eq_ignore_ascii_case("https")
-        && !candidate.scheme().eq_ignore_ascii_case("https")
-    {
-        return Err(DriverError::InvalidInput {
-            detail: format!(
-                "refusing HTTPS-to-HTTP scheme downgrade from '{}' to '{}'",
-                base_url.origin().ascii_serialization(),
-                candidate.origin().ascii_serialization(),
-            ),
-        });
-    }
-    let base_origin = base_url.origin();
-    let cand_origin = candidate.origin();
-    if matches!(base_origin, Origin::Opaque(_))
-        || matches!(cand_origin, Origin::Opaque(_))
-        || base_origin != cand_origin
-    {
-        return Err(DriverError::InvalidInput {
-            detail: format!(
-                "refusing cross-origin upstream URL (got '{}', expected '{}')",
-                cand_origin.ascii_serialization(),
-                base_origin.ascii_serialization(),
-            ),
-        });
-    }
-    Ok(())
+    http_util::validate_same_origin(base_url, candidate).map_err(|err| DriverError::InvalidInput {
+        detail: err.to_string(),
+    })
 }
 
 /// Checks cancellation token before starting or continuing I/O.
@@ -212,35 +179,46 @@ pub async fn send_bounded(
     max_bytes: usize,
     op: &str,
 ) -> DriverResult<(StatusCode, HeaderMap, Vec<u8>)> {
-    let mut resp = req
+    let resp = req
         .send()
         .await
         .map_err(|err| sanitize_reqwest_error(op, &err))?;
     let status = resp.status();
     let headers = resp.headers().clone();
 
-    if let Some(cl) = resp.content_length()
-        && usize::try_from(cl).is_ok_and(|n| n > max_bytes)
-    {
-        return Err(DriverError::Transport {
-            detail: format!("{op} response Content-Length ({cl}) exceeds {max_bytes} byte limit"),
-        });
-    }
-
-    let mut buf = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
+    let buf = http_util::read_bounded_bytes(resp, max_bytes)
         .await
-        .map_err(|err| sanitize_reqwest_error(op, &err))?
-    {
-        if buf.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(DriverError::Transport {
-                detail: format!("{op} response body exceeded {max_bytes} byte limit"),
-            });
-        }
-        buf.extend_from_slice(&chunk);
-    }
+        .map_err(|err| match err {
+            HttpUtilError::ResponseTooLarge { limit } => DriverError::Transport {
+                detail: format!("{op} response body exceeded {limit} byte limit"),
+            },
+            other => DriverError::Transport {
+                detail: format!("{op} failed: {}", redact_secrets(&other.to_string())),
+            },
+        })?;
     Ok((status, headers, buf))
+}
+
+/// Executes a prepared HTTP request with a bounded response body and maps any non-2xx
+/// status into a canonical [`DriverError`].
+pub(crate) async fn send_checked(
+    req: RequestBuilder,
+    max_bytes: usize,
+    op: &str,
+    resource: &'static str,
+    resource_id: &str,
+) -> DriverResult<(HeaderMap, Vec<u8>)> {
+    let (status, headers, body) = send_bounded(req, max_bytes, op).await?;
+    if !status.is_success() {
+        return Err(map_http_status_with_headers(
+            status,
+            &headers,
+            &body,
+            resource,
+            resource_id,
+        ));
+    }
+    Ok((headers, body))
 }
 
 /// Maps a `reqwest::Error` to [`DriverError::Transport`] without leaking URL query strings
@@ -264,25 +242,9 @@ pub fn sanitize_reqwest_error(op: &str, err: &reqwest::Error) -> DriverError {
 #[must_use]
 pub fn redact_secrets(raw: &str) -> String {
     let mut out = raw.to_owned();
-
     for scheme in ["bearer ", "basic "] {
-        let mut cursor = 0usize;
-        while let Some(rel) = out[cursor..].to_ascii_lowercase().find(scheme) {
-            let start = cursor + rel + scheme.len();
-            let end = out[start..]
-                .find(|c: char| {
-                    c.is_whitespace() || matches!(c, '"' | '\'' | ',' | '}' | ']' | '&' | ';')
-                })
-                .map_or(out.len(), |off| start + off);
-            if end > start {
-                out.replace_range(start..end, "<redacted>");
-                cursor = start + "<redacted>".len();
-            } else {
-                cursor = start;
-            }
-        }
+        redact_after_prefix(&mut out, scheme, false);
     }
-
     for param in [
         "access_token=",
         "api_key=",
@@ -292,31 +254,32 @@ pub fn redact_secrets(raw: &str) -> String {
         "token=",
         "key=",
     ] {
-        let mut cursor = 0usize;
-        while let Some(rel) = out[cursor..].to_ascii_lowercase().find(param) {
-            let abs = cursor + rel;
-            let preceded_by_ident =
-                abs > 0 && out.as_bytes()[abs - 1].is_ascii_alphanumeric() && param == "key=";
-            if preceded_by_ident {
-                cursor = abs + param.len();
-                continue;
-            }
-            let start = abs + param.len();
-            let end = out[start..]
-                .find(|c: char| {
-                    c.is_whitespace() || matches!(c, '&' | '"' | '\'' | ',' | '}' | ']' | ';')
-                })
-                .map_or(out.len(), |off| start + off);
-            if end > start {
-                out.replace_range(start..end, "<redacted>");
-                cursor = start + "<redacted>".len();
-            } else {
-                cursor = start;
-            }
+        redact_after_prefix(&mut out, param, param == "key=");
+    }
+    out
+}
+
+fn redact_after_prefix(out: &mut String, prefix: &str, require_boundary: bool) {
+    let mut cursor = 0usize;
+    while let Some(rel) = out[cursor..].to_ascii_lowercase().find(prefix) {
+        let abs = cursor + rel;
+        if require_boundary && abs > 0 && out.as_bytes()[abs - 1].is_ascii_alphanumeric() {
+            cursor = abs + prefix.len();
+            continue;
+        }
+        let start = abs + prefix.len();
+        let end = out[start..]
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '&' | '"' | '\'' | ',' | '}' | ']' | ';')
+            })
+            .map_or(out.len(), |off| start + off);
+        if end > start {
+            out.replace_range(start..end, "<redacted>");
+            cursor = start + "<redacted>".len();
+        } else {
+            cursor = start;
         }
     }
-
-    out
 }
 
 /// Maps a [`runtime_net::NetError`] into a canonical [`engine::DriverError`].
@@ -412,13 +375,12 @@ pub fn map_http_status_with_headers(
 /// dot-segments (`"."` -> `"%2E"`, `".."` -> `"%2E%2E"`).
 #[must_use]
 pub fn encode_path_segment(segment: &str) -> String {
-    if segment == "." {
-        return "%2E".to_owned();
+    let encoded = http_util::encode_path_segment(segment);
+    if segment == "." || segment == ".." {
+        encoded
+    } else {
+        encoded.replace("%2E", ".")
     }
-    if segment == ".." {
-        return "%2E%2E".to_owned();
-    }
-    utf8_percent_encode(segment, PATH_SEGMENT_ENCODE_SET).to_string()
 }
 
 /// Returns `true` if `raw` contains percent-encoded path traversal or control bytes
@@ -434,25 +396,11 @@ pub fn contains_encoded_traversal(raw: &str) -> bool {
 /// and returns its RFC 3986 percent-encoded form.
 pub fn encode_safe_path_segment(resource: &str, segment: &str) -> DriverResult<String> {
     let trimmed = segment.trim();
-    if trimmed.is_empty() {
-        return Err(DriverError::InvalidInput {
-            detail: format!("{resource} identifier must not be empty"),
-        });
-    }
-    if trimmed == "." || trimmed == ".." {
-        return Err(DriverError::InvalidInput {
-            detail: format!("{resource} identifier must not be a dot-segment ('{trimmed}')"),
-        });
-    }
-    if trimmed.contains('/')
-        || trimmed.contains('\\')
-        || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
-        || contains_encoded_traversal(trimmed)
-    {
-        return Err(DriverError::InvalidInput {
-            detail: format!("{resource} identifier contains forbidden path/control characters"),
-        });
-    }
+    http_util::validate_path_segment("path_segment", trimmed).map_err(|err| {
+        DriverError::InvalidInput {
+            detail: format!("{resource} identifier rejected: {err}"),
+        }
+    })?;
     Ok(encode_path_segment(trimmed))
 }
 
@@ -481,12 +429,7 @@ pub fn join_base_url(base: &Url, relative_path: &str) -> DriverResult<Url> {
 /// Computes lowercase hexadecimal SHA-256 digest of `bytes`.
 #[must_use]
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        let _ = write!(out, "{b:02x}");
-    }
-    out
+    core_model::hex_encode(&Sha256::digest(bytes))
 }
 
 /// Computes a deterministic UUIDv5-shaped [`RuleId`] for a remote server rule.

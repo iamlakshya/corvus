@@ -20,8 +20,7 @@ use crate::compiler::{
 };
 use crate::transport::{
     HttpAuth, MAX_HTTP_RESPONSE_BYTES, RulesHttpTransport, check_cancelled, deterministic_rule_id,
-    encode_safe_path_segment, join_base_url, map_http_status_with_headers, send_bounded,
-    sha256_hex, validate_same_origin_url,
+    encode_safe_path_segment, join_base_url, send_checked, sha256_hex, validate_same_origin_url,
 };
 
 /// Maximum `@odata.nextLink` pagination pages followed while listing Graph message rules.
@@ -110,6 +109,42 @@ impl GraphRulesDriver {
         Self { config }
     }
 
+    async fn send_authed_url(
+        &self,
+        ctx: &DriverCtx,
+        method: Method,
+        url: &Url,
+        json_body: Option<Vec<u8>>,
+        op: &str,
+        resource: &'static str,
+        resource_id: &str,
+    ) -> DriverResult<Vec<u8>> {
+        check_cancelled(ctx)?;
+        let req = self.config.transport.prepare_request(ctx, method, url)?;
+        let mut authed = self.config.auth.apply(req)?;
+        if let Some(body) = json_body {
+            authed = authed.header(CONTENT_TYPE, "application/json").body(body);
+        }
+        let (_, bytes) =
+            send_checked(authed, MAX_HTTP_RESPONSE_BYTES, op, resource, resource_id).await?;
+        Ok(bytes)
+    }
+
+    async fn send_authed(
+        &self,
+        ctx: &DriverCtx,
+        method: Method,
+        path: &str,
+        json_body: Option<Vec<u8>>,
+        op: &str,
+        resource: &'static str,
+        resource_id: &str,
+    ) -> DriverResult<Vec<u8>> {
+        let url = join_base_url(&self.config.base_url, path)?;
+        self.send_authed_url(ctx, method, &url, json_body, op, resource, resource_id)
+            .await
+    }
+
     /// Lists inbox message rules via `GET /v1.0/me/mailFolders/inbox/messageRules`,
     /// following same-origin `@odata.nextLink` pages within [`MAX_GRAPH_RULE_PAGES`].
     pub async fn list_raw_rules(
@@ -125,7 +160,6 @@ impl GraphRulesDriver {
         let mut pages = 0usize;
 
         while let Some(url) = next_url.take() {
-            check_cancelled(ctx)?;
             pages += 1;
             if pages > MAX_GRAPH_RULE_PAGES {
                 return Err(DriverError::Transport {
@@ -141,22 +175,17 @@ impl GraphRulesDriver {
                 });
             }
 
-            let req = self
-                .config
-                .transport
-                .prepare_request(ctx, Method::GET, &url)?;
-            let authed = self.config.auth.apply(req)?;
-            let (status, headers, bytes) =
-                send_bounded(authed, MAX_HTTP_RESPONSE_BYTES, "Graph list messageRules").await?;
-            if !status.is_success() {
-                return Err(map_http_status_with_headers(
-                    status,
-                    &headers,
-                    &bytes,
+            let bytes = self
+                .send_authed_url(
+                    ctx,
+                    Method::GET,
+                    &url,
+                    None,
+                    "Graph list messageRules",
                     "graph_rule",
                     "list",
-                ));
-            }
+                )
+                .await?;
             let parsed: GraphRuleListResponse =
                 serde_json::from_slice(&bytes).map_err(|err| DriverError::Transport {
                     detail: format!("invalid Graph messageRules list JSON: {err}"),
@@ -194,35 +223,20 @@ impl GraphRulesDriver {
         ctx: &DriverCtx,
         payload: &GraphMessageRulePayload,
     ) -> DriverResult<String> {
-        check_cancelled(ctx)?;
-        let url = join_base_url(
-            &self.config.base_url,
-            "v1.0/me/mailFolders/inbox/messageRules",
-        )?;
         let body_bytes = serde_json::to_vec(payload).map_err(|err| DriverError::InvalidInput {
             detail: format!("failed to serialize Graph rule: {err}"),
         })?;
-        let req = self
-            .config
-            .transport
-            .prepare_request(ctx, Method::POST, &url)?;
-        let authed = self
-            .config
-            .auth
-            .apply(req)?
-            .header(CONTENT_TYPE, "application/json")
-            .body(body_bytes);
-        let (status, headers, bytes) =
-            send_bounded(authed, MAX_HTTP_RESPONSE_BYTES, "Graph create messageRule").await?;
-        if !status.is_success() {
-            return Err(map_http_status_with_headers(
-                status,
-                &headers,
-                &bytes,
+        let bytes = self
+            .send_authed(
+                ctx,
+                Method::POST,
+                "v1.0/me/mailFolders/inbox/messageRules",
+                Some(body_bytes),
+                "Graph create messageRule",
                 "graph_rule",
                 "create",
-            ));
-        }
+            )
+            .await?;
         let created: RemoteGraphRule =
             serde_json::from_slice(&bytes).map_err(|err| DriverError::Transport {
                 detail: format!("invalid Graph create rule response: {err}"),
@@ -237,59 +251,38 @@ impl GraphRulesDriver {
         rule_id: &str,
         payload: &GraphMessageRulePayload,
     ) -> DriverResult<()> {
-        check_cancelled(ctx)?;
         let safe_id = encode_safe_path_segment("graph_rule", rule_id)?;
         let path = format!("v1.0/me/mailFolders/inbox/messageRules/{safe_id}");
-        let url = join_base_url(&self.config.base_url, &path)?;
         let body_bytes = serde_json::to_vec(payload).map_err(|err| DriverError::InvalidInput {
             detail: format!("failed to serialize Graph rule patch: {err}"),
         })?;
-        let req = self
-            .config
-            .transport
-            .prepare_request(ctx, Method::PATCH, &url)?;
-        let authed = self
-            .config
-            .auth
-            .apply(req)?
-            .header(CONTENT_TYPE, "application/json")
-            .body(body_bytes);
-        let (status, headers, bytes) =
-            send_bounded(authed, MAX_HTTP_RESPONSE_BYTES, "Graph patch messageRule").await?;
-        if !status.is_success() {
-            return Err(map_http_status_with_headers(
-                status,
-                &headers,
-                &bytes,
-                "graph_rule",
-                rule_id,
-            ));
-        }
+        self.send_authed(
+            ctx,
+            Method::PATCH,
+            &path,
+            Some(body_bytes),
+            "Graph patch messageRule",
+            "graph_rule",
+            rule_id,
+        )
+        .await?;
         Ok(())
     }
 
     /// Deletes a Graph inbox rule via `DELETE /v1.0/me/mailFolders/inbox/messageRules/{id}`.
     pub async fn delete_rule(&self, ctx: &DriverCtx, rule_id: &str) -> DriverResult<()> {
-        check_cancelled(ctx)?;
         let safe_id = encode_safe_path_segment("graph_rule", rule_id)?;
         let path = format!("v1.0/me/mailFolders/inbox/messageRules/{safe_id}");
-        let url = join_base_url(&self.config.base_url, &path)?;
-        let req = self
-            .config
-            .transport
-            .prepare_request(ctx, Method::DELETE, &url)?;
-        let authed = self.config.auth.apply(req)?;
-        let (status, headers, bytes) =
-            send_bounded(authed, MAX_HTTP_RESPONSE_BYTES, "Graph delete messageRule").await?;
-        if !status.is_success() {
-            return Err(map_http_status_with_headers(
-                status,
-                &headers,
-                &bytes,
-                "graph_rule",
-                rule_id,
-            ));
-        }
+        self.send_authed(
+            ctx,
+            Method::DELETE,
+            &path,
+            None,
+            "Graph delete messageRule",
+            "graph_rule",
+            rule_id,
+        )
+        .await?;
         Ok(())
     }
 }
@@ -374,31 +367,17 @@ impl ServerRulesDriver for GraphRulesDriver {
     }
 
     async fn get_auto_reply(&self, ctx: &DriverCtx) -> DriverResult<Option<AutoReplyConfig>> {
-        check_cancelled(ctx)?;
-        let url = join_base_url(
-            &self.config.base_url,
-            "v1.0/me/mailboxSettings/automaticRepliesSetting",
-        )?;
-        let req = self
-            .config
-            .transport
-            .prepare_request(ctx, Method::GET, &url)?;
-        let authed = self.config.auth.apply(req)?;
-        let (status, headers, bytes) = send_bounded(
-            authed,
-            MAX_HTTP_RESPONSE_BYTES,
-            "Graph get automaticRepliesSetting",
-        )
-        .await?;
-        if !status.is_success() {
-            return Err(map_http_status_with_headers(
-                status,
-                &headers,
-                &bytes,
+        let bytes = self
+            .send_authed(
+                ctx,
+                Method::GET,
+                "v1.0/me/mailboxSettings/automaticRepliesSetting",
+                None,
+                "Graph get automaticRepliesSetting",
                 "graph_ooo",
                 "me",
-            ));
-        }
+            )
+            .await?;
         let setting: GraphAutoRepliesSetting =
             serde_json::from_slice(&bytes).map_err(|err| DriverError::Transport {
                 detail: format!("invalid Graph automaticRepliesSetting JSON: {err}"),
@@ -437,8 +416,6 @@ impl ServerRulesDriver for GraphRulesDriver {
     }
 
     async fn set_auto_reply(&self, ctx: &DriverCtx, config: &AutoReplyConfig) -> DriverResult<()> {
-        check_cancelled(ctx)?;
-        let url = join_base_url(&self.config.base_url, "v1.0/me/mailboxSettings")?;
         let status_str = if !config.enabled {
             "disabled"
         } else if config.starts_at.is_some() || config.ends_at.is_some() {
@@ -481,31 +458,16 @@ impl ServerRulesDriver for GraphRulesDriver {
             .map_err(|err| DriverError::InvalidInput {
                 detail: format!("failed to serialize Graph mailboxSettings: {err}"),
             })?;
-        let req = self
-            .config
-            .transport
-            .prepare_request(ctx, Method::PATCH, &url)?;
-        let authed = self
-            .config
-            .auth
-            .apply(req)?
-            .header(CONTENT_TYPE, "application/json")
-            .body(body_bytes);
-        let (status, headers, bytes) = send_bounded(
-            authed,
-            MAX_HTTP_RESPONSE_BYTES,
+        self.send_authed(
+            ctx,
+            Method::PATCH,
+            "v1.0/me/mailboxSettings",
+            Some(body_bytes),
             "Graph patch mailboxSettings",
+            "graph_ooo",
+            "me",
         )
         .await?;
-        if !status.is_success() {
-            return Err(map_http_status_with_headers(
-                status,
-                &headers,
-                &bytes,
-                "graph_ooo",
-                "me",
-            ));
-        }
         Ok(())
     }
 }

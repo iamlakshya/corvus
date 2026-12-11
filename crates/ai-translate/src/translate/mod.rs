@@ -86,7 +86,7 @@ fn unique_pii_prefix(text: &str) -> String {
     let mut nonce = [0u8; 4];
     loop {
         rand::rng().fill_bytes(&mut nonce);
-        let prefix = format!("[[PII_{}_", hex::encode(nonce));
+        let prefix = format!("[[PII_{}_", core_model::hex_encode(&nonce));
         if !text.contains(&prefix) {
             return prefix;
         }

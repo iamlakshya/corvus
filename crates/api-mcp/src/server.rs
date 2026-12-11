@@ -166,16 +166,8 @@ pub async fn run_stdio_server(
     engine: CorvusEngine,
     principal: Principal,
 ) -> Result<(), crate::McpServerError> {
-    let handler = CorvusMcpHandler::for_static_principal(engine, principal);
-    let running = handler
-        .serve(transport::io::stdio())
-        .await
-        .map_err(|err| crate::McpServerError::Transport(err.to_string()))?;
-    let _ = running
-        .waiting()
-        .await
-        .map_err(|err| crate::McpServerError::Transport(err.to_string()))?;
-    Ok(())
+    let (stdin, stdout) = transport::io::stdio();
+    run_stdio_server_on_io(engine, principal, stdin, stdout).await
 }
 
 /// Runs the Corvus MCP server over arbitrary async `reader`/`writer` streams
@@ -318,7 +310,7 @@ async fn authenticate_bearer_token(
 #[must_use]
 pub fn hash_bearer_token(raw_token: &str) -> String {
     let digest = Sha256::digest(raw_token.as_bytes());
-    format!("sha256:{}", hex::encode(digest))
+    format!("sha256:{}", core_model::hex_encode(&digest))
 }
 
 fn extract_bearer_from_headers(headers: &http::HeaderMap) -> Option<String> {

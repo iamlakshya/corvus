@@ -9,7 +9,9 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
-use crate::translate::dom_safe::starts_with_ignore_ascii_case;
+use crate::translate::dom_safe::{
+    match_email_span, starts_with_ignore_ascii_case, trim_trailing_url_punctuation,
+};
 
 /// Diff report comparing generated URLs, emails, and phone numbers against the
 /// verified source email thread.
@@ -246,28 +248,7 @@ fn match_url_span(text: &str, start: usize) -> Option<usize> {
         }
         end = start + rel + ch.len_utf8();
     }
-    while end > start {
-        let last = text.as_bytes()[end - 1];
-        let strip = match last {
-            b'.' | b',' | b';' | b'!' | b'?' | b':' => true,
-            b')' => {
-                let slice = &text[start..end];
-                slice.bytes().filter(|&b| b == b')').count()
-                    > slice.bytes().filter(|&b| b == b'(').count()
-            }
-            b']' => {
-                let slice = &text[start..end];
-                slice.bytes().filter(|&b| b == b']').count()
-                    > slice.bytes().filter(|&b| b == b'[').count()
-            }
-            _ => false,
-        };
-        if strip {
-            end -= 1;
-        } else {
-            break;
-        }
-    }
+    let end = trim_trailing_url_punctuation(text, start, end, true);
 
     let candidate = &text[start..end];
     if candidate.len() <= matched_prefix.len() {
@@ -387,7 +368,7 @@ fn extract_emails(scan: &NormalizedScan<'_>) -> Vec<ExtractedEntity> {
     let mut i = 0usize;
 
     while i < bytes.len() {
-        if let Some(end) = match_email_span(text, i) {
+        if let Some(end) = match_email_span(text, i, true) {
             results.push(ExtractedEntity {
                 raw: scan.raw_slice(i, end).to_owned(),
                 clean: text[i..end].to_owned(),
@@ -401,45 +382,6 @@ fn extract_emails(scan: &NormalizedScan<'_>) -> Vec<ExtractedEntity> {
         i += step;
     }
     results
-}
-
-fn match_email_span(text: &str, start: usize) -> Option<usize> {
-    if start > 0 {
-        let prev = text.as_bytes()[start - 1];
-        if is_email_local(prev) || prev == b'@' || prev == b'/' {
-            return None;
-        }
-    }
-    let bytes = text.as_bytes();
-    if !is_email_local(bytes[start]) {
-        return None;
-    }
-    let mut i = start;
-    while i < bytes.len() && is_email_local(bytes[i]) {
-        i += 1;
-    }
-    if i == start || i >= bytes.len() || bytes[i] != b'@' {
-        return None;
-    }
-    let domain_start = i + 1;
-    let mut j = domain_start;
-    while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'.' | b'-')) {
-        j += 1;
-    }
-    while j > domain_start && bytes[j - 1] == b'.' {
-        j -= 1;
-    }
-    let domain = &text[domain_start..j];
-    let has_dot = domain.contains('.');
-    let valid_tld = domain
-        .rsplit('.')
-        .next()
-        .is_some_and(|tld| tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic()));
-    (has_dot && valid_tld).then_some(j)
-}
-
-fn is_email_local(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-')
 }
 
 fn extract_phones(scan: &NormalizedScan<'_>) -> Vec<ExtractedEntity> {

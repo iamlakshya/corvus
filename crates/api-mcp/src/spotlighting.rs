@@ -59,7 +59,7 @@ impl ResponseSpotlighter {
         if OsRng.try_fill_bytes(&mut bytes).is_err() {
             rand::rng().fill_bytes(&mut bytes);
         }
-        let nonce = hex::encode(bytes);
+        let nonce = core_model::hex_encode(&bytes);
         let open_delimiter = format!("{SPOTLIGHT_OPEN_PREFIX}{nonce}>>>");
         let close_delimiter = format!("{SPOTLIGHT_CLOSE_PREFIX}{nonce}>>>");
         Self {

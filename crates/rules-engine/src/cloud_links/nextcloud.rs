@@ -11,10 +11,12 @@ use serde::Deserialize;
 use serde_json::Value;
 use url::Url;
 
-use crate::cloud_links::{CloudLinkProvider, sanitize_filename, sanitize_relative_folder_path};
+use crate::cloud_links::{
+    CloudLinkProvider, encode_relative_segments, sanitize_filename, sanitize_relative_folder_path,
+};
 use crate::transport::{
-    HttpAuth, MAX_HTTP_RESPONSE_BYTES, RulesHttpTransport, check_cancelled, encode_path_segment,
-    encode_safe_path_segment, join_base_url, map_http_status_with_headers, send_bounded,
+    HttpAuth, MAX_HTTP_RESPONSE_BYTES, RulesHttpTransport, check_cancelled,
+    encode_safe_path_segment, join_base_url, send_checked,
 };
 
 /// Configuration for [`NextcloudLinkProvider`].
@@ -107,11 +109,7 @@ impl CloudLinkProvider for NextcloudLinkProvider {
         let (dav_rel_path, ocs_share_path) = if folder_segments.is_empty() {
             (encoded_filename, format!("/{filename}"))
         } else {
-            let encoded_folder = folder_segments
-                .iter()
-                .map(|seg| encode_path_segment(seg))
-                .collect::<Vec<_>>()
-                .join("/");
+            let encoded_folder = encode_relative_segments(&folder_segments);
             let clean_folder = folder_segments.join("/");
             (
                 format!("{encoded_folder}/{encoded_filename}"),
@@ -119,7 +117,6 @@ impl CloudLinkProvider for NextcloudLinkProvider {
             )
         };
 
-        // Step 1: WebDAV PUT file bytes.
         let dav_path = format!("remote.php/dav/files/{safe_user}/{dav_rel_path}");
         let dav_url = join_base_url(&self.config.base_url, &dav_path)?;
         let put_req = self
@@ -132,19 +129,15 @@ impl CloudLinkProvider for NextcloudLinkProvider {
             .apply(put_req)?
             .header(CONTENT_TYPE, content_type)
             .body(payload);
-        let (put_status, put_headers, put_bytes) =
-            send_bounded(authed_put, MAX_HTTP_RESPONSE_BYTES, "Nextcloud WebDAV PUT").await?;
-        if !put_status.is_success() {
-            return Err(map_http_status_with_headers(
-                put_status,
-                &put_headers,
-                &put_bytes,
-                "nextcloud_file",
-                &filename,
-            ));
-        }
+        send_checked(
+            authed_put,
+            MAX_HTTP_RESPONSE_BYTES,
+            "Nextcloud WebDAV PUT",
+            "nextcloud_file",
+            &filename,
+        )
+        .await?;
 
-        // Step 2: OCS Share API v1 POST with mandatory `OCS-APIRequest: true`.
         let mut ocs_url = join_base_url(
             &self.config.base_url,
             "ocs/v2.php/apps/files_sharing/api/v1/shares",
@@ -178,21 +171,14 @@ impl CloudLinkProvider for NextcloudLinkProvider {
             .header(ACCEPT, "application/json")
             .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
             .body(form_body);
-        let (ocs_status, ocs_headers, ocs_bytes) = send_bounded(
+        let (_, ocs_bytes) = send_checked(
             authed_ocs,
             MAX_HTTP_RESPONSE_BYTES,
             "Nextcloud OCS share creation",
+            "nextcloud_share",
+            &filename,
         )
         .await?;
-        if !ocs_status.is_success() {
-            return Err(map_http_status_with_headers(
-                ocs_status,
-                &ocs_headers,
-                &ocs_bytes,
-                "nextcloud_share",
-                &filename,
-            ));
-        }
 
         let envelope: OcsEnvelope =
             serde_json::from_slice(&ocs_bytes).map_err(|err| DriverError::Transport {
@@ -247,21 +233,14 @@ impl CloudLinkProvider for NextcloudLinkProvider {
             .apply(req)?
             .header("OCS-APIRequest", "true")
             .header(ACCEPT, "application/json");
-        let (status, headers, bytes) = send_bounded(
+        send_checked(
             authed,
             MAX_HTTP_RESPONSE_BYTES,
             "Nextcloud OCS delete share",
+            "nextcloud_share",
+            link_id,
         )
         .await?;
-        if !status.is_success() {
-            return Err(map_http_status_with_headers(
-                status,
-                &headers,
-                &bytes,
-                "nextcloud_share",
-                link_id,
-            ));
-        }
         Ok(())
     }
 }

@@ -15,7 +15,6 @@ axum = "0.8"
 chrono.workspace = true
 core-model.workspace = true
 engine.workspace = true
-hex = "0.4"
 http = "1"
 rand = "0.9"
 rmcp = { version = "3.13", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server", "chrono"] }

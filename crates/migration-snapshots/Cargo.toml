@@ -15,7 +15,6 @@ bytes.workspace = true
 chrono.workspace = true
 core-model.workspace = true
 engine.workspace = true
-hex = "0.4"
 mime-context.workspace = true
 quick-xml = "0.41"
 serde.workspace = true

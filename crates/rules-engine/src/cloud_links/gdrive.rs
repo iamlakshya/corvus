@@ -6,18 +6,18 @@ use chrono::Utc;
 use core_model::{CloudShareLink, CloudShareProvider};
 use engine::{DriverCtx, DriverError, DriverResult, ShareLinkRequest, VerifiedOutbound};
 use reqwest::Method;
-use reqwest::header::{CONTENT_RANGE, CONTENT_TYPE, LOCATION};
+use reqwest::header::{CONTENT_TYPE, LOCATION};
 use serde::Deserialize;
 use serde_json::json;
 use url::Url;
 
 use crate::cloud_links::{
-    CloudLinkProvider, DEFAULT_UPLOAD_CHUNK_BYTES, compute_chunks, sanitize_filename,
+    CloudLinkProvider, DEFAULT_UPLOAD_CHUNK_BYTES, ResumableUploadSpec, sanitize_filename,
+    upload_resumable_chunks,
 };
 use crate::transport::{
     HttpAuth, MAX_HTTP_RESPONSE_BYTES, RulesHttpTransport, check_cancelled,
-    encode_safe_path_segment, join_base_url, map_http_status_with_headers, send_bounded,
-    validate_same_origin_url,
+    encode_safe_path_segment, join_base_url, send_checked, validate_same_origin_url,
 };
 
 /// Configuration for [`GoogleDriveLinkProvider`].
@@ -90,7 +90,6 @@ impl CloudLinkProvider for GoogleDriveLinkProvider {
         let filename = sanitize_filename(&req.filename)?;
         let total_len = payload.len();
 
-        // Step 1: Initiate resumable upload session.
         let mut init_url = join_base_url(&self.config.api_base_url, "upload/drive/v3/files")?;
         init_url.set_query(Some("uploadType=resumable&fields=id,webViewLink"));
 
@@ -114,21 +113,14 @@ impl CloudLinkProvider for GoogleDriveLinkProvider {
             .header("X-Upload-Content-Type", content_type)
             .header("X-Upload-Content-Length", total_len.to_string())
             .body(meta_bytes);
-        let (init_status, init_headers, init_body) = send_bounded(
+        let (init_headers, _) = send_checked(
             authed_init,
             MAX_HTTP_RESPONSE_BYTES,
             "Google Drive upload session init",
+            "gdrive_upload",
+            &filename,
         )
         .await?;
-        if !init_status.is_success() {
-            return Err(map_http_status_with_headers(
-                init_status,
-                &init_headers,
-                &init_body,
-                "gdrive_upload",
-                &filename,
-            ));
-        }
 
         let session_str = init_headers
             .get(LOCATION)
@@ -142,87 +134,23 @@ impl CloudLinkProvider for GoogleDriveLinkProvider {
         validate_same_origin_url(&self.config.api_base_url, &session_url)?;
         self.config.transport.validate_url(ctx, &session_url)?;
 
-        // Step 2: Upload chunks to session URI.
-        let file_resp = if total_len == 0 {
-            let put = self
-                .config
-                .transport
-                .prepare_request(ctx, Method::PUT, &session_url)?;
-            let authed_put = self
-                .config
-                .auth
-                .apply(put)?
-                .header(CONTENT_TYPE, content_type)
-                .body(Vec::<u8>::new());
-            let (status, headers, bytes) = send_bounded(
-                authed_put,
-                MAX_HTTP_RESPONSE_BYTES,
-                "Google Drive empty upload",
-            )
-            .await?;
-            if !status.is_success() {
-                return Err(map_http_status_with_headers(
-                    status,
-                    &headers,
-                    &bytes,
-                    "gdrive_upload",
-                    &filename,
-                ));
-            }
-            serde_json::from_slice::<DriveFileResponse>(&bytes).map_err(|err| {
-                DriverError::Transport {
-                    detail: format!("invalid Google Drive upload JSON: {err}"),
-                }
-            })?
-        } else {
-            let chunks = compute_chunks(total_len, self.config.chunk_size_bytes);
-            let mut final_file: Option<DriveFileResponse> = None;
-            for (idx, (start, end)) in chunks.iter().enumerate() {
-                check_cancelled(ctx)?;
-                let slice = payload.slice(*start..=*end);
-                let range = format!("bytes {start}-{end}/{total_len}");
-                let put = self
-                    .config
-                    .transport
-                    .prepare_request(ctx, Method::PUT, &session_url)?;
-                let authed_put = self
-                    .config
-                    .auth
-                    .apply(put)?
-                    .header(CONTENT_TYPE, content_type)
-                    .header(CONTENT_RANGE, range)
-                    .body(slice);
-                let (status, headers, bytes) = send_bounded(
-                    authed_put,
-                    MAX_HTTP_RESPONSE_BYTES,
-                    "Google Drive chunk upload",
-                )
-                .await?;
-                if idx + 1 < chunks.len() && status.as_u16() == 308 {
-                    continue;
-                }
-                if !status.is_success() {
-                    return Err(map_http_status_with_headers(
-                        status,
-                        &headers,
-                        &bytes,
-                        "gdrive_upload",
-                        &filename,
-                    ));
-                }
-                final_file =
-                    Some(
-                        serde_json::from_slice(&bytes).map_err(|err| DriverError::Transport {
-                            detail: format!("invalid Google Drive final chunk JSON: {err}"),
-                        })?,
-                    );
-            }
-            final_file.ok_or_else(|| DriverError::Transport {
-                detail: "Google Drive upload completed without file metadata".to_owned(),
-            })?
-        };
+        let file_resp: DriveFileResponse = upload_resumable_chunks(
+            ctx,
+            &ResumableUploadSpec {
+                transport: &self.config.transport,
+                auth: Some(&self.config.auth),
+                upload_url: &session_url,
+                content_type,
+                chunk_size_bytes: self.config.chunk_size_bytes,
+                intermediate_status: 308,
+                resource: "gdrive_upload",
+                filename: &filename,
+                provider_label: "Google Drive",
+            },
+            payload,
+        )
+        .await?;
 
-        // Step 3: Create public reader permission.
         let safe_file_id = encode_safe_path_segment("gdrive_file", &file_resp.id)?;
         let perm_path = format!("drive/v3/files/{safe_file_id}/permissions");
         let mut perm_url = join_base_url(&self.config.api_base_url, &perm_path)?;
@@ -244,21 +172,14 @@ impl CloudLinkProvider for GoogleDriveLinkProvider {
             .apply(perm_req)?
             .header(CONTENT_TYPE, "application/json")
             .body(perm_body);
-        let (perm_status, perm_headers, perm_bytes) = send_bounded(
+        let (_, perm_bytes) = send_checked(
             authed_perm,
             MAX_HTTP_RESPONSE_BYTES,
             "Google Drive permissions create",
+            "gdrive_permission",
+            &file_resp.id,
         )
         .await?;
-        if !perm_status.is_success() {
-            return Err(map_http_status_with_headers(
-                perm_status,
-                &perm_headers,
-                &perm_bytes,
-                "gdrive_permission",
-                &file_resp.id,
-            ));
-        }
         let perm: DrivePermissionResponse =
             serde_json::from_slice(&perm_bytes).map_err(|err| DriverError::Transport {
                 detail: format!("invalid Google Drive permission JSON: {err}"),
@@ -304,21 +225,14 @@ impl CloudLinkProvider for GoogleDriveLinkProvider {
             .transport
             .prepare_request(ctx, Method::DELETE, &url)?;
         let authed = self.config.auth.apply(req)?;
-        let (status, headers, bytes) = send_bounded(
+        send_checked(
             authed,
             MAX_HTTP_RESPONSE_BYTES,
             "Google Drive revoke permission",
+            "gdrive_permission",
+            link_id,
         )
         .await?;
-        if !status.is_success() {
-            return Err(map_http_status_with_headers(
-                status,
-                &headers,
-                &bytes,
-                "gdrive_permission",
-                link_id,
-            ));
-        }
         Ok(())
     }
 }

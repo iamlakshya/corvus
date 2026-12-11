@@ -123,10 +123,14 @@ impl CallerEffectiveSummary {
 /// Dynamically computes the list of MCP [`Tool`] definitions visible to `workspace`.
 pub async fn list_permitted_tools(workspace: &ScopedWorkspace) -> Result<Vec<Tool>, CorvusError> {
     let summary = CallerEffectiveSummary::resolve(workspace).await?;
-    Ok(all_tool_definitions()
+    Ok(permitted_tool_definitions(&summary))
+}
+
+fn permitted_tool_definitions(summary: &CallerEffectiveSummary) -> Vec<Tool> {
+    all_tool_definitions()
         .into_iter()
         .filter(|tool| summary.allows_tool(tool.name.as_ref()))
-        .collect())
+        .collect()
 }
 
 /// Executes a named MCP tool after verifying dynamic permission visibility and
@@ -149,7 +153,7 @@ pub async fn invoke_tool(
     let args_value = Value::Object(arguments.unwrap_or_default());
 
     match tool_name {
-        TOOL_WORKSPACE_CAPABILITIES => handle_workspace_capabilities(workspace).await,
+        TOOL_WORKSPACE_CAPABILITIES => handle_workspace_capabilities(workspace, &summary).await,
         TOOL_MAIL_LIST_THREADS => handle_mail_list_threads(workspace, args_value).await,
         TOOL_MAIL_READ_THREAD_CONTEXT => {
             handle_mail_read_thread_context(workspace, args_value).await
@@ -169,6 +173,7 @@ pub async fn invoke_tool(
 
 async fn handle_workspace_capabilities(
     workspace: &ScopedWorkspace,
+    summary: &CallerEffectiveSummary,
 ) -> Result<CallToolResult, McpError> {
     let principal = workspace.principal();
     let accounts = workspace
@@ -179,16 +184,14 @@ async fn handle_workspace_capabilities(
 
     let mut account_caps = Vec::with_capacity(accounts.len());
     for acc in accounts {
-        let summary = workspace
+        let cap = workspace
             .effective_capabilities(acc.id)
             .await
             .map_err(corvus_err_to_mcp)?;
-        account_caps.push(summary);
+        account_caps.push(cap);
     }
 
-    let permitted_tools: Vec<String> = list_permitted_tools(workspace)
-        .await
-        .map_err(corvus_err_to_mcp)?
+    let permitted_tools: Vec<String> = permitted_tool_definitions(summary)
         .into_iter()
         .map(|t| t.name.into_owned())
         .collect();
@@ -664,19 +667,12 @@ fn spotlight_addresses(spotlight: &mut ResponseSpotlighter, addrs: &[EmailAddres
 
 fn corvus_err_to_mcp(err: CorvusError) -> McpError {
     let problem = err.to_problem_detail();
+    let message = format!("{}: {}", problem.code, problem.detail);
+    let data = Some(json!({ "code": problem.code, "status": problem.status }));
     match problem.status {
-        400 | 404 | 422 => McpError::invalid_params(
-            format!("{}: {}", problem.code, problem.detail),
-            Some(json!({ "code": problem.code, "status": problem.status })),
-        ),
-        401 | 403 => McpError::invalid_request(
-            format!("{}: {}", problem.code, problem.detail),
-            Some(json!({ "code": problem.code, "status": problem.status })),
-        ),
-        _ => McpError::internal_error(
-            format!("{}: {}", problem.code, problem.detail),
-            Some(json!({ "code": problem.code, "status": problem.status })),
-        ),
+        400 | 404 | 422 => McpError::invalid_params(message, data),
+        401 | 403 => McpError::invalid_request(message, data),
+        _ => McpError::internal_error(message, data),
     }
 }
 

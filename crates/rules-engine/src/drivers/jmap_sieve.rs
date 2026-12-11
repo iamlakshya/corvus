@@ -23,8 +23,8 @@ use crate::compiler::{
 };
 use crate::transport::{
     HttpAuth, MAX_HTTP_RESPONSE_BYTES, MAX_SIEVE_BLOB_BYTES, RulesHttpTransport, check_cancelled,
-    encode_safe_path_segment, extract_sieve_rule_mirrors, map_http_status_with_headers,
-    send_bounded, sha256_hex, validate_same_origin_url,
+    encode_safe_path_segment, extract_sieve_rule_mirrors, send_checked, sha256_hex,
+    validate_same_origin_url,
 };
 
 /// RFC 8620 core capability URN.
@@ -127,17 +127,14 @@ impl JmapSieveDriver {
             .apply(req)?
             .header(CONTENT_TYPE, "application/sieve")
             .body(script.as_bytes().to_vec());
-        let (status, headers, body) =
-            send_bounded(authed, MAX_HTTP_RESPONSE_BYTES, "JMAP Sieve blob upload").await?;
-        if !status.is_success() {
-            return Err(map_http_status_with_headers(
-                status,
-                &headers,
-                &body,
-                "sieve_blob",
-                "upload",
-            ));
-        }
+        let (_, body) = send_checked(
+            authed,
+            MAX_HTTP_RESPONSE_BYTES,
+            "JMAP Sieve blob upload",
+            "sieve_blob",
+            "upload",
+        )
+        .await?;
         let parsed: Value =
             serde_json::from_slice(&body).map_err(|err| DriverError::Transport {
                 detail: format!("invalid JSON from JMAP blob upload: {err}"),
@@ -180,17 +177,14 @@ impl JmapSieveDriver {
             .transport
             .prepare_request(ctx, Method::GET, &url)?;
         let authed = self.config.auth.apply(req)?;
-        let (status, headers, body) =
-            send_bounded(authed, MAX_SIEVE_BLOB_BYTES, "JMAP Sieve blob download").await?;
-        if !status.is_success() {
-            return Err(map_http_status_with_headers(
-                status,
-                &headers,
-                &body,
-                "sieve_blob",
-                blob_id,
-            ));
-        }
+        let (_, body) = send_checked(
+            authed,
+            MAX_SIEVE_BLOB_BYTES,
+            "JMAP Sieve blob download",
+            "sieve_blob",
+            blob_id,
+        )
+        .await?;
         String::from_utf8(body).map_err(|err| DriverError::Transport {
             detail: format!("JMAP Sieve blob is not UTF-8: {err}"),
         })
@@ -359,17 +353,14 @@ impl JmapSieveDriver {
             .apply(req)?
             .header(CONTENT_TYPE, "application/json")
             .body(body_bytes);
-        let (status, headers, bytes) =
-            send_bounded(authed, MAX_HTTP_RESPONSE_BYTES, "JMAP HTTP request").await?;
-        if !status.is_success() {
-            return Err(map_http_status_with_headers(
-                status,
-                &headers,
-                &bytes,
-                "jmap_sieve",
-                "api",
-            ));
-        }
+        let (_, bytes) = send_checked(
+            authed,
+            MAX_HTTP_RESPONSE_BYTES,
+            "JMAP HTTP request",
+            "jmap_sieve",
+            "api",
+        )
+        .await?;
         serde_json::from_slice(&bytes).map_err(|err| DriverError::Transport {
             detail: format!("invalid JMAP JSON response: {err}"),
         })

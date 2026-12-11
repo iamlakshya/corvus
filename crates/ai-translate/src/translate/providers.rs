@@ -9,6 +9,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use runtime_net::EndpointRuntime;
+use runtime_net::http_util::{self, HttpUtilError};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -84,7 +85,7 @@ impl TranslationHttpTransport for RuntimeNetTranslationTransport {
         let body_bytes = serde_json::to_vec(payload)
             .map_err(|err| AiTranslateError::InvalidInput(format!("JSON encode failed: {err}")))?;
 
-        let mut resp = req
+        let resp = req
             .headers(hdrs)
             .body(body_bytes)
             .send()
@@ -92,27 +93,14 @@ impl TranslationHttpTransport for RuntimeNetTranslationTransport {
             .map_err(|err| AiTranslateError::Transport(err.without_url().to_string()))?;
 
         let status = resp.status().as_u16();
-        if let Some(len) = resp.content_length()
-            && len > MAX_TRANSLATE_RESPONSE_BYTES as u64
-        {
-            return Err(AiTranslateError::ResponseLimitExceeded {
-                limit: MAX_TRANSLATE_RESPONSE_BYTES,
-            });
-        }
-
-        let mut buf = Vec::new();
-        while let Some(chunk) = resp
-            .chunk()
+        let buf = http_util::read_bounded_bytes(resp, MAX_TRANSLATE_RESPONSE_BYTES)
             .await
-            .map_err(|err| AiTranslateError::Transport(err.without_url().to_string()))?
-        {
-            if buf.len().saturating_add(chunk.len()) > MAX_TRANSLATE_RESPONSE_BYTES {
-                return Err(AiTranslateError::ResponseLimitExceeded {
-                    limit: MAX_TRANSLATE_RESPONSE_BYTES,
-                });
-            }
-            buf.extend_from_slice(&chunk);
-        }
+            .map_err(|err| match err {
+                HttpUtilError::ResponseTooLarge { limit } => {
+                    AiTranslateError::ResponseLimitExceeded { limit }
+                }
+                other => AiTranslateError::Transport(other.to_string()),
+            })?;
 
         let body = String::from_utf8(buf).map_err(|_| {
             AiTranslateError::InvalidResponse("response body was not valid UTF-8".to_owned())
@@ -280,23 +268,12 @@ impl TranslationProvider for DeepLProvider {
             format!("DeepL-Auth-Key {}", self.config.api_key),
         )];
         let resp = self.transport.post_json(&url, &headers, &payload).await?;
-        if !(200..300).contains(&resp.status) {
-            return Err(AiTranslateError::UpstreamStatus {
-                status: resp.status,
-                detail: truncate_error_body(&resp.body, &self.config.api_key),
-            });
-        }
+        ensure_upstream_ok(&resp, &self.config.api_key)?;
 
         let parsed: DeepLResponse = serde_json::from_str(&resp.body).map_err(|err| {
             AiTranslateError::InvalidResponse(format!("invalid DeepL response JSON: {err}"))
         })?;
-        if parsed.translations.len() != texts.len() {
-            return Err(AiTranslateError::InvalidResponse(format!(
-                "DeepL returned {} translations for {} inputs",
-                parsed.translations.len(),
-                texts.len()
-            )));
-        }
+        ensure_batch_len("DeepL", parsed.translations.len(), texts.len())?;
         let detected = parsed
             .translations
             .first()
@@ -434,13 +411,7 @@ impl TranslationProvider for LibreTranslateProvider {
         }
 
         let resp = self.transport.post_json(&url, &[], &payload).await?;
-        if !(200..300).contains(&resp.status) {
-            let secret = self.config.api_key.as_deref().unwrap_or("");
-            return Err(AiTranslateError::UpstreamStatus {
-                status: resp.status,
-                detail: truncate_error_body(&resp.body, secret),
-            });
-        }
+        ensure_upstream_ok(&resp, self.config.api_key.as_deref().unwrap_or(""))?;
 
         let parsed: LibreTranslateResponse = serde_json::from_str(&resp.body).map_err(|err| {
             AiTranslateError::InvalidResponse(format!(
@@ -456,13 +427,7 @@ impl TranslationProvider for LibreTranslateProvider {
                 ));
             }
         };
-        if translations.len() != texts.len() {
-            return Err(AiTranslateError::InvalidResponse(format!(
-                "LibreTranslate returned {} translations for {} inputs",
-                translations.len(),
-                texts.len()
-            )));
-        }
+        ensure_batch_len("LibreTranslate", translations.len(), texts.len())?;
 
         Ok(TranslationBatchOutput {
             translations,
@@ -613,13 +578,7 @@ impl TranslationProvider for OpenAiTranslateProvider {
         }
 
         let resp = self.transport.post_json(&url, &headers, &payload).await?;
-        if !(200..300).contains(&resp.status) {
-            let secret = self.config.api_key.as_deref().unwrap_or("");
-            return Err(AiTranslateError::UpstreamStatus {
-                status: resp.status,
-                detail: truncate_error_body(&resp.body, secret),
-            });
-        }
+        ensure_upstream_ok(&resp, self.config.api_key.as_deref().unwrap_or(""))?;
 
         let outer: ChatCompletionJsonResponse =
             serde_json::from_str(&resp.body).map_err(|err| {
@@ -639,13 +598,7 @@ impl TranslationProvider for OpenAiTranslateProvider {
                 "OpenAI translation payload was not valid batch JSON: {err}"
             ))
         })?;
-        if inner.translations.len() != texts.len() {
-            return Err(AiTranslateError::InvalidResponse(format!(
-                "OpenAI returned {} translations for {} inputs",
-                inner.translations.len(),
-                texts.len()
-            )));
-        }
+        ensure_batch_len("OpenAI", inner.translations.len(), texts.len())?;
 
         Ok(TranslationBatchOutput {
             translations: inner.translations,
@@ -654,6 +607,32 @@ impl TranslationProvider for OpenAiTranslateProvider {
                 .map(|s| s.trim().to_ascii_lowercase()),
         })
     }
+}
+
+fn ensure_upstream_ok(
+    resp: &TranslationHttpResponse,
+    secret: &str,
+) -> Result<(), AiTranslateError> {
+    if !(200..300).contains(&resp.status) {
+        return Err(AiTranslateError::UpstreamStatus {
+            status: resp.status,
+            detail: truncate_error_body(&resp.body, secret),
+        });
+    }
+    Ok(())
+}
+
+fn ensure_batch_len(
+    provider: &str,
+    actual: usize,
+    expected: usize,
+) -> Result<(), AiTranslateError> {
+    if actual != expected {
+        return Err(AiTranslateError::InvalidResponse(format!(
+            "{provider} returned {actual} translations for {expected} inputs"
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_base_url(base: &str) -> Result<Url, AiTranslateError> {

@@ -22,8 +22,7 @@ use storage_core::{LocatorRecord, MessageListFilter, StorageBundle, ThreadListFi
 use crate::MigrationError;
 use crate::importers::sha256_hex;
 use crate::safe_fs::{
-    MAX_WALK_DEPTH, ensure_within_canonical_root, read_bounded_file, reject_if_symlink,
-    resolve_safe_relative_path,
+    ensure_within_canonical_root, read_bounded_file, resolve_safe_relative_path, walk_safe_dir,
 };
 
 /// Snapshot container format version.
@@ -129,7 +128,6 @@ pub async fn export_snapshot_with_extra_blobs(
         .cloned()
         .collect();
 
-    // 1. Profiles, Accounts, Bindings, MTA Relays, Principals
     for profile in storage.accounts.list_profiles().await? {
         records.push(SnapshotRecord::Profile(profile));
     }
@@ -164,7 +162,6 @@ pub async fn export_snapshot_with_extra_blobs(
         }
     }
 
-    // 2. Per-account mail entities
     for account in &accounts {
         for container in storage.mail.list_containers(account.id).await? {
             records.push(SnapshotRecord::Container(container));
@@ -233,11 +230,7 @@ pub async fn export_snapshot_with_extra_blobs(
                 }
 
                 for att in storage.mail.list_attachments_for_message(msg_id).await? {
-                    if let Some(sha) = &att.blob_sha256
-                        && is_valid_sha256_hex(sha)
-                    {
-                        referenced_blobs.insert(sha.clone());
-                    }
+                    record_blob_if_valid(&mut referenced_blobs, att.blob_sha256.as_deref());
                     records.push(SnapshotRecord::AttachmentMeta(att));
                 }
 
@@ -250,11 +243,7 @@ pub async fn export_snapshot_with_extra_blobs(
                     )
                     .await?
                 {
-                    if let Some(sec) = &loc.secondary_key
-                        && is_valid_sha256_hex(sec)
-                    {
-                        referenced_blobs.insert(sec.clone());
-                    }
+                    record_blob_if_valid(&mut referenced_blobs, loc.secondary_key.as_deref());
                     records.push(SnapshotRecord::Locator(loc));
                 }
             }
@@ -269,11 +258,7 @@ pub async fn export_snapshot_with_extra_blobs(
             let draft_id = draft.id;
             records.push(SnapshotRecord::Draft(draft));
             for att in storage.mail.list_attachments_for_draft(draft_id).await? {
-                if let Some(sha) = &att.blob_sha256
-                    && is_valid_sha256_hex(sha)
-                {
-                    referenced_blobs.insert(sha.clone());
-                }
+                record_blob_if_valid(&mut referenced_blobs, att.blob_sha256.as_deref());
                 records.push(SnapshotRecord::AttachmentMeta(att));
             }
         }
@@ -485,7 +470,19 @@ async fn verify_and_load_snapshot(
 
     // Reject any extra/unlisted files or symlinks anywhere inside `snapshot_dir`.
     let mut disk_files = BTreeSet::new();
-    collect_snapshot_disk_files(&root_canon, snapshot_dir, 0, &mut disk_files)?;
+    walk_safe_dir(&root_canon, snapshot_dir, 0, &mut |path, canon, meta| {
+        if meta.file_type().is_dir() {
+            return Ok(true);
+        }
+        if meta.file_type().is_file() {
+            disk_files.insert(canon.to_path_buf());
+            return Ok(false);
+        }
+        Err(MigrationError::InvalidFormat(format!(
+            "unsupported non-regular filesystem entry in snapshot: '{}'",
+            path.display()
+        )))
+    })?;
     for found in &disk_files {
         if !expected_files.contains(found) {
             return Err(MigrationError::InvalidFormat(format!(
@@ -502,36 +499,6 @@ async fn verify_and_load_snapshot(
     })
 }
 
-fn collect_snapshot_disk_files(
-    root_canon: &Path,
-    dir: &Path,
-    depth: usize,
-    out: &mut BTreeSet<PathBuf>,
-) -> Result<(), MigrationError> {
-    if depth > MAX_WALK_DEPTH {
-        return Err(MigrationError::PathTraversal {
-            path: dir.display().to_string(),
-        });
-    }
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        let meta = reject_if_symlink(&path)?;
-        let canon = ensure_within_canonical_root(root_canon, &path)?;
-        if meta.file_type().is_dir() {
-            collect_snapshot_disk_files(root_canon, &path, depth + 1, out)?;
-        } else if meta.file_type().is_file() {
-            out.insert(canon);
-        } else {
-            return Err(MigrationError::InvalidFormat(format!(
-                "unsupported non-regular filesystem entry in snapshot: '{}'",
-                path.display()
-            )));
-        }
-    }
-    Ok(())
-}
-
 /// Verifies snapshot integrity fail-closed (manifest, checksums, JSONL syntax,
 /// extra files, symlinks) before applying any mutation to `storage`.
 pub async fn restore_snapshot(
@@ -541,7 +508,7 @@ pub async fn restore_snapshot(
     let verified = verify_and_load_snapshot(snapshot_dir, true).await?;
     let mut summary = RestoreSummary::default();
 
-    // 1. Restore pre-verified CAS blobs first so attachment/message references resolve immediately.
+    // Restore pre-verified CAS blobs first so attachment/message references resolve immediately.
     for (rel_path, expected_sha, bytes) in verified.blobs {
         let len = bytes.len() as u64;
         let meta = storage.blobs.put_bytes(bytes).await?;
@@ -556,7 +523,7 @@ pub async fn restore_snapshot(
         summary.blob_bytes_restored = summary.blob_bytes_restored.saturating_add(len);
     }
 
-    // 2. Replay pre-parsed logical DB records in FK-safe order.
+    // Replay pre-parsed logical DB records in FK-safe order.
     for record in verified.records {
         apply_snapshot_record(storage, record).await?;
         summary.records_restored += 1;
@@ -597,6 +564,14 @@ async fn apply_snapshot_record(
         SnapshotRecord::Locator(l) => storage.mail.upsert_locator(&l).await?,
     }
     Ok(())
+}
+
+fn record_blob_if_valid(referenced_blobs: &mut BTreeSet<String>, sha: Option<&str>) {
+    if let Some(sha) = sha
+        && is_valid_sha256_hex(sha)
+    {
+        referenced_blobs.insert(sha.to_owned());
+    }
 }
 
 fn is_valid_sha256_hex(candidate: &str) -> bool {

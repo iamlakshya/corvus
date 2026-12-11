@@ -12,8 +12,16 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use core_model::{CloudShareLink, CloudShareProvider};
 use engine::{DriverCtx, DriverError, DriverResult, ShareLinkRequest, VerifiedOutbound};
+use reqwest::Method;
+use reqwest::header::{CONTENT_RANGE, CONTENT_TYPE};
+use runtime_net::http_util::validate_path_segment;
+use serde::de::DeserializeOwned;
+use url::Url;
 
-use crate::transport::contains_encoded_traversal;
+use crate::transport::{
+    HttpAuth, MAX_HTTP_RESPONSE_BYTES, RulesHttpTransport, check_cancelled, encode_path_segment,
+    map_http_status_with_headers, send_bounded,
+};
 
 pub use gdrive::{GoogleDriveConfig, GoogleDriveLinkProvider};
 pub use nextcloud::{NextcloudConfig, NextcloudLinkProvider};
@@ -48,30 +56,15 @@ pub trait CloudLinkProvider: Send + Sync {
 /// percent-encoded traversal, slashes, and control characters).
 pub(crate) fn sanitize_filename(raw: &str) -> DriverResult<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.contains('/')
-        || trimmed.contains('\\')
-        || trimmed == "."
-        || trimmed == ".."
-        || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
-        || contains_encoded_traversal(trimmed)
-    {
-        return Err(DriverError::InvalidInput {
-            detail: format!("invalid share filename '{raw}'"),
-        });
-    }
+    validate_path_segment("share_filename", trimmed).map_err(|_| DriverError::InvalidInput {
+        detail: format!("invalid share filename '{raw}'"),
+    })?;
     Ok(trimmed.to_owned())
 }
 
 /// Validates a relative cloud folder or prefix path into clean, traversal-free segments.
-///
-/// Rejects NUL/control bytes, backslashes, empty segments (`//`), `.`/`..` dot-segments,
-/// and case-insensitive percent-encoded traversal (`%2e`, `%2f`, `%5c`, `%00`).
 pub(crate) fn sanitize_relative_folder_path(raw: &str) -> DriverResult<Vec<String>> {
-    if raw.contains('\\')
-        || raw.bytes().any(|b| b < 0x20 || b == 0x7f)
-        || contains_encoded_traversal(raw)
-    {
+    if raw.contains('\\') || raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return Err(DriverError::InvalidInput {
             detail: "cloud folder path contains forbidden traversal or control characters"
                 .to_owned(),
@@ -84,14 +77,20 @@ pub(crate) fn sanitize_relative_folder_path(raw: &str) -> DriverResult<Vec<Strin
     let mut segments = Vec::new();
     for seg in trimmed.split('/') {
         let s = seg.trim();
-        if s.is_empty() || s == "." || s == ".." {
-            return Err(DriverError::InvalidInput {
-                detail: format!("cloud folder path contains forbidden segment '{seg}'"),
-            });
-        }
+        validate_path_segment("cloud_folder", s).map_err(|_| DriverError::InvalidInput {
+            detail: format!("cloud folder path contains forbidden segment '{seg}'"),
+        })?;
         segments.push(s.to_owned());
     }
     Ok(segments)
+}
+
+pub(crate) fn encode_relative_segments(segments: &[String]) -> String {
+    segments
+        .iter()
+        .map(|seg| encode_path_segment(seg))
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// Computes `(start, end_inclusive)` byte slices for chunked resumable upload.
@@ -108,4 +107,105 @@ pub(crate) fn compute_chunks(total_len: usize, chunk_size: usize) -> Vec<(usize,
         offset = end + 1;
     }
     chunks
+}
+
+pub(crate) struct ResumableUploadSpec<'a> {
+    pub transport: &'a RulesHttpTransport,
+    pub auth: Option<&'a HttpAuth>,
+    pub upload_url: &'a Url,
+    pub content_type: &'a str,
+    pub chunk_size_bytes: usize,
+    pub intermediate_status: u16,
+    pub resource: &'static str,
+    pub filename: &'a str,
+    pub provider_label: &'static str,
+}
+
+/// Executes a single-PUT (empty payload) or chunked `Content-Range` resumable PUT upload
+/// and deserializes the provider's final metadata JSON response.
+pub(crate) async fn upload_resumable_chunks<T: DeserializeOwned>(
+    ctx: &DriverCtx,
+    spec: &ResumableUploadSpec<'_>,
+    payload: Bytes,
+) -> DriverResult<T> {
+    let total_len = payload.len();
+    let chunks = compute_chunks(total_len, spec.chunk_size_bytes);
+
+    if chunks.is_empty() {
+        let req = spec
+            .transport
+            .prepare_request(ctx, Method::PUT, spec.upload_url)?;
+        let req = match spec.auth {
+            Some(auth) => auth.apply(req)?,
+            None => req,
+        }
+        .header(CONTENT_TYPE, spec.content_type)
+        .body(Vec::<u8>::new());
+
+        let (status, headers, bytes) = send_bounded(
+            req,
+            MAX_HTTP_RESPONSE_BYTES,
+            &format!("{} empty upload", spec.provider_label),
+        )
+        .await?;
+        if !status.is_success() {
+            return Err(map_http_status_with_headers(
+                status,
+                &headers,
+                &bytes,
+                spec.resource,
+                spec.filename,
+            ));
+        }
+        return serde_json::from_slice(&bytes).map_err(|err| DriverError::Transport {
+            detail: format!("invalid {} upload JSON: {err}", spec.provider_label),
+        });
+    }
+
+    let mut final_meta: Option<T> = None;
+    for (idx, (start, end)) in chunks.iter().enumerate() {
+        check_cancelled(ctx)?;
+        let req = spec
+            .transport
+            .prepare_request(ctx, Method::PUT, spec.upload_url)?;
+        let req = match spec.auth {
+            Some(auth) => auth.apply(req)?,
+            None => req,
+        }
+        .header(CONTENT_TYPE, spec.content_type)
+        .header(CONTENT_RANGE, format!("bytes {start}-{end}/{total_len}"))
+        .body(payload.slice(*start..=*end));
+
+        let (status, headers, bytes) = send_bounded(
+            req,
+            MAX_HTTP_RESPONSE_BYTES,
+            &format!("{} chunk upload", spec.provider_label),
+        )
+        .await?;
+        if idx + 1 < chunks.len() && status.as_u16() == spec.intermediate_status {
+            continue;
+        }
+        if !status.is_success() {
+            return Err(map_http_status_with_headers(
+                status,
+                &headers,
+                &bytes,
+                spec.resource,
+                spec.filename,
+            ));
+        }
+        final_meta =
+            Some(
+                serde_json::from_slice(&bytes).map_err(|err| DriverError::Transport {
+                    detail: format!("invalid {} final chunk JSON: {err}", spec.provider_label),
+                })?,
+            );
+    }
+
+    final_meta.ok_or_else(|| DriverError::Transport {
+        detail: format!(
+            "{} upload completed without item metadata",
+            spec.provider_label
+        ),
+    })
 }

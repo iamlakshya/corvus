@@ -65,7 +65,7 @@ impl TranslationCacheKey {
         let norm_provider = provider_id.trim().to_ascii_lowercase();
         update_len_prefixed(&mut hasher, norm_provider.as_bytes());
         hasher.update([u8::from(redact_pii), u8::from(restore_pii_locally)]);
-        Self(hex::encode(hasher.finalize()))
+        Self(core_model::hex_encode(&hasher.finalize()))
     }
 
     #[must_use]

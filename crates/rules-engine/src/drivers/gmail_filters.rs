@@ -17,8 +17,7 @@ use crate::compiler::{
 };
 use crate::transport::{
     HttpAuth, MAX_HTTP_RESPONSE_BYTES, RulesHttpTransport, check_cancelled, deterministic_rule_id,
-    encode_safe_path_segment, join_base_url, map_http_status_with_headers, send_bounded,
-    sha256_hex,
+    encode_safe_path_segment, join_base_url, send_checked, sha256_hex,
 };
 
 /// Configuration for [`GmailFiltersDriver`].
@@ -93,29 +92,44 @@ impl GmailFiltersDriver {
         Self { config }
     }
 
+    async fn send_authed(
+        &self,
+        ctx: &DriverCtx,
+        method: Method,
+        path: &str,
+        json_body: Option<Vec<u8>>,
+        op: &str,
+        resource: &'static str,
+        resource_id: &str,
+    ) -> DriverResult<Vec<u8>> {
+        check_cancelled(ctx)?;
+        let url = join_base_url(&self.config.base_url, path)?;
+        let req = self.config.transport.prepare_request(ctx, method, &url)?;
+        let mut authed = self.config.auth.apply(req)?;
+        if let Some(body) = json_body {
+            authed = authed.header(CONTENT_TYPE, "application/json").body(body);
+        }
+        let (_, bytes) =
+            send_checked(authed, MAX_HTTP_RESPONSE_BYTES, op, resource, resource_id).await?;
+        Ok(bytes)
+    }
+
     /// Lists raw Gmail filter IDs and payloads via `GET users/me/settings/filters`.
     pub async fn list_raw_filters(
         &self,
         ctx: &DriverCtx,
     ) -> DriverResult<Vec<(String, GmailFilterPayload)>> {
-        check_cancelled(ctx)?;
-        let url = join_base_url(&self.config.base_url, "gmail/v1/users/me/settings/filters")?;
-        let req = self
-            .config
-            .transport
-            .prepare_request(ctx, Method::GET, &url)?;
-        let authed = self.config.auth.apply(req)?;
-        let (status, headers, body) =
-            send_bounded(authed, MAX_HTTP_RESPONSE_BYTES, "Gmail list filters").await?;
-        if !status.is_success() {
-            return Err(map_http_status_with_headers(
-                status,
-                &headers,
-                &body,
+        let body = self
+            .send_authed(
+                ctx,
+                Method::GET,
+                "gmail/v1/users/me/settings/filters",
+                None,
+                "Gmail list filters",
                 "gmail_filter",
                 "list",
-            ));
-        }
+            )
+            .await?;
         let parsed: ListFiltersResponse =
             serde_json::from_slice(&body).map_err(|err| DriverError::Transport {
                 detail: format!("invalid Gmail list filters JSON: {err}"),
@@ -142,32 +156,20 @@ impl GmailFiltersDriver {
         ctx: &DriverCtx,
         payload: &GmailFilterPayload,
     ) -> DriverResult<String> {
-        check_cancelled(ctx)?;
-        let url = join_base_url(&self.config.base_url, "gmail/v1/users/me/settings/filters")?;
         let body_bytes = serde_json::to_vec(payload).map_err(|err| DriverError::InvalidInput {
             detail: format!("failed to serialize Gmail filter: {err}"),
         })?;
-        let req = self
-            .config
-            .transport
-            .prepare_request(ctx, Method::POST, &url)?;
-        let authed = self
-            .config
-            .auth
-            .apply(req)?
-            .header(CONTENT_TYPE, "application/json")
-            .body(body_bytes);
-        let (status, headers, bytes) =
-            send_bounded(authed, MAX_HTTP_RESPONSE_BYTES, "Gmail create filter").await?;
-        if !status.is_success() {
-            return Err(map_http_status_with_headers(
-                status,
-                &headers,
-                &bytes,
+        let bytes = self
+            .send_authed(
+                ctx,
+                Method::POST,
+                "gmail/v1/users/me/settings/filters",
+                Some(body_bytes),
+                "Gmail create filter",
                 "gmail_filter",
                 "create",
-            ));
-        }
+            )
+            .await?;
         let created: RemoteGmailFilter =
             serde_json::from_slice(&bytes).map_err(|err| DriverError::Transport {
                 detail: format!("invalid Gmail create filter response: {err}"),
@@ -177,26 +179,18 @@ impl GmailFiltersDriver {
 
     /// Deletes a Gmail filter via `DELETE users/me/settings/filters/{id}`.
     pub async fn delete_filter(&self, ctx: &DriverCtx, filter_id: &str) -> DriverResult<()> {
-        check_cancelled(ctx)?;
         let safe_id = encode_safe_path_segment("gmail_filter", filter_id)?;
         let path = format!("gmail/v1/users/me/settings/filters/{safe_id}");
-        let url = join_base_url(&self.config.base_url, &path)?;
-        let req = self
-            .config
-            .transport
-            .prepare_request(ctx, Method::DELETE, &url)?;
-        let authed = self.config.auth.apply(req)?;
-        let (status, headers, bytes) =
-            send_bounded(authed, MAX_HTTP_RESPONSE_BYTES, "Gmail delete filter").await?;
-        if !status.is_success() {
-            return Err(map_http_status_with_headers(
-                status,
-                &headers,
-                &bytes,
-                "gmail_filter",
-                filter_id,
-            ));
-        }
+        self.send_authed(
+            ctx,
+            Method::DELETE,
+            &path,
+            None,
+            "Gmail delete filter",
+            "gmail_filter",
+            filter_id,
+        )
+        .await?;
         Ok(())
     }
 }
@@ -282,24 +276,17 @@ impl ServerRulesDriver for GmailFiltersDriver {
     }
 
     async fn get_auto_reply(&self, ctx: &DriverCtx) -> DriverResult<Option<AutoReplyConfig>> {
-        check_cancelled(ctx)?;
-        let url = join_base_url(&self.config.base_url, "gmail/v1/users/me/settings/vacation")?;
-        let req = self
-            .config
-            .transport
-            .prepare_request(ctx, Method::GET, &url)?;
-        let authed = self.config.auth.apply(req)?;
-        let (status, headers, bytes) =
-            send_bounded(authed, MAX_HTTP_RESPONSE_BYTES, "Gmail get vacation").await?;
-        if !status.is_success() {
-            return Err(map_http_status_with_headers(
-                status,
-                &headers,
-                &bytes,
+        let bytes = self
+            .send_authed(
+                ctx,
+                Method::GET,
+                "gmail/v1/users/me/settings/vacation",
+                None,
+                "Gmail get vacation",
                 "gmail_vacation",
                 "me",
-            ));
-        }
+            )
+            .await?;
         let settings: GmailVacationSettings =
             serde_json::from_slice(&bytes).map_err(|err| DriverError::Transport {
                 detail: format!("invalid Gmail vacation JSON: {err}"),
@@ -320,8 +307,6 @@ impl ServerRulesDriver for GmailFiltersDriver {
     }
 
     async fn set_auto_reply(&self, ctx: &DriverCtx, config: &AutoReplyConfig) -> DriverResult<()> {
-        check_cancelled(ctx)?;
-        let url = join_base_url(&self.config.base_url, "gmail/v1/users/me/settings/vacation")?;
         let settings = GmailVacationSettings {
             enable_auto_reply: config.enabled,
             response_subject: Some(config.subject.clone()),
@@ -336,27 +321,16 @@ impl ServerRulesDriver for GmailFiltersDriver {
             serde_json::to_vec(&settings).map_err(|err| DriverError::InvalidInput {
                 detail: format!("failed to serialize Gmail vacation settings: {err}"),
             })?;
-        let req = self
-            .config
-            .transport
-            .prepare_request(ctx, Method::PUT, &url)?;
-        let authed = self
-            .config
-            .auth
-            .apply(req)?
-            .header(CONTENT_TYPE, "application/json")
-            .body(body_bytes);
-        let (status, headers, bytes) =
-            send_bounded(authed, MAX_HTTP_RESPONSE_BYTES, "Gmail put vacation").await?;
-        if !status.is_success() {
-            return Err(map_http_status_with_headers(
-                status,
-                &headers,
-                &bytes,
-                "gmail_vacation",
-                "me",
-            ));
-        }
+        self.send_authed(
+            ctx,
+            Method::PUT,
+            "gmail/v1/users/me/settings/vacation",
+            Some(body_bytes),
+            "Gmail put vacation",
+            "gmail_vacation",
+            "me",
+        )
+        .await?;
         Ok(())
     }
 }

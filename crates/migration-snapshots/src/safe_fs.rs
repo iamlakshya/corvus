@@ -36,6 +36,37 @@ pub(crate) fn ensure_within_canonical_root(
     Ok(canon)
 }
 
+/// Recursively walks `dir` within `root_canon` up to [`MAX_WALK_DEPTH`], rejecting
+/// symlinks and canonical escapes on every entry and invoking `on_entry` for each
+/// directory/file encountered. Returning `Ok(false)` from `on_entry` skips recursing
+/// into a directory.
+pub(crate) fn walk_safe_dir<F>(
+    root_canon: &Path,
+    dir: &Path,
+    depth: usize,
+    on_entry: &mut F,
+) -> Result<(), MigrationError>
+where
+    F: FnMut(&Path, &Path, &std::fs::Metadata) -> Result<bool, MigrationError>,
+{
+    if depth > MAX_WALK_DEPTH {
+        return Err(MigrationError::PathTraversal {
+            path: dir.display().to_string(),
+        });
+    }
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = reject_if_symlink(&path)?;
+        let canon = ensure_within_canonical_root(root_canon, &path)?;
+        let descend = on_entry(&path, &canon, &meta)?;
+        if meta.file_type().is_dir() && descend {
+            walk_safe_dir(root_canon, &path, depth + 1, on_entry)?;
+        }
+    }
+    Ok(())
+}
+
 /// Validates that `relative_path` contains no traversal (`..`), absolute root,
 /// NUL byte, or Windows drive prefix (`C:...`), and joins it onto `root`.
 pub(crate) fn resolve_safe_relative_path(

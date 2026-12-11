@@ -43,7 +43,7 @@ pub fn spotlight_untrusted_text(raw: &str) -> SpotlightedText {
     if OsRng.try_fill_bytes(&mut nonce_bytes).is_err() {
         rand::rng().fill_bytes(&mut nonce_bytes);
     }
-    let nonce = hex::encode(nonce_bytes);
+    let nonce = core_model::hex_encode(&nonce_bytes);
     let open_delimiter = format!("{OPEN_MARKER_PREFIX}{nonce}>>>");
     let close_delimiter = format!("{CLOSE_MARKER_PREFIX}{nonce}>>>");
 

@@ -16,19 +16,13 @@ use storage_core::StorageBundle;
 use crate::MigrationError;
 use crate::importers::mboxrd::import_mboxrd_file;
 use crate::importers::{ImportOptions, ImportSummary, RawImportMessage, ingest_raw_message};
-use crate::safe_fs::{
-    MAX_WALK_DEPTH, ensure_within_canonical_root, read_bounded_file, reject_if_symlink,
-};
+use crate::safe_fs::{ensure_within_canonical_root, read_bounded_file, walk_safe_dir};
 
 /// Maximum trailing XML `<plist>` size permitted inside an Apple Mail `.emlx` file (1 MiB).
 const MAX_EMLX_PLIST_BYTES: usize = 1024 * 1024;
 
 /// Maximum byte length of the first-line decimal byte-count header in `.emlx`.
 const MAX_EMLX_HEADER_LINE_BYTES: usize = 64;
-
-// ---------------------------------------------------------------------------
-// Thunderbird Profile Discovery & Mbox Import
-// ---------------------------------------------------------------------------
 
 /// Discovers Thunderbird mbox files under `ImapMail/` and `Mail/` (recursing into
 /// `.sbd` folder directories and ignoring `.msf` Mork index files and metadata files),
@@ -47,7 +41,19 @@ pub fn discover_thunderbird_mboxes(profile_root: &Path) -> Result<Vec<PathBuf>, 
                 }
                 if meta.file_type().is_dir() {
                     ensure_within_canonical_root(&root_canon, &dir)?;
-                    collect_thunderbird_mboxes(&root_canon, &dir, 0, &mut found)?;
+                    walk_safe_dir(&root_canon, &dir, 0, &mut |path, _canon, meta| {
+                        let name = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy())
+                            .unwrap_or_default();
+                        if name.starts_with('.') {
+                            return Ok(false);
+                        }
+                        if meta.file_type().is_file() && is_thunderbird_mbox_file(&name) {
+                            found.push(path.to_path_buf());
+                        }
+                        Ok(true)
+                    })?;
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -56,36 +62,6 @@ pub fn discover_thunderbird_mboxes(profile_root: &Path) -> Result<Vec<PathBuf>, 
     }
     found.sort();
     Ok(found)
-}
-
-fn collect_thunderbird_mboxes(
-    root_canon: &Path,
-    dir: &Path,
-    depth: usize,
-    out: &mut Vec<PathBuf>,
-) -> Result<(), MigrationError> {
-    if depth > MAX_WALK_DEPTH {
-        return Err(MigrationError::PathTraversal {
-            path: dir.display().to_string(),
-        });
-    }
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        let meta = reject_if_symlink(&path)?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.') {
-            continue;
-        }
-        ensure_within_canonical_root(root_canon, &path)?;
-        if meta.file_type().is_dir() {
-            // Recurse into account subdirectories and `*.sbd` nested folder containers.
-            collect_thunderbird_mboxes(root_canon, &path, depth + 1, out)?;
-        } else if meta.file_type().is_file() && is_thunderbird_mbox_file(&name) {
-            out.push(path);
-        }
-    }
-    Ok(())
 }
 
 fn is_thunderbird_mbox_file(filename: &str) -> bool {
@@ -132,10 +108,6 @@ pub async fn import_thunderbird_profile(
     }
     Ok(summary)
 }
-
-// ---------------------------------------------------------------------------
-// K-9 Mail `.k9s` XML Settings Importer
-// ---------------------------------------------------------------------------
 
 /// Parsed K-9 Mail incoming or outgoing server configuration from `.k9s` XML.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -199,21 +171,17 @@ pub fn parse_k9s_settings(xml: &str) -> Result<Vec<K9AccountConfig>, MigrationEr
                         });
                         section_stack.push(K9Section::Account);
                     }
-                    "incoming-server" => {
+                    "incoming-server" | "outgoing-server" => {
                         let server_type = attr_value(&e, b"type").unwrap_or_default();
                         current_server = Some(K9ServerConfig {
                             server_type,
                             ..K9ServerConfig::default()
                         });
-                        section_stack.push(K9Section::Incoming);
-                    }
-                    "outgoing-server" => {
-                        let server_type = attr_value(&e, b"type").unwrap_or_default();
-                        current_server = Some(K9ServerConfig {
-                            server_type,
-                            ..K9ServerConfig::default()
+                        section_stack.push(if tag == "incoming-server" {
+                            K9Section::Incoming
+                        } else {
+                            K9Section::Outgoing
                         });
-                        section_stack.push(K9Section::Outgoing);
                     }
                     "identity" => {
                         current_identity = Some(K9Identity::default());
@@ -320,10 +288,6 @@ fn attr_value(e: &quick_xml::events::BytesStart<'_>, key: &[u8]) -> Option<Strin
     }
     None
 }
-
-// ---------------------------------------------------------------------------
-// Apple Mail `.emlx` Byte-Count + Plist Flags Parser
-// ---------------------------------------------------------------------------
 
 /// Parsed Apple Mail `.emlx` message containing the exact RFC 5322 slice and plist flags.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -448,26 +412,18 @@ fn parse_emlx_plist(xml: &str) -> Result<(Option<u64>, Option<i64>), MigrationEr
 
 /// Decodes Apple Mail `.emlx` plist integer bitmask into canonical [`Keyword`]s.
 fn decode_apple_mail_flags(flags: u64) -> Vec<Keyword> {
-    let mut out = Vec::new();
-    if flags & (1 << 0) != 0 {
-        out.push(Keyword::Seen);
-    }
-    if flags & (1 << 2) != 0 {
-        out.push(Keyword::Answered);
-    }
-    if flags & (1 << 4) != 0 {
-        out.push(Keyword::Flagged);
-    }
-    if flags & (1 << 6) != 0 {
-        out.push(Keyword::Draft);
-    }
-    if flags & (1 << 8) != 0 {
-        out.push(Keyword::Forwarded);
-    }
-    if flags & (1 << 21) != 0 {
-        out.push(Keyword::Junk);
-    }
-    out
+    [
+        (0u32, Keyword::Seen),
+        (2, Keyword::Answered),
+        (4, Keyword::Flagged),
+        (6, Keyword::Draft),
+        (8, Keyword::Forwarded),
+        (21, Keyword::Junk),
+    ]
+    .into_iter()
+    .filter(|(bit, _)| flags & (1u64 << bit) != 0)
+    .map(|(_, kw)| kw)
+    .collect()
 }
 
 /// Recursively imports all `.emlx` files under `dir`, rejecting symlinks and oversized files.
@@ -476,65 +432,29 @@ pub async fn import_emlx_directory(
     opts: &ImportOptions,
     dir: &Path,
 ) -> Result<ImportSummary, MigrationError> {
-    let mut summary = ImportSummary::new("apple_mail_emlx");
-    let root_canon = std::fs::canonicalize(dir)?;
-    let mut files = Vec::new();
-    collect_files_by_extension(&root_canon, dir, "emlx", 0, &mut files)?;
-    files.sort();
-
-    let max_emlx_file_bytes = opts
-        .max_message_bytes
-        .saturating_add(MAX_EMLX_PLIST_BYTES)
-        .saturating_add(MAX_EMLX_HEADER_LINE_BYTES);
-
-    for path in files {
-        let label = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("message.emlx")
-            .to_owned();
-        let bytes = match read_bounded_file(&path, max_emlx_file_bytes).await {
-            Ok(b) => b,
-            Err(err @ MigrationError::PathTraversal { .. }) => return Err(err),
-            Err(err) => {
-                summary.errors.push(format!("{label}: {err}"));
-                continue;
-            }
-        };
-        let parsed = match parse_emlx_bytes(&bytes) {
-            Ok(p) => p,
-            Err(err) => {
-                summary.errors.push(format!("{label}: {err}"));
-                continue;
-            }
-        };
+    let spec = DirImportSpec {
+        format_name: "apple_mail_emlx",
+        ext_lower: "emlx",
+        default_label: "message.emlx",
+        max_file_bytes: opts
+            .max_message_bytes
+            .saturating_add(MAX_EMLX_PLIST_BYTES)
+            .saturating_add(MAX_EMLX_HEADER_LINE_BYTES),
+    };
+    import_extension_directory(storage, opts, dir, spec, |bytes, label| {
+        let parsed = parse_emlx_bytes(&bytes)?;
         let received_at_override = parsed
             .date_received_unix
             .and_then(|ts| chrono::DateTime::from_timestamp(ts, 0));
-
-        if let Err(err) = ingest_raw_message(
-            storage,
-            opts,
-            RawImportMessage {
-                raw_mime: parsed.raw_mime,
-                keywords: parsed.keywords,
-                source_hint: label.clone(),
-                received_at_override,
-            },
-            &mut summary,
-        )
-        .await
-        {
-            summary.errors.push(format!("{label}: {err}"));
-        }
-    }
-
-    Ok(summary)
+        Ok(RawImportMessage {
+            raw_mime: parsed.raw_mime,
+            keywords: parsed.keywords,
+            source_hint: label,
+            received_at_override,
+        })
+    })
+    .await
 }
-
-// ---------------------------------------------------------------------------
-// Raw `.eml` Directory Importer
-// ---------------------------------------------------------------------------
 
 /// Recursively imports all `.eml` files under `dir`, rejecting symlinks and oversized files.
 pub async fn import_eml_directory(
@@ -542,19 +462,63 @@ pub async fn import_eml_directory(
     opts: &ImportOptions,
     dir: &Path,
 ) -> Result<ImportSummary, MigrationError> {
-    let mut summary = ImportSummary::new("eml_directory");
+    let spec = DirImportSpec {
+        format_name: "eml_directory",
+        ext_lower: "eml",
+        default_label: "message.eml",
+        max_file_bytes: opts.max_message_bytes,
+    };
+    import_extension_directory(storage, opts, dir, spec, |raw_mime, label| {
+        Ok(RawImportMessage {
+            raw_mime,
+            keywords: Vec::new(),
+            source_hint: label,
+            received_at_override: None,
+        })
+    })
+    .await
+}
+
+struct DirImportSpec {
+    format_name: &'static str,
+    ext_lower: &'static str,
+    default_label: &'static str,
+    max_file_bytes: usize,
+}
+
+async fn import_extension_directory<F>(
+    storage: &StorageBundle,
+    opts: &ImportOptions,
+    dir: &Path,
+    spec: DirImportSpec,
+    decode: F,
+) -> Result<ImportSummary, MigrationError>
+where
+    F: Fn(Vec<u8>, String) -> Result<RawImportMessage, MigrationError>,
+{
+    let mut summary = ImportSummary::new(spec.format_name);
     let root_canon = std::fs::canonicalize(dir)?;
     let mut files = Vec::new();
-    collect_files_by_extension(&root_canon, dir, "eml", 0, &mut files)?;
+    walk_safe_dir(&root_canon, dir, 0, &mut |path, _canon, meta| {
+        if meta.file_type().is_file()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case(spec.ext_lower))
+        {
+            files.push(path.to_path_buf());
+        }
+        Ok(true)
+    })?;
     files.sort();
 
     for path in files {
         let label = path
             .file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or("message.eml")
+            .unwrap_or(spec.default_label)
             .to_owned();
-        let raw_mime = match read_bounded_file(&path, opts.max_message_bytes).await {
+        let bytes = match read_bounded_file(&path, spec.max_file_bytes).await {
             Ok(b) => b,
             Err(err @ MigrationError::PathTraversal { .. }) => return Err(err),
             Err(err) => {
@@ -562,53 +526,17 @@ pub async fn import_eml_directory(
                 continue;
             }
         };
-        if let Err(err) = ingest_raw_message(
-            storage,
-            opts,
-            RawImportMessage {
-                raw_mime,
-                keywords: Vec::new(),
-                source_hint: label.clone(),
-                received_at_override: None,
-            },
-            &mut summary,
-        )
-        .await
-        {
+        let raw_msg = match decode(bytes, label.clone()) {
+            Ok(msg) => msg,
+            Err(err) => {
+                summary.errors.push(format!("{label}: {err}"));
+                continue;
+            }
+        };
+        if let Err(err) = ingest_raw_message(storage, opts, raw_msg, &mut summary).await {
             summary.errors.push(format!("{label}: {err}"));
         }
     }
 
     Ok(summary)
-}
-
-fn collect_files_by_extension(
-    root_canon: &Path,
-    dir: &Path,
-    ext_lower: &str,
-    depth: usize,
-    out: &mut Vec<PathBuf>,
-) -> Result<(), MigrationError> {
-    if depth > MAX_WALK_DEPTH {
-        return Err(MigrationError::PathTraversal {
-            path: dir.display().to_string(),
-        });
-    }
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        let meta = reject_if_symlink(&path)?;
-        ensure_within_canonical_root(root_canon, &path)?;
-        if meta.file_type().is_dir() {
-            collect_files_by_extension(root_canon, &path, ext_lower, depth + 1, out)?;
-        } else if meta.file_type().is_file()
-            && path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case(ext_lower))
-        {
-            out.push(path);
-        }
-    }
-    Ok(())
 }
