@@ -264,6 +264,26 @@ pub async fn read_bounded_bytes(
     Ok(buf)
 }
 
+/// Streams up to `max_bytes` from an HTTP response body, truncating cleanly on
+/// overflow or transport interruption without returning an error.
+///
+/// Intended for non-2xx diagnostic/error bodies so oversized upstream error pages
+/// never cause OOM or mask the actual HTTP status code.
+pub async fn read_truncated_bytes(mut response: reqwest::Response, max_bytes: usize) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(max_bytes.min(4096));
+    while buf.len() < max_bytes {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                let remaining = max_bytes - buf.len();
+                let take = remaining.min(chunk.len());
+                buf.extend_from_slice(&chunk[..take]);
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+    buf
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

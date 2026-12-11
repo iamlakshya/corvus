@@ -88,14 +88,7 @@ pub fn ensure_auto_submitted_header(raw_mime: &[u8]) -> std::borrow::Cow<'_, [u8
 
 /// Returns `(header_end, separator_len)` for the earliest RFC 5322 header/body boundary.
 pub(crate) fn find_header_body_split(bytes: &[u8]) -> (usize, usize) {
-    let crlf = bytes.windows(4).position(|w| w == b"\r\n\r\n");
-    let lf = bytes.windows(2).position(|w| w == b"\n\n");
-    match (crlf, lf) {
-        (Some(c), Some(l)) if c <= l => (c, 4),
-        (_, Some(l)) => (l, 2),
-        (Some(c), None) => (c, 4),
-        (None, None) => (bytes.len(), 0),
-    }
+    core_model::find_rfc5322_header_body_split(bytes)
 }
 
 /// Zero-allocation O(n) ASCII case-insensitive substring search.
@@ -150,5 +143,23 @@ mod header_split_tests {
         let text = String::from_utf8_lossy(&stripped);
         assert!(!text.contains("secret@example.com"));
         assert!(text.contains("Bcc: keep-in-body"));
+    }
+
+    #[test]
+    fn mixed_line_endings_and_leading_blank_line_cannot_bypass_header_guards() {
+        let mixed = b"From: a@example.com\r\nTo: c@example.com\nBcc: secret@example.com\n\r\nAuto-Submitted: no\r\nBody";
+        assert!(!has_auto_submitted_header(mixed));
+        let stripped = strip_bcc_headers(mixed);
+        let text = String::from_utf8_lossy(&stripped);
+        assert!(!text.contains("secret@example.com"));
+        assert!(text.contains("Auto-Submitted: no"));
+
+        let leading = b"\r\nAuto-Submitted: no\r\nBody";
+        assert!(!has_auto_submitted_header(leading));
+        assert!(
+            ensure_auto_submitted_header(leading)
+                .starts_with(b"Auto-Submitted: auto-generated\r\n")
+        );
+        assert_eq!(strip_bcc_headers(leading), leading);
     }
 }

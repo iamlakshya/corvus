@@ -41,13 +41,13 @@ flowchart TB
 
     HTTP & MCP --> Engine
     CLI --> HTTP
-    Daemon --> HTTP & MCP & SQLite & PG & CAS
+    Daemon --> HTTP & SQLite & PG & CAS
     Domains --> Engine
     Engine --> Drivers
     SQLite & PG --> CAS
 ```
 
-Every crate outside `storage-sqlite`, `storage-postgres`, and `corvusd` depends only on the 10 async repository traits in [`crates/storage-core`](crates/storage-core). Both storage backends run against the shared Liskov conformance suite in [`crates/storage-conformance`](crates/storage-conformance).
+Every crate outside `storage-sqlite`, `storage-postgres`, and `corvusd` depends only on the 10 async repository traits in [`crates/storage-core`](crates/storage-core). Both storage backends run against the shared storage conformance suite in [`crates/storage-conformance`](crates/storage-conformance).
 
 ---
 
@@ -175,11 +175,11 @@ The workspace contains 22 crates; 19 of them have zero production database drive
 | Crate | Purpose |
 | --- | --- |
 | [`core-model`](crates/core-model) | Typed UUIDv7 IDs, domain models, 4-layer `PermissionSet`, guardrails, RFC 9457 errors |
-| [`storage-core`](crates/storage-core) | 10 segregated async storage ports (`StorageBundle`) and RRF fusion |
+| [`storage-core`](crates/storage-core) | 10 async storage traits (`StorageBundle`) and RRF fusion |
 | [`blob-cas`](crates/blob-cas) | Streaming SHA-256 POSIX / S3 CAS and HKDF AES-256-GCM `KeyringVault` |
 | [`runtime-net`](crates/runtime-net) | SSRF DNS policy, greeting-safe HTTP/SOCKS5 proxies, OAuth broker, autoconfig, watchdogs |
 | [`mime-context`](crates/mime-context) | MIME parser, DOM slicer, OpenPGP/S-MIME, OTP scanner, signals, composer, photo shrinker |
-| [`storage-conformance`](crates/storage-conformance) | Shared Liskov conformance suites verifying all 10 storage ports |
+| [`storage-conformance`](crates/storage-conformance) | Shared storage conformance suites verifying all 10 storage traits |
 | [`storage-sqlite`](crates/storage-sqlite) | SQLite (`sqlx 0.9`) adapter with WAL, FTS5, cosine RRF, and atomic leases |
 | [`storage-postgres`](crates/storage-postgres) | PostgreSQL 17 / Neon (`sqlx 0.9`) adapter with `pgvector`, `lz4`, `SKIP LOCKED`, `LISTEN/NOTIFY` |
 | [`engine`](crates/engine) | `ScopedWorkspace`, `VerifiedOutbound`, driver traits, threading, workflows, hybrid search |
@@ -193,9 +193,9 @@ The workspace contains 22 crates; 19 of them have zero production database drive
 | [`ai-translate`](crates/ai-translate) | DOM-safe translation, streaming OpenAI-compatible client, hallucination diff, routing |
 | [`migration-snapshots`](crates/migration-snapshots) | Foreign mail/account importers and SHA-256 DB+CAS snapshots |
 | [`api-http`](crates/api-http) | Axum 0.8 OpenAPI 3.1 REST, Scalar `/docs`, SSE, WebSockets, Standard Webhooks v1 |
-| [`api-mcp`](crates/api-mcp) | `rmcp` stdio and Streamable HTTP `/mcp` server with RBAC filtering and spotlighting |
+| [`api-mcp`](crates/api-mcp) | Embeddable `rmcp` stdio and Streamable HTTP `/mcp` router with RBAC filtering and spotlighting |
 | [`mailctl`](crates/mailctl) | Operator CLI (`clap 4.5`, completions, `--jq`, 3-path PKCE OAuth) |
-| [`corvusd`](crates/corvusd) | Daemon binary wiring storage, CAS, HTTP/MCP servers, and background workers |
+| [`corvusd`](crates/corvusd) | Daemon binary wiring storage, CAS, HTTP/Scalar/SSE/WS API, and background workers |
 
 ---
 
@@ -206,8 +206,8 @@ Core environment variables for `corvusd` (full annotated list in [`deploy/.env.e
 | Variable | Default | Description |
 | --- | --- | --- |
 | `DATABASE_URL` | `sqlite://./data/corvus.db` | Backend selector (`sqlite://` or `postgres://`) |
-| `CORVUS_BIND_ADDR` | `127.0.0.1:8080` | HTTP, Scalar, SSE, WebSocket, and MCP bind address |
-| `CORVUS_ROLE` | `all` | Process role (`all`, `server`, `worker`, `mcp`) |
+| `CORVUS_BIND_ADDR` | `127.0.0.1:8080` | HTTP, Scalar, SSE, and WebSocket bind address |
+| `CORVUS_ROLE` | `all` | Process role (`all`, `server`, `worker`, `mcp` standby) |
 | `CORVUS_INITIAL_PRESET` | `standard` | Initial L1 preset (`full`, `standard`, `triage_and_draft`, `triage_only`, `read_only`) |
 | `CORVUS_CAS_BACKEND` | `local` | Blob CAS storage (`local` or `s3`) |
 | `CORVUS_VAULT_KEY_HEX` | auto-generated `0600` key file | 256-bit vault master key (or `CORVUS_VAULT_KEY_BASE64`) |

@@ -175,6 +175,16 @@ impl DriverCtx {
             cancel,
         }
     }
+
+    /// Returns `Err(DriverError::Transient)` if this invocation's cancellation token fired.
+    pub fn check_cancelled(&self) -> DriverResult<()> {
+        if self.cancel.is_cancelled() {
+            return Err(DriverError::Transient {
+                detail: "operation cancelled".to_owned(),
+            });
+        }
+        Ok(())
+    }
 }
 
 /// Declarative provider/server quirk metadata preventing `match provider` logic in `engine`.

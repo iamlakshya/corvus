@@ -25,8 +25,8 @@ pub use autoconfig::{
 pub use error::NetError;
 pub use http_util::{
     HttpUtilError, encode_path_segment, parse_http_base_url, read_bounded_bytes,
-    strip_control_chars, validate_header_value, validate_http_url, validate_path_segment,
-    validate_same_origin,
+    read_truncated_bytes, strip_control_chars, validate_header_value, validate_http_url,
+    validate_path_segment, validate_same_origin,
 };
 pub use oauth_broker::{
     AuthorizationUrlParams, OAuthCallbackResult, OAuthFlowPath, OAuthTokenGrant,

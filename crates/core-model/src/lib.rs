@@ -18,6 +18,7 @@ pub mod permissions;
 pub mod rules;
 pub mod search_ast;
 pub mod signals;
+pub mod spotlighting;
 
 pub use calendar::*;
 pub use contacts::*;
@@ -73,9 +74,55 @@ pub fn escape_xml_text(raw: &str) -> String {
     out
 }
 
+/// Stamps RFC 4122 version 5 and variant 1 bits onto the first 16 bytes of a
+/// 32-byte SHA-256 digest to produce a deterministic UUID.
+#[must_use]
+pub fn uuid_v5_from_sha256(digest: &[u8; 32]) -> uuid::Uuid {
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    uuid::Uuid::from_bytes(bytes)
+}
+
+/// Returns `(header_end, separator_len)` for the first RFC 5322 header/body
+/// boundary by scanning lines delimited by `\n` and stopping at the first empty
+/// line (`""` or `"\r"`). Handles `\r\n\r\n`, `\n\n`, mixed `\r\n\n` / `\n\r\n`,
+/// and leading blank lines (`\r\n...` / `\n...`).
+#[must_use]
+pub fn find_rfc5322_header_body_split(bytes: &[u8]) -> (usize, usize) {
+    let mut pos = 0usize;
+    let mut prev_line_content_end = 0usize;
+
+    while pos < bytes.len() {
+        let (line_end, next_pos) = match bytes[pos..].iter().position(|&b| b == b'\n') {
+            Some(rel) => (pos + rel, pos + rel + 1),
+            None => (bytes.len(), bytes.len()),
+        };
+        let content_end = if line_end > pos && bytes[line_end - 1] == b'\r' {
+            line_end - 1
+        } else {
+            line_end
+        };
+        if content_end == pos {
+            if pos == 0 {
+                return (0, next_pos);
+            }
+            return (prev_line_content_end, next_pos - prev_line_content_end);
+        }
+        prev_line_content_end = content_end;
+        pos = next_pos;
+    }
+
+    (bytes.len(), 0)
+}
+
 #[cfg(test)]
 mod util_tests {
-    use super::{escape_xml_text, hex_encode, hex_nibble};
+    use super::{
+        escape_xml_text, find_rfc5322_header_body_split, hex_encode, hex_nibble,
+        uuid_v5_from_sha256,
+    };
 
     #[test]
     fn hex_encode_formats_lowercase() {
@@ -98,5 +145,33 @@ mod util_tests {
             escape_xml_text("a&b<c>d\"e'f\x00\x0b\t\n\r"),
             "a&amp;b&lt;c&gt;d&quot;e&apos;f\t\n\r"
         );
+    }
+
+    #[test]
+    fn uuid_v5_from_sha256_sets_rfc4122_version_and_variant() {
+        let id = uuid_v5_from_sha256(&[0xaa; 32]);
+        assert_eq!(id.get_version_num(), 5);
+        assert_eq!(id.get_variant(), uuid::Variant::RFC4122);
+    }
+
+    #[test]
+    fn header_body_split_handles_crlf_lf_mixed_and_leading_blank_lines() {
+        let crlf = b"From: a@b\r\n\r\nBody";
+        assert_eq!(find_rfc5322_header_body_split(crlf), (9, 4));
+
+        let lf = b"From: a@b\n\nBody";
+        assert_eq!(find_rfc5322_header_body_split(lf), (9, 2));
+
+        let mixed_lf_crlf = b"From: a@b\n\r\nBody";
+        assert_eq!(find_rfc5322_header_body_split(mixed_lf_crlf), (9, 3));
+
+        let mixed_crlf_lf = b"From: a@b\r\n\nBody";
+        assert_eq!(find_rfc5322_header_body_split(mixed_crlf_lf), (9, 3));
+
+        let leading_crlf = b"\r\nAuto-Submitted: no";
+        assert_eq!(find_rfc5322_header_body_split(leading_crlf), (0, 2));
+
+        let leading_lf = b"\nAuto-Submitted: no";
+        assert_eq!(find_rfc5322_header_body_split(leading_lf), (0, 1));
     }
 }

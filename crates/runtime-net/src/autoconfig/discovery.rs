@@ -43,16 +43,17 @@ impl SsrfAutoconfigFetcher {
 #[async_trait]
 impl AutoconfigHttpFetcher for SsrfAutoconfigFetcher {
     async fn fetch_xml(&self, url: &Url) -> Result<Vec<u8>, NetError> {
-        let resp = self
-            .client
-            .get(url)?
-            .send()
-            .await
-            .map_err(|e| NetError::Http(format!("autoconfig fetch failed for {url}: {e}")))?;
+        let safe_target = format!("{}{}", url.origin().ascii_serialization(), url.path());
+        let resp = self.client.get(url)?.send().await.map_err(|e| {
+            NetError::Http(format!(
+                "autoconfig fetch failed for {safe_target}: {}",
+                e.without_url()
+            ))
+        })?;
 
         if !resp.status().is_success() {
             return Err(NetError::AutoconfigError(format!(
-                "autoconfig HTTP status {} for {url}",
+                "autoconfig HTTP status {} for {safe_target}",
                 resp.status()
             )));
         }

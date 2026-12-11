@@ -92,12 +92,12 @@ pub fn parse_autoconfig_xml(
     let full_email = format!("{local_part}@{domain}");
 
     let mut reader = Reader::from_reader(xml_bytes);
-    reader.config_mut().trim_text(true);
 
     let mut buf = Vec::new();
     let mut depth: usize = 0;
     let mut current_server: Option<ServerBuilder> = None;
     let mut current_field: Option<String> = None;
+    let mut field_buf = String::new();
     let mut servers = Vec::new();
 
     loop {
@@ -126,6 +126,7 @@ pub fn parse_autoconfig_xml(
                     }
                 } else if current_server.is_some() {
                     current_field = Some(tag_name);
+                    field_buf.clear();
                 }
             }
             Ok(Event::Empty(_)) => {
@@ -137,34 +138,69 @@ pub fn parse_autoconfig_xml(
                 }
             }
             Ok(Event::Text(ref e)) => {
-                let (Some(builder), Some(field)) =
-                    (current_server.as_mut(), current_field.as_deref())
-                else {
+                if current_server.is_none() || current_field.is_none() {
                     continue;
-                };
-                let decoded = e.xml10_content().map_err(|err| {
+                }
+                let decoded = e.decode().map_err(|err| {
                     NetError::AutoconfigError(format!("XML text decode error: {err}"))
                 })?;
-                let text = quick_xml::escape::unescape(&decoded)
-                    .map_err(|err| {
-                        NetError::AutoconfigError(format!("XML text unescape error: {err}"))
-                    })?
-                    .trim()
-                    .to_string();
-
-                if !text.is_empty() {
-                    apply_server_field(builder, field, &text, &full_email, &local_part, &domain);
+                append_bounded_field(&mut field_buf, &decoded)?;
+            }
+            Ok(Event::CData(ref e)) => {
+                if current_server.is_none() || current_field.is_none() {
+                    continue;
+                }
+                let decoded = e.decode().map_err(|err| {
+                    NetError::AutoconfigError(format!("XML CDATA decode error: {err}"))
+                })?;
+                append_bounded_field(&mut field_buf, &decoded)?;
+            }
+            Ok(Event::GeneralRef(ref e)) => {
+                if current_server.is_none() || current_field.is_none() {
+                    continue;
+                }
+                if let Some(ch) = e.resolve_char_ref().map_err(|err| {
+                    NetError::AutoconfigError(format!("invalid XML character reference: {err}"))
+                })? {
+                    let mut tmp = [0u8; 4];
+                    append_bounded_field(&mut field_buf, ch.encode_utf8(&mut tmp))?;
+                } else {
+                    let name = e.decode().map_err(|err| {
+                        NetError::AutoconfigError(format!("invalid XML entity reference: {err}"))
+                    })?;
+                    let resolved =
+                        quick_xml::escape::resolve_xml_entity(&name).ok_or_else(|| {
+                            NetError::XmlSecurityViolation(format!(
+                                "unknown XML entity '&{name};' is forbidden"
+                            ))
+                        })?;
+                    append_bounded_field(&mut field_buf, resolved)?;
                 }
             }
             Ok(Event::End(ref e)) => {
                 depth = depth.saturating_sub(1);
                 let tag_name = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                if let (Some(builder), Some(field)) =
+                    (current_server.as_mut(), current_field.take())
+                {
+                    let trimmed = field_buf.trim();
+                    if !trimmed.is_empty() {
+                        apply_server_field(
+                            builder,
+                            &field,
+                            trimmed,
+                            &full_email,
+                            &local_part,
+                            &domain,
+                        );
+                    }
+                }
+                field_buf.clear();
                 if (tag_name == "incomingserver" || tag_name == "outgoingserver")
                     && let Some(server) = current_server.take().and_then(ServerBuilder::finish)
                 {
                     servers.push(server);
                 }
-                current_field = None;
             }
             Ok(Event::Eof) => break,
             Err(err) => {
@@ -235,5 +271,51 @@ fn apply_server_field(
             builder.authentication.push(text.to_string());
         }
         _ => {}
+    }
+}
+
+const MAX_AUTOCONFIG_FIELD_BYTES: usize = 4096;
+
+fn append_bounded_field(buf: &mut String, piece: &str) -> Result<(), NetError> {
+    if buf.len().saturating_add(piece.len()) > MAX_AUTOCONFIG_FIELD_BYTES {
+        return Err(NetError::XmlSecurityViolation(format!(
+            "autoconfig XML field exceeds {MAX_AUTOCONFIG_FIELD_BYTES} bytes"
+        )));
+    }
+    buf.push_str(piece);
+    Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod entity_tests {
+    use super::parse_autoconfig_xml;
+
+    #[test]
+    fn resolves_xml_entities_in_fields_and_rejects_unknown_entities() {
+        let xml = br#"<clientConfig version="1.1">
+            <emailProvider id="example.com">
+                <incomingServer type="imap">
+                    <hostname>imap.example.com</hostname>
+                    <port>993</port>
+                    <socketType>SSL</socketType>
+                    <username>a&amp;b&#64;example.com</username>
+                </incomingServer>
+            </emailProvider>
+        </clientConfig>"#;
+        let servers = parse_autoconfig_xml(xml, "user@example.com").expect("valid autoconfig");
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0].username.as_deref(), Some("a&b@example.com"));
+
+        let bad_entity = br#"<clientConfig version="1.1">
+            <emailProvider id="example.com">
+                <incomingServer type="imap">
+                    <hostname>&xxe;.example.com</hostname>
+                    <port>993</port>
+                    <socketType>SSL</socketType>
+                </incomingServer>
+            </emailProvider>
+        </clientConfig>"#;
+        assert!(parse_autoconfig_xml(bad_entity, "user@example.com").is_err());
     }
 }

@@ -178,6 +178,9 @@ pub fn build_references_chain(
 pub fn strip_bcc_headers(raw_mime: &[u8]) -> Vec<u8> {
     let (header_end, sep_len) = find_header_body_split(raw_mime);
     let header_bytes = &raw_mime[..header_end];
+    if header_bytes.is_empty() {
+        return raw_mime.to_vec();
+    }
     let body_bytes = &raw_mime[header_end + sep_len..];
 
     let header_str = String::from_utf8_lossy(header_bytes);
@@ -190,7 +193,8 @@ pub fn strip_bcc_headers(raw_mime: &[u8]) -> Vec<u8> {
     let mut kept_lines: Vec<&str> = Vec::new();
     let mut skipping_bcc = false;
 
-    for line in header_str.split(line_ending) {
+    for raw_line in header_str.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         if line.starts_with(' ') || line.starts_with('\t') {
             if !skipping_bcc {
                 kept_lines.push(line);
