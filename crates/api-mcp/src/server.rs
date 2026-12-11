@@ -305,11 +305,7 @@ async fn authenticate_bearer_token(
     Ok(principal)
 }
 
-/// Computes the canonical `sha256:<hex>` token lookup hash matching `api-http`.
-#[must_use]
-pub fn hash_bearer_token(raw_token: &str) -> String {
-    format!("sha256:{}", engine::hash_bearer_token(raw_token))
-}
+pub use engine::hash_bearer_token;
 
 fn extract_bearer_from_headers(headers: &http::HeaderMap) -> Option<String> {
     let mut all = headers.get_all(AUTHORIZATION).iter();

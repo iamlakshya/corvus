@@ -598,10 +598,10 @@ fn ensure_auto_submitted_header(payload: &mut RawMimePayload) {
     payload.raw_mime = ensure_auto_submitted_bytes(raw);
 }
 
-/// Computes the canonical lowercase SHA-256 hex digest of a raw bearer token for storage lookup.
+/// Computes the canonical `sha256:<hex>` lookup hash for a raw bearer token.
 #[must_use]
 pub fn hash_bearer_token(raw_token: &str) -> String {
-    sha256_hex(raw_token.as_bytes())
+    format!("sha256:{}", sha256_hex(raw_token.as_bytes()))
 }
 
 /// Computes lowercase hex SHA-256 digest of `bytes`.

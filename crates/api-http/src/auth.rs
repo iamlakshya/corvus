@@ -15,11 +15,7 @@ use crate::state::AppState;
 /// Public token prefix minted for Corvus API bearer tokens.
 pub const BEARER_TOKEN_PREFIX: &str = "cvk_";
 
-/// Computes the canonical `sha256:<hex>` lookup hash for a raw Bearer token.
-#[must_use]
-pub fn hash_bearer_token(raw_token: &str) -> String {
-    format!("sha256:{}", engine::hash_bearer_token(raw_token))
-}
+pub use engine::hash_bearer_token;
 
 /// Generates a fresh 256-bit CSPRNG Bearer token (`cvk_<hex>`) alongside its stored `token_hash`.
 #[must_use]
