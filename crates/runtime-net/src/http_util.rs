@@ -3,6 +3,7 @@
 
 use std::fmt::Write as _;
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use thiserror::Error;
 use url::{Origin, Url};
 
@@ -225,6 +226,63 @@ pub fn validate_header_value(label: &'static str, value: &str) -> Result<(), Htt
     Ok(())
 }
 
+/// Validates and encodes an RFC 7617 HTTP Basic `Authorization` header value.
+///
+/// Rejects empty usernames, `:` inside `username` (RFC 7617 §2 delimiter smuggling),
+/// and CR/LF/NUL/control bytes in `username` or `password`.
+pub fn build_basic_auth_header(username: &str, password: &str) -> Result<String, HttpUtilError> {
+    if username.is_empty() {
+        return Err(HttpUtilError::InvalidHeaderValue {
+            label: "basic auth username",
+            detail: "must not be empty".to_owned(),
+        });
+    }
+    if username.contains(':') {
+        return Err(HttpUtilError::InvalidHeaderValue {
+            label: "basic auth username",
+            detail: "must not contain ':' (RFC 7617)".to_owned(),
+        });
+    }
+    if username.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(HttpUtilError::InvalidHeaderValue {
+            label: "basic auth username",
+            detail: "control characters are forbidden".to_owned(),
+        });
+    }
+    if password.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(HttpUtilError::InvalidHeaderValue {
+            label: "basic auth password",
+            detail: "control characters are forbidden".to_owned(),
+        });
+    }
+    Ok(format!(
+        "Basic {}",
+        STANDARD.encode(format!("{username}:{password}"))
+    ))
+}
+
+/// Validates and formats an HTTP Bearer `Authorization` header value.
+///
+/// Rejects empty tokens, ASCII whitespace, and CR/LF/NUL/control bytes.
+pub fn build_bearer_auth_header(token: &str) -> Result<String, HttpUtilError> {
+    if token.is_empty() {
+        return Err(HttpUtilError::InvalidHeaderValue {
+            label: "bearer token",
+            detail: "must not be empty".to_owned(),
+        });
+    }
+    if token
+        .bytes()
+        .any(|b| b <= 0x20 || b == 0x7f || b.is_ascii_whitespace())
+    {
+        return Err(HttpUtilError::InvalidHeaderValue {
+            label: "bearer token",
+            detail: "whitespace and control characters are forbidden".to_owned(),
+        });
+    }
+    Ok(format!("Bearer {token}"))
+}
+
 /// Strips ASCII control characters (`< 0x20` or `0x7f`) from untrusted strings.
 #[must_use]
 pub fn strip_control_chars(raw: &str) -> String {
@@ -343,5 +401,25 @@ mod tests {
         assert!(validate_header_value("etag", "v1\r\nX-Evil: 1").is_err());
         assert!(validate_header_value("etag", "v1\0").is_err());
         assert!(validate_header_value("etag", "   ").is_err());
+    }
+
+    #[test]
+    fn auth_header_builders_enforce_rfc7617_and_bearer_rules() {
+        assert_eq!(
+            build_basic_auth_header("alice", "s3cr3t").ok().as_deref(),
+            Some("Basic YWxpY2U6czNjcjN0")
+        );
+        assert!(build_basic_auth_header("", "pass").is_err());
+        assert!(build_basic_auth_header("alice:bob", "pass").is_err());
+        assert!(build_basic_auth_header("alice\r\n", "pass").is_err());
+        assert!(build_basic_auth_header("alice", "pass\0").is_err());
+
+        assert_eq!(
+            build_bearer_auth_header("tok_123").ok().as_deref(),
+            Some("Bearer tok_123")
+        );
+        assert!(build_bearer_auth_header("").is_err());
+        assert!(build_bearer_auth_header("tok 123").is_err());
+        assert!(build_bearer_auth_header("tok\r\nX: 1").is_err());
     }
 }

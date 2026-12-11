@@ -28,12 +28,23 @@ use envelope::{
 use crate::MimeContextError;
 
 /// Generated OpenPGP keypair in ASCII-armored form.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PgpKeyPair {
     pub user_id: String,
     pub fingerprint_hex: String,
     pub public_key_armored: String,
     pub secret_key_armored: String,
+}
+
+impl std::fmt::Debug for PgpKeyPair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PgpKeyPair")
+            .field("user_id", &self.user_id)
+            .field("fingerprint_hex", &self.fingerprint_hex)
+            .field("public_key_armored", &self.public_key_armored)
+            .field("secret_key_armored", &"[REDACTED]")
+            .finish()
+    }
 }
 
 /// Output of OpenPGP/MIME `multipart/signed` creation.

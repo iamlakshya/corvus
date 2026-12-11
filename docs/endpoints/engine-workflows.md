@@ -53,7 +53,7 @@ This document maps the `crates/engine` domain API (`CorvusEngine`, `ScopedWorksp
      - `SendMode::ApprovalQueue` -> stores tamper-evident payload in `BlobCasStore`, creates `ApprovalRequest` (`apr_...`), emits `approval.requested`, returns `SendMailOutcome::ApprovalRequired` without calling `MailDriver::send_raw`.
      - `SendMode::Autonomous` -> enforces `Idempotency-Key` dedup/conflict, sliding hourly/daily send caps, domain allow/blocklists, and RFC 3834 loop safety; mints unforgeable `VerifiedOutbound<T>`.
   4. Dispatches via JMAP `HOLDFOR` (`HeldOnServer`), local Undo-Send / Send-Later `ScheduledAutomation` (`Scheduled`), or immediate `MailDriver::send_raw` (`Sent`).
-  5. On `DriverError::AmbiguousSend` (e.g. pre-dot SMTP drop), transitions to `AutomationState::MaybeSent` and never auto-retries.
+  5. On `DriverError::AmbiguousSend` (e.g. post-dot SMTP drop), transitions to `AutomationState::MaybeSent` and never auto-retries.
 
 ### 3-Stage Cross-Account Transfers (`POST /v1/transfers`)
 - `transfer_message` / `resume_transfer`: executes checkpointed `Fetch` (source driver -> `BlobCasStore`) -> `Upload` (`BlobCasStore` -> target driver) -> optional `Remove` (when `delete_source == true`).

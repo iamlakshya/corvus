@@ -36,7 +36,7 @@ pub enum OAuthFlowPath {
 }
 
 /// Generated RFC 7636 PKCE `S256` verifier/challenge pair.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PkcePair {
     /// High-entropy base64url-encoded code verifier (43 characters from 32 random bytes).
     pub verifier: String,
@@ -44,6 +44,16 @@ pub struct PkcePair {
     pub challenge: String,
     /// Always `"S256"`.
     pub method: &'static str,
+}
+
+impl std::fmt::Debug for PkcePair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PkcePair")
+            .field("verifier", &"[REDACTED]")
+            .field("challenge", &self.challenge)
+            .field("method", &self.method)
+            .finish()
+    }
 }
 
 /// Generate a fresh RFC 7636 PKCE `S256` verifier and challenge pair.
@@ -153,7 +163,7 @@ pub fn build_authorization_url(params: &AuthorizationUrlParams<'_>) -> Result<Ur
 }
 
 /// Parsed OAuth authorization redirect callback.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct OAuthCallbackResult {
     /// Authorization code ready for token exchange.
     pub code: String,
@@ -161,6 +171,16 @@ pub struct OAuthCallbackResult {
     pub state: String,
     /// Optional scope string returned on the redirect (if provider includes it).
     pub granted_scopes: BTreeSet<String>,
+}
+
+impl std::fmt::Debug for OAuthCallbackResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OAuthCallbackResult")
+            .field("code", &"[REDACTED]")
+            .field("state", &self.state)
+            .field("granted_scopes", &self.granted_scopes)
+            .finish()
+    }
 }
 
 /// Parse an OAuth redirect URL from any of the 3 completion paths (direct HTTPS callback,
@@ -646,6 +666,49 @@ impl<B: TokenRefreshBackend> TokenBroker<B> {
     }
 }
 
+/// Object-safe OAuth access-token provider shared across protocol drivers.
+#[async_trait]
+pub trait OAuthTokenProvider: Send + Sync {
+    /// Returns a valid bearer access token for `(account_key, audience_key)`.
+    async fn get_access_token(
+        &self,
+        account_key: &str,
+        audience_key: &str,
+    ) -> Result<String, NetError>;
+
+    /// Invalidates `rejected_token` (if still cached) and mints a replacement token.
+    async fn refresh_after_rejection(
+        &self,
+        account_key: &str,
+        audience_key: &str,
+        rejected_token: &str,
+    ) -> Result<String, NetError>;
+}
+
+#[async_trait]
+impl<B: TokenRefreshBackend> OAuthTokenProvider for TokenBroker<B> {
+    async fn get_access_token(
+        &self,
+        account_key: &str,
+        audience_key: &str,
+    ) -> Result<String, NetError> {
+        let grant = self.get_token(account_key, audience_key).await?;
+        Ok(grant.access_token)
+    }
+
+    async fn refresh_after_rejection(
+        &self,
+        account_key: &str,
+        audience_key: &str,
+        rejected_token: &str,
+    ) -> Result<String, NetError> {
+        let grant =
+            TokenBroker::refresh_after_rejection(self, account_key, audience_key, rejected_token)
+                .await?;
+        Ok(grant.access_token)
+    }
+}
+
 fn constant_time_eq_str(a: &str, b: &str) -> bool {
     let ab = a.as_bytes();
     let bb = b.as_bytes();
@@ -696,5 +759,25 @@ mod debug_redaction_tests {
         assert!(proxy_dbg.contains("proxy-user"));
         assert!(!proxy_dbg.contains("proxy-secret-password"));
         assert!(proxy_dbg.contains("[REDACTED]"));
+
+        let pkce = PkcePair {
+            verifier: "pkce-secret-verifier".to_owned(),
+            challenge: "public-challenge".to_owned(),
+            method: "S256",
+        };
+        let pkce_dbg = format!("{pkce:?}");
+        assert!(!pkce_dbg.contains("pkce-secret-verifier"));
+        assert!(pkce_dbg.contains("public-challenge"));
+        assert!(pkce_dbg.contains("[REDACTED]"));
+
+        let cb = OAuthCallbackResult {
+            code: "oauth-secret-code".to_owned(),
+            state: "csrf-state".to_owned(),
+            granted_scopes: BTreeSet::new(),
+        };
+        let cb_dbg = format!("{cb:?}");
+        assert!(!cb_dbg.contains("oauth-secret-code"));
+        assert!(cb_dbg.contains("csrf-state"));
+        assert!(cb_dbg.contains("[REDACTED]"));
     }
 }

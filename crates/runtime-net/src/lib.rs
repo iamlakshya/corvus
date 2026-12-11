@@ -24,16 +24,16 @@ pub use autoconfig::{
 };
 pub use error::NetError;
 pub use http_util::{
-    HttpUtilError, encode_path_segment, parse_http_base_url, read_bounded_bytes,
-    read_truncated_bytes, strip_control_chars, validate_header_value, validate_http_url,
-    validate_path_segment, validate_same_origin,
+    HttpUtilError, build_basic_auth_header, build_bearer_auth_header, encode_path_segment,
+    parse_http_base_url, read_bounded_bytes, read_truncated_bytes, strip_control_chars,
+    validate_header_value, validate_http_url, validate_path_segment, validate_same_origin,
 };
 pub use oauth_broker::{
     AuthorizationUrlParams, OAuthCallbackResult, OAuthFlowPath, OAuthTokenGrant,
-    OAuthTokenResponsePayload, PkcePair, TokenBroker, TokenCacheKey, TokenRefreshBackend,
-    build_authorization_url, build_xoauth2_initial_response, build_xoauth2_raw_bytes,
-    compute_pkce_s256_challenge, generate_oauth_state, generate_oidc_nonce, generate_pkce_s256,
-    parse_callback_url, parse_granted_scopes,
+    OAuthTokenProvider, OAuthTokenResponsePayload, PkcePair, TokenBroker, TokenCacheKey,
+    TokenRefreshBackend, build_authorization_url, build_xoauth2_initial_response,
+    build_xoauth2_raw_bytes, compute_pkce_s256_challenge, generate_oauth_state,
+    generate_oidc_nonce, generate_pkce_s256, parse_callback_url, parse_granted_scopes,
 };
 pub use pacing::{
     CircuitBreaker, CircuitBreakerConfig, CircuitBreakerRegistry, CircuitState, QuotaBucket,

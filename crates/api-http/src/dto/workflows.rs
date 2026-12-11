@@ -365,11 +365,20 @@ pub struct PatchWebhookRequest {
 }
 
 /// Response returned on webhook creation or secret rotation containing the plaintext Standard Webhooks v1 secret.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Serialize, Deserialize, ToSchema)]
 pub struct WebhookWithSecretResponse {
     pub webhook: WebhookDto,
     /// Standard Webhooks v1 signing secret (`whsec_<base64>`), shown ONLY on create/rotate.
     pub signing_secret: String,
+}
+
+impl std::fmt::Debug for WebhookWithSecretResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebhookWithSecretResponse")
+            .field("webhook", &self.webhook)
+            .field("signing_secret", &"[REDACTED]")
+            .finish()
+    }
 }
 
 pub fn parse_approval_status(raw: &str) -> Result<ApprovalStatus, ApiError> {

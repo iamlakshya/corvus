@@ -390,7 +390,7 @@ pub struct SchedulingPayload {
 }
 
 /// Outbound file share-link request guarded by [`VerifiedOutbound<ShareLinkRequest>`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShareLinkRequest {
     pub space_id: FileSpaceId,
     pub node_id: FileNodeId,
@@ -399,6 +399,18 @@ pub struct ShareLinkRequest {
     pub expires_at: Option<DateTime<Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub password: Option<String>,
+}
+
+impl std::fmt::Debug for ShareLinkRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShareLinkRequest")
+            .field("space_id", &self.space_id)
+            .field("node_id", &self.node_id)
+            .field("filename", &self.filename)
+            .field("expires_at", &self.expires_at)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 /// Coarse domain-slice driver trait for upstream mail protocols (IMAP, JMAP, Gmail, Graph, POP3).

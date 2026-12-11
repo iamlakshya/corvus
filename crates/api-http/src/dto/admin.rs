@@ -373,11 +373,20 @@ pub struct CreatePrincipalRequest {
 }
 
 /// Response returned once when creating a principal, including its plaintext Bearer token.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Serialize, Deserialize, ToSchema)]
 pub struct CreatePrincipalResponse {
     pub principal: PrincipalDto,
     /// Plaintext Bearer token (`cvk_...`), shown ONLY upon creation.
     pub bearer_token: String,
+}
+
+impl std::fmt::Debug for CreatePrincipalResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreatePrincipalResponse")
+            .field("principal", &self.principal)
+            .field("bearer_token", &"[REDACTED]")
+            .finish()
+    }
 }
 
 fn default_actor_kind() -> String {

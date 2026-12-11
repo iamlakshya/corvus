@@ -49,7 +49,7 @@ const MAX_WS_WRITE_BUFFER_BYTES: usize = 512 * 1024;
 const MAX_WS_SUBSCRIPTION_ITEMS: usize = 256;
 
 /// Query parameters accepted by `GET /v1/events/stream` (SSE).
-#[derive(Debug, Default, Deserialize, IntoParams)]
+#[derive(Default, Deserialize, IntoParams)]
 pub struct EventStreamQuery {
     /// Optional starting sequence cursor (overridden by `Last-Event-ID` header when present).
     pub after_seq: Option<u64>,
@@ -59,6 +59,20 @@ pub struct EventStreamQuery {
     pub event_types: Option<String>,
     /// Optional browser fallback token (extracted in `AuthContext` only on streaming routes).
     pub access_token: Option<String>,
+}
+
+impl std::fmt::Debug for EventStreamQuery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EventStreamQuery")
+            .field("after_seq", &self.after_seq)
+            .field("account_id", &self.account_id)
+            .field("event_types", &self.event_types)
+            .field(
+                "access_token",
+                &self.access_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 /// Strictly parses an optional `Last-Event-ID` header, rejecting malformed values with `400`.
