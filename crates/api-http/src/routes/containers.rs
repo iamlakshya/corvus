@@ -11,7 +11,7 @@ use crate::dto::{
     ContainerDto, CreateContainerRequest, CreateLabelRequest, DeleteResponse, LabelDto,
     parse_container_role,
 };
-use crate::problem::{ApiError, parse_id};
+use crate::problem::{ApiError, parse_id, parse_optional_id};
 
 /// Lists mail containers for `acc` visible to the caller.
 #[utoipa::path(
@@ -112,11 +112,7 @@ pub async fn create_label(
     Json(req): Json<CreateLabelRequest>,
 ) -> Result<(StatusCode, Json<LabelDto>), ApiError> {
     let acc_id: AccountId = parse_id(&acc)?;
-    let container_id = req
-        .container_id
-        .as_deref()
-        .map(parse_id::<ContainerId>)
-        .transpose()?;
+    let container_id: Option<ContainerId> = parse_optional_id(req.container_id.as_deref())?;
     let mail = auth.workspace.mail(acc_id).await?;
     let label = mail.create_label(req.name, req.color, container_id).await?;
     Ok((StatusCode::CREATED, Json(LabelDto::from(label))))

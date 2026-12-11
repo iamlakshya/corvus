@@ -3,10 +3,8 @@
 //! RFC 4865/8621 `HOLDFOR` delayed sends (clamped to `maxDelayedSend`),
 //! `undoStatus: "canceled"` cancellation, and crash-safe [`DriverError::AmbiguousSend`] semantics.
 
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use bytes::Bytes;
 use chrono::{DateTime, Duration, Utc};
 use engine::{
     DriverCtx, DriverError, DriverResult, RawMimePayload, SendResult, SentCopyPolicy,
@@ -85,13 +83,7 @@ pub fn clamp_hold_for_secs(requested_secs: Option<u32>, max_delayed_send: u32) -
 
 /// Ensures `raw_mime` carries an RFC 3834 `Auto-Submitted` header inside its RFC 5322 header
 /// block before blob upload when `VerifiedOutbound::stamp_auto_submitted()` is `true`.
-#[must_use]
-pub fn ensure_auto_submitted_header(raw_mime: Bytes) -> Bytes {
-    match mime_context::ensure_auto_submitted_header(&raw_mime) {
-        Cow::Borrowed(_) => raw_mime,
-        Cow::Owned(stamped) => Bytes::from(stamped),
-    }
-}
+pub use engine::ensure_auto_submitted_bytes as ensure_auto_submitted_header;
 
 /// Dispatches an outbound RFC 5322 message guarded by an unforgeable [`VerifiedOutbound`] witness:
 /// 1. Honors `outbound.stamp_auto_submitted()` by stamping `Auto-Submitted: auto-generated`
@@ -575,6 +567,8 @@ pub async fn cancel_held_send(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    use bytes::Bytes;
+
     use super::*;
 
     #[test]

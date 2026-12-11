@@ -14,7 +14,7 @@ use serde::de::DeserializeOwned;
 use url::Url;
 
 use crate::common::{
-    HttpTransport, build_scoped_url, encode_path_segment, map_net_error, parse_api_base_url,
+    HttpTransport, build_scoped_url, encode_path_segment, parse_api_base_url,
     require_non_empty_segment, truncate_body_snippet,
 };
 use crate::gmail::GmailConfig;
@@ -261,7 +261,7 @@ impl<B: TokenRefreshBackend> GmailClient<B> {
                 detail: "Gmail quota wait cancelled".to_owned(),
             }),
             res = bucket.acquire(units as f64, is_background) => {
-                res.map_err(map_net_error)?;
+                res.map_err(DriverError::from)?;
                 self.quota_units_spent.fetch_add(units, Ordering::Relaxed);
                 Ok(())
             }
@@ -274,7 +274,7 @@ impl<B: TokenRefreshBackend> GmailClient<B> {
         }
         ctx.runtime
             .register_quota_bucket(&self.config.quota_bucket_key, self.config.quota_config)
-            .map_err(map_net_error)
+            .map_err(DriverError::from)
     }
 }
 

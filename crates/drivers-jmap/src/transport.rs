@@ -12,7 +12,6 @@ use reqwest::header::HeaderValue;
 use runtime_net::{NetError, TokenBroker, TokenRefreshBackend};
 use url::Url;
 
-use crate::protocol::map_net_error;
 use crate::session::validate_http_url;
 
 /// Maximum permitted byte length for an HTTP `Last-Event-ID` header value.
@@ -116,7 +115,7 @@ impl JmapAuth {
                 let token = broker
                     .get_access_token(account_key, audience_key)
                     .await
-                    .map_err(map_net_error)?;
+                    .map_err(DriverError::from)?;
                 (format!("Bearer {token}"), Some(token))
             }
         };
@@ -176,7 +175,10 @@ pub struct RuntimeNetTransport;
 
 impl JmapHttpTransport for RuntimeNetTransport {
     fn validate_url(&self, ctx: &DriverCtx, url: &Url) -> DriverResult<()> {
-        ctx.runtime.policy().verify_url(url).map_err(map_net_error)
+        ctx.runtime
+            .policy()
+            .verify_url(url)
+            .map_err(DriverError::from)
     }
 
     fn build_request(
@@ -188,7 +190,7 @@ impl JmapHttpTransport for RuntimeNetTransport {
         ctx.runtime
             .http_client()
             .request(method, url)
-            .map_err(map_net_error)
+            .map_err(DriverError::from)
     }
 }
 

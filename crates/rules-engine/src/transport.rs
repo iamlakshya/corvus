@@ -133,22 +133,9 @@ impl HttpAuth {
 
 /// Validates that `url` uses `http` or `https` and has a host with no embedded credentials.
 pub fn validate_http_scheme(url: &Url) -> DriverResult<()> {
-    if !matches!(url.scheme(), "http" | "https") {
-        return Err(DriverError::InvalidInput {
-            detail: format!("disallowed URL scheme '{}'", url.scheme()),
-        });
-    }
-    if url.host().is_none() {
-        return Err(DriverError::InvalidInput {
-            detail: "URL is missing a host".to_owned(),
-        });
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err(DriverError::InvalidInput {
-            detail: "embedded URL credentials are forbidden".to_owned(),
-        });
-    }
-    Ok(())
+    http_util::validate_http_url(url).map_err(|err| DriverError::InvalidInput {
+        detail: err.to_string(),
+    })
 }
 
 /// Validates that a dynamically supplied upstream URL (e.g. JMAP blob URL, Graph
@@ -282,51 +269,31 @@ fn redact_after_prefix(out: &mut String, prefix: &str, require_boundary: bool) {
     }
 }
 
-/// Maps a [`runtime_net::NetError`] into a canonical [`engine::DriverError`].
+/// Maps a [`runtime_net::NetError`] into a canonical [`engine::DriverError`],
+/// redacting any secrets from error details.
 #[must_use]
 pub fn map_net_error(err: NetError) -> DriverError {
-    match err {
-        NetError::CircuitOpen {
-            endpoint,
-            retry_after_secs,
-        } => DriverError::RateLimited {
-            detail: format!("circuit breaker open for '{endpoint}'"),
-            retry_after_secs: Some(retry_after_secs),
-        },
-        NetError::AuthLockedOut {
-            endpoint,
-            retry_after_secs,
-        } => DriverError::AuthRequired {
-            detail: format!(
-                "authentication locked out for '{endpoint}'; retry after {retry_after_secs}s"
-            ),
-        },
-        NetError::OAuthError(detail) | NetError::InvalidXoauth2Input(detail) => {
-            DriverError::AuthRequired {
-                detail: redact_secrets(&detail),
-            }
-        }
-        NetError::InvalidUrl(detail) => DriverError::InvalidInput {
+    match DriverError::from(err) {
+        DriverError::AuthRequired { detail } => DriverError::AuthRequired {
             detail: redact_secrets(&detail),
         },
-        NetError::SsrfBlocked { reason } => DriverError::InvalidInput {
-            detail: format!("SSRF policy blocked request: {reason}"),
+        DriverError::InvalidInput { detail } => DriverError::InvalidInput {
+            detail: redact_secrets(&detail),
         },
-        NetError::PreTlsInjectionDetected { trailing_bytes } => DriverError::Transport {
-            detail: format!(
-                "CVE-2021-3618 pre-STARTTLS buffer injection detected ({trailing_bytes} unread bytes)"
-            ),
-        },
-        NetError::QuotaExhausted(detail) => DriverError::RateLimited {
+        DriverError::RateLimited {
             detail,
-            retry_after_secs: None,
+            retry_after_secs,
+        } => DriverError::RateLimited {
+            detail: redact_secrets(&detail),
+            retry_after_secs,
         },
-        NetError::Timeout(detail) => DriverError::Transient {
-            detail: format!("request timed out: {detail}"),
+        DriverError::Transient { detail } => DriverError::Transient {
+            detail: redact_secrets(&detail),
         },
-        other => DriverError::Transport {
-            detail: redact_secrets(&other.to_string()),
+        DriverError::Transport { detail } => DriverError::Transport {
+            detail: redact_secrets(&detail),
         },
+        other => other,
     }
 }
 
@@ -373,23 +340,7 @@ pub fn map_http_status_with_headers(
 
 /// Percent-encodes a single URL path segment per RFC 3986, explicitly encoding
 /// dot-segments (`"."` -> `"%2E"`, `".."` -> `"%2E%2E"`).
-#[must_use]
-pub fn encode_path_segment(segment: &str) -> String {
-    let encoded = http_util::encode_path_segment(segment);
-    if segment == "." || segment == ".." {
-        encoded
-    } else {
-        encoded.replace("%2E", ".")
-    }
-}
-
-/// Returns `true` if `raw` contains percent-encoded path traversal or control bytes
-/// (`%2e`, `%2f`, `%5c`, `%00`) in any ASCII case.
-#[must_use]
-pub fn contains_encoded_traversal(raw: &str) -> bool {
-    let lower = raw.to_ascii_lowercase();
-    lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") || lower.contains("%00")
-}
+pub use runtime_net::http_util::encode_path_segment;
 
 /// Validates that a single URL path segment is non-empty, contains no slashes, control
 /// bytes, RFC 3986 dot-segments (`"."`/`".."`), or percent-encoded traversal sequences,

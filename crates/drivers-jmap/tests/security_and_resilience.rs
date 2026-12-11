@@ -40,8 +40,12 @@ async fn rejects_session_endpoint_credential_exfiltration_and_userinfo_spoofing(
     let spoof_driver = build_driver(&spoof_server.session_url(), "test-token");
     let spoof_err = spoof_driver.discover_session(&ctx).await.unwrap_err();
     assert!(
-        matches!(spoof_err, DriverError::InvalidInput { ref detail } if detail.contains("userinfo")),
-        "expected userinfo rejection, got {spoof_err:?}"
+        matches!(
+            spoof_err,
+            DriverError::InvalidInput { ref detail }
+                if detail.contains("embedded credentials") || detail.contains("userinfo")
+        ),
+        "expected userinfo/embedded-credentials rejection, got {spoof_err:?}"
     );
 }
 

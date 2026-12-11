@@ -17,15 +17,23 @@ use chrono::Utc;
 use engine::{DriverCtx, DriverError, DriverResult};
 use reqwest::header::HeaderMap;
 use reqwest::{Method, StatusCode};
+use runtime_net::http_util::{HttpUtilError, read_bounded_bytes};
 use runtime_net::{TokenBroker, TokenRefreshBackend, compute_rate_limit_backoff};
 use tracing::{debug, warn};
 use url::Url;
 
 use crate::common::{
     HttpTransport, RetryPolicy, check_cancelled, classify_outbound_send_error, extract_retry_after,
-    map_common_http_status, map_net_error, rate_limit_retry_after_secs, sleep_cancellable,
+    map_common_http_status, rate_limit_retry_after_secs, sleep_cancellable,
     transient_backoff_delay,
 };
+
+/// Maximum HTTP response body size for idempotent cloud mail API requests (64 MiB).
+const MAX_CLOUD_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum HTTP error response body size read for diagnostics (64 KiB).
+const MAX_CLOUD_ERROR_BODY_BYTES: usize = 64 * 1024;
+/// Maximum HTTP response body size for outbound mail send requests (64 KiB).
+const MAX_SEND_RESPONSE_BYTES: usize = 64 * 1024;
 
 /// Provider-specific error classification hook for non-2xx responses.
 pub(crate) enum NonSuccessDisposition {
@@ -94,7 +102,7 @@ impl<B: TokenRefreshBackend> CloudAuthClient<B> {
         check_cancelled(ctx)?;
 
         let breaker = ctx.runtime.circuit_breaker(&self.endpoint_key);
-        breaker.check_allowed().map_err(map_net_error)?;
+        breaker.check_allowed().map_err(DriverError::from)?;
 
         let mut refreshed_after_401 = false;
         let mut retry_attempt = 0u32;
@@ -123,6 +131,7 @@ impl<B: TokenRefreshBackend> CloudAuthClient<B> {
                     {
                         continue;
                     }
+                    let err = err.without_url();
                     return Err(DriverError::Transport {
                         detail: format!("{} HTTP transport error: {err}", self.provider_name),
                     });
@@ -143,15 +152,31 @@ impl<B: TokenRefreshBackend> CloudAuthClient<B> {
                 continue;
             }
 
-            let resp_body = resp.bytes().await.map_err(|err| {
-                breaker.record_failure();
-                DriverError::Transport {
-                    detail: format!(
-                        "failed reading {} HTTP response body: {err}",
-                        self.provider_name
-                    ),
-                }
-            })?;
+            let max_bytes = if status.is_success() {
+                MAX_CLOUD_RESPONSE_BYTES
+            } else {
+                MAX_CLOUD_ERROR_BODY_BYTES
+            };
+            let resp_body = read_bounded_bytes(resp, max_bytes)
+                .await
+                .map(Bytes::from)
+                .map_err(|err| {
+                    breaker.record_failure();
+                    match err {
+                        HttpUtilError::ResponseTooLarge { limit } => DriverError::Transport {
+                            detail: format!(
+                                "{} HTTP response body exceeded maximum size of {limit} bytes",
+                                self.provider_name
+                            ),
+                        },
+                        other => DriverError::Transport {
+                            detail: format!(
+                                "failed reading {} HTTP response body: {other}",
+                                self.provider_name
+                            ),
+                        },
+                    }
+                })?;
 
             if status.is_success() {
                 breaker.record_success();
@@ -234,7 +259,7 @@ impl<B: TokenRefreshBackend> CloudAuthClient<B> {
         check_cancelled(ctx)?;
 
         let breaker = ctx.runtime.circuit_breaker(&self.endpoint_key);
-        breaker.check_allowed().map_err(map_net_error)?;
+        breaker.check_allowed().map_err(DriverError::from)?;
 
         let mut refreshed_after_401 = false;
 
@@ -250,7 +275,7 @@ impl<B: TokenRefreshBackend> CloudAuthClient<B> {
                 Ok(resp) => resp,
                 Err(err) => {
                     breaker.record_failure();
-                    return Err(classify_outbound_send_error(&err));
+                    return Err(classify_outbound_send_error(err));
                 }
             };
 
@@ -263,15 +288,18 @@ impl<B: TokenRefreshBackend> CloudAuthClient<B> {
                 continue;
             }
 
-            let resp_body = resp.bytes().await.map_err(|err| {
-                breaker.record_failure();
-                DriverError::AmbiguousSend {
-                    reason: format!(
-                        "failed reading {} send response body after status {status}: {err}",
-                        self.provider_name
-                    ),
-                }
-            })?;
+            let resp_body = read_bounded_bytes(resp, MAX_SEND_RESPONSE_BYTES)
+                .await
+                .map(Bytes::from)
+                .map_err(|err| {
+                    breaker.record_failure();
+                    DriverError::AmbiguousSend {
+                        reason: format!(
+                            "failed reading {} send response body after status {status}: {err}",
+                            self.provider_name
+                        ),
+                    }
+                })?;
 
             if status.is_success() {
                 breaker.record_success();
@@ -327,7 +355,7 @@ impl<B: TokenRefreshBackend> CloudAuthClient<B> {
             .token_broker
             .get_token(&self.account_key, &self.audience_key)
             .await
-            .map_err(map_net_error)?;
+            .map_err(DriverError::from)?;
 
         let mut req = self
             .transport
@@ -371,7 +399,7 @@ impl<B: TokenRefreshBackend> CloudAuthClient<B> {
             .await
             .map_err(|err| {
                 let _ = breaker.record_auth_refusal();
-                map_net_error(err)
+                DriverError::from(err)
             })?;
         Ok(())
     }

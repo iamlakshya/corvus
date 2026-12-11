@@ -21,10 +21,8 @@ use engine::{
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::smtp::{
-    SmtpClient, SmtpConfig, apply_auto_submitted_if_required, has_auto_submitted_header,
-};
-use crate::transport::{MailConnector, map_net_error};
+use crate::smtp::{SmtpClient, SmtpConfig, apply_auto_submitted_if_required};
+use crate::transport::MailConnector;
 
 /// Maximum HTTP MTA relay response body bytes read into memory (1 MiB).
 const MAX_HTTP_RELAY_RESPONSE_BYTES: usize = 1024 * 1024;
@@ -148,7 +146,7 @@ impl HttpRelayTransport for RuntimeNetHttpTransport {
             .runtime
             .http_client()
             .request(request.method, &request.url)
-            .map_err(map_net_error)?;
+            .map_err(DriverError::from)?;
         builder = builder.header(reqwest::header::CONTENT_TYPE, request.content_type);
         for (name, val) in request.headers {
             builder = builder.header(name, val);
@@ -213,14 +211,17 @@ async fn execute_reqwest(
     let resp = match builder.body(body).send().await {
         Ok(resp) => resp,
         Err(err) => {
-            if *method == reqwest::Method::POST && !err.is_connect() {
+            let is_connect = err.is_connect();
+            let is_timeout = err.is_timeout();
+            let err = err.without_url();
+            if *method == reqwest::Method::POST && !is_connect {
                 return Err(DriverError::AmbiguousSend {
                     reason: format!(
                         "HTTP MTA relay failed after request dispatch (timeout/drop): {err}"
                     ),
                 });
             }
-            if err.is_timeout() {
+            if is_timeout {
                 return Err(DriverError::Transient {
                     detail: format!("HTTP MTA relay request timed out: {err}"),
                 });
@@ -327,7 +328,7 @@ impl HttpMtaRelay {
         let mut headers = BTreeMap::new();
         self.insert_auth_header(&mut headers);
         let include_auto_submitted =
-            stamp_auto_submitted || has_auto_submitted_header(&payload.raw_mime);
+            stamp_auto_submitted || mime_context::has_auto_submitted_header(&payload.raw_mime);
 
         let (endpoint, content_type, body) = match self.config.provider {
             HttpMtaProvider::Resend => {

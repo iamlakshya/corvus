@@ -8,7 +8,6 @@ use chrono::Utc;
 use core_model::{PermissionSet, PolicyLayerKind, Principal};
 use engine::ScopedWorkspace;
 use rand::RngCore;
-use sha2::{Digest, Sha256};
 
 use crate::problem::ApiError;
 use crate::state::AppState;
@@ -19,8 +18,7 @@ pub const BEARER_TOKEN_PREFIX: &str = "cvk_";
 /// Computes the canonical `sha256:<hex>` lookup hash for a raw Bearer token.
 #[must_use]
 pub fn hash_bearer_token(raw_token: &str) -> String {
-    let digest = Sha256::digest(raw_token.as_bytes());
-    format!("sha256:{}", core_model::hex_encode(&digest))
+    format!("sha256:{}", engine::hash_bearer_token(raw_token))
 }
 
 /// Generates a fresh 256-bit CSPRNG Bearer token (`cvk_<hex>`) alongside its stored `token_hash`.

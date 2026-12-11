@@ -17,7 +17,6 @@ bytes.workspace = true
 chrono.workspace = true
 core-model.workspace = true
 engine.workspace = true
-mime-context.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "stream", "socks"] }
 runtime-net.workspace = true
 serde.workspace = true

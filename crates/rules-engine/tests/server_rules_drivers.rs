@@ -263,9 +263,10 @@ async fn managesieve_starttls_upgrade_and_cve_2021_3618_injection_guard() {
         .list_scripts(&ctx)
         .await
         .unwrap_err();
+    let err_str = err.to_string();
     assert!(
-        err.to_string().contains("CVE-2021-3618"),
-        "expected CVE-2021-3618 guard error, got: {err}"
+        err_str.contains("pre-STARTTLS command injection") || err_str.contains("CVE-2021-3618"),
+        "expected CVE-2021-3618 pre-STARTTLS injection guard error, got: {err_str}"
     );
     bad_server.abort();
 

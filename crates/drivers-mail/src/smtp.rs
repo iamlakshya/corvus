@@ -642,15 +642,6 @@ fn validate_auth_secret(value: &str, label: &str) -> DriverResult<()> {
     Ok(())
 }
 
-/// Returns `true` if `raw` RFC 5322 headers already include an `Auto-Submitted` header.
-#[must_use]
-pub(crate) fn has_auto_submitted_header(raw: &[u8]) -> bool {
-    matches!(
-        mime_context::ensure_auto_submitted_header(raw),
-        std::borrow::Cow::Borrowed(_)
-    )
-}
-
 /// Defense-in-depth RFC 3834 stamping: if `VerifiedOutbound::stamp_auto_submitted()` is `true`
 /// and `payload.raw_mime` does not already carry an `Auto-Submitted` header, prepends
 /// `Auto-Submitted: auto-generated\r\n`.

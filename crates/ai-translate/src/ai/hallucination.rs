@@ -325,7 +325,10 @@ fn normalize_percent_encoding(input: &str) -> String {
     while i < bytes.len() {
         if bytes[i] == b'%'
             && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+            && let (Some(hi), Some(lo)) = (
+                core_model::hex_nibble(bytes[i + 1]),
+                core_model::hex_nibble(bytes[i + 2]),
+            )
         {
             let decoded = (hi << 4) | lo;
             if decoded.is_ascii_alphanumeric() || matches!(decoded, b'-' | b'.' | b'_' | b'~') {
@@ -346,15 +349,6 @@ fn normalize_percent_encoding(input: &str) -> String {
         }
     }
     out
-}
-
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 fn canonicalize_email(raw: &str) -> String {

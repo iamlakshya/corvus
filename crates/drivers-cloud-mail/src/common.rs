@@ -2,7 +2,6 @@
 //! and RFC 3834 outbound header helpers used by both the Gmail REST and
 //! Microsoft Graph mail drivers.
 
-use std::borrow::Cow;
 use std::io::Cursor;
 use std::time::Duration;
 
@@ -11,11 +10,12 @@ use core_model::{AccountId, ContainerId};
 use engine::{BoxAsyncRead, DriverCtx, DriverError, DriverResult};
 use reqwest::StatusCode;
 use reqwest::header::HeaderMap;
-use runtime_net::NetError;
 use sha2::{Digest, Sha256};
 use url::Url;
 use uuid::Uuid;
 
+pub use engine::ensure_auto_submitted_bytes as ensure_auto_submitted_header;
+pub use runtime_net::http_util::encode_path_segment;
 pub(crate) use runtime_net::http_util::strip_control_chars;
 
 /// Default upper bound on consecutive pagination pages followed in a single sync pass.
@@ -59,7 +59,7 @@ impl HttpTransport {
                 .runtime
                 .http_client()
                 .request(method, url)
-                .map_err(map_net_error),
+                .map_err(DriverError::from),
             Self::Custom(client) => Ok(client.request(method, url.clone())),
         }
     }
@@ -88,45 +88,6 @@ impl Default for RetryPolicy {
             max_inline_sleep: Duration::from_secs(5),
             transient_base_delay: Duration::from_millis(250),
         }
-    }
-}
-
-/// Maps a [`runtime_net::NetError`] into a canonical [`engine::DriverError`].
-#[must_use]
-pub fn map_net_error(err: NetError) -> DriverError {
-    match err {
-        NetError::CircuitOpen {
-            endpoint,
-            retry_after_secs,
-        } => DriverError::RateLimited {
-            detail: format!("circuit breaker open for '{endpoint}'"),
-            retry_after_secs: Some(retry_after_secs),
-        },
-        NetError::AuthLockedOut {
-            endpoint,
-            retry_after_secs,
-        } => DriverError::AuthRequired {
-            detail: format!(
-                "authentication locked out for '{endpoint}'; retry after {retry_after_secs}s"
-            ),
-        },
-        NetError::OAuthError(detail) | NetError::InvalidXoauth2Input(detail) => {
-            DriverError::AuthRequired { detail }
-        }
-        NetError::InvalidUrl(detail) => DriverError::InvalidInput { detail },
-        NetError::SsrfBlocked { reason } => DriverError::InvalidInput {
-            detail: format!("SSRF policy blocked request: {reason}"),
-        },
-        NetError::QuotaExhausted(detail) => DriverError::RateLimited {
-            detail,
-            retry_after_secs: None,
-        },
-        NetError::Timeout(detail) => DriverError::Transient {
-            detail: format!("request timed out: {detail}"),
-        },
-        other => DriverError::Transport {
-            detail: other.to_string(),
-        },
     }
 }
 
@@ -199,32 +160,6 @@ pub fn deterministic_container_id(
     ContainerId::from_uuid(Uuid::from_bytes(bytes))
 }
 
-/// Percent-encodes a single URL path segment per RFC 3986 unreserved characters
-/// (`ALPHA / DIGIT / "-" / "." / "_" / "~"`), and explicitly percent-encodes
-/// dot-segments (`"."` -> `"%2E"`, `".."` -> `"%2E%2E"`) so upstream IDs can
-/// never trigger RFC 3986 path traversal or query/fragment injection.
-#[must_use]
-pub fn encode_path_segment(segment: &str) -> String {
-    if segment == "." {
-        return "%2E".to_owned();
-    }
-    if segment == ".." {
-        return "%2E%2E".to_owned();
-    }
-    let mut encoded = String::with_capacity(segment.len());
-    for byte in segment.bytes() {
-        let is_unreserved =
-            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~');
-        if is_unreserved {
-            encoded.push(char::from(byte));
-        } else {
-            use std::fmt::Write as _;
-            let _ = write!(encoded, "%{byte:02X}");
-        }
-    }
-    encoded
-}
-
 /// Validates that a remote identifier path segment is non-empty after trimming
 /// and is not an RFC 3986 / WHATWG dot-segment (`"."` or `".."`), which `Url::parse`
 /// would collapse even when percent-encoded as `%2E` / `%2E%2E`.
@@ -249,20 +184,9 @@ pub fn require_non_empty_segment<'a>(
 /// Validates and parses an HTTP(S) API base URL, rejecting non-HTTP schemes,
 /// missing hosts, or embedded `userinfo` credentials.
 pub fn parse_api_base_url(provider: &str, raw: &str) -> DriverResult<Url> {
-    let url = Url::parse(raw).map_err(|err| DriverError::InvalidInput {
-        detail: format!("invalid {provider} base URL '{raw}': {err}"),
-    })?;
-    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
-        return Err(DriverError::InvalidInput {
-            detail: format!("{provider} base URL '{raw}' must use http or https with a valid host"),
-        });
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err(DriverError::InvalidInput {
-            detail: format!("{provider} base URL must not contain embedded userinfo credentials"),
-        });
-    }
-    Ok(url)
+    runtime_net::http_util::parse_http_base_url(raw).map_err(|err| DriverError::InvalidInput {
+        detail: format!("invalid {provider} base URL: {err}"),
+    })
 }
 
 /// Constructs a scoped endpoint URL beneath `base_url` with properly encoded query pairs.
@@ -316,25 +240,17 @@ pub fn validate_same_origin(base_url: &Url, candidate: &Url) -> DriverResult<()>
 /// or response decode failures are mapped strictly to [`DriverError::AmbiguousSend`]
 /// so the engine transitions to `AutomationState::MaybeSent` instead of risking duplicates.
 #[must_use]
-pub fn classify_outbound_send_error(err: &reqwest::Error) -> DriverError {
-    if err.is_connect() && !err.is_timeout() {
+pub fn classify_outbound_send_error(err: reqwest::Error) -> DriverError {
+    let is_pre_send_connect = err.is_connect() && !err.is_timeout();
+    let sanitized = err.without_url();
+    if is_pre_send_connect {
         DriverError::Transport {
-            detail: format!("failed to connect before sending outbound message: {err}"),
+            detail: format!("failed to connect before sending outbound message: {sanitized}"),
         }
     } else {
         DriverError::AmbiguousSend {
-            reason: format!("transport failed after dispatching outbound message: {err}"),
+            reason: format!("transport failed after dispatching outbound message: {sanitized}"),
         }
-    }
-}
-
-/// Idempotently stamps RFC 3834 `Auto-Submitted: auto-generated` into the header
-/// block of an RFC 5322 raw MIME message if no `Auto-Submitted` header is present.
-#[must_use]
-pub fn ensure_auto_submitted_header(raw_mime: Bytes) -> Bytes {
-    match mime_context::ensure_auto_submitted_header(&raw_mime) {
-        Cow::Borrowed(_) => raw_mime,
-        Cow::Owned(stamped) => Bytes::from(stamped),
     }
 }
 

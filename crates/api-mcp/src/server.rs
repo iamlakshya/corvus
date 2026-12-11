@@ -20,7 +20,6 @@ use rmcp::service::{RequestContext, RoleServer, ServiceExt};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use rmcp::{ErrorData as McpError, transport};
-use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::sync::CancellationToken;
 
@@ -309,8 +308,7 @@ async fn authenticate_bearer_token(
 /// Computes the canonical `sha256:<hex>` token lookup hash matching `api-http`.
 #[must_use]
 pub fn hash_bearer_token(raw_token: &str) -> String {
-    let digest = Sha256::digest(raw_token.as_bytes());
-    format!("sha256:{}", core_model::hex_encode(&digest))
+    format!("sha256:{}", engine::hash_bearer_token(raw_token))
 }
 
 fn extract_bearer_from_headers(headers: &http::HeaderMap) -> Option<String> {

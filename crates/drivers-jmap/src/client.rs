@@ -15,6 +15,7 @@ use futures_util::TryStreamExt as _;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
 use reqwest::{Method, StatusCode};
 use runtime_net::compute_rate_limit_backoff;
+use runtime_net::http_util::{HttpUtilError, read_bounded_bytes};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::io::StreamReader;
 use url::Url;
@@ -22,7 +23,7 @@ use url::Url;
 pub use crate::protocol::{
     BlobUploadResponse, Invocation, JmapBatchBuilder, JmapMethodError, JmapRequest, JmapResponse,
     ResultReference, SetError, escape_json_pointer_segment, map_http_error, map_method_error,
-    map_net_error, map_set_error,
+    map_set_error,
 };
 use crate::session::{JmapSession, resolve_session_url, validate_endpoint_url};
 pub use crate::transport::{
@@ -32,6 +33,10 @@ pub use crate::transport::{
 
 /// Maximum inline wait duration for automatic `429` retry before surfacing `DriverError::RateLimited`.
 const DEFAULT_MAX_INLINE_RETRY_WAIT: Duration = Duration::from_secs(2);
+/// Maximum JMAP HTTP response body size buffered in memory (64 MiB).
+const MAX_JMAP_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum JMAP HTTP error response body size buffered for diagnostics (64 KiB).
+const MAX_JMAP_ERROR_BODY_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DispatchSemantics {
@@ -299,9 +304,9 @@ impl JmapClient {
                 DispatchSemantics::Standard,
             )
             .await?;
-        let byte_stream = resp
-            .bytes_stream()
-            .map_err(|err| io::Error::other(format!("JMAP blob stream error: {err}")));
+        let byte_stream = resp.bytes_stream().map_err(|err| {
+            io::Error::other(format!("JMAP blob stream error: {}", err.without_url()))
+        });
         let reader = StreamReader::new(byte_stream);
         Ok(Box::pin(reader))
     }
@@ -448,9 +453,9 @@ impl JmapClient {
                     }
                 });
             }
-            res = resp.bytes() => res,
+            res = read_bounded_bytes(resp, MAX_JMAP_RESPONSE_BYTES) => res,
         };
-        bytes_res.map_err(|err| {
+        bytes_res.map(Bytes::from).map_err(|err| {
             ctx.runtime
                 .circuit_breaker(&self.endpoint_key)
                 .record_failure();
@@ -461,8 +466,15 @@ impl JmapClient {
                     ),
                 }
             } else {
-                DriverError::Transport {
-                    detail: format!("failed reading JMAP HTTP response body: {err}"),
+                match err {
+                    HttpUtilError::ResponseTooLarge { limit } => DriverError::Transport {
+                        detail: format!(
+                            "JMAP HTTP response body exceeded maximum size of {limit} bytes"
+                        ),
+                    },
+                    other => DriverError::Transport {
+                        detail: format!("failed reading JMAP HTTP response body: {other}"),
+                    },
                 }
             }
         })
@@ -494,10 +506,13 @@ impl JmapClient {
             }
 
             let breaker = ctx.runtime.circuit_breaker(&self.endpoint_key);
-            breaker.check_allowed().map_err(map_net_error)?;
+            breaker.check_allowed().map_err(DriverError::from)?;
 
             if let Some(bucket) = ctx.runtime.quota_bucket(&self.endpoint_key) {
-                bucket.acquire(1.0, false).await.map_err(map_net_error)?;
+                bucket
+                    .acquire(1.0, false)
+                    .await
+                    .map_err(DriverError::from)?;
             }
 
             let (auth_header, raw_oauth_token) = self.auth.build_header().await?;
@@ -535,6 +550,7 @@ impl JmapClient {
             let resp = match send_res {
                 Ok(r) => r,
                 Err(err) => {
+                    let err = err.without_url();
                     breaker.record_failure();
                     if semantics == DispatchSemantics::SubmissionOnce {
                         return Err(DriverError::AmbiguousSend {
@@ -559,7 +575,9 @@ impl JmapClient {
             // after wire dispatch MUST map strictly to AmbiguousSend with ZERO retries.
             if semantics == DispatchSemantics::SubmissionOnce && status.is_server_error() {
                 breaker.record_failure();
-                let err_body = resp.bytes().await.unwrap_or_default();
+                let err_body = read_bounded_bytes(resp, MAX_JMAP_ERROR_BODY_BYTES)
+                    .await
+                    .unwrap_or_default();
                 let snippet: String = String::from_utf8_lossy(&err_body)
                     .chars()
                     .take(160)
@@ -593,7 +611,7 @@ impl JmapClient {
                     let _ = broker
                         .refresh_after_rejection(account_key, audience_key, rejected)
                         .await
-                        .map_err(map_net_error)?;
+                        .map_err(DriverError::from)?;
                     auth_refreshed = true;
                     continue;
                 }
@@ -645,7 +663,9 @@ impl JmapClient {
                 });
             }
 
-            let err_body = resp.bytes().await.unwrap_or_default();
+            let err_body = read_bounded_bytes(resp, MAX_JMAP_ERROR_BODY_BYTES)
+                .await
+                .unwrap_or_default();
             if status.is_server_error() {
                 breaker.record_failure();
             }

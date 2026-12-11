@@ -334,17 +334,6 @@ pub fn build_prefer_header(max_page_size: Option<u32>) -> String {
     }
 }
 
-/// Returns `true` when Graph reports that a delta sync token is expired or invalid
-/// (`410 Gone` or error code `syncStateNotFound` / `syncStateInvalid` / `ResyncRequired`).
-#[must_use]
-pub fn is_graph_delta_expired(status: StatusCode, body: &[u8]) -> bool {
-    if status == StatusCode::GONE {
-        return true;
-    }
-    let (code, _) = extract_graph_error(body);
-    is_delta_expired_code(code.as_deref())
-}
-
 fn is_delta_expired_code(code: Option<&str>) -> bool {
     matches!(
         code.map(str::to_ascii_lowercase).as_deref(),

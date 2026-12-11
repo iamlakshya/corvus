@@ -43,32 +43,7 @@ pub enum TransportSecurity {
 /// Maps a [`runtime_net::NetError`] into a canonical [`engine::DriverError`].
 #[must_use]
 pub fn map_net_error(err: NetError) -> DriverError {
-    match err {
-        NetError::CircuitOpen {
-            endpoint,
-            retry_after_secs,
-        } => DriverError::RateLimited {
-            detail: format!("circuit breaker open for '{endpoint}'"),
-            retry_after_secs: Some(retry_after_secs),
-        },
-        NetError::AuthLockedOut {
-            endpoint,
-            retry_after_secs,
-        } => DriverError::AuthRequired {
-            detail: format!("auth lockout active for '{endpoint}' (retry in {retry_after_secs}s)"),
-        },
-        NetError::OAuthError(detail) | NetError::InvalidXoauth2Input(detail) => {
-            DriverError::AuthRequired { detail }
-        }
-        NetError::Timeout(detail) => DriverError::Transient { detail },
-        NetError::SsrfBlocked { reason } => DriverError::InvalidInput {
-            detail: format!("SSRF policy blocked target: {reason}"),
-        },
-        NetError::InvalidUrl(detail) => DriverError::InvalidInput { detail },
-        other => DriverError::Transport {
-            detail: other.to_string(),
-        },
-    }
+    DriverError::from(err)
 }
 
 /// Unified async stream supporting cleartext TCP and rustls TLS sockets.
@@ -163,7 +138,7 @@ impl MailConnector for RuntimeNetConnector {
             .runtime
             .connect_tcp(host, port)
             .await
-            .map_err(map_net_error)?;
+            .map_err(DriverError::from)?;
         Ok(MailStream::Plain(tcp))
     }
 
@@ -177,7 +152,7 @@ impl MailConnector for RuntimeNetConnector {
             .runtime
             .connect_tls(host, port)
             .await
-            .map_err(map_net_error)?;
+            .map_err(DriverError::from)?;
         Ok(MailStream::Tls(Box::new(tls)))
     }
 
@@ -188,7 +163,7 @@ impl MailConnector for RuntimeNetConnector {
         unread_cleartext: &[u8],
         host: &str,
     ) -> DriverResult<MailStream> {
-        ensure_pre_tls_buffer_empty(unread_cleartext).map_err(map_net_error)?;
+        ensure_pre_tls_buffer_empty(unread_cleartext).map_err(DriverError::from)?;
         let tcp = match stream {
             MailStream::Plain(tcp) => tcp,
             MailStream::Tls(_) => {
@@ -201,7 +176,7 @@ impl MailConnector for RuntimeNetConnector {
             .runtime
             .upgrade_stream_starttls(tcp, unread_cleartext, host)
             .await
-            .map_err(map_net_error)?;
+            .map_err(DriverError::from)?;
         Ok(MailStream::Tls(Box::new(tls)))
     }
 }
@@ -281,7 +256,7 @@ impl MailConnector for DirectTcpConnector {
             .tls_connector
             .as_ref()
             .unwrap_or_else(|| ctx.runtime.tls_connector());
-        let server_name = server_name_from_str(host).map_err(map_net_error)?;
+        let server_name = server_name_from_str(host).map_err(DriverError::from)?;
         let tls =
             connector
                 .connect(server_name, tcp)
@@ -299,7 +274,7 @@ impl MailConnector for DirectTcpConnector {
         unread_cleartext: &[u8],
         host: &str,
     ) -> DriverResult<MailStream> {
-        ensure_pre_tls_buffer_empty(unread_cleartext).map_err(map_net_error)?;
+        ensure_pre_tls_buffer_empty(unread_cleartext).map_err(DriverError::from)?;
         let MailStream::Plain(tcp) = stream else {
             return Err(DriverError::InvalidInput {
                 detail: "cannot execute STARTTLS on an already-encrypted stream".to_owned(),
@@ -309,10 +284,10 @@ impl MailConnector for DirectTcpConnector {
             .tls_connector
             .as_ref()
             .unwrap_or_else(|| ctx.runtime.tls_connector());
-        let server_name = server_name_from_str(host).map_err(map_net_error)?;
+        let server_name = server_name_from_str(host).map_err(DriverError::from)?;
         let tls = upgrade_starttls(tcp, unread_cleartext, connector, server_name)
             .await
-            .map_err(map_net_error)?;
+            .map_err(DriverError::from)?;
         Ok(MailStream::Tls(Box::new(tls)))
     }
 }
@@ -519,7 +494,7 @@ impl LineStream {
         host: &str,
     ) -> DriverResult<Self> {
         let unread = &self.buf[self.pos..];
-        ensure_pre_tls_buffer_empty(unread).map_err(map_net_error)?;
+        ensure_pre_tls_buffer_empty(unread).map_err(DriverError::from)?;
         let tls = connector
             .upgrade_starttls(ctx, self.inner, unread, host)
             .await?;

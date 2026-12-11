@@ -592,7 +592,12 @@ impl WebhookDispatcher {
             .body(body_bytes)
             .send()
             .await
-            .map_err(|e| DeliveryFailure::transient(None, format!("HTTP transport error: {e}")))?;
+            .map_err(|e| {
+                DeliveryFailure::transient(
+                    None,
+                    format!("HTTP transport error: {}", e.without_url()),
+                )
+            })?;
 
         let status = response.status().as_u16();
         if response.status().is_success() {

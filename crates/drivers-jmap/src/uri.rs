@@ -41,25 +41,10 @@ const RFC6570_ENCODE_SET: &AsciiSet = &CONTROLS
 /// Validates that `url` uses `http`/`https`, contains no embedded userinfo credentials,
 /// and specifies a non-empty host.
 pub fn validate_http_url(url: &Url, label: &str) -> DriverResult<()> {
-    match url.scheme() {
-        "http" | "https" => {}
-        other => {
-            return Err(DriverError::InvalidInput {
-                detail: format!("disallowed scheme '{other}' in JMAP {label} URL"),
-            });
-        }
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err(DriverError::InvalidInput {
-            detail: format!("embedded userinfo credentials are forbidden in JMAP {label} URL"),
-        });
-    }
-    let Some(host) = url.host() else {
-        return Err(DriverError::InvalidInput {
-            detail: format!("JMAP {label} URL is missing a host"),
-        });
-    };
-    if let Host::Domain(d) = host
+    runtime_net::http_util::validate_http_url(url).map_err(|err| DriverError::InvalidInput {
+        detail: format!("JMAP {label} URL invalid: {err}"),
+    })?;
+    if let Some(Host::Domain(d)) = url.host()
         && normalize_host(d).is_empty()
     {
         return Err(DriverError::InvalidInput {

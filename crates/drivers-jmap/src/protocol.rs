@@ -6,7 +6,6 @@ use std::collections::BTreeMap;
 
 use engine::{DriverError, DriverResult};
 use reqwest::StatusCode;
-use runtime_net::NetError;
 use serde::{Deserialize, Serialize};
 
 /// RFC 8620 Section 3.2 JMAP method invocation tuple `[name, arguments, methodCallId]`.
@@ -235,40 +234,6 @@ struct ProblemDetails {
     problem_type: Option<String>,
     detail: Option<String>,
     limit: Option<String>,
-}
-
-/// Maps a [`NetError`] from `runtime-net` into a canonical [`DriverError`].
-#[must_use]
-pub fn map_net_error(err: NetError) -> DriverError {
-    match err {
-        NetError::SsrfBlocked { reason } => DriverError::InvalidInput {
-            detail: format!("SSRF blocked JMAP request: {reason}"),
-        },
-        NetError::InvalidUrl(detail) | NetError::InvalidXoauth2Input(detail) => {
-            DriverError::InvalidInput { detail }
-        }
-        NetError::AuthLockedOut {
-            endpoint,
-            retry_after_secs,
-        } => DriverError::AuthRequired {
-            detail: format!("endpoint '{endpoint}' auth-locked for {retry_after_secs}s"),
-        },
-        NetError::OAuthError(detail) => DriverError::AuthRequired { detail },
-        NetError::CircuitOpen {
-            endpoint,
-            retry_after_secs,
-        } => DriverError::Transient {
-            detail: format!("circuit breaker open for '{endpoint}' ({retry_after_secs}s)"),
-        },
-        NetError::QuotaExhausted(detail) => DriverError::RateLimited {
-            detail,
-            retry_after_secs: Some(1),
-        },
-        NetError::Timeout(detail) => DriverError::Transient { detail },
-        other => DriverError::Transport {
-            detail: other.to_string(),
-        },
-    }
 }
 
 /// Maps an HTTP error status and optional RFC 8620 Problem Details JSON body into [`DriverError`].

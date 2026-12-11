@@ -24,7 +24,6 @@ use crate::quirks::validate_sasl_field;
 use crate::smtp::{SmtpClient, SmtpConfig, apply_auto_submitted_if_required};
 use crate::transport::{
     DEFAULT_MAX_LINE_BYTES, LineStream, MailConnector, TransportSecurity, default_connector,
-    map_net_error,
 };
 
 /// Maximum total bytes accepted in a single multi-line POP3 response (64 MiB).
@@ -223,7 +222,7 @@ impl Pop3MailDriver {
                 validate_sasl_field(username, "username")?;
                 validate_sasl_field(access_token, "access token")?;
                 let b64 = build_xoauth2_initial_response(username, access_token)
-                    .map_err(map_net_error)?;
+                    .map_err(DriverError::from)?;
                 send_pop3_cmd(&mut stream, &format!("AUTH XOAUTH2 {b64}")).await?;
                 let resp = stream.read_line(DEFAULT_MAX_LINE_BYTES).await?;
                 if resp == "+" || resp == "+ " {

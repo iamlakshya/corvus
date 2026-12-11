@@ -13,8 +13,6 @@ use engine::{DriverError, DriverResult, SentCopyPolicy, ServerQuirkProfile};
 use runtime_net::build_xoauth2_initial_response;
 use serde::{Deserialize, Serialize};
 
-use crate::transport::map_net_error;
-
 /// Recognized upstream IMAP/SMTP server vendor family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -397,14 +395,15 @@ pub fn build_delegated_xoauth2_initial_response(
     };
 
     let Some(shared) = shared else {
-        return build_xoauth2_initial_response(delegate_user, access_token).map_err(map_net_error);
+        return build_xoauth2_initial_response(delegate_user, access_token)
+            .map_err(DriverError::from);
     };
 
     match mode {
         DelegatedMailboxAuthMode::ExchangeSharedUser => {
             // Exchange Online / M365 shared mailbox IMAP/SMTP OAuth2:
             // Authenticate using the delegate's access token while setting `user=<shared@org.com>`.
-            build_xoauth2_initial_response(shared, access_token).map_err(map_net_error)
+            build_xoauth2_initial_response(shared, access_token).map_err(DriverError::from)
         }
         DelegatedMailboxAuthMode::AuthzidDelegation => {
             let mut raw =
