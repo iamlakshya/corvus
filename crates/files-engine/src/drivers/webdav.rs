@@ -576,6 +576,15 @@ impl WebDavFilesDriver {
         let resp = match req.send().await {
             Ok(resp) => resp,
             Err(err) => {
+                if err.is_builder() {
+                    return Err(DriverError::InvalidInput {
+                        detail: format!(
+                            "invalid WebDAV {method} '{}' HTTP request: {}",
+                            url.path(),
+                            err.without_url()
+                        ),
+                    });
+                }
                 breaker.record_failure();
                 return Err(DriverError::Transport {
                     detail: format!(
@@ -612,6 +621,14 @@ impl WebDavFilesDriver {
                     .header(AUTHORIZATION, retry_hdr),
             );
             let retry_resp = retry_req.send().await.map_err(|err| {
+                if err.is_builder() {
+                    return DriverError::InvalidInput {
+                        detail: format!(
+                            "invalid WebDAV {method} retry HTTP request: {}",
+                            err.without_url()
+                        ),
+                    };
+                }
                 breaker.record_failure();
                 DriverError::Transport {
                     detail: format!(

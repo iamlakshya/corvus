@@ -81,25 +81,43 @@ fn map_reqwest_err(err: reqwest::Error) -> ApiClientError {
     ApiClientError::Transport(err.without_url().to_string())
 }
 
+fn map_send_err(err: reqwest::Error) -> ApiClientError {
+    if err.is_builder() {
+        ApiClientError::InvalidInput(err.without_url().to_string())
+    } else {
+        ApiClientError::Transport(err.without_url().to_string())
+    }
+}
+
 /// Async REST & SSE client targeting a running `corvusd` instance.
 #[derive(Clone)]
 pub struct CorvusClient {
     base_url: String,
-    token: Option<String>,
+    auth_header: Option<reqwest::header::HeaderValue>,
     http: reqwest::Client,
 }
 
 impl CorvusClient {
     /// Creates a new client targeting `base_url` with an optional Bearer token.
     pub fn new(base_url: impl Into<String>, token: Option<String>) -> Result<Self, ApiClientError> {
+        let raw_base = base_url.into();
+        let parsed = runtime_net::http_util::parse_http_base_url(raw_base.trim())
+            .map_err(|e| ApiClientError::InvalidInput(e.to_string()))?;
+        let auth_header = token
+            .as_deref()
+            .map(|tok| {
+                runtime_net::http_util::build_bearer_auth_header_value(tok)
+                    .map_err(|e| ApiClientError::InvalidInput(e.to_string()))
+            })
+            .transpose()?;
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
             .build()
             .map_err(map_reqwest_err)?;
-        let base = base_url.into().trim_end_matches('/').to_owned();
+        let base = parsed.as_str().trim_end_matches('/').to_owned();
         Ok(Self {
             base_url: base,
-            token,
+            auth_header,
             http,
         })
     }
@@ -114,19 +132,19 @@ impl CorvusClient {
     ) -> Result<Value, ApiClientError> {
         let url = format!("{}{path}", self.base_url);
         let mut req = self.http.request(method, &url);
-        if let Some(tok) = &self.token {
-            let auth_val = runtime_net::http_util::build_bearer_auth_header_value(tok)
-                .map_err(|e| ApiClientError::InvalidInput(e.to_string()))?;
-            req = req.header(reqwest::header::AUTHORIZATION, auth_val);
+        if let Some(auth_val) = &self.auth_header {
+            req = req.header(reqwest::header::AUTHORIZATION, auth_val.clone());
         }
         if let Some(key) = idempotency_key {
-            req = req.header("Idempotency-Key", key);
+            let key_val = runtime_net::http_util::build_header_value("Idempotency-Key", key)
+                .map_err(|e| ApiClientError::InvalidInput(e.to_string()))?;
+            req = req.header("Idempotency-Key", key_val);
         }
         if let Some(payload) = body {
             req = req.json(payload);
         }
 
-        let resp = req.send().await.map_err(map_reqwest_err)?;
+        let resp = req.send().await.map_err(map_send_err)?;
         let status = resp.status();
 
         if !status.is_success() {
@@ -193,16 +211,14 @@ impl CorvusClient {
             .get(&url)
             .query(&query_pairs)
             .header("Accept", "text/event-stream");
-        if let Some(tok) = &self.token {
-            let auth_val = runtime_net::http_util::build_bearer_auth_header_value(tok)
-                .map_err(|e| ApiClientError::InvalidInput(e.to_string()))?;
-            req = req.header(reqwest::header::AUTHORIZATION, auth_val);
+        if let Some(auth_val) = &self.auth_header {
+            req = req.header(reqwest::header::AUTHORIZATION, auth_val.clone());
         }
         if let Some(seq) = after_seq {
             req = req.header("Last-Event-ID", seq.to_string());
         }
 
-        let resp = req.send().await.map_err(map_reqwest_err)?;
+        let resp = req.send().await.map_err(map_send_err)?;
         let status = resp.status();
         if !status.is_success() {
             let err_bytes = read_truncated_bytes(resp, MAX_ERROR_BODY_BYTES).await;

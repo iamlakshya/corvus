@@ -123,6 +123,11 @@ pub(crate) async fn send_with_breaker(
     breaker.check_allowed().map_err(DriverError::from)?;
 
     let resp = req.send().await.map_err(|err| {
+        if err.is_builder() {
+            return DriverError::InvalidInput {
+                detail: format!("invalid {op} HTTP request: {}", err.without_url()),
+            };
+        }
         breaker.record_failure();
         DriverError::Transport {
             detail: format!("{op} transport error: {}", err.without_url()),
@@ -212,9 +217,13 @@ pub fn build_api_url(base_url: &Url, rel: &str, query: &[(&str, &str)]) -> Drive
     Ok(url)
 }
 
-/// Validates that an outbound HTTP header value contains no CR, LF, or control characters.
-pub fn validate_header_value(label: &'static str, value: &str) -> DriverResult<()> {
-    http_util::validate_header_value(label, value).map_err(map_http_util_error)
+/// Validates an outbound HTTP header value (rejecting empty, control, and non-ASCII bytes)
+/// and returns a ready-to-attach [`reqwest::header::HeaderValue`].
+pub fn validate_header_value(
+    label: &'static str,
+    value: &str,
+) -> DriverResult<reqwest::header::HeaderValue> {
+    http_util::build_header_value(label, value).map_err(map_http_util_error)
 }
 
 /// Reads an HTTP response body up to `max_bytes`, aborting early if `Content-Length` or

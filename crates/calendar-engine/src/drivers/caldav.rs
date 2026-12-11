@@ -294,8 +294,8 @@ impl CalDavDriver {
             .body(raw_ics.to_owned());
 
         if let Some(etag) = if_match_etag {
-            validate_header_value("If-Match", etag)?;
-            req = req.header("If-Match", etag);
+            let etag_hdr = validate_header_value("If-Match", etag)?;
+            req = req.header("If-Match", etag_hdr);
         } else {
             req = req.header("If-None-Match", "*");
         }
@@ -552,8 +552,12 @@ impl CalendarDriver for CalDavDriver {
                 detail: "invalid iTIP scheduling method token".to_owned(),
             });
         }
+        let mut recipient_headers = Vec::with_capacity(payload.recipients.len());
         for recipient in &payload.recipients {
-            validate_header_value("Recipient", recipient)?;
+            recipient_headers.push(validate_header_value(
+                "Recipient",
+                &format!("mailto:{recipient}"),
+            )?);
         }
 
         let mut req = self
@@ -563,8 +567,8 @@ impl CalendarDriver for CalDavDriver {
                 format!("text/calendar; charset=utf-8; method={}", payload.method),
             )
             .body(payload.ics_content);
-        for recipient in &payload.recipients {
-            req = req.header("Recipient", format!("mailto:{recipient}"));
+        for recipient_hdr in recipient_headers {
+            req = req.header("Recipient", recipient_hdr);
         }
 
         let endpoint_key = self.endpoint_key(ctx);

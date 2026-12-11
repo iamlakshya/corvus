@@ -223,6 +223,36 @@ pub fn validate_header_value(label: &'static str, value: &str) -> Result<(), Htt
     Ok(())
 }
 
+/// Validates an HTTP header value and constructs a [`reqwest::header::HeaderValue`]
+/// (rejecting empty strings, control characters, and non-ASCII bytes).
+pub fn build_header_value(
+    label: &'static str,
+    value: &str,
+) -> Result<reqwest::header::HeaderValue, HttpUtilError> {
+    validate_header_value(label, value)?;
+    reqwest::header::HeaderValue::from_str(value).map_err(|e| HttpUtilError::InvalidHeaderValue {
+        label,
+        detail: e.to_string(),
+    })
+}
+
+/// Validates an opaque HTTP authentication token/API key (non-empty visible ASCII `0x21..=0x7e`).
+pub fn validate_auth_token(label: &'static str, token: &str) -> Result<(), HttpUtilError> {
+    if token.is_empty() {
+        return Err(HttpUtilError::InvalidHeaderValue {
+            label,
+            detail: "must not be empty".to_owned(),
+        });
+    }
+    if token.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
+        return Err(HttpUtilError::InvalidHeaderValue {
+            label,
+            detail: "only visible ASCII characters are allowed".to_owned(),
+        });
+    }
+    Ok(())
+}
+
 /// Validates and encodes an RFC 7617 HTTP Basic `Authorization` header value.
 ///
 /// Rejects empty usernames, `:` inside `username` (RFC 7617 §2 delimiter smuggling),
@@ -260,20 +290,9 @@ pub fn build_basic_auth_header(username: &str, password: &str) -> Result<String,
 
 /// Validates and formats an HTTP Bearer `Authorization` header value.
 ///
-/// Rejects empty tokens, ASCII whitespace, and CR/LF/NUL/control bytes.
+/// Rejects empty tokens, ASCII whitespace, control bytes, and non-ASCII bytes.
 pub fn build_bearer_auth_header(token: &str) -> Result<String, HttpUtilError> {
-    if token.is_empty() {
-        return Err(HttpUtilError::InvalidHeaderValue {
-            label: "bearer token",
-            detail: "must not be empty".to_owned(),
-        });
-    }
-    if token.bytes().any(|b| b <= 0x20 || b == 0x7f) {
-        return Err(HttpUtilError::InvalidHeaderValue {
-            label: "bearer token",
-            detail: "whitespace and control characters are forbidden".to_owned(),
-        });
-    }
+    validate_auth_token("bearer token", token)?;
     Ok(format!("Bearer {token}"))
 }
 
@@ -448,6 +467,8 @@ mod tests {
         assert!(build_bearer_auth_header("").is_err());
         assert!(build_bearer_auth_header("tok 123").is_err());
         assert!(build_bearer_auth_header("tok\r\nX: 1").is_err());
+        assert!(build_bearer_auth_header("tok-é").is_err());
+        assert!(build_header_value("etag", "\"v1-é\"").is_err());
 
         let basic_val = build_basic_auth_header_value("alice", "s3cr3t").unwrap();
         assert!(basic_val.is_sensitive());

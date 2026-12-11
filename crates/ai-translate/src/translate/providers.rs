@@ -647,17 +647,8 @@ fn ensure_batch_len(
 }
 
 fn validate_deepl_api_key(api_key: &str) -> Result<(), AiTranslateError> {
-    if api_key.is_empty() {
-        return Err(AiTranslateError::InvalidInput(
-            "DeepL api_key must not be empty".to_owned(),
-        ));
-    }
-    if api_key.bytes().any(|b| b <= 0x20 || b == 0x7f) {
-        return Err(AiTranslateError::InvalidInput(
-            "DeepL api_key must not contain whitespace or control characters".to_owned(),
-        ));
-    }
-    Ok(())
+    runtime_net::http_util::validate_auth_token("DeepL api_key", api_key)
+        .map_err(|err| AiTranslateError::InvalidInput(err.to_string()))
 }
 
 pub(crate) fn validate_base_url(base: &str) -> Result<Url, AiTranslateError> {
