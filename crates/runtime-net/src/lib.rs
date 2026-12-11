@@ -7,6 +7,7 @@
 
 pub mod autoconfig;
 pub mod error;
+pub mod http_util;
 pub mod oauth_broker;
 pub mod pacing;
 pub mod proxy_tunnel;
@@ -22,6 +23,10 @@ pub use autoconfig::{
     parse_autoconfig_xml,
 };
 pub use error::NetError;
+pub use http_util::{
+    HttpUtilError, encode_path_segment, read_bounded_bytes, strip_control_chars,
+    validate_header_value, validate_path_segment, validate_same_origin,
+};
 pub use oauth_broker::{
     AuthorizationUrlParams, OAuthCallbackResult, OAuthFlowPath, OAuthTokenGrant,
     OAuthTokenResponsePayload, PkcePair, TokenBroker, TokenCacheKey, TokenRefreshBackend,

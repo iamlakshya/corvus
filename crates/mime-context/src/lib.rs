@@ -43,12 +43,54 @@ pub enum MimeContextError {
 
 /// Lowercase hexadecimal encoder shared across crate modules.
 pub(crate) fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut hex = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(hex, "{b:02x}");
+    for &b in bytes {
+        hex.push(HEX[(b >> 4) as usize] as char);
+        hex.push(HEX[(b & 0x0f) as usize] as char);
     }
     hex
+}
+
+/// Strips CR, LF, and NUL bytes from an untrusted RFC 5322 header value.
+#[must_use]
+pub fn sanitize_header_value(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| c != '\r' && c != '\n' && c != '\0')
+        .collect()
+}
+
+/// Ensures an RFC 5322 message carries an `Auto-Submitted` header (RFC 3834).
+///
+/// Scans the header block (stopping at the first `\r\n\r\n` or `\n\n` boundary
+/// and ignoring folded continuation lines) for an existing `Auto-Submitted:`
+/// header. If absent, prepends `Auto-Submitted: auto-generated\r\n`.
+#[must_use]
+pub fn ensure_auto_submitted_header(raw_mime: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    let header_end = raw_mime
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .or_else(|| raw_mime.windows(2).position(|w| w == b"\n\n"))
+        .unwrap_or(raw_mime.len());
+    let header_block = &raw_mime[..header_end];
+
+    let has_header = header_block.split(|&b| b == b'\n').any(|raw_line| {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if matches!(line.first(), Some(b' ' | b'\t')) {
+            return false;
+        }
+        line.get(..15)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"auto-submitted:"))
+    });
+    if has_header {
+        return std::borrow::Cow::Borrowed(raw_mime);
+    }
+
+    const STAMP: &[u8] = b"Auto-Submitted: auto-generated\r\n";
+    let mut out = Vec::with_capacity(STAMP.len() + raw_mime.len());
+    out.extend_from_slice(STAMP);
+    out.extend_from_slice(raw_mime);
+    std::borrow::Cow::Owned(out)
 }
 
 /// Zero-allocation O(n) ASCII case-insensitive substring search.
