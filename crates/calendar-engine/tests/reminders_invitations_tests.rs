@@ -6,9 +6,9 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use calendar_engine::{
-    EventPatchInput, MsOxormdrReminder, RespondInvitationRequest, RsvpAnswerRoute, ScopedCalendar,
-    acknowledge_alarm_in_ics, compute_next_reminders, extract_alarms_from_ics,
-    extract_invitation_from_mime, parse_ics, snooze_alarm_in_ics,
+    EventPatchInput, MsOxormdrReminder, ReminderComputeInput, RespondInvitationRequest,
+    RsvpAnswerRoute, ScopedCalendar, acknowledge_alarm_in_ics, compute_next_reminders,
+    extract_alarms_from_ics, extract_invitation_from_mime, parse_ics, snooze_alarm_in_ics,
 };
 use chrono::{Duration, TimeZone, Utc};
 use core_model::{
@@ -68,8 +68,17 @@ fn rfc9074_valarm_and_ms_oxormdr_reminders_recurrence_snooze_and_ack() {
 
     let w_start = Utc.with_ymd_and_hms(2026, 10, 1, 0, 0, 0).unwrap();
     let w_end = Utc.with_ymd_and_hms(2026, 10, 3, 23, 59, 0).unwrap();
-    let due =
-        compute_next_reminders(&ev, &all_alarms, &[], &[], &[], w_start, w_end, w_start).unwrap();
+    let due = compute_next_reminders(&ReminderComputeInput {
+        event: &ev,
+        alarms: &all_alarms,
+        exdates: &[],
+        rdates: &[],
+        overrides: &[],
+        window_start: w_start,
+        window_end: w_end,
+        now: w_start,
+    })
+    .unwrap();
     // 3 daily occurrences * 2 alarms = 6 triggers!
     assert_eq!(due.len(), 6);
     assert_eq!(
@@ -99,8 +108,17 @@ fn rfc9074_valarm_and_ms_oxormdr_reminders_recurrence_snooze_and_ack() {
 
     // Day-1 original alarm is skipped (ACKNOWLEDGED >= 08:45), snooze alarm fires at 08:55,
     // and day-2/day-3 original alarms still fire!
-    let after_snooze =
-        compute_next_reminders(&ev, &snoozed_alarms, &[], &[], &[], w_start, w_end, now).unwrap();
+    let after_snooze = compute_next_reminders(&ReminderComputeInput {
+        event: &ev,
+        alarms: &snoozed_alarms,
+        exdates: &[],
+        rdates: &[],
+        overrides: &[],
+        window_start: w_start,
+        window_end: w_end,
+        now,
+    })
+    .unwrap();
     assert_eq!(after_snooze.len(), 3);
     assert_eq!(after_snooze[0].state, ReminderState::Snoozed);
     assert_eq!(after_snooze[0].trigger_at, snooze_until);
@@ -112,16 +130,16 @@ fn rfc9074_valarm_and_ms_oxormdr_reminders_recurrence_snooze_and_ack() {
     // Acknowledge the snooze child alarm too -> only day-2 & day-3 remain.
     let acked_ics = acknowledge_alarm_in_ics(&snoozed_ics, &snooze_uid, snooze_until).unwrap();
     let acked_alarms = extract_alarms_from_ics(&acked_ics).unwrap();
-    let remaining = compute_next_reminders(
-        &ev,
-        &acked_alarms,
-        &[],
-        &[],
-        &[],
-        w_start,
-        w_end,
-        snooze_until,
-    )
+    let remaining = compute_next_reminders(&ReminderComputeInput {
+        event: &ev,
+        alarms: &acked_alarms,
+        exdates: &[],
+        rdates: &[],
+        overrides: &[],
+        window_start: w_start,
+        window_end: w_end,
+        now: snooze_until,
+    })
     .unwrap();
     assert_eq!(remaining.len(), 2);
 }

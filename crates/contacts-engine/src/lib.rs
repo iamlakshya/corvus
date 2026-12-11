@@ -43,8 +43,8 @@ pub use drivers::{
 };
 pub use error::ContactsError;
 pub use import_merge::{
-    ImportItemOutcome, ImportMergeStrategy, ImportReport, canonicalize_phone, export_contacts_vcf,
-    import_vcf_stream, merge_contact_values,
+    ImportItemOutcome, ImportMergeStrategy, ImportReport, VcfImportRequest, canonicalize_phone,
+    export_contacts_vcf, import_vcf_stream, merge_contact_values,
 };
 pub use learned::{
     AutocompleteCandidate, AutocompleteSource, DEFAULT_AFFINITY_HALF_LIFE_DAYS,

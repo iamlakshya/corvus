@@ -274,18 +274,18 @@ impl WebDavFilesDriver {
             return Err(map_http_status(status, "file_node", &rel, &text));
         }
         let now = Utc::now();
-        Ok(self.build_node(
-            ctx.account_id,
-            &rel,
-            FileNodeKind::Directory,
-            0,
-            None,
-            None,
-            None,
-            None,
-            None,
-            now,
-        ))
+        Ok(self.build_node(WebDavNodeSpec {
+            account_id: ctx.account_id,
+            rel_path: &rel,
+            kind: FileNodeKind::Directory,
+            size_bytes: 0,
+            mime_type: None,
+            blob_sha256: None,
+            etag: None,
+            locked_by: None,
+            lock_expires_at: None,
+            modified_at: now,
+        }))
     }
 
     /// Uploads `body` using `PUT` with optional `If-Match: <etag>` and RFC 4918 `If: (<lock-token>)`.
@@ -361,18 +361,18 @@ impl WebDavFilesDriver {
         }
 
         let now = Utc::now();
-        Ok(self.build_node(
-            ctx.account_id,
-            &rel,
-            FileNodeKind::File,
+        Ok(self.build_node(WebDavNodeSpec {
+            account_id: ctx.account_id,
+            rel_path: &rel,
+            kind: FileNodeKind::File,
             size_bytes,
-            Some(content_type.to_owned()),
-            Some(digest),
-            response_etag,
-            None,
-            None,
-            now,
-        ))
+            mime_type: Some(content_type.to_owned()),
+            blob_sha256: Some(digest),
+            etag: response_etag,
+            locked_by: None,
+            lock_expires_at: None,
+            modified_at: now,
+        }))
     }
 
     /// Executes `MOVE` or `COPY` with strict same-origin `Destination` validation and `Overwrite: F|T`.
@@ -428,32 +428,32 @@ impl WebDavFilesDriver {
         // Probe the destination metadata if possible so callers get fresh ETag/size.
         if let Ok(Some(stat)) = self.stat_node(ctx, &self.root_path, &dst_rel).await {
             let now = Utc::now();
-            return Ok(self.build_node(
-                ctx.account_id,
-                &dst_rel,
-                stat.kind,
-                stat.size_bytes,
-                stat.mime_type,
-                None,
-                stat.etag,
-                stat.locked_by,
-                None,
-                stat.modified_at.unwrap_or(now),
-            ));
+            return Ok(self.build_node(WebDavNodeSpec {
+                account_id: ctx.account_id,
+                rel_path: &dst_rel,
+                kind: stat.kind,
+                size_bytes: stat.size_bytes,
+                mime_type: stat.mime_type,
+                blob_sha256: None,
+                etag: stat.etag,
+                locked_by: stat.locked_by,
+                lock_expires_at: None,
+                modified_at: stat.modified_at.unwrap_or(now),
+            }));
         }
         let now = Utc::now();
-        Ok(self.build_node(
-            ctx.account_id,
-            &dst_rel,
-            FileNodeKind::File,
-            0,
-            None,
-            None,
-            None,
-            None,
-            None,
-            now,
-        ))
+        Ok(self.build_node(WebDavNodeSpec {
+            account_id: ctx.account_id,
+            rel_path: &dst_rel,
+            kind: FileNodeKind::File,
+            size_bytes: 0,
+            mime_type: None,
+            blob_sha256: None,
+            etag: None,
+            locked_by: None,
+            lock_expires_at: None,
+            modified_at: now,
+        }))
     }
 
     /// Acquires an RFC 4918 `LOCK` (`exclusive`/`write` or `shared`/`write`) on `path`.
@@ -643,67 +643,68 @@ impl WebDavFilesDriver {
             .and_then(|s| i64::try_from(s).ok())
             .map(|s| now + Duration::seconds(s));
 
-        Ok(self.build_node(
+        Ok(self.build_node(WebDavNodeSpec {
             account_id,
-            &rel,
-            entry.kind,
-            entry.content_length,
-            entry.content_type.clone(),
-            None,
-            entry.etag.clone(),
-            lock_owner,
-            lock_expires,
-            entry.last_modified.unwrap_or(now),
-        ))
+            rel_path: &rel,
+            kind: entry.kind,
+            size_bytes: entry.content_length,
+            mime_type: entry.content_type.clone(),
+            blob_sha256: None,
+            etag: entry.etag.clone(),
+            locked_by: lock_owner,
+            lock_expires_at: lock_expires,
+            modified_at: entry.last_modified.unwrap_or(now),
+        }))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn build_node(
-        &self,
-        account_id: AccountId,
-        rel_path: &str,
-        kind: FileNodeKind,
-        size_bytes: u64,
-        mime_type: Option<String>,
-        blob_sha256: Option<String>,
-        etag: Option<String>,
-        locked_by: Option<String>,
-        lock_expires_at: Option<DateTime<Utc>>,
-        modified_at: DateTime<Utc>,
-    ) -> FileNode {
-        let space_id = self.space_id(account_id);
-        let id = derive_node_id(account_id, space_id, rel_path);
-        let parent_id = if rel_path == "/" {
+    fn build_node(&self, spec: WebDavNodeSpec<'_>) -> FileNode {
+        let space_id = self.space_id(spec.account_id);
+        let id = derive_node_id(spec.account_id, space_id, spec.rel_path);
+        let parent_id = if spec.rel_path == "/" {
             None
         } else {
-            let parent_path = rel_path
+            let parent_path = spec
+                .rel_path
                 .rsplit_once('/')
                 .map_or("/", |(p, _)| if p.is_empty() { "/" } else { p });
-            Some(derive_node_id(account_id, space_id, parent_path))
+            Some(derive_node_id(spec.account_id, space_id, parent_path))
         };
-        let name = if rel_path == "/" {
+        let name = if spec.rel_path == "/" {
             self.space_name.clone()
         } else {
-            basename(rel_path).to_owned()
+            basename(spec.rel_path).to_owned()
         };
         FileNode {
             id,
             space_id,
-            account_id,
+            account_id: spec.account_id,
             parent_id,
             name,
-            full_path: rel_path.to_owned(),
-            kind,
-            mime_type,
-            size_bytes,
-            blob_sha256,
-            etag,
-            locked_by,
-            lock_expires_at,
-            modified_at,
-            created_at: modified_at,
+            full_path: spec.rel_path.to_owned(),
+            kind: spec.kind,
+            mime_type: spec.mime_type,
+            size_bytes: spec.size_bytes,
+            blob_sha256: spec.blob_sha256,
+            etag: spec.etag,
+            locked_by: spec.locked_by,
+            lock_expires_at: spec.lock_expires_at,
+            modified_at: spec.modified_at,
+            created_at: spec.modified_at,
         }
     }
+}
+
+struct WebDavNodeSpec<'a> {
+    account_id: AccountId,
+    rel_path: &'a str,
+    kind: FileNodeKind,
+    size_bytes: u64,
+    mime_type: Option<String>,
+    blob_sha256: Option<String>,
+    etag: Option<String>,
+    locked_by: Option<String>,
+    lock_expires_at: Option<DateTime<Utc>>,
+    modified_at: DateTime<Utc>,
 }
 
 /// Validates a lock token against RFC 4918 `If:` clause/header injection and builds a `HeaderValue`.
@@ -728,18 +729,11 @@ fn extract_href_path(base_url: &Url, href: &str) -> DriverResult<String> {
         let parsed = Url::parse(href).map_err(|err| DriverError::InvalidInput {
             detail: format!("invalid WebDAV absolute href '{href}': {err}"),
         })?;
-        validate_http_scheme(&parsed)?;
-        let same_scheme = parsed.scheme().eq_ignore_ascii_case(base_url.scheme());
-        let same_host = parsed
-            .host_str()
-            .zip(base_url.host_str())
-            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
-        let same_port = parsed.port_or_known_default() == base_url.port_or_known_default();
-        if !same_scheme || !same_host || !same_port {
-            return Err(DriverError::InvalidInput {
-                detail: format!("WebDAV href '{href}' violates same-origin policy"),
-            });
-        }
+        runtime_net::http_util::validate_same_origin(base_url, &parsed).map_err(|err| {
+            DriverError::InvalidInput {
+                detail: format!("WebDAV href '{href}' rejected: {err}"),
+            }
+        })?;
         Ok(parsed.path().to_owned())
     } else {
         Ok(href.to_owned())

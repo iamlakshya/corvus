@@ -7,11 +7,11 @@ use storage_core::StorageBundle;
 use tokio::io::AsyncReadExt as _;
 
 use crate::drivers::{ConditionalUpload, ExtendedFilesDriver, OverwritePolicy};
-use crate::path::hex_encode;
 use crate::recovery::{
     FileOpWalEntry, MAX_RECONCILE_PROBE_BYTES, ReconcileOutcome, ReconcileResolution, WalOpKind,
     WalOpState, finalize_failed, finalize_reconciled, is_ambiguous_wire_error, load_wal_entry,
 };
+use core_model::hex_encode;
 
 /// Scans all `Uncertain` file operations for `ctx.account_id` (optionally scoped to `space_id`),
 /// probes remote paths (`PROPFIND`/`stat_node`/ETag/size/SHA-256), and deterministically

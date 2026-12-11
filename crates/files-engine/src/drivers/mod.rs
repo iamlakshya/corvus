@@ -17,10 +17,10 @@ use chrono::{DateTime, Utc};
 use core_model::{FileNode, FileNodeKind};
 use drivers_jmap::JmapTokenProvider;
 use engine::{BoxAsyncRead, DriverCtx, DriverError, DriverResult, FilesDriver};
-use futures_util::StreamExt as _;
 use reqwest::header::HeaderValue;
 use reqwest::{Method, StatusCode};
 use runtime_net::NetError;
+use runtime_net::http_util::{self, HttpUtilError};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -200,34 +200,23 @@ pub(crate) async fn read_body_capped(
     max_bytes: usize,
     label: &str,
 ) -> DriverResult<Bytes> {
-    if let Some(cl) = resp.content_length()
-        && cl > max_bytes as u64
-    {
-        return Err(DriverError::InvalidInput {
-            detail: format!("{label} Content-Length ({cl} bytes) exceeds cap ({max_bytes} bytes)"),
-        });
-    }
-    let mut stream = resp.bytes_stream();
-    let mut out = Vec::new();
-    while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res.map_err(|err| DriverError::Transport {
-            detail: format!("failed reading {label}: {err}"),
-        })?;
-        if out.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(DriverError::InvalidInput {
-                detail: format!("{label} exceeded maximum size of {max_bytes} bytes"),
-            });
-        }
-        out.extend_from_slice(&chunk);
-    }
-    Ok(Bytes::from(out))
+    http_util::read_bounded_bytes(resp, max_bytes)
+        .await
+        .map(Bytes::from)
+        .map_err(|err| match err {
+            HttpUtilError::Transport(detail) => DriverError::Transport {
+                detail: format!("failed reading {label}: {detail}"),
+            },
+            other => DriverError::InvalidInput {
+                detail: format!("{label}: {other}"),
+            },
+        })
 }
 
 /// Reads at most 8 KiB of an HTTP error response body as a lossy UTF-8 diagnostic string.
-pub(crate) async fn read_error_snippet(resp: reqwest::Response) -> String {
-    let mut stream = resp.bytes_stream();
+pub(crate) async fn read_error_snippet(mut resp: reqwest::Response) -> String {
     let mut out = Vec::new();
-    while let Some(Ok(chunk)) = stream.next().await {
+    while let Ok(Some(chunk)) = resp.chunk().await {
         let remaining = MAX_ERROR_BODY_BYTES.saturating_sub(out.len());
         let take = chunk.len().min(remaining);
         out.extend_from_slice(&chunk[..take]);
@@ -239,17 +228,10 @@ pub(crate) async fn read_error_snippet(resp: reqwest::Response) -> String {
 }
 
 /// Validates a non-empty HTTP header value, rejecting CR/LF/NUL/control bytes up front.
-pub(crate) fn validate_header_value(raw: &str, label: &str) -> DriverResult<HeaderValue> {
-    if raw.is_empty() {
-        return Err(DriverError::InvalidInput {
-            detail: format!("{label} header value must not be empty"),
-        });
-    }
-    if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return Err(DriverError::InvalidInput {
-            detail: format!("{label} header value contains forbidden control character"),
-        });
-    }
+pub(crate) fn validate_header_value(raw: &str, label: &'static str) -> DriverResult<HeaderValue> {
+    http_util::validate_header_value(label, raw).map_err(|err| DriverError::InvalidInput {
+        detail: err.to_string(),
+    })?;
     HeaderValue::from_str(raw).map_err(|err| DriverError::InvalidInput {
         detail: format!("invalid {label} header value: {err}"),
     })

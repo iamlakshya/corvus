@@ -27,8 +27,9 @@ use crate::drivers::{
 };
 use crate::path::normalize_relative_path;
 use crate::recovery::{
-    ReconcileOutcome, SafeOpOutcome, WalOpKind, execute_safe_delete, execute_safe_move_or_copy,
-    execute_safe_upload, reconcile_uncertain_operations,
+    ReconcileOutcome, SafeOpContext, SafeOpOutcome, SafeTransferRequest, WalOpKind,
+    execute_safe_delete, execute_safe_move_or_copy, execute_safe_upload,
+    reconcile_uncertain_operations,
 };
 
 /// Pre-resolved, policy-enforcing files & attachments service handle bound to a single
@@ -358,17 +359,14 @@ impl ScopedFiles {
         let driver = self.require_extended_driver()?;
         let ctx = self.driver_ctx();
 
-        let outcome = execute_safe_upload(
-            self.engine.storage(),
-            driver.as_ref(),
-            &ctx,
-            space.id,
-            &space.root_path,
-            &norm_path,
-            body,
-            cond,
-        )
-        .await?;
+        let op = SafeOpContext {
+            storage: self.engine.storage(),
+            driver: driver.as_ref(),
+            ctx: &ctx,
+            space_id: space.id,
+            space_remote_id: &space.root_path,
+        };
+        let outcome = execute_safe_upload(&op, &norm_path, body, cond).await?;
 
         if let SafeOpOutcome::Completed { ref result, .. } = outcome {
             self.engine.storage().files.upsert_file_node(result).await?;
@@ -400,17 +398,22 @@ impl ScopedFiles {
         let driver = self.require_extended_driver()?;
         let ctx = self.driver_ctx();
 
+        let op = SafeOpContext {
+            storage: self.engine.storage(),
+            driver: driver.as_ref(),
+            ctx: &ctx,
+            space_id: space.id,
+            space_remote_id: &space.root_path,
+        };
         let outcome = execute_safe_move_or_copy(
-            self.engine.storage(),
-            driver.as_ref(),
-            &ctx,
-            space.id,
-            &space.root_path,
-            WalOpKind::Move,
-            &norm_src,
-            &norm_dst,
-            overwrite,
-            lock_token,
+            &op,
+            SafeTransferRequest {
+                kind: WalOpKind::Move,
+                source_path: &norm_src,
+                dest_path: &norm_dst,
+                overwrite,
+                lock_token,
+            },
         )
         .await?;
 
@@ -443,17 +446,22 @@ impl ScopedFiles {
         let driver = self.require_extended_driver()?;
         let ctx = self.driver_ctx();
 
+        let op = SafeOpContext {
+            storage: self.engine.storage(),
+            driver: driver.as_ref(),
+            ctx: &ctx,
+            space_id: space.id,
+            space_remote_id: &space.root_path,
+        };
         let outcome = execute_safe_move_or_copy(
-            self.engine.storage(),
-            driver.as_ref(),
-            &ctx,
-            space.id,
-            &space.root_path,
-            WalOpKind::Copy,
-            &norm_src,
-            &norm_dst,
-            overwrite,
-            None,
+            &op,
+            SafeTransferRequest {
+                kind: WalOpKind::Copy,
+                source_path: &norm_src,
+                dest_path: &norm_dst,
+                overwrite,
+                lock_token: None,
+            },
         )
         .await?;
 
@@ -488,17 +496,14 @@ impl ScopedFiles {
         let driver = self.require_extended_driver()?;
         let ctx = self.driver_ctx();
 
-        let outcome = execute_safe_delete(
-            self.engine.storage(),
-            driver.as_ref(),
-            &ctx,
-            space.id,
-            &space.root_path,
-            &norm_path,
-            if_match_etag,
-            lock_token,
-        )
-        .await?;
+        let op = SafeOpContext {
+            storage: self.engine.storage(),
+            driver: driver.as_ref(),
+            ctx: &ctx,
+            space_id: space.id,
+            space_remote_id: &space.root_path,
+        };
+        let outcome = execute_safe_delete(&op, &norm_path, if_match_etag, lock_token).await?;
 
         self.audit_allowed("files.delete", "file_node", Some(&norm_path), "files:write")
             .await?;

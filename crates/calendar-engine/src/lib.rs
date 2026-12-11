@@ -26,6 +26,7 @@ pub mod invitations;
 pub mod jscalendar;
 pub mod reminders;
 pub mod rrule;
+mod rrule_parse;
 pub mod service;
 mod service_rsvp;
 
@@ -61,9 +62,9 @@ pub use jscalendar::{
     calendar_event_to_jscalendar, jscalendar_to_calendar_event,
 };
 pub use reminders::{
-    AlarmTrigger, MsOxormdrReminder, ParsedAlarm, acknowledge_alarm_in_ics, apply_reminder_dismiss,
-    apply_reminder_snooze, compute_next_reminders, extract_alarms_from_ics, parse_rfc9074_valarm,
-    snooze_alarm_in_ics,
+    AlarmTrigger, MsOxormdrReminder, ParsedAlarm, ReminderComputeInput, acknowledge_alarm_in_ics,
+    apply_reminder_dismiss, apply_reminder_snooze, compute_next_reminders, extract_alarms_from_ics,
+    parse_rfc9074_valarm, snooze_alarm_in_ics,
 };
 pub use rrule::{
     ByDay, DEFAULT_MAX_ITERATIONS, DEFAULT_MAX_OCCURRENCES, ExpandedOccurrence, ExpansionConfig,

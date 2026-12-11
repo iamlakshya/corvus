@@ -118,19 +118,32 @@ pub fn canonicalize_phone(raw: &str) -> Option<String> {
     }
 }
 
+/// Parameters for [`import_vcf_stream`].
+#[derive(Clone, Copy)]
+pub struct VcfImportRequest<'a> {
+    pub contacts_store: &'a dyn ContactsStore,
+    pub blob_store: Option<&'a dyn BlobCasStore>,
+    pub account_id: AccountId,
+    pub address_book_id: AddressBookId,
+    pub vcf_input: &'a str,
+    pub strategy: ImportMergeStrategy,
+    pub limits: &'a VcardParseLimits,
+    pub now: DateTime<Utc>,
+}
+
 /// Bulk-imports a multi-card vCard 2.1–4.0 `.vcf` stream into `address_book_id` with
 /// deduplication, configurable merge strategy, and EXIF-stripping photo normalization.
-#[allow(clippy::too_many_arguments)]
-pub async fn import_vcf_stream(
-    contacts_store: &dyn ContactsStore,
-    blob_store: Option<&dyn BlobCasStore>,
-    account_id: AccountId,
-    address_book_id: AddressBookId,
-    vcf_input: &str,
-    strategy: ImportMergeStrategy,
-    limits: &VcardParseLimits,
-    now: DateTime<Utc>,
-) -> Result<ImportReport, ContactsError> {
+pub async fn import_vcf_stream(req: VcfImportRequest<'_>) -> Result<ImportReport, ContactsError> {
+    let VcfImportRequest {
+        contacts_store,
+        blob_store,
+        account_id,
+        address_book_id,
+        vcf_input,
+        strategy,
+        limits,
+        now,
+    } = req;
     let docs = VcardDocument::parse_many(vcf_input, limits)?;
     let existing = load_all_contacts_in_book(contacts_store, address_book_id).await?;
     let mut index = DedupIndex::from_contacts(existing);

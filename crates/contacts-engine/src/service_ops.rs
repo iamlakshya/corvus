@@ -13,7 +13,7 @@ use crate::conflicts::{
     ConflictResolutionStrategy, ThreeWayMergeOutcome, apply_resolution, three_way_merge,
 };
 use crate::import_merge::{
-    ImportMergeStrategy, ImportReport, export_contacts_vcf, import_vcf_stream,
+    ImportMergeStrategy, ImportReport, VcfImportRequest, export_contacts_vcf, import_vcf_stream,
     load_all_contacts_in_book,
 };
 use crate::learned::{
@@ -24,10 +24,6 @@ use crate::service::ScopedContacts;
 use crate::vcard::{VcardParseLimits, VcardVersion};
 
 impl ScopedContacts {
-    // ---------------------------------------------------------------------
-    // ETag 412 Conflict Handling & Resolution
-    // ---------------------------------------------------------------------
-
     /// Reconciles an HTTP `412 Precondition Failed` ETag divergence via three-way merge.
     ///
     /// - If edits are disjoint, persists the auto-merged contact with `has_conflict = false`.
@@ -190,10 +186,6 @@ impl ScopedContacts {
         Ok(resolved)
     }
 
-    // ---------------------------------------------------------------------
-    // Photos (EXIF-Stripped <= 1600px JPEG via mime-context + BlobCasStore)
-    // ---------------------------------------------------------------------
-
     pub async fn set_contact_photo(
         &self,
         contact_id: ContactId,
@@ -255,10 +247,6 @@ impl ScopedContacts {
         let bytes = self.engine.storage().blobs.get_bytes(&sha256).await?;
         Ok(bytes)
     }
-
-    // ---------------------------------------------------------------------
-    // Learned Contacts, Autocomplete & Promotion
-    // ---------------------------------------------------------------------
 
     pub async fn ingest_mail_interactions(
         &self,
@@ -349,10 +337,6 @@ impl ScopedContacts {
         Ok(saved)
     }
 
-    // ---------------------------------------------------------------------
-    // vCard 2.1–4.0 Import / Export
-    // ---------------------------------------------------------------------
-
     pub async fn import_vcf(
         &self,
         address_book_id: AddressBookId,
@@ -378,16 +362,17 @@ impl ScopedContacts {
         }
 
         let now = Utc::now();
-        let report = import_vcf_stream(
-            self.engine.storage().contacts.as_ref(),
-            Some(self.engine.storage().blobs.as_ref()),
-            self.account.id,
+        let limits = VcardParseLimits::default();
+        let report = import_vcf_stream(VcfImportRequest {
+            contacts_store: self.engine.storage().contacts.as_ref(),
+            blob_store: Some(self.engine.storage().blobs.as_ref()),
+            account_id: self.account.id,
             address_book_id,
             vcf_input,
             strategy,
-            &VcardParseLimits::default(),
+            limits: &limits,
             now,
-        )
+        })
         .await?;
 
         if strategy != ImportMergeStrategy::Preview {

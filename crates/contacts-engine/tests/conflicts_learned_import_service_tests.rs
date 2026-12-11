@@ -10,8 +10,8 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use chrono::{Duration, Utc};
 use contacts_engine::{
     AutocompleteSource, ConflictResolutionStrategy, CreateAddressBookInput, ImportMergeStrategy,
-    ScopedContacts, ThreeWayMergeOutcome, VcardParseLimits, VcardVersion, apply_resolution,
-    compute_decayed_affinity, import_vcf_stream, ingest_mail_interactions,
+    ScopedContacts, ThreeWayMergeOutcome, VcardParseLimits, VcardVersion, VcfImportRequest,
+    apply_resolution, compute_decayed_affinity, import_vcf_stream, ingest_mail_interactions,
     is_ignored_automated_address, rank_autocomplete_candidates, three_way_merge,
 };
 use core_model::{
@@ -267,16 +267,17 @@ async fn bulk_vcf_multi_version_import_dedup_merge_and_photo_normalization() {
     );
 
     // 1. Preview mode must not mutate the store.
-    let preview = import_vcf_stream(
-        &store,
-        Some(&store),
-        acc,
-        book,
-        &multi_vcf,
-        ImportMergeStrategy::Preview,
-        &VcardParseLimits::default(),
+    let limits = VcardParseLimits::default();
+    let preview = import_vcf_stream(VcfImportRequest {
+        contacts_store: &store,
+        blob_store: Some(&store),
+        account_id: acc,
+        address_book_id: book,
+        vcf_input: &multi_vcf,
+        strategy: ImportMergeStrategy::Preview,
+        limits: &limits,
         now,
-    )
+    })
     .await
     .unwrap();
     assert_eq!(preview.total_cards, 3);
@@ -293,16 +294,16 @@ async fn bulk_vcf_multi_version_import_dedup_merge_and_photo_normalization() {
     );
 
     // 2. MergeValues merges Card 0 into existing Ada and creates Babbage (with normalized photo in CAS) + Hopper.
-    let merged = import_vcf_stream(
-        &store,
-        Some(&store),
-        acc,
-        book,
-        &multi_vcf,
-        ImportMergeStrategy::MergeValues,
-        &VcardParseLimits::default(),
+    let merged = import_vcf_stream(VcfImportRequest {
+        contacts_store: &store,
+        blob_store: Some(&store),
+        account_id: acc,
+        address_book_id: book,
+        vcf_input: &multi_vcf,
+        strategy: ImportMergeStrategy::MergeValues,
+        limits: &limits,
         now,
-    )
+    })
     .await
     .unwrap();
     assert_eq!(merged.total_cards, 3);
@@ -328,16 +329,16 @@ async fn bulk_vcf_multi_version_import_dedup_merge_and_photo_normalization() {
     assert!(!jpeg_contains_app_metadata(&cas_bytes));
 
     // 3. Skip mode skips all 3 already-imported contacts.
-    let skipped = import_vcf_stream(
-        &store,
-        Some(&store),
-        acc,
-        book,
-        &multi_vcf,
-        ImportMergeStrategy::Skip,
-        &VcardParseLimits::default(),
+    let skipped = import_vcf_stream(VcfImportRequest {
+        contacts_store: &store,
+        blob_store: Some(&store),
+        account_id: acc,
+        address_book_id: book,
+        vcf_input: &multi_vcf,
+        strategy: ImportMergeStrategy::Skip,
+        limits: &limits,
         now,
-    )
+    })
     .await
     .unwrap();
     assert_eq!(skipped.skipped, 3);
@@ -345,16 +346,16 @@ async fn bulk_vcf_multi_version_import_dedup_merge_and_photo_normalization() {
 
     // 4. Overwrite mode matches existing contact by canonical phone number and overwrites fields.
     let phone_dup_vcf = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:different-uid-999\r\nFN:Ada Overwritten\r\nTEL:+44-20-7946-0958\r\nEND:VCARD\r\n";
-    let overwritten = import_vcf_stream(
-        &store,
-        None,
-        acc,
-        book,
-        phone_dup_vcf,
-        ImportMergeStrategy::Overwrite,
-        &VcardParseLimits::default(),
+    let overwritten = import_vcf_stream(VcfImportRequest {
+        contacts_store: &store,
+        blob_store: None,
+        account_id: acc,
+        address_book_id: book,
+        vcf_input: phone_dup_vcf,
+        strategy: ImportMergeStrategy::Overwrite,
+        limits: &limits,
         now,
-    )
+    })
     .await
     .unwrap();
     assert_eq!(overwritten.overwritten, 1);
@@ -369,16 +370,16 @@ async fn bulk_vcf_multi_version_import_dedup_merge_and_photo_normalization() {
     );
 
     // 5. Duplicate mode always creates a brand-new contact even on duplicate match.
-    let duped = import_vcf_stream(
-        &store,
-        None,
-        acc,
-        book,
-        phone_dup_vcf,
-        ImportMergeStrategy::Duplicate,
-        &VcardParseLimits::default(),
+    let duped = import_vcf_stream(VcfImportRequest {
+        contacts_store: &store,
+        blob_store: None,
+        account_id: acc,
+        address_book_id: book,
+        vcf_input: phone_dup_vcf,
+        strategy: ImportMergeStrategy::Duplicate,
+        limits: &limits,
         now,
-    )
+    })
     .await
     .unwrap();
     assert_eq!(duped.created, 1);

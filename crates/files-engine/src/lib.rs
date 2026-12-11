@@ -18,6 +18,7 @@
 //! - [`ScopedFiles`] policy-enforcing orchestrator with append-only audit logging.
 
 pub mod attachment_drive;
+mod attachment_virtual;
 pub mod drivers;
 pub mod path;
 pub mod recovery;
@@ -25,6 +26,7 @@ mod recovery_reconcile;
 pub mod service;
 mod service_policy;
 pub mod text_extract;
+mod text_extract_eml;
 
 pub use attachment_drive::{
     AttachmentIndexReport, AttachmentSearchHit, AttachmentSearchRequest, MailAttachmentDrive,
@@ -44,9 +46,9 @@ pub use path::{
 };
 pub use recovery::{
     FILE_OP_WAL_TYPE, FileOpWalEntry, MAX_RECONCILE_PROBE_BYTES, ReconcileOutcome,
-    ReconcileResolution, SafeOpOutcome, WalOpKind, WalOpState, execute_safe_delete,
-    execute_safe_move_or_copy, execute_safe_upload, is_ambiguous_wire_error, load_wal_entry,
-    reconcile_uncertain_operations,
+    ReconcileResolution, SafeOpContext, SafeOpOutcome, SafeTransferRequest, WalOpKind, WalOpState,
+    execute_safe_delete, execute_safe_move_or_copy, execute_safe_upload, is_ambiguous_wire_error,
+    load_wal_entry, reconcile_uncertain_operations,
 };
 pub use service::ScopedFiles;
 pub use text_extract::{

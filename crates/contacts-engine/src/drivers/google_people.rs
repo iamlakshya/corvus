@@ -30,9 +30,10 @@ use crate::drivers::google_people_model::{
 };
 
 use crate::drivers::{
-    ContactsAuth, ContactsHttpTransport, MAX_API_RESPONSE_BYTES, RuntimeNetContactsTransport,
-    append_path_segments, ensure_same_origin, map_http_status, read_bounded_bytes,
-    sanitize_error_detail, send_authenticated, validate_http_url, validate_path_segment,
+    AuthHttpRequest, ContactsAuth, ContactsHttpTransport, MAX_API_RESPONSE_BYTES,
+    RuntimeNetContactsTransport, append_path_segments, ensure_same_origin, map_http_status,
+    read_bounded_bytes, sanitize_error_detail, send_authenticated, validate_http_url,
+    validate_path_segment,
 };
 
 const DEFAULT_PEOPLE_BASE_URL: &str = "https://people.googleapis.com";
@@ -278,10 +279,12 @@ impl GooglePeopleDriver {
             &self.auth,
             &self.endpoint_key,
             ctx,
-            Method::PATCH,
-            &url,
-            &[("Content-Type", "application/json")],
-            Some(Bytes::from(body)),
+            AuthHttpRequest {
+                method: Method::PATCH,
+                url: &url,
+                headers: &[("Content-Type", "application/json")],
+                body: Some(Bytes::from(body)),
+            },
         )
         .await?;
 
@@ -364,10 +367,12 @@ impl GooglePeopleDriver {
                 &self.auth,
                 &self.endpoint_key,
                 ctx,
-                Method::GET,
-                &url,
-                &[],
-                None,
+                AuthHttpRequest {
+                    method: Method::GET,
+                    url: &url,
+                    headers: &[],
+                    body: None,
+                },
             )
             .await
             .map_err(ConnectionsFetchErr::Driver)?;
@@ -465,10 +470,12 @@ impl GooglePeopleDriver {
             &self.auth,
             &self.endpoint_key,
             ctx,
-            method,
-            url,
-            &headers,
-            body,
+            AuthHttpRequest {
+                method,
+                url,
+                headers: &headers,
+                body,
+            },
         )
         .await?;
         let status = resp.status();

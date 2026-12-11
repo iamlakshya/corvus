@@ -30,8 +30,9 @@ pub use crate::drivers::jscontact::{
 };
 
 use crate::drivers::{
-    ContactsAuth, ContactsHttpTransport, MAX_API_RESPONSE_BYTES, RuntimeNetContactsTransport,
-    ensure_same_origin, map_http_status, read_bounded_bytes, send_authenticated, validate_http_url,
+    AuthHttpRequest, ContactsAuth, ContactsHttpTransport, MAX_API_RESPONSE_BYTES,
+    RuntimeNetContactsTransport, ensure_same_origin, map_http_status, read_bounded_bytes,
+    send_authenticated, validate_http_url,
 };
 
 pub const CAPABILITY_CORE: &str = "urn:ietf:params:jmap:core";
@@ -175,10 +176,12 @@ impl JmapContactsDriver {
             &self.auth,
             &self.endpoint_key,
             ctx,
-            Method::GET,
-            &self.session_url,
-            &[("Accept", "application/json")],
-            None,
+            AuthHttpRequest {
+                method: Method::GET,
+                url: &self.session_url,
+                headers: &[("Accept", "application/json")],
+                body: None,
+            },
         )
         .await?;
         let status = resp.status();
@@ -433,10 +436,12 @@ impl JmapContactsDriver {
             &self.auth,
             &self.endpoint_key,
             ctx,
-            Method::POST,
-            api_url,
-            &[("Content-Type", "application/json")],
-            Some(Bytes::from(body)),
+            AuthHttpRequest {
+                method: Method::POST,
+                url: api_url,
+                headers: &[("Content-Type", "application/json")],
+                body: Some(Bytes::from(body)),
+            },
         )
         .await?;
         let status = resp.status();

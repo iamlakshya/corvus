@@ -161,18 +161,33 @@ pub const fn is_ambiguous_wire_error(err: &DriverError) -> bool {
     )
 }
 
+/// Shared execution context for crash-safe WAL file mutations.
+#[derive(Clone, Copy)]
+pub struct SafeOpContext<'a> {
+    pub storage: &'a StorageBundle,
+    pub driver: &'a dyn ExtendedFilesDriver,
+    pub ctx: &'a DriverCtx,
+    pub space_id: FileSpaceId,
+    pub space_remote_id: &'a str,
+}
+
+/// Transfer parameters for [`execute_safe_move_or_copy`].
+#[derive(Debug, Clone, Copy)]
+pub struct SafeTransferRequest<'a> {
+    pub kind: WalOpKind,
+    pub source_path: &'a str,
+    pub dest_path: &'a str,
+    pub overwrite: OverwritePolicy,
+    pub lock_token: Option<&'a str>,
+}
+
 /// Executes a crash-safe upload:
 /// 1. Stages payload into `BlobCasStore` (computing SHA-256 & byte size)
 /// 2. Persists `Pending` WAL entry in `WorkflowAndLeaseStore` + `FilesStore`
 /// 3. Transitions to `Dispatched` (claimed automation) before hitting the wire
 /// 4. On success -> `Reconciled`; on mid-wire drop -> `Uncertain` (`AutomationState::MaybeSent`)
-#[allow(clippy::too_many_arguments)]
 pub async fn execute_safe_upload(
-    storage: &StorageBundle,
-    driver: &dyn ExtendedFilesDriver,
-    ctx: &DriverCtx,
-    space_id: FileSpaceId,
-    space_remote_id: &str,
+    op: &SafeOpContext<'_>,
     path: &str,
     body: Bytes,
     cond: &ConditionalUpload,
@@ -185,7 +200,7 @@ pub async fn execute_safe_upload(
         });
     }
     let size_bytes = body.len() as u64;
-    let blob_meta = storage.blobs.put_bytes(body.clone()).await?;
+    let blob_meta = op.storage.blobs.put_bytes(body.clone()).await?;
     let payload_sha256 = blob_meta.sha256;
 
     // Capture pre-operation ETag if not explicitly supplied (and not create-only `If-None-Match: *`)
@@ -195,8 +210,9 @@ pub async fn execute_safe_upload(
     } else {
         match &cond.if_match_etag {
             Some(etag) => Some(etag.clone()),
-            None => driver
-                .stat_node(ctx, space_remote_id, &norm_path)
+            None => op
+                .driver
+                .stat_node(op.ctx, op.space_remote_id, &norm_path)
                 .await
                 .ok()
                 .flatten()
@@ -207,9 +223,9 @@ pub async fn execute_safe_upload(
     let now = Utc::now();
     let mut wal = FileOpWalEntry {
         op_id: format!("fop_{}", uuid::Uuid::now_v7()),
-        account_id: ctx.account_id,
-        space_id,
-        space_remote_id: space_remote_id.to_owned(),
+        account_id: op.ctx.account_id,
+        space_id: op.space_id,
+        space_remote_id: op.space_remote_id.to_owned(),
         kind: WalOpKind::Upload,
         state: WalOpState::Pending,
         source_path: None,
@@ -227,58 +243,40 @@ pub async fn execute_safe_upload(
         updated_at: now,
     };
 
-    let claim_token = persist_pending_and_dispatch(storage, &mut wal).await?;
-
-    match driver
-        .upload_bytes_conditional(ctx, space_remote_id, &norm_path, body, cond)
-        .await
-    {
-        Ok(node) => {
-            wal.reconciled_etag = node.etag.clone();
-            mark_reconciled(storage, &mut wal, &claim_token, Some(size_bytes)).await?;
-            Ok(SafeOpOutcome::Completed { wal, result: node })
-        }
-        Err(err) if is_ambiguous_wire_error(&err) => {
-            mark_uncertain(storage, &mut wal, &claim_token, &err.to_string()).await?;
-            Ok(SafeOpOutcome::Uncertain { wal })
-        }
-        Err(err) => {
-            mark_failed(storage, &mut wal, &claim_token, &err.to_string()).await?;
-            Err(CorvusError::from(err))
-        }
-    }
+    let claim_token = persist_pending_and_dispatch(op.storage, &mut wal).await?;
+    let wire_res = op
+        .driver
+        .upload_bytes_conditional(op.ctx, op.space_remote_id, &norm_path, body, cond)
+        .await;
+    finalize_wire_outcome(op.storage, wal, &claim_token, wire_res, |node| {
+        (node.etag.clone(), Some(size_bytes))
+    })
+    .await
 }
 
 /// Executes a crash-safe `MOVE` or `COPY` with durable pre-op ETag capture and `Uncertain` parking.
-#[allow(clippy::too_many_arguments)]
 pub async fn execute_safe_move_or_copy(
-    storage: &StorageBundle,
-    driver: &dyn ExtendedFilesDriver,
-    ctx: &DriverCtx,
-    space_id: FileSpaceId,
-    space_remote_id: &str,
-    kind: WalOpKind,
-    source_path: &str,
-    dest_path: &str,
-    overwrite: OverwritePolicy,
-    lock_token: Option<&str>,
+    op: &SafeOpContext<'_>,
+    req: SafeTransferRequest<'_>,
 ) -> Result<SafeOpOutcome<FileNode>, CorvusError> {
-    if !matches!(kind, WalOpKind::Move | WalOpKind::Copy) {
+    if !matches!(req.kind, WalOpKind::Move | WalOpKind::Copy) {
         return Err(CorvusError::Validation {
             code: "files.invalid_wal_kind".to_owned(),
             detail: "execute_safe_move_or_copy requires Move or Copy".to_owned(),
         });
     }
-    let norm_src = normalize_relative_path(source_path)?;
-    let norm_dst = normalize_relative_path(dest_path)?;
+    let norm_src = normalize_relative_path(req.source_path)?;
+    let norm_dst = normalize_relative_path(req.dest_path)?;
 
-    let src_stat = driver
-        .stat_node(ctx, space_remote_id, &norm_src)
+    let src_stat = op
+        .driver
+        .stat_node(op.ctx, op.space_remote_id, &norm_src)
         .await
         .ok()
         .flatten();
-    let dst_stat = driver
-        .stat_node(ctx, space_remote_id, &norm_dst)
+    let dst_stat = op
+        .driver
+        .stat_node(op.ctx, op.space_remote_id, &norm_dst)
         .await
         .ok()
         .flatten();
@@ -286,10 +284,10 @@ pub async fn execute_safe_move_or_copy(
     let now = Utc::now();
     let mut wal = FileOpWalEntry {
         op_id: format!("fop_{}", uuid::Uuid::now_v7()),
-        account_id: ctx.account_id,
-        space_id,
-        space_remote_id: space_remote_id.to_owned(),
-        kind,
+        account_id: op.ctx.account_id,
+        space_id: op.space_id,
+        space_remote_id: op.space_remote_id.to_owned(),
+        kind: req.kind,
         state: WalOpState::Pending,
         source_path: Some(norm_src.clone()),
         target_path: norm_dst.clone(),
@@ -298,67 +296,50 @@ pub async fn execute_safe_move_or_copy(
         expected_size_bytes: src_stat.as_ref().map(|s| s.size_bytes),
         pre_op_source_etag: src_stat.and_then(|s| s.etag),
         pre_op_target_etag: dst_stat.and_then(|s| s.etag),
-        overwrite,
-        lock_token: lock_token.map(ToOwned::to_owned),
+        overwrite: req.overwrite,
+        lock_token: req.lock_token.map(ToOwned::to_owned),
         reconciled_etag: None,
         last_error: None,
         created_at: now,
         updated_at: now,
     };
 
-    let claim_token = persist_pending_and_dispatch(storage, &mut wal).await?;
-
-    let wire_res = match kind {
+    let claim_token = persist_pending_and_dispatch(op.storage, &mut wal).await?;
+    let wire_res = match req.kind {
         WalOpKind::Move => {
-            driver
+            op.driver
                 .move_node(
-                    ctx,
-                    space_remote_id,
+                    op.ctx,
+                    op.space_remote_id,
                     &norm_src,
                     &norm_dst,
-                    overwrite,
-                    lock_token,
+                    req.overwrite,
+                    req.lock_token,
                 )
                 .await
         }
         WalOpKind::Copy => {
-            driver
-                .copy_node(ctx, space_remote_id, &norm_src, &norm_dst, overwrite)
+            op.driver
+                .copy_node(
+                    op.ctx,
+                    op.space_remote_id,
+                    &norm_src,
+                    &norm_dst,
+                    req.overwrite,
+                )
                 .await
         }
-        _ => {
-            return Err(CorvusError::Validation {
-                code: "files.invalid_wal_kind".to_owned(),
-                detail: "execute_safe_move_or_copy requires Move or Copy".to_owned(),
-            });
-        }
+        _ => unreachable!("validated Move or Copy above"),
     };
-
-    match wire_res {
-        Ok(node) => {
-            wal.reconciled_etag = node.etag.clone();
-            mark_reconciled(storage, &mut wal, &claim_token, Some(node.size_bytes)).await?;
-            Ok(SafeOpOutcome::Completed { wal, result: node })
-        }
-        Err(err) if is_ambiguous_wire_error(&err) => {
-            mark_uncertain(storage, &mut wal, &claim_token, &err.to_string()).await?;
-            Ok(SafeOpOutcome::Uncertain { wal })
-        }
-        Err(err) => {
-            mark_failed(storage, &mut wal, &claim_token, &err.to_string()).await?;
-            Err(CorvusError::from(err))
-        }
-    }
+    finalize_wire_outcome(op.storage, wal, &claim_token, wire_res, |node| {
+        (node.etag.clone(), Some(node.size_bytes))
+    })
+    .await
 }
 
 /// Executes a crash-safe `DELETE` with durable pre-op ETag capture and `Uncertain` parking.
-#[allow(clippy::too_many_arguments)]
 pub async fn execute_safe_delete(
-    storage: &StorageBundle,
-    driver: &dyn ExtendedFilesDriver,
-    ctx: &DriverCtx,
-    space_id: FileSpaceId,
-    space_remote_id: &str,
+    op: &SafeOpContext<'_>,
     path: &str,
     if_match_etag: Option<&str>,
     lock_token: Option<&str>,
@@ -366,8 +347,9 @@ pub async fn execute_safe_delete(
     let norm_path = normalize_relative_path(path)?;
     let pre_target_etag = match if_match_etag {
         Some(etag) => Some(etag.to_owned()),
-        None => driver
-            .stat_node(ctx, space_remote_id, &norm_path)
+        None => op
+            .driver
+            .stat_node(op.ctx, op.space_remote_id, &norm_path)
             .await
             .ok()
             .flatten()
@@ -377,9 +359,9 @@ pub async fn execute_safe_delete(
     let now = Utc::now();
     let mut wal = FileOpWalEntry {
         op_id: format!("fop_{}", uuid::Uuid::now_v7()),
-        account_id: ctx.account_id,
-        space_id,
-        space_remote_id: space_remote_id.to_owned(),
+        account_id: op.ctx.account_id,
+        space_id: op.space_id,
+        space_remote_id: op.space_remote_id.to_owned(),
         kind: WalOpKind::Delete,
         state: WalOpState::Pending,
         source_path: None,
@@ -397,22 +379,40 @@ pub async fn execute_safe_delete(
         updated_at: now,
     };
 
-    let claim_token = persist_pending_and_dispatch(storage, &mut wal).await?;
+    let claim_token = persist_pending_and_dispatch(op.storage, &mut wal).await?;
+    let wire_res = op
+        .driver
+        .delete_node_conditional(
+            op.ctx,
+            op.space_remote_id,
+            &norm_path,
+            if_match_etag,
+            lock_token,
+        )
+        .await;
+    finalize_wire_outcome(op.storage, wal, &claim_token, wire_res, |()| (None, None)).await
+}
 
-    match driver
-        .delete_node_conditional(ctx, space_remote_id, &norm_path, if_match_etag, lock_token)
-        .await
-    {
-        Ok(()) => {
-            mark_reconciled(storage, &mut wal, &claim_token, None).await?;
-            Ok(SafeOpOutcome::Completed { wal, result: () })
+async fn finalize_wire_outcome<T>(
+    storage: &StorageBundle,
+    mut wal: FileOpWalEntry,
+    claim_token: &str,
+    wire_res: Result<T, DriverError>,
+    extract_meta: impl FnOnce(&T) -> (Option<String>, Option<u64>),
+) -> Result<SafeOpOutcome<T>, CorvusError> {
+    match wire_res {
+        Ok(result) => {
+            let (etag, bytes) = extract_meta(&result);
+            wal.reconciled_etag = etag;
+            mark_reconciled(storage, &mut wal, claim_token, bytes).await?;
+            Ok(SafeOpOutcome::Completed { wal, result })
         }
         Err(err) if is_ambiguous_wire_error(&err) => {
-            mark_uncertain(storage, &mut wal, &claim_token, &err.to_string()).await?;
+            mark_uncertain(storage, &mut wal, claim_token, &err.to_string()).await?;
             Ok(SafeOpOutcome::Uncertain { wal })
         }
         Err(err) => {
-            mark_failed(storage, &mut wal, &claim_token, &err.to_string()).await?;
+            mark_failed(storage, &mut wal, claim_token, &err.to_string()).await?;
             Err(CorvusError::from(err))
         }
     }

@@ -18,8 +18,6 @@
 //! payloads so recurring masters, detached exceptions, and emailed `.ics` invites
 //! always converge on the exact same `series_uid`.
 
-use std::fmt::Write as _;
-
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use chrono::{Datelike, NaiveDate};
@@ -198,9 +196,7 @@ const fn hex_nibble(b: u8) -> Option<u8> {
 }
 
 fn encode_upper_hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        let _ = write!(out, "{b:02X}");
-    }
+    let mut out = core_model::hex_encode(bytes);
+    out.make_ascii_uppercase();
     out
 }

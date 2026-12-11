@@ -63,10 +63,6 @@ impl ScopedContacts {
         self.effective
     }
 
-    // ---------------------------------------------------------------------
-    // Address Books
-    // ---------------------------------------------------------------------
-
     pub async fn list_address_books(&self) -> Result<Vec<AddressBook>, CorvusError> {
         self.require_read("contacts.address_books.list", "address_book", None)
             .await?;
@@ -144,10 +140,6 @@ impl ScopedContacts {
         .await?;
         Ok(deleted)
     }
-
-    // ---------------------------------------------------------------------
-    // Saved Contacts CRUD & Driver Sync
-    // ---------------------------------------------------------------------
 
     pub async fn list_contacts(
         &self,
@@ -374,10 +366,6 @@ impl ScopedContacts {
             .await?;
         Ok(batch)
     }
-
-    // ---------------------------------------------------------------------
-    // Internal Policy, Ownership & Audit Guards
-    // ---------------------------------------------------------------------
 
     pub(crate) async fn load_owned_book(
         &self,

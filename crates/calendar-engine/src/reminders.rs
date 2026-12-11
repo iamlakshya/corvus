@@ -107,20 +107,35 @@ pub fn extract_alarms_from_ics(raw_ics: &str) -> CalendarResult<Vec<ParsedAlarm>
     Ok(out)
 }
 
+/// Input parameters for [`compute_next_reminders`].
+#[derive(Debug, Clone, Copy)]
+pub struct ReminderComputeInput<'a> {
+    pub event: &'a CalendarEvent,
+    pub alarms: &'a [ParsedAlarm],
+    pub exdates: &'a [DateTime<Utc>],
+    pub rdates: &'a [DateTime<Utc>],
+    pub overrides: &'a [EventOccurrenceOverride],
+    pub window_start: DateTime<Utc>,
+    pub window_end: DateTime<Utc>,
+    pub now: DateTime<Utc>,
+}
+
 /// Computes next due [`EventReminder`] triggers across expanded recurring occurrences
 /// within `[window_start, window_end]`, respecting RFC 9074 `ACKNOWLEDGED` timestamps
 /// and `RELATED-TO;RELTYPE=SNOOZE` child alarms.
-#[allow(clippy::too_many_arguments)]
 pub fn compute_next_reminders(
-    event: &CalendarEvent,
-    alarms: &[ParsedAlarm],
-    exdates: &[DateTime<Utc>],
-    rdates: &[DateTime<Utc>],
-    overrides: &[EventOccurrenceOverride],
-    window_start: DateTime<Utc>,
-    window_end: DateTime<Utc>,
-    now: DateTime<Utc>,
+    input: &ReminderComputeInput<'_>,
 ) -> CalendarResult<Vec<EventReminder>> {
+    let ReminderComputeInput {
+        event,
+        alarms,
+        exdates,
+        rdates,
+        overrides,
+        window_start,
+        window_end,
+        now,
+    } = *input;
     // Expand slightly past window_end to catch relative pre-start alarms whose
     // occurrence starts after window_end but whose trigger fires inside the window.
     let max_lead = alarms

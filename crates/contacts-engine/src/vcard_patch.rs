@@ -44,31 +44,15 @@ pub fn patch_vcard(
         .to_saved_contact(target.account_id, target.address_book_id, Utc::now())?
         .contact;
 
-    let version = original.version;
-    let le = &original.line_ending;
+    let mut buf = VcardPatchBuffer::new(original);
     let mut changed_properties: Vec<String> = Vec::new();
 
-    // Indexed slots mirroring `original.lines`: `Some(raw_text)` keeps/replaces the line,
-    // `None` deletes it. Newly added properties are appended right before `END:VCARD`.
-    let mut slots: Vec<Option<String>> = original
-        .lines
-        .iter()
-        .map(|l| Some(l.raw_text.clone()))
-        .collect();
-    let mut insertions: Vec<String> = Vec::new();
-
     if baseline.full_name != target.full_name {
-        let new_line = fold_vcard_line(
-            &format!("FN:{}", escape_vcard_value(&target.full_name, version)),
-            le,
-        );
-        replace_or_insert_single(
-            &original.lines,
-            &mut slots,
-            &mut insertions,
-            "FN",
-            Some(new_line),
-        );
+        let new_line = buf.fold(&format!(
+            "FN:{}",
+            escape_vcard_value(&target.full_name, buf.version)
+        ));
+        buf.replace_or_insert_single("FN", Some(new_line));
         changed_properties.push("FN".to_owned());
     }
 
@@ -76,24 +60,15 @@ pub fn patch_vcard(
         let replacement = if target.family_name.is_some() || target.given_name.is_some() {
             let fam = target.family_name.as_deref().unwrap_or("");
             let giv = target.given_name.as_deref().unwrap_or("");
-            Some(fold_vcard_line(
-                &format!(
-                    "N:{};{};;;",
-                    escape_vcard_value(fam, version),
-                    escape_vcard_value(giv, version)
-                ),
-                le,
-            ))
+            Some(buf.fold(&format!(
+                "N:{};{};;;",
+                escape_vcard_value(fam, buf.version),
+                escape_vcard_value(giv, buf.version)
+            )))
         } else {
             None
         };
-        replace_or_insert_single(
-            &original.lines,
-            &mut slots,
-            &mut insertions,
-            "N",
-            replacement,
-        );
+        buf.replace_or_insert_single("N", replacement);
         changed_properties.push("N".to_owned());
     }
 
@@ -105,18 +80,12 @@ pub fn patch_vcard(
     ] {
         if base_val != target_val {
             let replacement = target_val.as_deref().map(|v| {
-                fold_vcard_line(
-                    &format!("{prop_name}:{}", escape_vcard_value(v, version)),
-                    le,
-                )
+                buf.fold(&format!(
+                    "{prop_name}:{}",
+                    escape_vcard_value(v, buf.version)
+                ))
             });
-            replace_or_insert_single(
-                &original.lines,
-                &mut slots,
-                &mut insertions,
-                prop_name,
-                replacement,
-            );
+            buf.replace_or_insert_single(prop_name, replacement);
             changed_properties.push(prop_name.to_owned());
         }
     }
@@ -128,23 +97,16 @@ pub fn patch_vcard(
             let joined = target
                 .groups
                 .iter()
-                .map(|g| escape_vcard_value(g, version))
+                .map(|g| escape_vcard_value(g, buf.version))
                 .collect::<Vec<_>>()
                 .join(",");
-            Some(fold_vcard_line(&format!("CATEGORIES:{joined}"), le))
+            Some(buf.fold(&format!("CATEGORIES:{joined}")))
         };
-        replace_or_insert_single(
-            &original.lines,
-            &mut slots,
-            &mut insertions,
-            "CATEGORIES",
-            replacement,
-        );
+        buf.replace_or_insert_single("CATEGORIES", replacement);
         changed_properties.push("CATEGORIES".to_owned());
     }
 
     let group_labels = collect_group_labels(&original.lines);
-    let mut removed_groups: HashSet<String> = HashSet::new();
     for (kind, prop_name) in [
         (ContactValueKind::Email, "EMAIL"),
         (ContactValueKind::Phone, "TEL"),
@@ -159,46 +121,12 @@ pub fn patch_vcard(
             target.values.iter().filter(|v| v.kind == kind).collect();
 
         if !value_slices_equal(&base_vals, &target_vals) {
-            patch_multi_valued_property(
-                &original.lines,
-                &group_labels,
-                &mut slots,
-                &mut insertions,
-                &mut removed_groups,
-                prop_name,
-                &target_vals,
-                version,
-                le,
-            );
+            buf.patch_multi_valued(&group_labels, prop_name, &target_vals);
             changed_properties.push(prop_name.to_owned());
         }
     }
 
-    // Remove orphaned `ITEMn.X-ABLabel` lines ONLY if every paired property in that
-    // group was removed or replaced with an ungrouped line (no untouched original line
-    // in that group still survives verbatim).
-    if !removed_groups.is_empty() {
-        let surviving_groups: HashSet<String> = original
-            .lines
-            .iter()
-            .enumerate()
-            .filter(|(idx, l)| {
-                l.name != "X-ABLABEL" && slots[*idx].as_deref() == Some(l.raw_text.as_str())
-            })
-            .filter_map(|(_, l)| l.group.as_ref().map(|g| g.to_ascii_uppercase()))
-            .collect();
-
-        for (idx, line) in original.lines.iter().enumerate() {
-            if line.name == "X-ABLABEL"
-                && let Some(group) = &line.group
-            {
-                let upper = group.to_ascii_uppercase();
-                if removed_groups.contains(&upper) && !surviving_groups.contains(&upper) {
-                    slots[idx] = None;
-                }
-            }
-        }
-    }
+    buf.prune_orphaned_group_labels();
 
     let mut photo_shrunk = None;
     if let Some(raw_photo) = new_photo_bytes {
@@ -207,19 +135,13 @@ pub fn patch_vcard(
                 detail: err.to_string(),
             }
         })?;
-        let line_str = fold_vcard_line(&format_photo_line(&shrunk.bytes, version), le);
-        replace_or_insert_single(
-            &original.lines,
-            &mut slots,
-            &mut insertions,
-            "PHOTO",
-            Some(line_str),
-        );
+        let line_str = buf.fold(&format_photo_line(&shrunk.bytes, buf.version));
+        buf.replace_or_insert_single("PHOTO", Some(line_str));
         changed_properties.push("PHOTO".to_owned());
         photo_shrunk = Some(shrunk);
     }
 
-    let vcard = assemble_patched_vcard(&original.lines, &slots, &insertions, le);
+    let vcard = buf.assemble();
 
     Ok(VcardPatchResult {
         vcard,
@@ -228,123 +150,160 @@ pub fn patch_vcard(
     })
 }
 
-fn replace_or_insert_single(
-    lines: &[RawVcardLine],
-    slots: &mut [Option<String>],
-    insertions: &mut Vec<String>,
-    prop_name: &str,
-    replacement: Option<String>,
-) {
-    let mut replaced_first = false;
-    for (idx, line) in lines.iter().enumerate() {
-        if line.name == prop_name {
-            if !replaced_first {
-                slots[idx] = replacement.clone();
-                replaced_first = true;
-            } else {
-                slots[idx] = None;
-            }
-        }
-    }
-    if !replaced_first && let Some(new_line) = replacement {
-        insertions.push(new_line);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn patch_multi_valued_property(
-    lines: &[RawVcardLine],
-    group_labels: &HashMap<String, String>,
-    slots: &mut [Option<String>],
-    insertions: &mut Vec<String>,
-    removed_groups: &mut HashSet<String>,
-    prop_name: &str,
-    target_vals: &[&ContactValueLine],
+struct VcardPatchBuffer<'a> {
+    lines: &'a [RawVcardLine],
+    slots: Vec<Option<String>>,
+    insertions: Vec<String>,
+    removed_groups: HashSet<String>,
     version: VcardVersion,
-    le: &str,
-) {
-    // Collect physical line indices belonging to `prop_name` paired with their canonical
-    // parsed value (so empty/unparseable lines never shift positional alignment).
-    let prop_entries: Vec<(usize, Option<ContactValueLine>)> = lines
-        .iter()
-        .enumerate()
-        .filter(|(_, l)| l.name == prop_name)
-        .map(|(idx, l)| (idx, raw_line_to_contact_value(l, group_labels)))
-        .collect();
-
-    let mut unmatched_targets: Vec<bool> = vec![true; target_vals.len()];
-    let mut kept_indices: HashSet<usize> = HashSet::new();
-
-    for (line_idx, parsed_val) in &prop_entries {
-        if let Some(base_val) = parsed_val
-            && let Some(t_idx) = target_vals
-                .iter()
-                .enumerate()
-                .position(|(ti, tv)| unmatched_targets[ti] && values_equal(base_val, tv))
-        {
-            unmatched_targets[t_idx] = false;
-            kept_indices.insert(*line_idx);
-        } else {
-            slots[*line_idx] = None;
-            if let Some(group) = &lines[*line_idx].group {
-                removed_groups.insert(group.to_ascii_uppercase());
-            }
-        }
-    }
-
-    // For any target values that weren't matched to an untouched line, reuse vacated
-    // line slots in-place when available, or append before `END:VCARD`.
-    let vacated_slots: Vec<usize> = prop_entries
-        .iter()
-        .map(|(idx, _)| *idx)
-        .filter(|idx| !kept_indices.contains(idx))
-        .collect();
-    let mut vacate_iter = vacated_slots.into_iter();
-
-    for (ti, tv) in target_vals.iter().enumerate() {
-        if !unmatched_targets[ti] {
-            continue;
-        }
-        let formatted = fold_vcard_line(&format_value_line(tv, version), le);
-        if let Some(slot_idx) = vacate_iter.next() {
-            slots[slot_idx] = Some(formatted);
-        } else {
-            insertions.push(formatted);
-        }
-    }
+    line_ending: &'a str,
 }
 
-fn assemble_patched_vcard(
-    lines: &[RawVcardLine],
-    slots: &[Option<String>],
-    insertions: &[String],
-    le: &str,
-) -> String {
-    let end_idx = lines
-        .iter()
-        .rposition(|l| l.name == "END")
-        .unwrap_or(lines.len());
+impl<'a> VcardPatchBuffer<'a> {
+    fn new(original: &'a VcardDocument) -> Self {
+        Self {
+            lines: &original.lines,
+            slots: original
+                .lines
+                .iter()
+                .map(|l| Some(l.raw_text.clone()))
+                .collect(),
+            insertions: Vec::new(),
+            removed_groups: HashSet::new(),
+            version: original.version,
+            line_ending: &original.line_ending,
+        }
+    }
 
-    let mut out = String::new();
-    for (idx, slot) in slots.iter().enumerate() {
-        if idx == end_idx {
-            for ins in insertions {
-                out.push_str(ins);
-                out.push_str(le);
+    fn fold(&self, raw: &str) -> String {
+        fold_vcard_line(raw, self.line_ending)
+    }
+
+    fn replace_or_insert_single(&mut self, prop_name: &str, replacement: Option<String>) {
+        let mut replaced_first = false;
+        for (idx, line) in self.lines.iter().enumerate() {
+            if line.name == prop_name {
+                if !replaced_first {
+                    self.slots[idx] = replacement.clone();
+                    replaced_first = true;
+                } else {
+                    self.slots[idx] = None;
+                }
             }
         }
-        if let Some(raw) = slot {
-            out.push_str(raw);
-            out.push_str(le);
+        if !replaced_first && let Some(new_line) = replacement {
+            self.insertions.push(new_line);
         }
     }
-    if end_idx >= slots.len() {
-        for ins in insertions {
-            out.push_str(ins);
-            out.push_str(le);
+
+    fn patch_multi_valued(
+        &mut self,
+        group_labels: &HashMap<String, String>,
+        prop_name: &str,
+        target_vals: &[&ContactValueLine],
+    ) {
+        let prop_entries: Vec<(usize, Option<ContactValueLine>)> = self
+            .lines
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.name == prop_name)
+            .map(|(idx, l)| (idx, raw_line_to_contact_value(l, group_labels)))
+            .collect();
+
+        let mut unmatched_targets = vec![true; target_vals.len()];
+        let mut kept_indices = HashSet::new();
+
+        for (line_idx, parsed_val) in &prop_entries {
+            if let Some(base_val) = parsed_val
+                && let Some(t_idx) = target_vals
+                    .iter()
+                    .enumerate()
+                    .position(|(ti, tv)| unmatched_targets[ti] && values_equal(base_val, tv))
+            {
+                unmatched_targets[t_idx] = false;
+                kept_indices.insert(*line_idx);
+            } else {
+                self.slots[*line_idx] = None;
+                if let Some(group) = &self.lines[*line_idx].group {
+                    self.removed_groups.insert(group.to_ascii_uppercase());
+                }
+            }
+        }
+
+        let mut vacate_iter = prop_entries
+            .iter()
+            .map(|(idx, _)| *idx)
+            .filter(|idx| !kept_indices.contains(idx));
+
+        for (ti, tv) in target_vals.iter().enumerate() {
+            if !unmatched_targets[ti] {
+                continue;
+            }
+            let formatted = self.fold(&format_value_line(tv, self.version));
+            if let Some(slot_idx) = vacate_iter.next() {
+                self.slots[slot_idx] = Some(formatted);
+            } else {
+                self.insertions.push(formatted);
+            }
         }
     }
-    out
+
+    /// Removes orphaned `ITEMn.X-ABLabel` lines only when no untouched original line
+    /// in that group still survives verbatim.
+    fn prune_orphaned_group_labels(&mut self) {
+        if self.removed_groups.is_empty() {
+            return;
+        }
+        let surviving_groups: HashSet<String> = self
+            .lines
+            .iter()
+            .enumerate()
+            .filter(|(idx, l)| {
+                l.name != "X-ABLABEL" && self.slots[*idx].as_deref() == Some(l.raw_text.as_str())
+            })
+            .filter_map(|(_, l)| l.group.as_ref().map(|g| g.to_ascii_uppercase()))
+            .collect();
+
+        for (idx, line) in self.lines.iter().enumerate() {
+            if line.name == "X-ABLABEL"
+                && let Some(group) = &line.group
+            {
+                let upper = group.to_ascii_uppercase();
+                if self.removed_groups.contains(&upper) && !surviving_groups.contains(&upper) {
+                    self.slots[idx] = None;
+                }
+            }
+        }
+    }
+
+    fn assemble(&self) -> String {
+        let end_idx = self
+            .lines
+            .iter()
+            .rposition(|l| l.name == "END")
+            .unwrap_or(self.lines.len());
+
+        let mut out = String::new();
+        for (idx, slot) in self.slots.iter().enumerate() {
+            if idx == end_idx {
+                for ins in &self.insertions {
+                    out.push_str(ins);
+                    out.push_str(self.line_ending);
+                }
+            }
+            if let Some(raw) = slot {
+                out.push_str(raw);
+                out.push_str(self.line_ending);
+            }
+        }
+        if end_idx >= self.slots.len() {
+            for ins in &self.insertions {
+                out.push_str(ins);
+                out.push_str(self.line_ending);
+            }
+        }
+        out
+    }
 }
 
 fn normalize_groups(groups: &[String]) -> Vec<String> {

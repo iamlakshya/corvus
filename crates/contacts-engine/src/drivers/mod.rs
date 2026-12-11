@@ -28,6 +28,7 @@ use chrono::Utc;
 use engine::{DriverCtx, DriverError, DriverResult};
 use reqwest::header::{HeaderMap, HeaderValue};
 use reqwest::{Method, StatusCode};
+use runtime_net::http_util::{self, HttpUtilError};
 use runtime_net::{NetError, TokenBroker, TokenRefreshBackend, parse_retry_after};
 use url::Url;
 
@@ -238,40 +239,32 @@ pub(crate) const MAX_PHOTO_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum characters preserved from upstream error response bodies in `DriverError`.
 const MAX_ERROR_DETAIL_CHARS: usize = 512;
 
+fn map_http_util_error(err: HttpUtilError) -> DriverError {
+    match err {
+        HttpUtilError::Transport(detail) => DriverError::Transport { detail },
+        other => DriverError::InvalidInput {
+            detail: other.to_string(),
+        },
+    }
+}
+
 /// Reads an HTTP response body while enforcing a strict streaming byte cap (`max_bytes`).
 pub(crate) async fn read_bounded_bytes(
-    mut resp: reqwest::Response,
+    resp: reqwest::Response,
     max_bytes: usize,
     context: &str,
 ) -> DriverResult<bytes::Bytes> {
-    if let Some(content_len) = resp.content_length()
-        && content_len > max_bytes as u64
-    {
-        return Err(DriverError::InvalidInput {
-            detail: format!(
-                "{context} response length {content_len} bytes exceeds maximum limit of {max_bytes} bytes"
-            ),
-        });
-    }
-
-    let initial_cap = resp
-        .content_length()
-        .and_then(|n| usize::try_from(n).ok())
-        .map_or(0, |n| n.min(max_bytes).min(64 * 1024));
-    let mut buf = Vec::with_capacity(initial_cap);
-
-    while let Some(chunk) = resp.chunk().await.map_err(|err| DriverError::Transport {
-        detail: format!("failed reading {context} response body: {err}"),
-    })? {
-        if buf.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(DriverError::InvalidInput {
-                detail: format!("{context} response exceeded maximum limit of {max_bytes} bytes"),
-            });
-        }
-        buf.extend_from_slice(&chunk);
-    }
-
-    Ok(bytes::Bytes::from(buf))
+    http_util::read_bounded_bytes(resp, max_bytes)
+        .await
+        .map(bytes::Bytes::from)
+        .map_err(|err| match err {
+            HttpUtilError::Transport(detail) => DriverError::Transport {
+                detail: format!("failed reading {context} response body: {detail}"),
+            },
+            other => DriverError::InvalidInput {
+                detail: format!("{context}: {other}"),
+            },
+        })
 }
 
 /// Reads a UTF-8 HTTP response body while enforcing a strict streaming byte cap (`max_bytes`).
@@ -325,62 +318,31 @@ pub(crate) fn validate_http_url(url: &Url) -> DriverResult<()> {
 /// Verifies that a server-supplied pagination/endpoint URL shares the exact origin
 /// (`scheme` + `host` + effective port) of `base_url` and contains no embedded credentials.
 pub(crate) fn ensure_same_origin(base_url: &Url, candidate: &Url) -> DriverResult<()> {
-    validate_http_url(candidate)?;
-    if base_url.scheme() != candidate.scheme()
-        || base_url.host_str() != candidate.host_str()
-        || base_url.port_or_known_default() != candidate.port_or_known_default()
-    {
-        return Err(DriverError::InvalidInput {
-            detail: format!(
-                "refusing cross-origin upstream link '{}' (expected origin '{}')",
-                candidate,
-                base_url.origin().ascii_serialization()
-            ),
-        });
-    }
-    Ok(())
+    http_util::validate_same_origin(base_url, candidate).map_err(map_http_util_error)
 }
 
-fn contains_encoded_traversal(s: &str) -> bool {
-    let lower = s.to_ascii_lowercase();
-    lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") || lower.contains("%00")
-}
-
-pub(crate) fn validate_path_segment(segment: &str, label: &str) -> DriverResult<String> {
+pub(crate) fn validate_path_segment(segment: &str, label: &'static str) -> DriverResult<String> {
     let trimmed = segment.trim();
-    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
-        return Err(DriverError::InvalidInput {
-            detail: format!("invalid {label} path segment '{segment}'"),
-        });
-    }
-    if trimmed.contains(['/', '\\', '?', '#'])
-        || trimmed.chars().any(char::is_control)
-        || contains_encoded_traversal(trimmed)
-    {
+    if trimmed.contains(['?', '#']) || trimmed.to_ascii_lowercase().contains("%2e") {
         return Err(DriverError::InvalidInput {
             detail: format!(
                 "{label} segment contains disallowed delimiter or traversal characters"
             ),
         });
     }
+    http_util::validate_path_segment(label, trimmed).map_err(map_http_util_error)?;
     Ok(trimmed.to_owned())
 }
 
 /// Rejects dot-segments (`.` / `..`), backslashes, control characters, and percent-encoded
 /// traversal sequences in a raw relative or absolute URL path BEFORE `Url::join` normalizes them.
-pub(crate) fn validate_href_no_traversal(href: &str, label: &str) -> DriverResult<()> {
+pub(crate) fn validate_href_no_traversal(href: &str, label: &'static str) -> DriverResult<()> {
     let trimmed = href.trim();
     if trimmed.is_empty() || trimmed.chars().any(char::is_control) || trimmed.contains('\\') {
         return Err(DriverError::InvalidInput {
             detail: format!("unsafe {label} href '{href}'"),
         });
     }
-    if contains_encoded_traversal(trimmed) {
-        return Err(DriverError::InvalidInput {
-            detail: format!("{label} href contains percent-encoded path traversal"),
-        });
-    }
-    // Extract path component before `?` or `#`, skipping scheme+authority if absolute.
     let without_query = trimmed.split(['?', '#']).next().unwrap_or("");
     let path_part = if let Some((_, after_scheme)) = without_query.split_once("://") {
         after_scheme
@@ -393,10 +355,8 @@ pub(crate) fn validate_href_no_traversal(href: &str, label: &str) -> DriverResul
     } else {
         without_query
     };
-    if path_part.split('/').any(|seg| seg == "." || seg == "..") {
-        return Err(DriverError::InvalidInput {
-            detail: format!("{label} href contains disallowed dot-segment"),
-        });
+    for seg in path_part.split('/').filter(|s| !s.is_empty()) {
+        http_util::validate_path_segment(label, seg).map_err(map_http_util_error)?;
     }
     Ok(())
 }
@@ -488,18 +448,22 @@ pub(crate) fn map_http_status(
     }
 }
 
+/// Outbound HTTP request descriptor passed to [`send_authenticated`].
+pub(crate) struct AuthHttpRequest<'a> {
+    pub method: Method,
+    pub url: &'a Url,
+    pub headers: &'a [(&'a str, &'a str)],
+    pub body: Option<bytes::Bytes>,
+}
+
 /// Sends an authenticated HTTP request with circuit-breaker checks and single-flight
 /// `401` OAuth refresh retry (bounded to 1 attempt).
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn send_authenticated(
     transport: &dyn ContactsHttpTransport,
     auth: &ContactsAuth,
     endpoint_key: &str,
     ctx: &DriverCtx,
-    method: Method,
-    url: &Url,
-    headers: &[(&str, &str)],
-    body: Option<bytes::Bytes>,
+    request: AuthHttpRequest<'_>,
 ) -> DriverResult<reqwest::Response> {
     check_cancelled(ctx)?;
     let breaker = ctx.runtime.circuit_breaker(endpoint_key);
@@ -511,12 +475,12 @@ pub(crate) async fn send_authenticated(
     loop {
         check_cancelled(ctx)?;
         let mut req = transport
-            .build_request(ctx, method.clone(), url)?
+            .build_request(ctx, request.method.clone(), request.url)?
             .header(reqwest::header::AUTHORIZATION, auth_header.clone());
-        for (k, v) in headers {
+        for (k, v) in request.headers {
             req = req.header(*k, *v);
         }
-        if let Some(payload) = &body {
+        if let Some(payload) = &request.body {
             req = req.body(payload.clone());
         }
 

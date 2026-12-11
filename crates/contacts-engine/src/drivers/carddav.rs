@@ -27,9 +27,10 @@ use crate::drivers::carddav_xml::{
 };
 
 use crate::drivers::{
-    ContactsAuth, ContactsHttpTransport, MAX_API_RESPONSE_BYTES, RuntimeNetContactsTransport,
-    append_path_segments, ensure_same_origin, map_http_status, read_bounded_text,
-    send_authenticated, validate_href_no_traversal, validate_http_url, validate_path_segment,
+    AuthHttpRequest, ContactsAuth, ContactsHttpTransport, MAX_API_RESPONSE_BYTES,
+    RuntimeNetContactsTransport, append_path_segments, ensure_same_origin, map_http_status,
+    read_bounded_text, send_authenticated, validate_href_no_traversal, validate_http_url,
+    validate_path_segment,
 };
 use crate::vcard::{VcardDocument, VcardVersion};
 use crate::vcard_patch::patch_vcard;
@@ -368,10 +369,12 @@ impl CardDavDriver {
             &self.auth,
             &self.endpoint_key,
             ctx,
-            Method::GET,
-            &url,
-            &[("Accept", "text/vcard")],
-            None,
+            AuthHttpRequest {
+                method: Method::GET,
+                url: &url,
+                headers: &[("Accept", "text/vcard")],
+                body: None,
+            },
         )
         .await?;
 
@@ -411,10 +414,12 @@ impl CardDavDriver {
             &self.auth,
             &self.endpoint_key,
             ctx,
-            Method::PUT,
-            &url,
-            &headers,
-            Some(Bytes::copy_from_slice(vcard_payload.as_bytes())),
+            AuthHttpRequest {
+                method: Method::PUT,
+                url: &url,
+                headers: &headers,
+                body: Some(Bytes::copy_from_slice(vcard_payload.as_bytes())),
+            },
         )
         .await?;
 
@@ -470,10 +475,12 @@ impl CardDavDriver {
             &self.auth,
             &self.endpoint_key,
             ctx,
-            Method::DELETE,
-            &url,
-            &headers,
-            None,
+            AuthHttpRequest {
+                method: Method::DELETE,
+                url: &url,
+                headers: &headers,
+                body: None,
+            },
         )
         .await?;
 
@@ -580,10 +587,12 @@ impl CardDavDriver {
             &self.auth,
             &self.endpoint_key,
             ctx,
-            method,
-            url,
-            &headers,
-            Some(Bytes::copy_from_slice(xml_body.as_bytes())),
+            AuthHttpRequest {
+                method,
+                url,
+                headers: &headers,
+                body: Some(Bytes::copy_from_slice(xml_body.as_bytes())),
+            },
         )
         .await?;
 

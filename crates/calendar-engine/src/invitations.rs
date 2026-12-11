@@ -17,6 +17,7 @@ use core_model::{
 };
 use engine::CalendarCapabilities;
 use mime_context::inbound::parse_raw_mime;
+use mime_context::sanitize_header_value;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CalendarError, CalendarResult};
@@ -283,7 +284,9 @@ pub fn build_imip_reply(
     }
 
     let clean_organizer = sanitize_header_value(&invitation.organizer.address);
+    let clean_organizer = clean_organizer.trim();
     let clean_responder = sanitize_header_value(&responder.email);
+    let clean_responder = clean_responder.trim();
 
     let mut org_line = ContentLine::new("ORGANIZER", format!("mailto:{clean_organizer}"));
     if let Some(name) = &invitation.organizer.name {
@@ -310,6 +313,7 @@ pub fn build_imip_reply(
     let reply_ics = render_content_lines(&lines);
 
     let clean_summary = sanitize_header_value(&invitation.summary);
+    let clean_summary = clean_summary.trim();
     let subject = format!("{stat_label}: {clean_summary}");
     let body_text = match trimmed_comment {
         Some(note) => format!(
@@ -346,20 +350,6 @@ pub fn build_imip_reply(
         raw_mime,
         sequence: next_sequence,
     }
-}
-
-/// Strips CR, LF, and NUL characters from RFC 5322 header values (`From`, `To`, `Subject`)
-/// to prevent MIME header injection from untrusted invitation summaries or addresses.
-fn sanitize_header_value(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '\r' | '\n' => out.push(' '),
-            '\0' => {}
-            other => out.push(other),
-        }
-    }
-    out.trim().to_owned()
 }
 
 /// Parses an RFC 5546 iTIP `METHOD` token into [`InvitationMethod`].

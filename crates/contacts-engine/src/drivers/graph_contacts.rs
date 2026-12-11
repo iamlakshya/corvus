@@ -30,10 +30,10 @@ use crate::drivers::graph_contacts_model::{
 };
 
 use crate::drivers::{
-    ContactsAuth, ContactsHttpTransport, MAX_API_RESPONSE_BYTES, MAX_PHOTO_RESPONSE_BYTES,
-    RuntimeNetContactsTransport, append_path_segments, ensure_same_origin, map_http_status,
-    read_bounded_bytes, read_bounded_text, send_authenticated, validate_http_url,
-    validate_path_segment,
+    AuthHttpRequest, ContactsAuth, ContactsHttpTransport, MAX_API_RESPONSE_BYTES,
+    MAX_PHOTO_RESPONSE_BYTES, RuntimeNetContactsTransport, append_path_segments,
+    ensure_same_origin, map_http_status, read_bounded_bytes, read_bounded_text, send_authenticated,
+    validate_http_url, validate_path_segment,
 };
 
 const DEFAULT_GRAPH_BASE_URL: &str = "https://graph.microsoft.com/v1.0";
@@ -332,10 +332,12 @@ impl GraphContactsDriver {
             &self.auth,
             &self.endpoint_key,
             ctx,
-            Method::GET,
-            &url,
-            &[],
-            None,
+            AuthHttpRequest {
+                method: Method::GET,
+                url: &url,
+                headers: &[],
+                body: None,
+            },
         )
         .await?;
         let status = resp.status();
@@ -378,10 +380,12 @@ impl GraphContactsDriver {
             &self.auth,
             &self.endpoint_key,
             ctx,
-            Method::PUT,
-            &url,
-            &[("Content-Type", "image/jpeg")],
-            Some(Bytes::from(shrunk.bytes)),
+            AuthHttpRequest {
+                method: Method::PUT,
+                url: &url,
+                headers: &[("Content-Type", "image/jpeg")],
+                body: Some(Bytes::from(shrunk.bytes)),
+            },
         )
         .await?;
         let status = resp.status();
@@ -420,10 +424,12 @@ impl GraphContactsDriver {
                 &self.auth,
                 &self.endpoint_key,
                 ctx,
-                Method::GET,
-                &url,
-                &[],
-                None,
+                AuthHttpRequest {
+                    method: Method::GET,
+                    url: &url,
+                    headers: &[],
+                    body: None,
+                },
             )
             .await
             .map_err(DeltaFetchErr::Driver)?;
@@ -531,10 +537,12 @@ impl GraphContactsDriver {
             &self.auth,
             &self.endpoint_key,
             ctx,
-            method,
-            url,
-            &headers,
-            body,
+            AuthHttpRequest {
+                method,
+                url,
+                headers: &headers,
+                body,
+            },
         )
         .await?;
         let status = resp.status();

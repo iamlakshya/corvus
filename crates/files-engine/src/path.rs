@@ -3,9 +3,10 @@
 
 use std::fmt::Write as _;
 
-use core_model::{AccountId, FileNodeId, FileSpaceId};
+use core_model::{AccountId, FileNodeId, FileSpaceId, hex_encode};
 use engine::{DriverError, DriverResult};
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
+use runtime_net::http_util;
 use sha2::{Digest, Sha256};
 use url::Url;
 use uuid::Uuid;
@@ -292,52 +293,11 @@ pub fn validate_same_origin_destination(
     dest_url: &Url,
     root_path: &str,
 ) -> DriverResult<Url> {
-    match dest_url.scheme() {
-        "http" | "https" => {}
-        other => {
-            return Err(DriverError::InvalidInput {
-                detail: format!("Destination URL uses disallowed scheme '{other}'"),
-            });
+    http_util::validate_same_origin(base_url, dest_url).map_err(|err| {
+        DriverError::InvalidInput {
+            detail: format!("Destination URL rejected: {err}"),
         }
-    }
-    if !dest_url.username().is_empty() || dest_url.password().is_some() {
-        return Err(DriverError::InvalidInput {
-            detail: "Destination URL must not contain embedded credentials".to_owned(),
-        });
-    }
-    if dest_url.scheme() != base_url.scheme() {
-        return Err(DriverError::InvalidInput {
-            detail: format!(
-                "Destination scheme '{}' does not match base scheme '{}'",
-                dest_url.scheme(),
-                base_url.scheme()
-            ),
-        });
-    }
-    let base_host = base_url
-        .host_str()
-        .map(str::to_ascii_lowercase)
-        .ok_or_else(|| DriverError::InvalidInput {
-            detail: "base URL is missing a host".to_owned(),
-        })?;
-    let dest_host = dest_url
-        .host_str()
-        .map(str::to_ascii_lowercase)
-        .ok_or_else(|| DriverError::InvalidInput {
-            detail: "Destination URL is missing a host".to_owned(),
-        })?;
-    if base_host != dest_host {
-        return Err(DriverError::InvalidInput {
-            detail: format!(
-                "Destination host '{dest_host}' violates same-origin policy (expected '{base_host}')"
-            ),
-        });
-    }
-    if base_url.port_or_known_default() != dest_url.port_or_known_default() {
-        return Err(DriverError::InvalidInput {
-            detail: "Destination port violates same-origin policy".to_owned(),
-        });
-    }
+    })?;
     if dest_url.query().is_some() || dest_url.fragment().is_some() {
         return Err(DriverError::InvalidInput {
             detail: "Destination URL must not carry query or fragment components".to_owned(),
@@ -381,16 +341,6 @@ pub fn basename(canonical_path: &str) -> &str {
 pub fn sha256_hex(data: &[u8]) -> String {
     let digest = Sha256::digest(data);
     hex_encode(&digest)
-}
-
-/// Encodes raw bytes as lowercase hexadecimal.
-#[must_use]
-pub(crate) fn hex_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        let _ = write!(out, "{b:02x}");
-    }
-    out
 }
 
 /// Deterministically derives a stable [`FileSpaceId`] from `(account_id, namespace, key)`.
