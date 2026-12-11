@@ -19,11 +19,13 @@ pgp = { version = "0.22", default-features = false }
 rand = "0.8"
 scraper = { version = "0.29", default-features = false }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
 sha2 = "0.11"
 thiserror = "2"
 unicode-width = "0.2"
 url = "2"
+
+[dev-dependencies]
+serde_json.workspace = true
 
 [lints]
 workspace = true

@@ -582,11 +582,26 @@ fn handle_existing_idempotency(
     }
 }
 
+/// Ensures an owned RFC 5322 byte buffer carries an RFC 3834 `Auto-Submitted` header,
+/// reusing the existing `Bytes` allocation when the header is already present.
+#[must_use]
+pub fn ensure_auto_submitted_bytes(raw_mime: Bytes) -> Bytes {
+    match mime_context::ensure_auto_submitted_header(&raw_mime) {
+        Cow::Borrowed(_) => raw_mime,
+        Cow::Owned(stamped) => Bytes::from(stamped),
+    }
+}
+
 /// Ensures `raw_mime` carries an RFC 3834 `Auto-Submitted` header before witness minting.
 fn ensure_auto_submitted_header(payload: &mut RawMimePayload) {
-    if let Cow::Owned(stamped) = mime_context::ensure_auto_submitted_header(&payload.raw_mime) {
-        payload.raw_mime = Bytes::from(stamped);
-    }
+    let raw = std::mem::take(&mut payload.raw_mime);
+    payload.raw_mime = ensure_auto_submitted_bytes(raw);
+}
+
+/// Computes the canonical lowercase SHA-256 hex digest of a raw bearer token for storage lookup.
+#[must_use]
+pub fn hash_bearer_token(raw_token: &str) -> String {
+    sha256_hex(raw_token.as_bytes())
 }
 
 /// Computes lowercase hex SHA-256 digest of `bytes`.

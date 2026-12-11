@@ -327,14 +327,7 @@ pub fn maybe_repair_lenient_qp(input: &str) -> (String, bool) {
     }
 }
 
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
+use core_model::hex_nibble as hex_val;
 
 /// Parse raw RFC 5322 / MIME bytes into a structured `ParsedMimeMessage`.
 pub fn parse_raw_mime(bytes: &[u8]) -> Result<ParsedMimeMessage, MimeContextError> {

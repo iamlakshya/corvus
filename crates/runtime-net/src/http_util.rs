@@ -25,6 +25,36 @@ pub enum HttpUtilError {
     Transport(String),
 }
 
+/// Validates that `url` uses `http` or `https`, has a host, and carries no
+/// embedded credentials (userinfo).
+pub fn validate_http_url(url: &Url) -> Result<(), HttpUtilError> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(HttpUtilError::InvalidUrl(format!(
+            "unsupported scheme '{}' (only http/https allowed)",
+            url.scheme()
+        )));
+    }
+    if url.host_str().is_none() {
+        return Err(HttpUtilError::InvalidUrl(
+            "URL must include a host".to_owned(),
+        ));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(HttpUtilError::InvalidUrl(
+            "embedded credentials in URL are forbidden".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Parses and validates an HTTP(S) base URL using [`validate_http_url`].
+pub fn parse_http_base_url(raw: &str) -> Result<Url, HttpUtilError> {
+    let url = Url::parse(raw)
+        .map_err(|e| HttpUtilError::InvalidUrl(format!("invalid URL '{raw}': {e}")))?;
+    validate_http_url(&url)?;
+    Ok(url)
+}
+
 /// Validates that `candidate` shares the exact non-opaque HTTP(S) origin of
 /// `base`, carries no embedded userinfo, and does not downgrade HTTPS to HTTP.
 pub fn validate_same_origin(base: &Url, candidate: &Url) -> Result<(), HttpUtilError> {
@@ -133,7 +163,10 @@ fn percent_decode_once(input: &str) -> Option<String> {
     while i < bytes.len() {
         if bytes[i] == b'%'
             && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+            && let (Some(hi), Some(lo)) = (
+                core_model::hex_nibble(bytes[i + 1]),
+                core_model::hex_nibble(bytes[i + 2]),
+            )
         {
             out.push((hi << 4) | lo);
             i += 3;
@@ -149,22 +182,20 @@ fn percent_decode_once(input: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&out).into_owned())
 }
 
-pub(crate) const fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-/// Encodes a single URL path segment using strict RFC 3986 percent-encoding,
-/// also escaping `.` so WHATWG URL parsers never normalize dot segments.
+/// Encodes a single URL path segment using RFC 3986 §2.3 unreserved characters
+/// (`ALPHA / DIGIT / "-" / "." / "_" / "~"`), while encoding exact `"."` and
+/// `".."` dot-segments so URL parsers never normalize them.
 #[must_use]
 pub fn encode_path_segment(segment: &str) -> String {
+    if segment == "." {
+        return "%2E".to_owned();
+    }
+    if segment == ".." {
+        return "%2E%2E".to_owned();
+    }
     let mut out = String::with_capacity(segment.len());
     for &b in segment.as_bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'~') {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
             out.push(b as char);
         } else {
             let _ = write!(out, "%{b:02X}");
@@ -268,9 +299,22 @@ mod tests {
     }
 
     #[test]
-    fn encode_path_segment_escapes_dots_and_slashes() {
-        assert_eq!(encode_path_segment("abc-123_~"), "abc-123_~");
-        assert_eq!(encode_path_segment("../a b"), "%2E%2E%2Fa%20b");
+    fn encode_path_segment_preserves_unreserved_dots_and_escapes_dot_segments() {
+        assert_eq!(encode_path_segment("abc-123._~"), "abc-123._~");
+        assert_eq!(encode_path_segment("."), "%2E");
+        assert_eq!(encode_path_segment(".."), "%2E%2E");
+        assert_eq!(encode_path_segment("../a b"), "..%2Fa%20b");
+        assert_eq!(
+            encode_path_segment("ops-shared@contoso.com"),
+            "ops-shared%40contoso.com"
+        );
+    }
+
+    #[test]
+    fn validate_http_url_checks_scheme_host_and_userinfo() {
+        assert!(parse_http_base_url("https://api.example.com/v1").is_ok());
+        assert!(parse_http_base_url("ftp://api.example.com/v1").is_err());
+        assert!(parse_http_base_url("https://user:pass@api.example.com/v1").is_err());
     }
 
     #[test]

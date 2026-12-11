@@ -16,8 +16,9 @@ use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 use sha2::{Digest, Sha256};
 use tokio_rustls::TlsConnector;
 
+use core_model::hex_nibble;
+
 use crate::error::NetError;
-use crate::http_util::hex_nibble;
 
 /// Options for constructing a `rustls::ClientConfig`.
 #[derive(Debug, Clone, Default)]

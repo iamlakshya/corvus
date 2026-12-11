@@ -26,6 +26,7 @@ pub use drivers::{
 };
 pub use guardrails::{
     GuardrailGate, MailOutboundVerifyInput, OutboundDecision, OutboundSubmission, VerifiedOutbound,
+    ensure_auto_submitted_bytes, hash_bearer_token,
 };
 pub use mail::{
     AutomaticCopies, DraftInput, DraftPatch, MarkAllReadReceipt, MarkAllReadScope, PreflightInput,

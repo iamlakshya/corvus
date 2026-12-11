@@ -102,18 +102,24 @@ Presets can be changed live via `PUT /v1/policy` or `mailctl policy set`:
 ## What is implemented
 
 ### Mail, context, and search
-- **Classic protocols (`drivers-mail`):** IMAP4rev2/rev1 (`QRESYNC`, `CONDSTORE`, `IDLE` renewal, `LIST-STATUS`, selective `BODYSTRUCTURE`, Exchange/Gmail/Proton/Dovecot quirk profiles, M365 delegated shared mailboxes), SMTP with a `data_dot_sent` crash fence, standalone SMTP and HTTP MTA relays (Resend, Postmark, Mailgun, SES), POP3 (`UIDL` + pre-`QUIT` fence), and an offline local archive driver.
-- **JMAP (`drivers-jmap`):** RFC 8620/8621 session discovery, `#resultOf` batching, `Email/changes` with `cannotCalculateChanges` recovery, wildcard identities (`*@domain`), `HOLDFOR` delayed sends and cancellation, and `EventSource` SSE push.
-- **Cloud APIs (`drivers-cloud-mail`):** Gmail REST v1 (quota-unit pacing, `history.list` draft-churn coalescing, `404` recovery, Pub/Sub watch decoding) and Microsoft Graph Mail (`Prefer: IdType="ImmutableId"`, shared mailboxes, delta sync, upload sessions for messages over 3 MiB).
-- **MIME and cryptography (`mime-context`):** Selective `BODYSTRUCTURE` planning, RFC 3676 `format=flowed`, a four-stage HTML DOM slicer that strips hidden-CSS prompt injections while preserving inline replies as Markdown segments, pure-Rust OpenPGP/MIME (`pgp`) and S/MIME inspection, `Authentication-Results` vouching, zero-regex OTP extraction, RFC 8058 one-click unsubscribe verification, and EXIF-stripping photo downscaling.
-- **Hybrid search (`engine/src/search`):** Gmail-syntax query parser, three-valued monotonic server-search compiler (`All | Nothing | Some`) targeting IMAP, JMAP, Gmail, and Graph with exact local post-filtering, BM25 + vector RRF fusion, OpenAI-compatible and local embedders, and scoped saved searches.
+
+Classic mail protocols live in `drivers-mail`: IMAP4rev2 and rev1 (`QRESYNC`, `CONDSTORE`, `IDLE` renewal, `LIST-STATUS`, selective `BODYSTRUCTURE`, Exchange/Gmail/Proton/Dovecot quirk profiles, and M365 delegated shared mailboxes), SMTP with a `data_dot_sent` crash fence, standalone SMTP and HTTP MTA relays (Resend, Postmark, Mailgun, SES), POP3 (`UIDL` with a pre-`QUIT` fence), and an offline local archive driver.
+
+Modern protocols are split across `drivers-jmap` (RFC 8620/8621 session discovery, `#resultOf` batching, `Email/changes` with `cannotCalculateChanges` recovery, wildcard identities, `HOLDFOR` delayed sends and cancellation, and `EventSource` SSE push) and `drivers-cloud-mail` (Gmail REST v1 with quota-unit pacing, `history.list` draft-churn coalescing, `404` recovery, and Pub/Sub watch decoding; Microsoft Graph Mail with `Prefer: IdType="ImmutableId"`, shared mailboxes, delta sync, and upload sessions for messages over 3 MiB).
+
+Inbound and outbound message processing lives in `mime-context`, covering selective `BODYSTRUCTURE` planning, RFC 3676 `format=flowed`, a four-stage HTML DOM slicer that strips hidden-CSS prompt injections while preserving inline replies as Markdown segments, pure-Rust OpenPGP/MIME (`pgp`) and S/MIME inspection, `Authentication-Results` vouching, zero-regex OTP extraction, RFC 8058 one-click unsubscribe verification, and EXIF-stripping photo downscaling.
+
+Hybrid search (`engine/src/search`) combines a Gmail-syntax query parser, a three-valued monotonic server-search compiler (`All | Nothing | Some`) targeting IMAP, JMAP, Gmail, and Graph with exact local post-filtering, BM25 + vector RRF fusion, OpenAI-compatible and local embedders, and scoped saved searches.
 
 ### PIM, rules, files, AI, and MCP
-- **Rules, OOO, and share links (`rules-engine`):** Two-phase rule evaluation, longest-prefix offloading to ManageSieve (RFC 5804), JMAP Sieve (RFC 9661), Gmail Filters, and MS Graph rules with a pure-Rust local Sieve fallback, five-backend vacation responders (including an RFC 3834 local fallback), and Google Drive, OneDrive, and Nextcloud share links.
-- **Calendars (`calendar-engine`):** iCalendar and JSCalendar codecs, Exchange `GlobalObjectId` normalization, bounded `RRULE` expansion, surgical `.ics` and 6-bit Graph `EditedFields` patching, CalDAV/Google/Graph/JMAP drivers, RFC 9074 reminders, and `AnswerRoute` iMIP/iTIP replies.
-- **Contacts (`contacts-engine`):** vCard 2.1, 3.0, and 4.0 parsing with a line-indexed surgical patcher that leaves unknown `X-*` and Apple `ITEMn.X-ABLabel` properties untouched, CardDAV/Google People/Graph/JMAP drivers, three-way ETag `412` conflict merging, learned contact autocomplete, and bulk `.vcf` deduplication.
-- **Files (`files-engine`):** WebDAV (`PROPFIND`, RFC 3744 ACLs, `LOCK`/`If`/`UNLOCK`, `MOVE`/`COPY`), JMAP `FileNode`, a crash-safe `uncertain` WAL reconciler for dropped writes, and a read-only full-text virtual drive over scoped mail attachments.
-- **Translation, AI, MCP, and migration (`ai-translate`, `api-mcp`, `migration-snapshots`):** DOM-safe translation (DeepL, LibreTranslate, OpenAI-compatible) with PII redaction and 15-day caching, streaming `/v1/chat/completions` with hallucinated URL/email/phone diffing and four-tier routing, an `rmcp` MCP server over stdio and `/mcp` with per-caller tool filtering and CSPRNG prompt spotlighting, `mboxrd`/Maildir/Thunderbird/K-9/`.emlx`/`.zip` importers, and SHA-256 manifest-verified DB+CAS snapshots.
+
+`rules-engine` implements two-phase rule evaluation, longest-prefix offloading to ManageSieve (RFC 5804), JMAP Sieve (RFC 9661), Gmail Filters, and MS Graph rules with a pure-Rust local Sieve fallback, five-backend vacation responders (including an RFC 3834 local fallback), and Google Drive, OneDrive, and Nextcloud share links.
+
+`calendar-engine` handles iCalendar and JSCalendar codecs, Exchange `GlobalObjectId` normalization, bounded `RRULE` expansion, surgical `.ics` and 6-bit Graph `EditedFields` patching, CalDAV/Google/Graph/JMAP drivers, RFC 9074 reminders, and `AnswerRoute` iMIP/iTIP replies. `contacts-engine` parses vCard 2.1, 3.0, and 4.0 with a line-indexed surgical patcher that preserves unknown `X-*` and Apple `ITEMn.X-ABLabel` properties, alongside CardDAV/Google People/Graph/JMAP drivers, three-way ETag `412` conflict merging, learned contact autocomplete, and bulk `.vcf` deduplication.
+
+`files-engine` provides WebDAV (`PROPFIND`, RFC 3744 ACLs, `LOCK`/`If`/`UNLOCK`, `MOVE`/`COPY`), JMAP `FileNode`, a crash-safe `uncertain` WAL reconciler for dropped writes, and a read-only full-text virtual drive over scoped mail attachments.
+
+Optional intelligence and migration crates cover DOM-safe translation (DeepL, LibreTranslate, OpenAI-compatible) with PII redaction and 15-day caching (`ai-translate`), streaming `/v1/chat/completions` with hallucinated URL/email/phone diffing and four-tier routing, an `rmcp` MCP server over stdio and `/mcp` with per-caller tool filtering and CSPRNG prompt spotlighting (`api-mcp`), and `mboxrd`/Maildir/Thunderbird/K-9/`.emlx`/`.zip` importers plus SHA-256 manifest-verified DB+CAS snapshots (`migration-snapshots`).
 
 ---
 
@@ -164,7 +170,7 @@ docker compose -f deploy/compose.yaml --profile postgres up -d
 
 ## Workspace layout
 
-The workspace contains 22 crates. Fourteen of them have zero database driver dependencies.
+The workspace contains 22 crates; 19 of them have zero production database driver dependencies.
 
 | Crate | Purpose |
 | --- | --- |

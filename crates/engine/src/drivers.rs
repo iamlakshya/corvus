@@ -72,6 +72,44 @@ pub enum DriverError {
 /// Convenience result alias for driver trait methods.
 pub type DriverResult<T> = Result<T, DriverError>;
 
+impl From<runtime_net::NetError> for DriverError {
+    fn from(err: runtime_net::NetError) -> Self {
+        use runtime_net::NetError;
+        match err {
+            NetError::CircuitOpen {
+                endpoint,
+                retry_after_secs,
+            } => Self::RateLimited {
+                detail: format!("circuit breaker open for '{endpoint}'"),
+                retry_after_secs: Some(retry_after_secs),
+            },
+            NetError::AuthLockedOut {
+                endpoint,
+                retry_after_secs,
+            } => Self::AuthRequired {
+                detail: format!(
+                    "authentication locked out for '{endpoint}'; retry after {retry_after_secs}s"
+                ),
+            },
+            NetError::OAuthError(detail) | NetError::InvalidXoauth2Input(detail) => {
+                Self::AuthRequired { detail }
+            }
+            NetError::InvalidUrl(detail) => Self::InvalidInput { detail },
+            NetError::SsrfBlocked { reason } => Self::InvalidInput {
+                detail: format!("SSRF policy blocked request: {reason}"),
+            },
+            NetError::QuotaExhausted(detail) => Self::RateLimited {
+                detail,
+                retry_after_secs: None,
+            },
+            NetError::Timeout(detail) => Self::Transient { detail },
+            other => Self::Transport {
+                detail: other.to_string(),
+            },
+        }
+    }
+}
+
 impl From<DriverError> for CorvusError {
     fn from(err: DriverError) -> Self {
         match err {

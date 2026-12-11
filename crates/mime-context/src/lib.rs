@@ -51,25 +51,31 @@ pub fn sanitize_header_value(raw: &str) -> String {
         .collect()
 }
 
-/// Ensures an RFC 5322 message carries an `Auto-Submitted` header (RFC 3834).
-///
-/// Scans the header block (stopping at the first `\r\n\r\n` or `\n\n` boundary
-/// and ignoring folded continuation lines) for an existing `Auto-Submitted:`
-/// header. If absent, prepends `Auto-Submitted: auto-generated\r\n`.
+/// Returns `true` if the RFC 5322 header block already contains an
+/// `Auto-Submitted:` header (ignoring folded continuation lines and message body).
 #[must_use]
-pub fn ensure_auto_submitted_header(raw_mime: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+pub fn has_auto_submitted_header(raw_mime: &[u8]) -> bool {
     let (header_end, _) = find_header_body_split(raw_mime);
     let header_block = &raw_mime[..header_end];
 
-    let has_header = header_block.split(|&b| b == b'\n').any(|raw_line| {
+    header_block.split(|&b| b == b'\n').any(|raw_line| {
         let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
         if matches!(line.first(), Some(b' ' | b'\t')) {
             return false;
         }
         line.get(..15)
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"auto-submitted:"))
-    });
-    if has_header {
+    })
+}
+
+/// Ensures an RFC 5322 message carries an `Auto-Submitted` header (RFC 3834).
+///
+/// Scans the header block (stopping at the earliest `\r\n\r\n` or `\n\n` boundary
+/// and ignoring folded continuation lines) for an existing `Auto-Submitted:`
+/// header. If absent, prepends `Auto-Submitted: auto-generated\r\n`.
+#[must_use]
+pub fn ensure_auto_submitted_header(raw_mime: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if has_auto_submitted_header(raw_mime) {
         return std::borrow::Cow::Borrowed(raw_mime);
     }
 
@@ -80,15 +86,16 @@ pub fn ensure_auto_submitted_header(raw_mime: &[u8]) -> std::borrow::Cow<'_, [u8
     std::borrow::Cow::Owned(out)
 }
 
-/// Returns `(header_end, separator_len)` for the first RFC 5322 header/body boundary.
+/// Returns `(header_end, separator_len)` for the earliest RFC 5322 header/body boundary.
 pub(crate) fn find_header_body_split(bytes: &[u8]) -> (usize, usize) {
-    if let Some(pos) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
-        return (pos, 4);
+    let crlf = bytes.windows(4).position(|w| w == b"\r\n\r\n");
+    let lf = bytes.windows(2).position(|w| w == b"\n\n");
+    match (crlf, lf) {
+        (Some(c), Some(l)) if c <= l => (c, 4),
+        (_, Some(l)) => (l, 2),
+        (Some(c), None) => (c, 4),
+        (None, None) => (bytes.len(), 0),
     }
-    if let Some(pos) = bytes.windows(2).position(|w| w == b"\n\n") {
-        return (pos, 2);
-    }
-    (bytes.len(), 0)
 }
 
 /// Zero-allocation O(n) ASCII case-insensitive substring search.
@@ -117,5 +124,31 @@ pub(crate) fn strip_prefix_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a 
         Some(&s[prefix_bytes.len()..])
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod header_split_tests {
+    use super::{ensure_auto_submitted_header, find_header_body_split, has_auto_submitted_header};
+    use crate::outbound::strip_bcc_headers;
+
+    #[test]
+    fn lf_headers_stop_before_later_crlf_delimiter_in_body() {
+        let msg = b"From: a@example.com\nBcc: secret@example.com\n\nAuto-Submitted: no\r\nBcc: keep-in-body\r\n\r\ntrailing";
+        let (split, sep_len) = find_header_body_split(msg);
+        assert_eq!(sep_len, 2);
+        assert_eq!(
+            &msg[..split],
+            b"From: a@example.com\nBcc: secret@example.com"
+        );
+
+        assert!(!has_auto_submitted_header(msg));
+        let stamped = ensure_auto_submitted_header(msg);
+        assert!(stamped.starts_with(b"Auto-Submitted: auto-generated\r\n"));
+
+        let stripped = strip_bcc_headers(msg);
+        let text = String::from_utf8_lossy(&stripped);
+        assert!(!text.contains("secret@example.com"));
+        assert!(text.contains("Bcc: keep-in-body"));
     }
 }
