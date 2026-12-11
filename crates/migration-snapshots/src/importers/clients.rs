@@ -24,6 +24,12 @@ const MAX_EMLX_PLIST_BYTES: usize = 1024 * 1024;
 /// Maximum byte length of the first-line decimal byte-count header in `.emlx`.
 const MAX_EMLX_HEADER_LINE_BYTES: usize = 64;
 
+/// Maximum XML element nesting depth permitted in K-9 settings and `.emlx` plists.
+const MAX_XML_DEPTH: usize = 64;
+
+/// Maximum buffered text bytes for a single XML element (64 KiB).
+const MAX_XML_TEXT_BYTES: usize = 64 * 1024;
+
 /// Discovers Thunderbird mbox files under `ImapMail/` and `Mail/` (recursing into
 /// `.sbd` folder directories and ignoring `.msf` Mork index files and metadata files),
 /// strictly rejecting symlink escapes and excessive nesting depth.
@@ -148,7 +154,6 @@ enum K9Section {
 /// Parses a K-9 Mail `.k9s` XML settings document into structured [`K9AccountConfig`]s.
 pub fn parse_k9s_settings(xml: &str) -> Result<Vec<K9AccountConfig>, MigrationError> {
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
 
     let mut accounts = Vec::new();
     let mut current_account: Option<K9AccountConfig> = None;
@@ -156,11 +161,25 @@ pub fn parse_k9s_settings(xml: &str) -> Result<Vec<K9AccountConfig>, MigrationEr
     let mut current_identity: Option<K9Identity> = None;
     let mut section_stack: Vec<K9Section> = Vec::new();
     let mut current_tag = String::new();
+    let mut text_buf = String::new();
+    let mut depth: usize = 0;
     let mut buf = Vec::new();
 
     loop {
         match reader.read_event_into(&mut buf) {
+            Ok(Event::DocType(_)) => {
+                return Err(MigrationError::Xml(
+                    "XML DOCTYPE declarations are forbidden in .k9s settings".to_owned(),
+                ));
+            }
             Ok(Event::Start(e)) => {
+                depth += 1;
+                if depth > MAX_XML_DEPTH {
+                    return Err(MigrationError::Xml(format!(
+                        "XML nesting depth {depth} exceeds limit of {MAX_XML_DEPTH}"
+                    )));
+                }
+                text_buf.clear();
                 let tag = String::from_utf8_lossy(e.name().as_ref()).into_owned();
                 match tag.as_str() {
                     "account" => {
@@ -170,6 +189,7 @@ pub fn parse_k9s_settings(xml: &str) -> Result<Vec<K9AccountConfig>, MigrationEr
                             ..K9AccountConfig::default()
                         });
                         section_stack.push(K9Section::Account);
+                        current_tag.clear();
                     }
                     "incoming-server" | "outgoing-server" => {
                         let server_type = attr_value(&e, b"type").unwrap_or_default();
@@ -182,58 +202,91 @@ pub fn parse_k9s_settings(xml: &str) -> Result<Vec<K9AccountConfig>, MigrationEr
                         } else {
                             K9Section::Outgoing
                         });
+                        current_tag.clear();
                     }
                     "identity" => {
                         current_identity = Some(K9Identity::default());
                         section_stack.push(K9Section::Identity);
+                        current_tag.clear();
                     }
-                    _ => {}
+                    _ => {
+                        current_tag = tag;
+                    }
                 }
-                current_tag = tag;
+            }
+            Ok(Event::Empty(_)) => {
+                if depth + 1 > MAX_XML_DEPTH {
+                    return Err(MigrationError::Xml(format!(
+                        "XML nesting depth {} exceeds limit of {MAX_XML_DEPTH}",
+                        depth + 1
+                    )));
+                }
             }
             Ok(Event::Text(text)) => {
-                let value = text
-                    .decode()
-                    .map_err(|err| MigrationError::Xml(err.to_string()))?
-                    .trim()
-                    .to_owned();
-                if value.is_empty() {
-                    continue;
+                if !current_tag.is_empty() {
+                    let decoded = text
+                        .decode()
+                        .map_err(|err| MigrationError::Xml(err.to_string()))?;
+                    append_bounded_xml_text(&mut text_buf, &decoded)?;
                 }
-                match section_stack.last().copied() {
-                    Some(K9Section::Account) => {
-                        if let Some(acc) = current_account.as_mut()
-                            && current_tag == "name"
-                        {
-                            acc.name = value;
-                        }
-                    }
-                    Some(K9Section::Incoming | K9Section::Outgoing) => {
-                        if let Some(srv) = current_server.as_mut() {
-                            match current_tag.as_str() {
-                                "host" => srv.host = value,
-                                "port" => srv.port = value.parse::<u16>().ok(),
-                                "connection-security" => srv.connection_security = Some(value),
-                                "authentication-type" => srv.authentication_type = Some(value),
-                                "username" => srv.username = Some(value),
-                                _ => {}
-                            }
-                        }
-                    }
-                    Some(K9Section::Identity) => {
-                        if let Some(id) = current_identity.as_mut() {
-                            match current_tag.as_str() {
-                                "name" => id.name = Some(value),
-                                "email" => id.email = value,
-                                _ => {}
-                            }
-                        }
-                    }
-                    None => {}
+            }
+            Ok(Event::CData(cdata)) => {
+                if !current_tag.is_empty() {
+                    let decoded = cdata
+                        .decode()
+                        .map_err(|err| MigrationError::Xml(err.to_string()))?;
+                    append_bounded_xml_text(&mut text_buf, &decoded)?;
+                }
+            }
+            Ok(Event::GeneralRef(ref e)) => {
+                let resolved = resolve_xml_general_ref(e)?;
+                if !current_tag.is_empty() {
+                    append_bounded_xml_text(&mut text_buf, &resolved)?;
                 }
             }
             Ok(Event::End(e)) => {
+                depth = depth.saturating_sub(1);
                 let tag = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                if tag == current_tag && !current_tag.is_empty() {
+                    let value = text_buf.trim().to_owned();
+                    if !value.is_empty() {
+                        match section_stack.last().copied() {
+                            Some(K9Section::Account) => {
+                                if let Some(acc) = current_account.as_mut()
+                                    && current_tag == "name"
+                                {
+                                    acc.name = value;
+                                }
+                            }
+                            Some(K9Section::Incoming | K9Section::Outgoing) => {
+                                if let Some(srv) = current_server.as_mut() {
+                                    match current_tag.as_str() {
+                                        "host" => srv.host = value,
+                                        "port" => srv.port = value.parse::<u16>().ok(),
+                                        "connection-security" => {
+                                            srv.connection_security = Some(value);
+                                        }
+                                        "authentication-type" => {
+                                            srv.authentication_type = Some(value);
+                                        }
+                                        "username" => srv.username = Some(value),
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            Some(K9Section::Identity) => {
+                                if let Some(id) = current_identity.as_mut() {
+                                    match current_tag.as_str() {
+                                        "name" => id.name = Some(value),
+                                        "email" => id.email = value,
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                }
                 match tag.as_str() {
                     "incoming-server" => {
                         if let (Some(acc), Some(srv)) =
@@ -269,6 +322,7 @@ pub fn parse_k9s_settings(xml: &str) -> Result<Vec<K9AccountConfig>, MigrationEr
                     _ => {}
                 }
                 current_tag.clear();
+                text_buf.clear();
             }
             Ok(Event::Eof) => break,
             Err(err) => return Err(MigrationError::Xml(err.to_string())),
@@ -278,6 +332,33 @@ pub fn parse_k9s_settings(xml: &str) -> Result<Vec<K9AccountConfig>, MigrationEr
     }
 
     Ok(accounts)
+}
+
+fn append_bounded_xml_text(buf: &mut String, piece: &str) -> Result<(), MigrationError> {
+    if buf.len().saturating_add(piece.len()) > MAX_XML_TEXT_BYTES {
+        return Err(MigrationError::Xml(format!(
+            "XML element text exceeded maximum length of {MAX_XML_TEXT_BYTES} bytes"
+        )));
+    }
+    buf.push_str(piece);
+    Ok(())
+}
+
+fn resolve_xml_general_ref(e: &quick_xml::events::BytesRef<'_>) -> Result<String, MigrationError> {
+    if let Some(ch) = e
+        .resolve_char_ref()
+        .map_err(|err| MigrationError::Xml(format!("invalid XML character reference: {err}")))?
+    {
+        Ok(ch.to_string())
+    } else {
+        let name = e
+            .decode()
+            .map_err(|err| MigrationError::Xml(format!("invalid XML entity reference: {err}")))?;
+        let resolved = quick_xml::escape::resolve_xml_entity(&name).ok_or_else(|| {
+            MigrationError::Xml(format!("unknown XML entity '&{name};' is forbidden"))
+        })?;
+        Ok(resolved.to_owned())
+    }
 }
 
 fn attr_value(e: &quick_xml::events::BytesStart<'_>, key: &[u8]) -> Option<String> {
@@ -360,9 +441,10 @@ pub fn parse_emlx_bytes(bytes: &[u8]) -> Result<ParsedEmlx, MigrationError> {
 
 fn parse_emlx_plist(xml: &str) -> Result<(Option<u64>, Option<i64>), MigrationError> {
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
 
     let mut current_tag = String::new();
+    let mut text_buf = String::new();
+    let mut depth: usize = 0;
     let mut pending_key: Option<String> = None;
     let mut flags: Option<u64> = None;
     let mut date_received: Option<i64> = None;
@@ -370,35 +452,91 @@ fn parse_emlx_plist(xml: &str) -> Result<(Option<u64>, Option<i64>), MigrationEr
 
     loop {
         match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) => {
-                current_tag = String::from_utf8_lossy(e.name().as_ref()).into_owned();
-            }
-            Ok(Event::Text(text)) => {
-                let value = text
+            Ok(Event::DocType(e)) => {
+                let dt = e
                     .decode()
-                    .map_err(|err| MigrationError::Xml(err.to_string()))?
-                    .trim()
-                    .to_owned();
-                if current_tag == "key" {
-                    pending_key = Some(value);
-                } else if matches!(current_tag.as_str(), "integer" | "real")
-                    && let Some(key) = pending_key.take()
-                {
-                    match key.as_str() {
-                        "flags" => flags = value.parse::<u64>().ok(),
-                        "date-received" => {
-                            date_received = value
-                                .parse::<f64>()
-                                .ok()
-                                .filter(|f| f.is_finite())
-                                .map(|f| f.trunc() as i64);
-                        }
-                        _ => {}
-                    }
+                    .map_err(|err| MigrationError::Xml(err.to_string()))?;
+                let upper = dt.to_ascii_uppercase();
+                let trimmed_start = dt.trim_start();
+                let is_plist_doctype = trimmed_start
+                    .get(..5)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("plist"))
+                    && trimmed_start
+                        .as_bytes()
+                        .get(5)
+                        .is_none_or(u8::is_ascii_whitespace);
+                if !is_plist_doctype || dt.contains('[') || upper.contains("<!ENTITY") {
+                    return Err(MigrationError::Xml(
+                        "forbidden XML DOCTYPE / internal DTD subset in .emlx plist".to_owned(),
+                    ));
                 }
             }
-            Ok(Event::End(_)) => {
+            Ok(Event::Start(e)) => {
+                depth += 1;
+                if depth > MAX_XML_DEPTH {
+                    return Err(MigrationError::Xml(format!(
+                        "XML nesting depth {depth} exceeds limit of {MAX_XML_DEPTH}"
+                    )));
+                }
+                current_tag = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                text_buf.clear();
+            }
+            Ok(Event::Empty(_)) => {
+                if depth + 1 > MAX_XML_DEPTH {
+                    return Err(MigrationError::Xml(format!(
+                        "XML nesting depth {} exceeds limit of {MAX_XML_DEPTH}",
+                        depth + 1
+                    )));
+                }
+            }
+            Ok(Event::Text(text)) => {
+                if !current_tag.is_empty() {
+                    let decoded = text
+                        .decode()
+                        .map_err(|err| MigrationError::Xml(err.to_string()))?;
+                    append_bounded_xml_text(&mut text_buf, &decoded)?;
+                }
+            }
+            Ok(Event::CData(cdata)) => {
+                if !current_tag.is_empty() {
+                    let decoded = cdata
+                        .decode()
+                        .map_err(|err| MigrationError::Xml(err.to_string()))?;
+                    append_bounded_xml_text(&mut text_buf, &decoded)?;
+                }
+            }
+            Ok(Event::GeneralRef(ref e)) => {
+                let resolved = resolve_xml_general_ref(e)?;
+                if !current_tag.is_empty() {
+                    append_bounded_xml_text(&mut text_buf, &resolved)?;
+                }
+            }
+            Ok(Event::End(e)) => {
+                depth = depth.saturating_sub(1);
+                let name = e.name();
+                let tag = String::from_utf8_lossy(name.as_ref());
+                if tag == current_tag && !current_tag.is_empty() {
+                    let value = text_buf.trim().to_owned();
+                    if current_tag == "key" {
+                        pending_key = Some(value);
+                    } else if matches!(current_tag.as_str(), "integer" | "real")
+                        && let Some(key) = pending_key.take()
+                    {
+                        match key.as_str() {
+                            "flags" => flags = value.parse::<u64>().ok(),
+                            "date-received" => {
+                                date_received = value
+                                    .parse::<f64>()
+                                    .ok()
+                                    .filter(|f| f.is_finite())
+                                    .map(|f| f.trunc() as i64);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 current_tag.clear();
+                text_buf.clear();
             }
             Ok(Event::Eof) => break,
             Err(err) => return Err(MigrationError::Xml(err.to_string())),

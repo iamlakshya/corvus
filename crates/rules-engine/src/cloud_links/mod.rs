@@ -19,7 +19,7 @@ use serde::de::DeserializeOwned;
 use url::Url;
 
 use crate::transport::{
-    HttpAuth, MAX_HTTP_RESPONSE_BYTES, RulesHttpTransport, check_cancelled, encode_path_segment,
+    HttpAuth, MAX_HTTP_RESPONSE_BYTES, RulesHttpTransport, encode_path_segment,
     map_http_status_with_headers, send_bounded,
 };
 
@@ -164,7 +164,7 @@ pub(crate) async fn upload_resumable_chunks<T: DeserializeOwned>(
 
     let mut final_meta: Option<T> = None;
     for (idx, (start, end)) in chunks.iter().enumerate() {
-        check_cancelled(ctx)?;
+        ctx.check_cancelled()?;
         let req = spec
             .transport
             .prepare_request(ctx, Method::PUT, spec.upload_url)?;

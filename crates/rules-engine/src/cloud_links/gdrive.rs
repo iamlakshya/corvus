@@ -16,8 +16,8 @@ use crate::cloud_links::{
     upload_resumable_chunks,
 };
 use crate::transport::{
-    HttpAuth, MAX_HTTP_RESPONSE_BYTES, RulesHttpTransport, check_cancelled,
-    encode_safe_path_segment, join_base_url, send_checked, validate_same_origin_url,
+    HttpAuth, MAX_HTTP_RESPONSE_BYTES, RulesHttpTransport, encode_safe_path_segment, join_base_url,
+    send_checked, validate_same_origin_url,
 };
 
 /// Configuration for [`GoogleDriveLinkProvider`].
@@ -85,7 +85,7 @@ impl CloudLinkProvider for GoogleDriveLinkProvider {
         content_type: &str,
         payload: Bytes,
     ) -> DriverResult<CloudShareLink> {
-        check_cancelled(ctx)?;
+        ctx.check_cancelled()?;
         let req = outbound.into_payload();
         let filename = sanitize_filename(&req.filename)?;
         let total_len = payload.len();
@@ -208,7 +208,7 @@ impl CloudLinkProvider for GoogleDriveLinkProvider {
     }
 
     async fn revoke_share_link(&self, ctx: &DriverCtx, link_id: &str) -> DriverResult<()> {
-        check_cancelled(ctx)?;
+        ctx.check_cancelled()?;
         let (file_id, perm_id) = link_id.split_once(':').ok_or_else(|| {
             DriverError::InvalidInput {
                 detail: format!(

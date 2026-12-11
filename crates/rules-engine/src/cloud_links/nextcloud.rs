@@ -15,8 +15,8 @@ use crate::cloud_links::{
     CloudLinkProvider, encode_relative_segments, sanitize_filename, sanitize_relative_folder_path,
 };
 use crate::transport::{
-    HttpAuth, MAX_HTTP_RESPONSE_BYTES, RulesHttpTransport, check_cancelled,
-    encode_safe_path_segment, join_base_url, send_checked,
+    HttpAuth, MAX_HTTP_RESPONSE_BYTES, RulesHttpTransport, encode_safe_path_segment, join_base_url,
+    send_checked,
 };
 
 /// Configuration for [`NextcloudLinkProvider`].
@@ -95,7 +95,7 @@ impl CloudLinkProvider for NextcloudLinkProvider {
         content_type: &str,
         payload: Bytes,
     ) -> DriverResult<CloudShareLink> {
-        check_cancelled(ctx)?;
+        ctx.check_cancelled()?;
         let req = outbound.into_payload();
         let filename = sanitize_filename(&req.filename)?;
         let total_len = payload.len();
@@ -217,7 +217,7 @@ impl CloudLinkProvider for NextcloudLinkProvider {
     }
 
     async fn revoke_share_link(&self, ctx: &DriverCtx, link_id: &str) -> DriverResult<()> {
-        check_cancelled(ctx)?;
+        ctx.check_cancelled()?;
         let safe_id = encode_safe_path_segment("nextcloud_share", link_id)?;
         let path = format!("ocs/v2.php/apps/files_sharing/api/v1/shares/{safe_id}");
         let mut url = join_base_url(&self.config.base_url, &path)?;

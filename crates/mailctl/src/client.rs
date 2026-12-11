@@ -7,9 +7,17 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use reqwest::Method;
+use runtime_net::http_util::{read_bounded_bytes, read_truncated_bytes};
 use serde::Deserialize;
 use serde_json::Value;
 use thiserror::Error;
+
+/// Maximum JSON API response body size read by `mailctl` (64 MiB).
+const MAX_JSON_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum non-2xx HTTP error response body size read for diagnostics (64 KiB).
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+/// Maximum buffered SSE line length accepted without a newline delimiter (4 MiB).
+const MAX_SSE_LINE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Deterministic CLI exit codes per SPEC.md §6.2.
 pub const EXIT_OK: u8 = 0;
@@ -35,7 +43,7 @@ pub struct RemoteProblem {
 #[derive(Debug, Error)]
 pub enum ApiClientError {
     #[error("HTTP transport error: {0}")]
-    Transport(#[from] reqwest::Error),
+    Transport(String),
     #[error("API error {status} ({error_code}): {detail}")]
     Problem {
         status: u16,
@@ -45,6 +53,8 @@ pub enum ApiClientError {
     },
     #[error("JSON decode error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
 }
 
 impl ApiClientError {
@@ -59,9 +69,13 @@ impl ApiClientError {
                 409 | 429 => EXIT_CONFLICT_OR_RATE_LIMIT,
                 _ => EXIT_SERVER_OR_TRANSPORT,
             },
-            Self::Transport(_) | Self::Json(_) => EXIT_SERVER_OR_TRANSPORT,
+            Self::Transport(_) | Self::Json(_) | Self::Io(_) => EXIT_SERVER_OR_TRANSPORT,
         }
     }
+}
+
+fn map_reqwest_err(err: reqwest::Error) -> ApiClientError {
+    ApiClientError::Transport(err.without_url().to_string())
 }
 
 /// Async REST & SSE client targeting a running `corvusd` instance.
@@ -77,7 +91,8 @@ impl CorvusClient {
     pub fn new(base_url: impl Into<String>, token: Option<String>) -> Result<Self, ApiClientError> {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
-            .build()?;
+            .build()
+            .map_err(map_reqwest_err)?;
         let base = base_url.into().trim_end_matches('/').to_owned();
         Ok(Self {
             base_url: base,
@@ -106,11 +121,12 @@ impl CorvusClient {
             req = req.json(payload);
         }
 
-        let resp = req.send().await?;
+        let resp = req.send().await.map_err(map_reqwest_err)?;
         let status = resp.status();
-        let text = resp.text().await?;
 
         if !status.is_success() {
+            let err_bytes = read_truncated_bytes(resp, MAX_ERROR_BODY_BYTES).await;
+            let text = String::from_utf8_lossy(&err_bytes).into_owned();
             if let Ok(problem) = serde_json::from_str::<RemoteProblem>(&text) {
                 return Err(ApiClientError::Problem {
                     status: problem.status,
@@ -130,6 +146,12 @@ impl CorvusClient {
                 request_id: None,
             });
         }
+
+        let bytes = read_bounded_bytes(resp, MAX_JSON_RESPONSE_BYTES)
+            .await
+            .map_err(|err| ApiClientError::Transport(err.to_string()))?;
+        let text = String::from_utf8(bytes)
+            .map_err(|err| ApiClientError::Transport(format!("invalid UTF-8 response: {err}")))?;
 
         if text.trim().is_empty() {
             return Ok(Value::Null);
@@ -159,7 +181,9 @@ impl CorvusClient {
         }
         let url = format!("{}/v1/events/stream", self.base_url);
 
-        let stream_client = reqwest::Client::builder().build()?;
+        let stream_client = reqwest::Client::builder()
+            .build()
+            .map_err(map_reqwest_err)?;
         let mut req = stream_client
             .get(&url)
             .query(&query_pairs)
@@ -171,10 +195,11 @@ impl CorvusClient {
             req = req.header("Last-Event-ID", seq.to_string());
         }
 
-        let resp = req.send().await?;
+        let resp = req.send().await.map_err(map_reqwest_err)?;
         let status = resp.status();
         if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
+            let err_bytes = read_truncated_bytes(resp, MAX_ERROR_BODY_BYTES).await;
+            let text = String::from_utf8_lossy(&err_bytes).into_owned();
             return Err(ApiClientError::Problem {
                 status: status.as_u16(),
                 error_code: "events.stream_failed".to_owned(),
@@ -184,27 +209,50 @@ impl CorvusClient {
         }
 
         let mut stream = resp.bytes_stream();
-        let mut buffer = String::new();
+        let mut buffer: Vec<u8> = Vec::new();
         let mut received = 0usize;
 
         while let Some(chunk_res) = stream.next().await {
-            let chunk = chunk_res?;
-            buffer.push_str(&String::from_utf8_lossy(&chunk));
+            let chunk = chunk_res.map_err(map_reqwest_err)?;
+            let mut slice = chunk.as_ref();
 
-            while let Some(pos) = buffer.find('\n') {
-                let line = buffer[..pos].trim_end_matches('\r').to_owned();
-                buffer.drain(..=pos);
+            while let Some(nl) = slice.iter().position(|&b| b == b'\n') {
+                let piece = &slice[..nl];
+                if buffer.len().saturating_add(piece.len()) > MAX_SSE_LINE_BYTES {
+                    return Err(ApiClientError::Transport(format!(
+                        "SSE line exceeded maximum length of {MAX_SSE_LINE_BYTES} bytes"
+                    )));
+                }
+                buffer.extend_from_slice(piece);
+                slice = &slice[nl + 1..];
+
+                let line_bytes = buffer.strip_suffix(b"\r").unwrap_or(&buffer);
+                let line = String::from_utf8_lossy(line_bytes);
                 if let Some(data) = line.strip_prefix("data:") {
                     let payload = data.trim();
                     if !payload.is_empty() {
-                        let _ = writeln!(out, "{payload}");
-                        let _ = out.flush();
+                        if let Err(err) = writeln!(out, "{payload}").and_then(|()| out.flush()) {
+                            if err.kind() == std::io::ErrorKind::BrokenPipe {
+                                return Ok(received);
+                            }
+                            return Err(ApiClientError::Io(err));
+                        }
                         received += 1;
                         if max_events.is_some_and(|cap| received >= cap) {
                             return Ok(received);
                         }
                     }
                 }
+                buffer.clear();
+            }
+
+            if !slice.is_empty() {
+                if buffer.len().saturating_add(slice.len()) > MAX_SSE_LINE_BYTES {
+                    return Err(ApiClientError::Transport(format!(
+                        "SSE line exceeded maximum length of {MAX_SSE_LINE_BYTES} bytes"
+                    )));
+                }
+                buffer.extend_from_slice(slice);
             }
         }
 

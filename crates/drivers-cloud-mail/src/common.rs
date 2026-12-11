@@ -12,7 +12,6 @@ use reqwest::StatusCode;
 use reqwest::header::HeaderMap;
 use sha2::{Digest, Sha256};
 use url::Url;
-use uuid::Uuid;
 
 pub use engine::ensure_auto_submitted_bytes as ensure_auto_submitted_header;
 pub use runtime_net::http_util::encode_path_segment;
@@ -91,16 +90,6 @@ impl Default for RetryPolicy {
     }
 }
 
-/// Checks `ctx.cancel` and returns a transient error if the invocation has been cancelled.
-pub fn check_cancelled(ctx: &DriverCtx) -> DriverResult<()> {
-    if ctx.cancel.is_cancelled() {
-        return Err(DriverError::Transient {
-            detail: "driver operation cancelled".to_owned(),
-        });
-    }
-    Ok(())
-}
-
 /// Extracts the raw `Retry-After` HTTP header value if present and valid ASCII/UTF-8.
 #[must_use]
 pub fn extract_retry_after(headers: &HeaderMap) -> Option<&str> {
@@ -126,7 +115,7 @@ pub const fn rate_limit_retry_after_secs(base_delay: Duration) -> u64 {
 /// Sleeps for `delay` unless `ctx.cancel` fires first.
 pub async fn sleep_cancellable(ctx: &DriverCtx, delay: Duration) -> DriverResult<()> {
     if delay.is_zero() {
-        return check_cancelled(ctx);
+        return ctx.check_cancelled();
     }
     tokio::select! {
         () = ctx.cancel.cancelled() => Err(DriverError::Transient {
@@ -150,14 +139,8 @@ pub fn deterministic_container_id(
     hasher.update(account_id.as_uuid().as_bytes());
     hasher.update(b":");
     hasher.update(remote_id.as_bytes());
-    let digest = hasher.finalize();
-
-    let mut bytes = [0u8; 16];
-    bytes.copy_from_slice(&digest[..16]);
-    // Set RFC 4122 version 5 and variant 1 bits for canonical UUID formatting.
-    bytes[6] = (bytes[6] & 0x0f) | 0x50;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    ContainerId::from_uuid(Uuid::from_bytes(bytes))
+    let digest: [u8; 32] = hasher.finalize().into();
+    ContainerId::from_uuid(core_model::uuid_v5_from_sha256(&digest))
 }
 
 /// Validates that a remote identifier path segment is non-empty after trimming

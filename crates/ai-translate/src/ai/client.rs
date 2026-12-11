@@ -186,7 +186,7 @@ impl ChatHttpTransport for RuntimeNetChatTransport {
         let body_bytes = serde_json::to_vec(payload)
             .map_err(|err| AiTranslateError::InvalidInput(format!("JSON encode failed: {err}")))?;
 
-        let mut resp = req
+        let resp = req
             .headers(hdrs)
             .body(body_bytes)
             .send()
@@ -195,15 +195,8 @@ impl ChatHttpTransport for RuntimeNetChatTransport {
 
         let status = resp.status().as_u16();
         if !(200..300).contains(&status) {
-            let mut err_buf = Vec::new();
-            while let Ok(Some(chunk)) = resp.chunk().await {
-                let remaining = MAX_ERROR_BODY_BYTES.saturating_sub(err_buf.len());
-                if remaining == 0 {
-                    break;
-                }
-                let take = chunk.len().min(remaining);
-                err_buf.extend_from_slice(&chunk[..take]);
-            }
+            let err_buf =
+                runtime_net::http_util::read_truncated_bytes(resp, MAX_ERROR_BODY_BYTES).await;
             let err_body = String::from_utf8_lossy(&err_buf);
             let secret = bearer_token.unwrap_or("");
             return Err(AiTranslateError::UpstreamStatus {

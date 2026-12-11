@@ -19,7 +19,7 @@ use crate::compiler::{
     OffloadNameMap, OffloadTarget, compile_longest_prefix,
 };
 use crate::transport::{
-    HttpAuth, MAX_HTTP_RESPONSE_BYTES, RulesHttpTransport, check_cancelled, deterministic_rule_id,
+    HttpAuth, MAX_HTTP_RESPONSE_BYTES, RulesHttpTransport, deterministic_rule_id,
     encode_safe_path_segment, join_base_url, send_checked, sha256_hex, validate_same_origin_url,
 };
 
@@ -119,7 +119,7 @@ impl GraphRulesDriver {
         resource: &'static str,
         resource_id: &str,
     ) -> DriverResult<Vec<u8>> {
-        check_cancelled(ctx)?;
+        ctx.check_cancelled()?;
         let req = self.config.transport.prepare_request(ctx, method, url)?;
         let mut authed = self.config.auth.apply(req)?;
         if let Some(body) = json_body {

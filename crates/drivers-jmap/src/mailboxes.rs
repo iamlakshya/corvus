@@ -6,7 +6,6 @@ use core_model::{AccountId, Container, ContainerId, ContainerKind, StandardConta
 use engine::{ContainerCreateInput, ContainerUpdateInput, DriverCtx, DriverError, DriverResult};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
-use uuid::Uuid;
 
 use crate::client::{Invocation, JmapClient, SetError, map_set_error};
 use crate::session::{CAPABILITY_CORE, CAPABILITY_MAIL};
@@ -133,12 +132,8 @@ pub fn derive_container_id(account_id: AccountId, remote_mailbox_id: &str) -> Co
     hasher.update(account_id.as_uuid().as_bytes());
     hasher.update(b":");
     hasher.update(remote_mailbox_id.as_bytes());
-    let digest = hasher.finalize();
-    let mut bytes = [0u8; 16];
-    bytes.copy_from_slice(&digest[..16]);
-    bytes[6] = (bytes[6] & 0x0f) | 0x50;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    ContainerId::from_uuid(Uuid::from_bytes(bytes))
+    let digest: [u8; 32] = hasher.finalize().into();
+    ContainerId::from_uuid(core_model::uuid_v5_from_sha256(&digest))
 }
 
 /// Fetches all mailboxes via `Mailbox/get`, returning `(mailboxes, mailbox_state)`.

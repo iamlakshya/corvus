@@ -16,8 +16,8 @@ use crate::cloud_links::{
     sanitize_filename, sanitize_relative_folder_path, upload_resumable_chunks,
 };
 use crate::transport::{
-    HttpAuth, MAX_HTTP_RESPONSE_BYTES, RulesHttpTransport, check_cancelled,
-    encode_safe_path_segment, join_base_url, send_checked, validate_same_origin_url,
+    HttpAuth, MAX_HTTP_RESPONSE_BYTES, RulesHttpTransport, encode_safe_path_segment, join_base_url,
+    send_checked, validate_same_origin_url,
 };
 
 /// Configuration for [`OneDriveLinkProvider`].
@@ -107,7 +107,7 @@ impl CloudLinkProvider for OneDriveLinkProvider {
         content_type: &str,
         payload: Bytes,
     ) -> DriverResult<CloudShareLink> {
-        check_cancelled(ctx)?;
+        ctx.check_cancelled()?;
         let req = outbound.into_payload();
         let filename = sanitize_filename(&req.filename)?;
         let total_len = payload.len();
@@ -243,7 +243,7 @@ impl CloudLinkProvider for OneDriveLinkProvider {
     }
 
     async fn revoke_share_link(&self, ctx: &DriverCtx, link_id: &str) -> DriverResult<()> {
-        check_cancelled(ctx)?;
+        ctx.check_cancelled()?;
         let (item_id, perm_id) =
             link_id
                 .split_once(':')

@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use engine::{DriverCtx, DriverError, DriverResult};
-use runtime_net::{NetError, ensure_pre_tls_buffer_empty, server_name_from_str, upgrade_starttls};
+use runtime_net::{ensure_pre_tls_buffer_empty, server_name_from_str, upgrade_starttls};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
@@ -38,12 +38,6 @@ pub enum TransportSecurity {
     StartTls,
     /// Cleartext TCP without TLS upgrade (intended for loopback/local-bridge test fixtures).
     Plaintext,
-}
-
-/// Maps a [`runtime_net::NetError`] into a canonical [`engine::DriverError`].
-#[must_use]
-pub fn map_net_error(err: NetError) -> DriverError {
-    DriverError::from(err)
 }
 
 /// Unified async stream supporting cleartext TCP and rustls TLS sockets.

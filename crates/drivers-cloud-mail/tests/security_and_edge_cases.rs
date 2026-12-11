@@ -823,3 +823,69 @@ fn odata_filter_and_kql_search_injection_defense() {
         r#""foo\\\" OR label:secret""#
     );
 }
+
+#[tokio::test]
+async fn oversized_4xx_error_pages_map_via_http_status_not_transport_or_ambiguous_send() {
+    let huge_html = vec![b'X'; 128 * 1024];
+    let huge_bg = huge_html.clone();
+    let server = MockHttpServer::start(move |req| match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/users/me/labels") => MockResponse::Http {
+            status: 403,
+            headers: vec![("Content-Type".to_owned(), "text/html".to_owned())],
+            body: huge_bg.clone(),
+        },
+        ("POST", "/users/me/messages/send") => MockResponse::Http {
+            status: 400,
+            headers: vec![("Content-Type".to_owned(), "text/html".to_owned())],
+            body: huge_bg.clone(),
+        },
+        _ => MockResponse::empty(404),
+    })
+    .await;
+
+    let (_oauth, broker) = make_token_broker("big4xx");
+    let driver = Arc::new(
+        GmailRestDriver::with_http_client(
+            GmailConfig::new("acc-big4xx")
+                .with_base_url(server.base_url())
+                .with_retry_policy(RetryPolicy {
+                    max_retries: 0,
+                    max_inline_sleep: Duration::from_millis(10),
+                    transient_base_delay: Duration::from_millis(10),
+                }),
+            broker,
+            make_http_client(),
+        )
+        .unwrap(),
+    );
+    let ctx = make_driver_ctx();
+
+    // Idempotent >64 KiB 403 must map to AuthRequired, NOT Transport(ResponseTooLarge).
+    let list_err = driver.sync_containers(&ctx).await.unwrap_err();
+    assert!(
+        matches!(list_err, DriverError::AuthRequired { .. }),
+        "expected AuthRequired on oversized 403 error page, got {list_err:?}"
+    );
+
+    // Non-idempotent send >64 KiB 400 must map to InvalidInput (engine error), NOT MaybeSent/AmbiguousSend!
+    let (engine, storage, account, principal) =
+        make_engine_with_driver(Arc::clone(&driver) as Arc<dyn MailDriver>).await;
+    let mail = engine.scope(&principal).mail(account.id).await.unwrap();
+    let send_res = mail
+        .send_message(SendMailRequest {
+            to: vec![EmailAddress::new("bob@example.com")],
+            subject: "Oversized 400".to_owned(),
+            body_markdown: "Test".to_owned(),
+            ..SendMailRequest::default()
+        })
+        .await;
+    assert!(
+        send_res.is_err(),
+        "expected hard InvalidInput error on oversized 400, got {send_res:?}"
+    );
+    assert_eq!(
+        storage.maybe_sent_count(),
+        0,
+        "oversized 400 MUST NOT transition to MaybeSent"
+    );
+}

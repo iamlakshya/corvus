@@ -414,3 +414,50 @@ async fn mailctl_oauth_3_paths_and_shell_completions() {
         vec![json!(3)]
     );
 }
+
+#[tokio::test]
+async fn watch_events_handles_broken_pipe_and_caps_sse_line_length() {
+    use std::io::{self, Write};
+
+    struct BrokenPipeWriter;
+    impl Write for BrokenPipeWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed pipe"))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let base_url = start_mock_server("cvk_secret_test").await;
+    let client = mailctl::CorvusClient::new(base_url, Some("cvk_secret_test".to_owned())).unwrap();
+    let mut broken = BrokenPipeWriter;
+    let count = client
+        .watch_events(None, None, None, Some(2), &mut broken)
+        .await
+        .unwrap();
+    assert_eq!(count, 0, "BrokenPipe should exit cleanly with 0 written");
+
+    // Oversized SSE line (>4 MiB without newline) must error cleanly instead of OOMing.
+    let app = Router::new().route(
+        "/v1/events/stream",
+        get(|| async {
+            let huge = "a".repeat(4 * 1024 * 1024 + 1024);
+            (StatusCode::OK, huge)
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let bad_client = mailctl::CorvusClient::new(format!("http://{addr}"), None).unwrap();
+    let mut out = Vec::new();
+    let err = bad_client
+        .watch_events(None, None, None, None, &mut out)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, mailctl::ApiClientError::Transport(_)));
+    server.abort();
+}

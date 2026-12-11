@@ -32,9 +32,7 @@ use crate::drivers::managesieve_proto::{
     parse_capabilities, parse_quoted_tokens, quote_ms_string, read_response,
 };
 use crate::drivers::managesieve_vacation::{parse_vacation_metadata, synthesize_vacation_sieve};
-use crate::transport::{
-    check_cancelled, extract_sieve_rule_mirrors, map_net_error, redact_secrets, sha256_hex,
-};
+use crate::transport::{extract_sieve_rule_mirrors, map_net_error, redact_secrets, sha256_hex};
 
 /// Default managed script name uploaded by [`ManageSieveDriver::sync_server_rules`].
 pub const DEFAULT_MANAGED_SCRIPT_NAME: &str = "corvus-managed";
@@ -354,7 +352,7 @@ impl ManageSieveDriver {
     /// Connects, optionally upgrades via STARTTLS (with CVE-2021-3618 guard),
     /// authenticates, and returns an active session.
     async fn connect_and_auth(&self, ctx: &DriverCtx) -> DriverResult<Session> {
-        check_cancelled(ctx)?;
+        ctx.check_cancelled()?;
         if self.config.host.trim().is_empty()
             || self
                 .config

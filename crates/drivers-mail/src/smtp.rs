@@ -528,31 +528,25 @@ async fn read_reply(stream: &mut LineStream) -> DriverResult<SmtpReply> {
             });
         }
         let line = stream.read_line(DEFAULT_MAX_LINE_BYTES).await?;
-        if line.len() < 3 {
-            return Err(DriverError::Transport {
-                detail: format!("malformed short SMTP reply line: '{line}'"),
-            });
-        }
-        let code = line[..3]
+        let code_str = line.get(..3).ok_or_else(|| DriverError::Transport {
+            detail: format!("malformed short SMTP reply line: '{line}'"),
+        })?;
+        let code = code_str
             .parse::<u16>()
             .map_err(|_| DriverError::Transport {
                 detail: format!("non-numeric SMTP reply code in '{line}'"),
             })?;
         let sep = line.as_bytes().get(3).copied().unwrap_or(b' ');
-        let text = if line.len() > 4 {
-            line[4..].to_owned()
-        } else {
-            String::new()
-        };
+        if sep != b' ' && sep != b'-' {
+            return Err(DriverError::Transport {
+                detail: format!("unexpected SMTP reply continuation separator in '{line}'"),
+            });
+        }
+        let text = line.get(4..).unwrap_or("").to_owned();
         lines.push(text);
 
         if sep == b' ' {
             return Ok(SmtpReply { code, lines });
-        }
-        if sep != b'-' {
-            return Err(DriverError::Transport {
-                detail: format!("unexpected SMTP reply continuation separator in '{line}'"),
-            });
         }
     }
 }
@@ -653,5 +647,50 @@ pub(crate) fn apply_auto_submitted_if_required(payload: &mut RawMimePayload, sta
         mime_context::ensure_auto_submitted_header(&payload.raw_mime)
     {
         payload.raw_mime = Bytes::from(stamped);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::transport::MailStream;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::{TcpListener, TcpStream};
+
+    async fn read_reply_from_raw_bytes(payload: &'static [u8]) -> DriverResult<SmtpReply> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            socket.write_all(payload).await.unwrap();
+            socket.shutdown().await.unwrap();
+        });
+
+        let client = TcpStream::connect(addr).await.unwrap();
+        let mut line_stream = LineStream::new(MailStream::Plain(client), Duration::from_secs(2));
+        let res = read_reply(&mut line_stream).await;
+        server.await.unwrap();
+        res
+    }
+
+    #[tokio::test]
+    async fn read_reply_rejects_invalid_utf8_bytes_at_code_and_sep_without_panicking() {
+        for malformed in [
+            &b"2\xff\r\n"[..],
+            &b"25\xff\r\n"[..],
+            &b"250\xff\r\n"[..],
+            &b"\xff\xff\xff\r\n"[..],
+        ] {
+            let err = read_reply_from_raw_bytes(malformed).await.unwrap_err();
+            assert!(
+                matches!(err, DriverError::Transport { .. }),
+                "expected DriverError::Transport for {malformed:?}, got {err:?}"
+            );
+        }
+
+        let short_ok = read_reply_from_raw_bytes(b"250\r\n").await.unwrap();
+        assert_eq!(short_ok.code, 250);
+        assert_eq!(short_ok.lines, vec![""]);
     }
 }

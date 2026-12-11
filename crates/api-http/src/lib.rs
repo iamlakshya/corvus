@@ -111,13 +111,79 @@ fn build_cors_layer(origins: &[String]) -> CorsLayer {
         return base.allow_origin(Any);
     }
 
-    let parsed: Vec<HeaderValue> = origins
-        .iter()
-        .filter_map(|o| HeaderValue::from_str(o).ok())
-        .collect();
+    let mut parsed = Vec::with_capacity(origins.len());
+    for origin in origins {
+        match HeaderValue::from_str(origin) {
+            Ok(val) => parsed.push(val),
+            Err(err) => {
+                tracing::warn!(
+                    origin = %origin,
+                    error = %err,
+                    "ignoring invalid CORS allowed origin entry"
+                );
+            }
+        }
+    }
     if parsed.is_empty() {
-        base.allow_origin(Any)
-    } else {
-        base.allow_origin(parsed)
+        tracing::warn!(
+            configured_count = origins.len(),
+            "all configured cors_allowed_origins were invalid; failing closed"
+        );
+    }
+    base.allow_origin(parsed)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    async fn send_cors_probe(origins: &[String], req_origin: &str) -> Option<String> {
+        let app = Router::new()
+            .route("/probe", get(|| async { "ok" }))
+            .layer(build_cors_layer(origins));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let resp = reqwest::Client::new()
+            .get(format!("http://{addr}/probe"))
+            .header("Origin", req_origin)
+            .send()
+            .await
+            .unwrap();
+        let acao = resp
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok())
+            .map(ToOwned::to_owned);
+        server.abort();
+        acao
+    }
+
+    #[tokio::test]
+    async fn invalid_explicit_cors_origins_fail_closed_without_wildcard() {
+        let invalid = vec!["https://bad\r\norigin.example".to_owned()];
+        let acao = send_cors_probe(&invalid, "https://attacker.example").await;
+        assert_ne!(acao.as_deref(), Some("*"));
+        assert!(acao.is_none());
+
+        let mixed = vec![
+            "https://bad\norigin.example".to_owned(),
+            "https://app.corvus.example".to_owned(),
+        ];
+        assert_eq!(
+            send_cors_probe(&mixed, "https://app.corvus.example")
+                .await
+                .as_deref(),
+            Some("https://app.corvus.example")
+        );
+        assert!(
+            send_cors_probe(&mixed, "https://attacker.example")
+                .await
+                .is_none()
+        );
     }
 }

@@ -13,7 +13,7 @@ use core_model::{
 use migration_snapshots::{
     ImportOptions, MboxrdReader, MigrationError, SnapshotManifest, ZipImportLimits,
     discover_thunderbird_mboxes, export_snapshot, import_eml_directory, import_emlx_directory,
-    import_maildir, import_zip_archive, parse_emlx_bytes, restore_snapshot,
+    import_maildir, import_zip_archive, parse_emlx_bytes, parse_k9s_settings, restore_snapshot,
     validate_zip_entry_path, verify_snapshot,
 };
 use sha2::{Digest, Sha256};
@@ -320,4 +320,95 @@ async fn snapshot_rejects_traversal_extra_files_symlinks_and_corrupt_jsonl_witho
             Err(MigrationError::PathTraversal { .. })
         ));
     }
+}
+
+#[test]
+fn k9s_and_emlx_xml_parsers_resolve_entities_and_enforce_xxe_and_depth_guards() {
+    // 1. K-9 rejects DOCTYPE declarations (XXE protection).
+    let k9_xxe = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE k9settings [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>
+<k9settings><accounts><account uuid="1"><name>&xxe;</name></account></accounts></k9settings>"#;
+    assert!(matches!(
+        parse_k9s_settings(k9_xxe),
+        Err(MigrationError::Xml(_))
+    ));
+
+    // 2. K-9 resolves &amp; and preserves surrounding spaces without truncation.
+    let k9_entities = r#"<?xml version="1.0" encoding="UTF-8"?>
+<k9settings>
+  <accounts>
+    <account uuid="acc-amp">
+      <name>Work &amp; Personal</name>
+      <incoming-server type="IMAP">
+        <host>imap.example.com</host>
+        <port>993</port>
+        <username>alice &amp; bob@example.com</username>
+      </incoming-server>
+      <identities>
+        <identity>
+          <name>R&amp;D Team</name>
+          <email>rd@example.com</email>
+        </identity>
+      </identities>
+    </account>
+  </accounts>
+</k9settings>"#;
+    let parsed = parse_k9s_settings(k9_entities).unwrap();
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].name, "Work & Personal");
+    assert_eq!(
+        parsed[0].incoming.as_ref().unwrap().username.as_deref(),
+        Some("alice & bob@example.com")
+    );
+    assert_eq!(parsed[0].identities[0].name.as_deref(), Some("R&D Team"));
+
+    // 3. K-9 rejects unknown entities and excessive XML nesting depth.
+    let k9_unknown_entity =
+        r#"<k9settings><accounts><account><name>&custom;</name></account></accounts></k9settings>"#;
+    assert!(matches!(
+        parse_k9s_settings(k9_unknown_entity),
+        Err(MigrationError::Xml(_))
+    ));
+    let k9_deep = format!("{}<name>x</name>{}", "<a>".repeat(70), "</a>".repeat(70));
+    assert!(matches!(
+        parse_k9s_settings(&k9_deep),
+        Err(MigrationError::Xml(_))
+    ));
+
+    // 4. Benign Apple .emlx plist DOCTYPE is still accepted.
+    let mime = b"From: a@example.com\r\nSubject: Hi\r\n\r\nHello\r\n";
+    let benign_plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>flags</key><integer>1</integer></dict></plist>"#;
+    let mut benign_emlx = format!("{}\n", mime.len()).into_bytes();
+    benign_emlx.extend_from_slice(mime);
+    benign_emlx.extend_from_slice(benign_plist.as_bytes());
+    let emlx = parse_emlx_bytes(&benign_emlx).unwrap();
+    assert_eq!(emlx.raw_flags, Some(1));
+
+    // 5. .emlx plist rejects internal DTD subset / <!ENTITY> declarations.
+    let xxe_plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist [ <!entity xxe SYSTEM "file:///etc/passwd"> ]>
+<plist version="1.0"><dict><key>flags</key><integer>1</integer></dict></plist>"#;
+    let mut xxe_emlx = format!("{}\n", mime.len()).into_bytes();
+    xxe_emlx.extend_from_slice(mime);
+    xxe_emlx.extend_from_slice(xxe_plist.as_bytes());
+    assert!(matches!(
+        parse_emlx_bytes(&xxe_emlx),
+        Err(MigrationError::Xml(_))
+    ));
+
+    // 6. .emlx plist rejects excessive nesting depth (>64).
+    let deep_plist = format!(
+        "<plist>{}<key>flags</key>{}</plist>",
+        "<dict>".repeat(66),
+        "</dict>".repeat(66)
+    );
+    let mut deep_emlx = format!("{}\n", mime.len()).into_bytes();
+    deep_emlx.extend_from_slice(mime);
+    deep_emlx.extend_from_slice(deep_plist.as_bytes());
+    assert!(matches!(
+        parse_emlx_bytes(&deep_emlx),
+        Err(MigrationError::Xml(_))
+    ));
 }

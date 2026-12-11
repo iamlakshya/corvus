@@ -57,5 +57,4 @@ pub use smtp::{
 pub use transport::{
     DEFAULT_MAX_LINE_BYTES, DEFAULT_MAX_LITERAL_BYTES, DirectTcpConnector, LineStream,
     MailConnector, MailStream, RuntimeNetConnector, TransportSecurity, default_connector,
-    map_net_error,
 };

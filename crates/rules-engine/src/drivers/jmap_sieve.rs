@@ -22,7 +22,7 @@ use crate::compiler::{
     compile_longest_prefix,
 };
 use crate::transport::{
-    HttpAuth, MAX_HTTP_RESPONSE_BYTES, MAX_SIEVE_BLOB_BYTES, RulesHttpTransport, check_cancelled,
+    HttpAuth, MAX_HTTP_RESPONSE_BYTES, MAX_SIEVE_BLOB_BYTES, RulesHttpTransport,
     encode_safe_path_segment, extract_sieve_rule_mirrors, send_checked, sha256_hex,
     validate_same_origin_url,
 };
@@ -106,7 +106,7 @@ impl JmapSieveDriver {
     /// Uploads a Sieve script blob to `upload_url` (or returns a deterministic inline blob ID
     /// when `upload_url` is unset).
     pub async fn upload_script_blob(&self, ctx: &DriverCtx, script: &str) -> DriverResult<String> {
-        check_cancelled(ctx)?;
+        ctx.check_cancelled()?;
         let Some(template) = &self.config.upload_url else {
             return Ok(format!("inline-{}", &sha256_hex(script.as_bytes())[..16]));
         };
@@ -154,7 +154,7 @@ impl JmapSieveDriver {
         ctx: &DriverCtx,
         blob_id: &str,
     ) -> DriverResult<String> {
-        check_cancelled(ctx)?;
+        ctx.check_cancelled()?;
         let Some(template) = &self.config.download_url else {
             return Err(DriverError::NotSupported {
                 detail: "JMAP download_url is not configured".to_owned(),
@@ -335,7 +335,7 @@ impl JmapSieveDriver {
         using: &[&str],
         method_calls: Vec<Value>,
     ) -> DriverResult<Value> {
-        check_cancelled(ctx)?;
+        ctx.check_cancelled()?;
         let payload = json!({
             "using": using,
             "methodCalls": method_calls,

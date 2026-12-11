@@ -14,7 +14,6 @@ use runtime_net::http_util::{self, HttpUtilError};
 use sha2::{Digest, Sha256};
 use storage_core::ServerRuleMirror;
 use url::Url;
-use uuid::Uuid;
 
 /// Default maximum HTTP response body size read by rules/cloud-link drivers (16 MiB).
 pub const MAX_HTTP_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
@@ -147,16 +146,6 @@ pub fn validate_same_origin_url(base_url: &Url, candidate: &Url) -> DriverResult
     http_util::validate_same_origin(base_url, candidate).map_err(|err| DriverError::InvalidInput {
         detail: err.to_string(),
     })
-}
-
-/// Checks cancellation token before starting or continuing I/O.
-pub fn check_cancelled(ctx: &DriverCtx) -> DriverResult<()> {
-    if ctx.cancel.is_cancelled() {
-        return Err(DriverError::Transient {
-            detail: "driver operation cancelled".to_owned(),
-        });
-    }
-    Ok(())
 }
 
 /// Executes a prepared HTTP request and reads the response body bounded strictly to `max_bytes`,
@@ -386,12 +375,8 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 /// Computes a deterministic UUIDv5-shaped [`RuleId`] for a remote server rule.
 #[must_use]
 pub fn deterministic_rule_id(namespace: &str, remote_id: &str) -> RuleId {
-    let digest = Sha256::digest(format!("{namespace}:{remote_id}").as_bytes());
-    let mut bytes = [0u8; 16];
-    bytes.copy_from_slice(&digest[..16]);
-    bytes[6] = (bytes[6] & 0x0f) | 0x50;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    RuleId::from_uuid(Uuid::from_bytes(bytes))
+    let digest: [u8; 32] = Sha256::digest(format!("{namespace}:{remote_id}").as_bytes()).into();
+    RuleId::from_uuid(core_model::uuid_v5_from_sha256(&digest))
 }
 
 /// Extracts [`ServerRuleMirror`] entries from `# corvus-rule-id: <uuid>` annotations
