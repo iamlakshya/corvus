@@ -44,9 +44,9 @@ pub use search_sql::{
 };
 
 pub(crate) use row::{
-    RowReader, decode_name_cursor, decode_time_cursor, encode_name_cursor, encode_time_cursor,
-    enum_to_str, escape_like_pattern, i64_to_u64, paginate_rows, to_json_value, ttl_expiry,
-    u32_to_i32, u64_to_i64,
+    RowReader, decode_name_cursor, decode_time_cursor, delete_by_str, delete_by_uuid,
+    encode_name_cursor, encode_time_cursor, enum_to_str, escape_like_pattern, i64_to_u64,
+    paginate_rows, to_json_value, ttl_expiry, u32_to_i32, u64_to_i64,
 };
 
 /// Embedded forward-only PostgreSQL migrations compiled directly into the binary.

@@ -17,7 +17,9 @@ use sha2::{Digest, Sha256};
 use crate::flowed::encode_flowed;
 use crate::inbound::EmailAddress;
 use crate::signals::Importance;
-use crate::{MimeContextError, find_ascii_ci, hex_encode, strip_prefix_ascii_ci};
+use crate::{
+    MimeContextError, find_ascii_ci, find_header_body_split, hex_encode, strip_prefix_ascii_ci,
+};
 
 /// Maximum number of Message-IDs retained in the `References` header (`[root, ..last19]`).
 pub const MAX_REFERENCES_LEN: usize = 20;
@@ -649,14 +651,4 @@ fn short_sha256_hex(bytes: &[u8]) -> String {
     h.update(bytes);
     let digest = h.finalize();
     hex_encode(&digest[..4])
-}
-
-fn find_header_body_split(bytes: &[u8]) -> (usize, usize) {
-    if let Some(pos) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
-        return (pos, 4);
-    }
-    if let Some(pos) = bytes.windows(2).position(|w| w == b"\n\n") {
-        return (pos, 2);
-    }
-    (bytes.len(), 0)
 }

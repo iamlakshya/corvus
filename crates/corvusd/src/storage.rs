@@ -214,7 +214,7 @@ async fn load_or_init_vault(config: &CorvusConfig) -> Result<KeyringVault, Stora
 
     let mut raw = [0u8; MASTER_KEY_LEN];
     rand::rng().fill_bytes(&mut raw);
-    let hex_str = encode_hex(&raw);
+    let hex_str = core_model::hex_encode(&raw);
     write_restricted_file(&key_path, &hex_str).await?;
     info!(path = %key_path.display(), "generated local vault master key");
     Ok(KeyringVault::from_raw_keys(
@@ -242,15 +242,6 @@ pub(crate) async fn write_restricted_file(path: &Path, contents: &str) -> std::i
     file.write_all(format!("{contents}\n").as_bytes()).await?;
     file.flush().await?;
     Ok(())
-}
-
-fn encode_hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        use std::fmt::Write;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
 }
 
 fn is_in_memory_sqlite(url: &str) -> bool {

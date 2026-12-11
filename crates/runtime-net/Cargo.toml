@@ -9,6 +9,7 @@ description = "SSRF-safe networking, greeting-safe proxy tunnels, TLS, quota pac
 async-trait = "0.1"
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+core-model.workspace = true
 hickory-resolver = "0.26"
 ipnet = { version = "2.10", features = ["serde"] }
 psl = "2"

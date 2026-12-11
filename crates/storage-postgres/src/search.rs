@@ -538,11 +538,12 @@ impl SearchAndVectorStore for PostgresStorage {
     }
 
     async fn delete_saved_search(&self, id: &str) -> StorageResult<bool> {
-        let res = sqlx::query("DELETE FROM saved_searches WHERE id = $1")
-            .bind(id)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| map_sqlx_error(e, "saved_search", id))?;
-        Ok(res.rows_affected() > 0)
+        crate::delete_by_str(
+            &self.pool,
+            "DELETE FROM saved_searches WHERE id = $1",
+            id,
+            "saved_search",
+        )
+        .await
     }
 }

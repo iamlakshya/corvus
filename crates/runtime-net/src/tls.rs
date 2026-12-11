@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 use tokio_rustls::TlsConnector;
 
 use crate::error::NetError;
+use crate::http_util::hex_nibble;
 
 /// Options for constructing a `rustls::ClientConfig`.
 #[derive(Debug, Clone, Default)]
@@ -66,7 +67,7 @@ impl TlsOptions {
 #[must_use]
 pub fn sha256_fingerprint_hex(cert_der: &[u8]) -> String {
     let digest = Sha256::digest(cert_der);
-    encode_hex_lower(&digest)
+    core_model::hex_encode(&digest)
 }
 
 /// Parse a hex-encoded SHA-256 fingerprint (ignoring `:` and ASCII whitespace)
@@ -87,13 +88,13 @@ pub fn parse_sha256_fingerprint(input: &str) -> Result<[u8; 32], NetError> {
     let mut out = [0u8; 32];
     let bytes = cleaned.as_bytes();
     for (idx, chunk) in bytes.as_chunks::<2>().0.iter().enumerate() {
-        let hi = decode_hex_nibble(chunk[0]).ok_or_else(|| {
+        let hi = hex_nibble(chunk[0]).ok_or_else(|| {
             NetError::TlsConfigError(format!(
                 "invalid hex character '{}' in SHA-256 fingerprint",
                 chunk[0] as char
             ))
         })?;
-        let lo = decode_hex_nibble(chunk[1]).ok_or_else(|| {
+        let lo = hex_nibble(chunk[1]).ok_or_else(|| {
             NetError::TlsConfigError(format!(
                 "invalid hex character '{}' in SHA-256 fingerprint",
                 chunk[1] as char
@@ -107,7 +108,8 @@ pub fn parse_sha256_fingerprint(input: &str) -> Result<[u8; 32], NetError> {
 
 /// Build a `rustls::ClientConfig` backed by the `ring` crypto provider.
 pub fn build_rustls_client_config(options: &TlsOptions) -> Result<ClientConfig, NetError> {
-    // Explicitly use the pure-Rust/MIT-friendly `ring` provider per runtime-net requirements.
+    // rustls 0.23.48+ marks `ring::default_provider` deprecated (no PQ); `runtime-net` intentionally
+    // pins `ring` to avoid native C/CMake `aws-lc-sys` build requirements.
     #[allow(deprecated)]
     let provider: Arc<CryptoProvider> = Arc::new(rustls::crypto::ring::default_provider());
 
@@ -204,7 +206,7 @@ impl ServerCertVerifier for PinnedSha256CertVerifier {
         } else {
             Err(RustlsError::General(format!(
                 "certificate SHA-256 fingerprint mismatch: got {}",
-                encode_hex_lower(&actual)
+                core_model::hex_encode(&actual)
             )))
         }
     }
@@ -238,23 +240,4 @@ fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
         diff |= a[i] ^ b[i];
     }
     diff == 0
-}
-
-fn decode_hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-fn encode_hex_lower(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
 }

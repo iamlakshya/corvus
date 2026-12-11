@@ -17,6 +17,7 @@ use std::time::Duration;
 use clap::CommandFactory;
 use clap_complete::generate;
 use reqwest::Method;
+use runtime_net::encode_path_segment;
 use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::net::TcpListener;
@@ -173,10 +174,10 @@ async fn dispatch_command(
                     .await?)
             }
         },
-        Command::Accounts { action } => handle_accounts(action, client).await,
-        Command::Mail { action } => handle_mail(action, client).await,
-        Command::Approvals { action } => handle_approvals(action, client).await,
-        Command::Webhooks { action } => handle_webhooks(action, client).await,
+        Command::Accounts { action } => Ok(handle_accounts(action, client).await?),
+        Command::Mail { action } => Ok(handle_mail(action, client).await?),
+        Command::Approvals { action } => Ok(handle_approvals(action, client).await?),
+        Command::Webhooks { action } => Ok(handle_webhooks(action, client).await?),
         Command::Events { .. } | Command::Completion { .. } => Ok(Value::Null),
     }
 }
@@ -293,16 +294,17 @@ async fn handle_auth(
 async fn handle_accounts(
     action: AccountsCommand,
     client: &CorvusClient,
-) -> Result<Value, CliError> {
+) -> Result<Value, ApiClientError> {
     match action {
         AccountsCommand::List { profile_id } => {
             let path =
                 build_path_with_query("/v1/accounts", &[("profile_id", profile_id.as_deref())]);
-            Ok(client.request_json(Method::GET, &path, None, None).await?)
+            client.request_json(Method::GET, &path, None, None).await
         }
-        AccountsCommand::Get { id } => Ok(client
-            .request_json(Method::GET, &format!("/v1/accounts/{id}"), None, None)
-            .await?),
+        AccountsCommand::Get { id } => {
+            let path = format!("/v1/accounts/{}", encode_path_segment(&id));
+            client.request_json(Method::GET, &path, None, None).await
+        }
         AccountsCommand::Create {
             display_name,
             email,
@@ -317,17 +319,18 @@ async fn handle_accounts(
             if let Some(p) = preset {
                 body["policy"] = json!({ "preset": p, "allow_extra": [], "forbid": [] });
             }
-            Ok(client
+            client
                 .request_json(Method::POST, "/v1/accounts", Some(&body), None)
-                .await?)
+                .await
         }
-        AccountsCommand::Delete { id } => Ok(client
-            .request_json(Method::DELETE, &format!("/v1/accounts/{id}"), None, None)
-            .await?),
+        AccountsCommand::Delete { id } => {
+            let path = format!("/v1/accounts/{}", encode_path_segment(&id));
+            client.request_json(Method::DELETE, &path, None, None).await
+        }
     }
 }
 
-async fn handle_mail(action: MailCommand, client: &CorvusClient) -> Result<Value, CliError> {
+async fn handle_mail(action: MailCommand, client: &CorvusClient) -> Result<Value, ApiClientError> {
     match action {
         MailCommand::List {
             account,
@@ -338,33 +341,33 @@ async fn handle_mail(action: MailCommand, client: &CorvusClient) -> Result<Value
             let resource = if threads { "threads" } else { "messages" };
             let limit_str = limit.map(|l| l.to_string());
             let path = build_path_with_query(
-                &format!("/v1/accounts/{account}/{resource}"),
+                &format!("/v1/accounts/{}/{resource}", encode_path_segment(&account)),
                 &[
                     ("container_id", container.as_deref()),
                     ("limit", limit_str.as_deref()),
                 ],
             );
-            Ok(client.request_json(Method::GET, &path, None, None).await?)
+            client.request_json(Method::GET, &path, None, None).await
         }
         MailCommand::Read {
             account,
             message_id,
-        } => Ok(client
-            .request_json(
-                Method::GET,
-                &format!("/v1/accounts/{account}/messages/{message_id}"),
-                None,
-                None,
-            )
-            .await?),
-        MailCommand::Context { account, thread_id } => Ok(client
-            .request_json(
-                Method::GET,
-                &format!("/v1/accounts/{account}/threads/{thread_id}/context"),
-                None,
-                None,
-            )
-            .await?),
+        } => {
+            let path = format!(
+                "/v1/accounts/{}/messages/{}",
+                encode_path_segment(&account),
+                encode_path_segment(&message_id)
+            );
+            client.request_json(Method::GET, &path, None, None).await
+        }
+        MailCommand::Context { account, thread_id } => {
+            let path = format!(
+                "/v1/accounts/{}/threads/{}/context",
+                encode_path_segment(&account),
+                encode_path_segment(&thread_id)
+            );
+            client.request_json(Method::GET, &path, None, None).await
+        }
         MailCommand::Send(args) => {
             let to: Vec<Value> = args
                 .to
@@ -383,14 +386,18 @@ async fn handle_mail(action: MailCommand, client: &CorvusClient) -> Result<Value
                 "body_markdown": args.body,
                 "undo_send_secs": args.undo_send_secs,
             });
-            Ok(client
+            let path = format!(
+                "/v1/accounts/{}/messages/send",
+                encode_path_segment(&args.account)
+            );
+            client
                 .request_json(
                     Method::POST,
-                    &format!("/v1/accounts/{}/messages/send", args.account),
+                    &path,
                     Some(&body),
                     args.idempotency_key.as_deref(),
                 )
-                .await?)
+                .await
         }
         MailCommand::Reply {
             account,
@@ -403,14 +410,19 @@ async fn handle_mail(action: MailCommand, client: &CorvusClient) -> Result<Value
                 "reply_all": reply_all,
                 "body_markdown": body,
             });
-            Ok(client
+            let path = format!(
+                "/v1/accounts/{}/messages/{}/reply",
+                encode_path_segment(&account),
+                encode_path_segment(&message_id)
+            );
+            client
                 .request_json(
                     Method::POST,
-                    &format!("/v1/accounts/{account}/messages/{message_id}/reply"),
+                    &path,
                     Some(&payload),
                     idempotency_key.as_deref(),
                 )
-                .await?)
+                .await
         }
         MailCommand::Draft { action } => handle_draft(action, client).await,
         MailCommand::Triage {
@@ -428,36 +440,31 @@ async fn handle_mail(action: MailCommand, client: &CorvusClient) -> Result<Value
                 TriageAction::Spam => (Method::POST, "spam", None),
                 TriageAction::Purge => (Method::DELETE, "purge", None),
             };
-            Ok(client
-                .request_json(
-                    method,
-                    &format!("/v1/accounts/{account}/messages/{message_id}/{suffix}"),
-                    payload.as_ref(),
-                    None,
-                )
-                .await?)
+            let path = format!(
+                "/v1/accounts/{}/messages/{}/{suffix}",
+                encode_path_segment(&account),
+                encode_path_segment(&message_id)
+            );
+            client
+                .request_json(method, &path, payload.as_ref(), None)
+                .await
         }
-        MailCommand::Undo { audit_id } => Ok(client
-            .request_json(
-                Method::POST,
-                &format!("/v1/audit/{audit_id}/undo"),
-                None,
-                None,
-            )
-            .await?),
+        MailCommand::Undo { audit_id } => {
+            let path = format!("/v1/audit/{}/undo", encode_path_segment(&audit_id));
+            client.request_json(Method::POST, &path, None, None).await
+        }
     }
 }
 
-async fn handle_draft(action: DraftCommand, client: &CorvusClient) -> Result<Value, CliError> {
+async fn handle_draft(
+    action: DraftCommand,
+    client: &CorvusClient,
+) -> Result<Value, ApiClientError> {
     match action {
-        DraftCommand::List { account } => Ok(client
-            .request_json(
-                Method::GET,
-                &format!("/v1/accounts/{account}/drafts"),
-                None,
-                None,
-            )
-            .await?),
+        DraftCommand::List { account } => {
+            let path = format!("/v1/accounts/{}/drafts", encode_path_segment(&account));
+            client.request_json(Method::GET, &path, None, None).await
+        }
         DraftCommand::Create {
             account,
             to,
@@ -470,14 +477,10 @@ async fn handle_draft(action: DraftCommand, client: &CorvusClient) -> Result<Val
                 "subject": subject,
                 "body_markdown": body,
             });
-            Ok(client
-                .request_json(
-                    Method::POST,
-                    &format!("/v1/accounts/{account}/drafts"),
-                    Some(&payload),
-                    None,
-                )
-                .await?)
+            let path = format!("/v1/accounts/{}/drafts", encode_path_segment(&account));
+            client
+                .request_json(Method::POST, &path, Some(&payload), None)
+                .await
         }
         DraftCommand::Update {
             account,
@@ -489,42 +492,49 @@ async fn handle_draft(action: DraftCommand, client: &CorvusClient) -> Result<Val
                 "subject": subject,
                 "body_markdown": body,
             });
-            Ok(client
-                .request_json(
-                    Method::PATCH,
-                    &format!("/v1/accounts/{account}/drafts/{draft_id}"),
-                    Some(&payload),
-                    None,
-                )
-                .await?)
+            let path = format!(
+                "/v1/accounts/{}/drafts/{}",
+                encode_path_segment(&account),
+                encode_path_segment(&draft_id)
+            );
+            client
+                .request_json(Method::PATCH, &path, Some(&payload), None)
+                .await
         }
-        DraftCommand::Delete { account, draft_id } => Ok(client
-            .request_json(
-                Method::DELETE,
-                &format!("/v1/accounts/{account}/drafts/{draft_id}"),
-                None,
-                None,
-            )
-            .await?),
+        DraftCommand::Delete { account, draft_id } => {
+            let path = format!(
+                "/v1/accounts/{}/drafts/{}",
+                encode_path_segment(&account),
+                encode_path_segment(&draft_id)
+            );
+            client.request_json(Method::DELETE, &path, None, None).await
+        }
         DraftCommand::Send {
             account,
             draft_id,
             idempotency_key,
-        } => Ok(client
-            .request_json(
-                Method::POST,
-                &format!("/v1/accounts/{account}/drafts/{draft_id}/send"),
-                Some(&json!({})),
-                idempotency_key.as_deref(),
-            )
-            .await?),
+        } => {
+            let path = format!(
+                "/v1/accounts/{}/drafts/{}/send",
+                encode_path_segment(&account),
+                encode_path_segment(&draft_id)
+            );
+            client
+                .request_json(
+                    Method::POST,
+                    &path,
+                    Some(&json!({})),
+                    idempotency_key.as_deref(),
+                )
+                .await
+        }
     }
 }
 
 async fn handle_approvals(
     action: ApprovalsCommand,
     client: &CorvusClient,
-) -> Result<Value, CliError> {
+) -> Result<Value, ApiClientError> {
     match action {
         ApprovalsCommand::List { status, account } => {
             let path = build_path_with_query(
@@ -534,35 +544,43 @@ async fn handle_approvals(
                     ("account_id", account.as_deref()),
                 ],
             );
-            Ok(client.request_json(Method::GET, &path, None, None).await?)
+            client.request_json(Method::GET, &path, None, None).await
         }
-        ApprovalsCommand::Approve { id, note } => Ok(client
-            .request_json(
-                Method::POST,
-                &format!("/v1/approvals/{id}/approve"),
-                Some(&json!({ "review_note": note })),
-                None,
-            )
-            .await?),
-        ApprovalsCommand::Reject { id, note } => Ok(client
-            .request_json(
-                Method::POST,
-                &format!("/v1/approvals/{id}/reject"),
-                Some(&json!({ "review_note": note })),
-                None,
-            )
-            .await?),
+        ApprovalsCommand::Approve { id, note } => {
+            let path = format!("/v1/approvals/{}/approve", encode_path_segment(&id));
+            client
+                .request_json(
+                    Method::POST,
+                    &path,
+                    Some(&json!({ "review_note": note })),
+                    None,
+                )
+                .await
+        }
+        ApprovalsCommand::Reject { id, note } => {
+            let path = format!("/v1/approvals/{}/reject", encode_path_segment(&id));
+            client
+                .request_json(
+                    Method::POST,
+                    &path,
+                    Some(&json!({ "review_note": note })),
+                    None,
+                )
+                .await
+        }
     }
 }
 
 async fn handle_webhooks(
     action: WebhooksCommand,
     client: &CorvusClient,
-) -> Result<Value, CliError> {
+) -> Result<Value, ApiClientError> {
     match action {
-        WebhooksCommand::List => Ok(client
-            .request_json(Method::GET, "/v1/webhooks", None, None)
-            .await?),
+        WebhooksCommand::List => {
+            client
+                .request_json(Method::GET, "/v1/webhooks", None, None)
+                .await
+        }
         WebhooksCommand::Create {
             url,
             events,
@@ -578,21 +596,18 @@ async fn handle_webhooks(
                 "filter_expr": filter,
                 "enabled": true,
             });
-            Ok(client
+            client
                 .request_json(Method::POST, "/v1/webhooks", Some(&payload), None)
-                .await?)
+                .await
         }
-        WebhooksCommand::Delete { id } => Ok(client
-            .request_json(Method::DELETE, &format!("/v1/webhooks/{id}"), None, None)
-            .await?),
-        WebhooksCommand::RotateSecret { id } => Ok(client
-            .request_json(
-                Method::POST,
-                &format!("/v1/webhooks/{id}/rotate-secret"),
-                None,
-                None,
-            )
-            .await?),
+        WebhooksCommand::Delete { id } => {
+            let path = format!("/v1/webhooks/{}", encode_path_segment(&id));
+            client.request_json(Method::DELETE, &path, None, None).await
+        }
+        WebhooksCommand::RotateSecret { id } => {
+            let path = format!("/v1/webhooks/{}/rotate-secret", encode_path_segment(&id));
+            client.request_json(Method::POST, &path, None, None).await
+        }
     }
 }
 

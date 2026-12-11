@@ -100,7 +100,13 @@ fn slice_html_context(
         .find(|el| el.value().name().eq_ignore_ascii_case("body"))
         .unwrap_or_else(|| document.root_element());
 
-    collect_blocks_from_element(root_node, &mut state, false);
+    walk_blocks(
+        root_node,
+        &mut state,
+        WalkMode::Normal {
+            in_quote_context: false,
+        },
+    );
 
     let sanitizer = build_html_sanitizer(cid_rewriter);
     let converter = HtmlToMarkdown::new();
@@ -185,12 +191,26 @@ impl WalkState {
     }
 }
 
-fn collect_blocks_from_element(el: ElementRef<'_>, state: &mut WalkState, in_quote_context: bool) {
+#[derive(Clone, Copy)]
+enum WalkMode {
+    Normal { in_quote_context: bool },
+    InterleavedQuote,
+}
+
+fn walk_blocks(el: ElementRef<'_>, state: &mut WalkState, mode: WalkMode) {
+    let in_quote = matches!(
+        mode,
+        WalkMode::Normal {
+            in_quote_context: true
+        }
+    );
+    let interleaved = matches!(mode, WalkMode::InterleavedQuote);
+
     for child in el.children() {
         match child.value() {
             Node::Text(text) if !text.text.trim().is_empty() => {
                 let escaped = escape_html(text.text.as_ref());
-                if state.saw_outlook_divider || in_quote_context {
+                if !interleaved && (state.saw_outlook_divider || in_quote) {
                     state.push_block(RawBlockKind::Quote, escaped);
                 } else {
                     state.reply_buf.push_str(&escaped);
@@ -204,25 +224,24 @@ fn collect_blocks_from_element(el: ElementRef<'_>, state: &mut WalkState, in_quo
                     state.hidden_dropped += 1;
                     continue;
                 }
-
+                if interleaved && is_quote_attribution(elem) {
+                    continue;
+                }
                 if is_outlook_divider(elem) {
                     state.flush_reply();
                     state.saw_outlook_divider = true;
                     state.render_and_push(child_ref, RawBlockKind::Quote);
                     continue;
                 }
-
                 if state.saw_outlook_divider {
                     state.render_and_push(child_ref, RawBlockKind::Quote);
                     continue;
                 }
-
                 if is_signature_element(elem) {
                     state.flush_reply();
                     state.render_and_push(child_ref, RawBlockKind::Signature);
                     continue;
                 }
-
                 if is_quote_wrapper(elem) {
                     state.flush_reply();
                     handle_quote_wrapper(child_ref, state);
@@ -230,19 +249,25 @@ fn collect_blocks_from_element(el: ElementRef<'_>, state: &mut WalkState, in_quo
                 }
 
                 let tag = elem.name().to_ascii_lowercase();
-                if tag == "table" && is_layout_table(child_ref, elem) {
-                    unwrap_layout_table_into_walk(child_ref, state, in_quote_context);
+                if !interleaved && tag == "table" && is_layout_table(child_ref, elem) {
+                    unwrap_layout_table_into_walk(child_ref, state, in_quote);
                     continue;
                 }
-
-                if is_transparent_container(&tag) && subtree_has_quote_or_signature(child_ref) {
-                    collect_blocks_from_element(child_ref, state, in_quote_context);
-                    continue;
+                if is_transparent_container(&tag) {
+                    if interleaved && wrapper_has_interleaved_inline_replies(child_ref) {
+                        state.flush_reply();
+                        walk_blocks(child_ref, state, WalkMode::InterleavedQuote);
+                        continue;
+                    }
+                    if !interleaved && subtree_has_quote_or_signature(child_ref) {
+                        walk_blocks(child_ref, state, mode);
+                        continue;
+                    }
                 }
 
                 let rendered = render_clean_subtree(child_ref, &mut state.hidden_dropped);
                 if !rendered.trim().is_empty() {
-                    if in_quote_context {
+                    if in_quote {
                         state.push_block(RawBlockKind::Quote, rendered);
                     } else {
                         state.reply_buf.push_str(&rendered);
@@ -262,64 +287,7 @@ fn handle_quote_wrapper(wrapper: ElementRef<'_>, state: &mut WalkState) {
         return;
     }
 
-    walk_interleaved_quote_children(wrapper, state);
-    state.flush_reply();
-}
-
-fn walk_interleaved_quote_children(container: ElementRef<'_>, state: &mut WalkState) {
-    for child in container.children() {
-        match child.value() {
-            Node::Text(text) if !text.text.trim().is_empty() => {
-                state.reply_buf.push_str(&escape_html(text.text.as_ref()));
-            }
-            Node::Element(elem) => {
-                let Some(child_ref) = ElementRef::wrap(child) else {
-                    continue;
-                };
-                if should_drop_hidden_element(elem) {
-                    state.hidden_dropped += 1;
-                    continue;
-                }
-                if is_quote_attribution(elem) {
-                    continue;
-                }
-                if is_outlook_divider(elem) {
-                    state.flush_reply();
-                    state.saw_outlook_divider = true;
-                    state.render_and_push(child_ref, RawBlockKind::Quote);
-                    continue;
-                }
-                if state.saw_outlook_divider {
-                    state.render_and_push(child_ref, RawBlockKind::Quote);
-                    continue;
-                }
-                if is_signature_element(elem) {
-                    state.flush_reply();
-                    state.render_and_push(child_ref, RawBlockKind::Signature);
-                    continue;
-                }
-                if is_quote_wrapper(elem) {
-                    state.flush_reply();
-                    handle_quote_wrapper(child_ref, state);
-                    continue;
-                }
-                let child_tag = elem.name().to_ascii_lowercase();
-                if is_transparent_container(&child_tag)
-                    && wrapper_has_interleaved_inline_replies(child_ref)
-                {
-                    state.flush_reply();
-                    walk_interleaved_quote_children(child_ref, state);
-                    state.flush_reply();
-                    continue;
-                }
-                let rendered = render_clean_subtree(child_ref, &mut state.hidden_dropped);
-                if !rendered.trim().is_empty() {
-                    state.reply_buf.push_str(&rendered);
-                }
-            }
-            _ => {}
-        }
-    }
+    walk_blocks(wrapper, state, WalkMode::InterleavedQuote);
 }
 
 fn wrapper_has_interleaved_inline_replies(wrapper: ElementRef<'_>) -> bool {
@@ -381,7 +349,7 @@ fn unwrap_layout_table_into_walk(
         if matches!(tag.as_str(), "tbody" | "thead" | "tfoot" | "tr") {
             unwrap_layout_table_into_walk(child, state, in_quote_context);
         } else if tag == "td" || tag == "th" {
-            collect_blocks_from_element(child, state, in_quote_context);
+            walk_blocks(child, state, WalkMode::Normal { in_quote_context });
         }
     }
 }
@@ -402,47 +370,47 @@ fn subtree_has_quote_or_signature(el: ElementRef<'_>) -> bool {
 }
 
 fn render_clean_subtree(el: ElementRef<'_>, hidden_dropped: &mut usize) -> String {
+    let mut out = String::new();
+    write_clean_subtree(el, &mut out, hidden_dropped);
+    out
+}
+
+fn write_clean_subtree(el: ElementRef<'_>, out: &mut String, hidden_dropped: &mut usize) {
     let elem = el.value();
     if should_drop_hidden_element(elem) {
         *hidden_dropped += 1;
-        return String::new();
+        return;
     }
 
     let tag = elem.name().to_ascii_lowercase();
     if tag == "table" && is_layout_table(el, elem) {
-        return unwrap_layout_table_html(el, hidden_dropped);
+        write_unwrapped_layout_table_html(el, out, hidden_dropped);
+        return;
     }
 
+    write_opening_tag(out, &tag, elem);
     if is_void_html_tag(&tag) {
-        let mut out = String::new();
-        write_opening_tag(&mut out, &tag, elem);
-        return out;
+        return;
     }
 
-    let inner = render_children_html(el, hidden_dropped);
-    let mut out = String::with_capacity(inner.len() + tag.len() * 2 + 16);
-    write_opening_tag(&mut out, &tag, elem);
-    out.push_str(&inner);
+    write_children_html(el, out, hidden_dropped);
     out.push_str("</");
     out.push_str(&tag);
     out.push('>');
-    out
 }
 
-fn render_children_html(el: ElementRef<'_>, hidden_dropped: &mut usize) -> String {
-    let mut out = String::new();
+fn write_children_html(el: ElementRef<'_>, out: &mut String, hidden_dropped: &mut usize) {
     for child in el.children() {
         match child.value() {
             Node::Text(t) => out.push_str(&escape_html(t.text.as_ref())),
             Node::Element(_) => {
                 if let Some(child_ref) = ElementRef::wrap(child) {
-                    out.push_str(&render_clean_subtree(child_ref, hidden_dropped));
+                    write_clean_subtree(child_ref, out, hidden_dropped);
                 }
             }
             _ => {}
         }
     }
-    out
 }
 
 fn write_opening_tag(out: &mut String, tag: &str, elem: &Element) {
@@ -460,8 +428,11 @@ fn write_opening_tag(out: &mut String, tag: &str, elem: &Element) {
     out.push('>');
 }
 
-fn unwrap_layout_table_html(table: ElementRef<'_>, hidden_dropped: &mut usize) -> String {
-    let mut out = String::new();
+fn write_unwrapped_layout_table_html(
+    table: ElementRef<'_>,
+    out: &mut String,
+    hidden_dropped: &mut usize,
+) {
     for child in table.child_elements() {
         let tag = child.value().name().to_ascii_lowercase();
         if should_drop_hidden_element(child.value()) {
@@ -469,9 +440,10 @@ fn unwrap_layout_table_html(table: ElementRef<'_>, hidden_dropped: &mut usize) -
             continue;
         }
         if matches!(tag.as_str(), "tbody" | "thead" | "tfoot" | "tr") {
-            out.push_str(&unwrap_layout_table_html(child, hidden_dropped));
+            write_unwrapped_layout_table_html(child, out, hidden_dropped);
         } else if tag == "td" || tag == "th" {
-            let cell_inner = render_children_html(child, hidden_dropped);
+            let mut cell_inner = String::new();
+            write_children_html(child, &mut cell_inner, hidden_dropped);
             if !cell_inner.trim().is_empty() {
                 out.push_str("<div>");
                 out.push_str(&cell_inner);
@@ -479,7 +451,6 @@ fn unwrap_layout_table_html(table: ElementRef<'_>, hidden_dropped: &mut usize) -
             }
         }
     }
-    out
 }
 
 fn is_preserved_attr(tag: &str, attr: &str) -> bool {
@@ -517,59 +488,47 @@ fn subtree_contains_tag(el: ElementRef<'_>, target: &str) -> bool {
     false
 }
 
+fn has_any_class(elem: &Element, names: &[&str]) -> bool {
+    elem.attr("class")
+        .is_some_and(|classes| classes.split_whitespace().any(|cls| names.contains(&cls)))
+}
+
 fn is_quote_wrapper(elem: &Element) -> bool {
-    if elem.name().eq_ignore_ascii_case("blockquote") {
-        return true;
-    }
-    elem.attr("class").is_some_and(|classes| {
-        classes.split_whitespace().any(|cls| {
-            matches!(
-                cls,
-                "gmail_quote"
-                    | "gmail_extra"
-                    | "OutlookMessageHeader"
-                    | "yahoo_quoted"
-                    | "protonmail_quote"
-                    | "moz-cite-prefix"
-            )
-        })
-    })
+    elem.name().eq_ignore_ascii_case("blockquote")
+        || has_any_class(
+            elem,
+            &[
+                "gmail_quote",
+                "gmail_extra",
+                "OutlookMessageHeader",
+                "yahoo_quoted",
+                "protonmail_quote",
+                "moz-cite-prefix",
+            ],
+        )
 }
 
 fn is_quote_attribution(elem: &Element) -> bool {
-    elem.attr("class").is_some_and(|classes| {
-        classes
-            .split_whitespace()
-            .any(|c| c == "gmail_attr" || c == "moz-cite-prefix")
-    })
+    has_any_class(elem, &["gmail_attr", "moz-cite-prefix"])
 }
 
 fn is_outlook_divider(elem: &Element) -> bool {
-    if let Some(id) = elem.attr("id")
-        && (id.eq_ignore_ascii_case("divRplyFwdMsg") || id.eq_ignore_ascii_case("appendonsend"))
-    {
-        return true;
-    }
-    elem.attr("class").is_some_and(|c| {
-        c.split_whitespace()
-            .any(|cls| cls == "OutlookMessageHeader")
-    })
+    elem.attr("id").is_some_and(|id| {
+        id.eq_ignore_ascii_case("divRplyFwdMsg") || id.eq_ignore_ascii_case("appendonsend")
+    }) || has_any_class(elem, &["OutlookMessageHeader"])
 }
 
 fn is_signature_element(elem: &Element) -> bool {
-    if let Some(id) = elem.attr("id")
-        && id.eq_ignore_ascii_case("Signature")
-    {
-        return true;
-    }
-    elem.attr("class").is_some_and(|classes| {
-        classes.split_whitespace().any(|c| {
-            matches!(
-                c,
-                "gmail_signature" | "moz-signature" | "protonmail_signature_block"
-            )
-        })
-    })
+    elem.attr("id")
+        .is_some_and(|id| id.eq_ignore_ascii_case("Signature"))
+        || has_any_class(
+            elem,
+            &[
+                "gmail_signature",
+                "moz-signature",
+                "protonmail_signature_block",
+            ],
+        )
 }
 
 fn merge_adjacent_raw_segments(raw: Vec<(RawBlockKind, String)>) -> Vec<(RawBlockKind, String)> {
@@ -621,7 +580,7 @@ fn split_reply_signatures_and_disclaimers(segments: Vec<ContentSegment>) -> Vec<
             continue;
         }
         let lines: Vec<&str> = seg.markdown.lines().collect();
-        let sig_pos = lines.iter().position(|l| l.trim() == "--" || *l == "-- ");
+        let sig_pos = lines.iter().position(|l| is_signature_delimiter(l));
         let disc_pos = lines.iter().position(|l| is_disclaimer_line(l));
 
         let split_at = match (sig_pos, disc_pos) {
@@ -709,7 +668,7 @@ pub fn slice_plain_text_context(text: &str, dos_fallback_used: bool) -> SlicedCo
         let trimmed = line.trim();
         let next_kind = if in_trailing_header_quote {
             RawBlockKind::Quote
-        } else if line == "-- " || trimmed == "--" {
+        } else if is_signature_delimiter(line) {
             RawBlockKind::Signature
         } else if is_disclaimer_line(trimmed) {
             RawBlockKind::Disclaimer
@@ -755,6 +714,10 @@ pub fn slice_plain_text_context(text: &str, dos_fallback_used: bool) -> SlicedCo
         dos_fallback_used,
         hidden_elements_dropped: 0,
     }
+}
+
+fn is_signature_delimiter(line: &str) -> bool {
+    line == "-- " || line.trim() == "--"
 }
 
 fn is_plain_quote_header(trimmed: &str) -> bool {

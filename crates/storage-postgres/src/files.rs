@@ -167,12 +167,14 @@ impl FilesStore for PostgresStorage {
     }
 
     async fn delete_file_space(&self, id: FileSpaceId) -> StorageResult<bool> {
-        let res = sqlx::query("DELETE FROM file_spaces WHERE id = $1")
-            .bind(id.as_uuid())
-            .execute(&self.pool)
-            .await
-            .map_err(|e| map_sqlx_error(e, "file_space", id.to_string()))?;
-        Ok(res.rows_affected() > 0)
+        crate::delete_by_uuid(
+            &self.pool,
+            "DELETE FROM file_spaces WHERE id = $1",
+            id.as_uuid(),
+            "file_space",
+            id,
+        )
+        .await
     }
 
     async fn upsert_file_node(&self, node: &FileNode) -> StorageResult<()> {
@@ -322,12 +324,14 @@ impl FilesStore for PostgresStorage {
     }
 
     async fn delete_file_node(&self, id: FileNodeId) -> StorageResult<bool> {
-        let res = sqlx::query("DELETE FROM file_nodes WHERE id = $1")
-            .bind(id.as_uuid())
-            .execute(&self.pool)
-            .await
-            .map_err(|e| map_sqlx_error(e, "file_node", id.to_string()))?;
-        Ok(res.rows_affected() > 0)
+        crate::delete_by_uuid(
+            &self.pool,
+            "DELETE FROM file_nodes WHERE id = $1",
+            id.as_uuid(),
+            "file_node",
+            id,
+        )
+        .await
     }
 
     async fn upsert_file_op(&self, op: &FileOpRecord) -> StorageResult<()> {

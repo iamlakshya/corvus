@@ -9,6 +9,7 @@ description = "MIME parser, 4-stage DOM context slicer, pure-Rust OpenPGP/MIME, 
 ammonia = "4"
 base64 = "0.23"
 chrono = { version = "0.4", features = ["serde"] }
+core-model.workspace = true
 encoding_rs = "0.8"
 htmd = "0.7"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }

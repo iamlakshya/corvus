@@ -208,12 +208,14 @@ impl WorkflowAndLeaseStore for PostgresStorage {
     }
 
     async fn delete_rule(&self, id: RuleId) -> StorageResult<bool> {
-        let res = sqlx::query("DELETE FROM mail_rules WHERE id = $1")
-            .bind(id.as_uuid())
-            .execute(&self.pool)
-            .await
-            .map_err(|e| map_sqlx_error(e, "mail_rule", id.to_string()))?;
-        Ok(res.rows_affected() > 0)
+        crate::delete_by_uuid(
+            &self.pool,
+            "DELETE FROM mail_rules WHERE id = $1",
+            id.as_uuid(),
+            "mail_rule",
+            id,
+        )
+        .await
     }
 
     async fn upsert_server_rule_mirror(&self, mirror: &ServerRuleMirror) -> StorageResult<()> {
@@ -259,12 +261,14 @@ impl WorkflowAndLeaseStore for PostgresStorage {
     }
 
     async fn delete_server_rule_mirror(&self, rule_id: RuleId) -> StorageResult<bool> {
-        let res = sqlx::query("DELETE FROM server_rule_mirrors WHERE rule_id = $1")
-            .bind(rule_id.as_uuid())
-            .execute(&self.pool)
-            .await
-            .map_err(|e| map_sqlx_error(e, "server_rule_mirror", rule_id.to_string()))?;
-        Ok(res.rows_affected() > 0)
+        crate::delete_by_uuid(
+            &self.pool,
+            "DELETE FROM server_rule_mirrors WHERE rule_id = $1",
+            rule_id.as_uuid(),
+            "server_rule_mirror",
+            rule_id,
+        )
+        .await
     }
 
     async fn get_auto_reply(

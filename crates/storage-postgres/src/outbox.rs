@@ -293,12 +293,14 @@ impl EventOutboxStore for PostgresStorage {
     }
 
     async fn delete_webhook(&self, id: WebhookId) -> StorageResult<bool> {
-        let res = sqlx::query("DELETE FROM webhook_subscriptions WHERE id = $1")
-            .bind(id.as_uuid())
-            .execute(&self.pool)
-            .await
-            .map_err(|e| map_sqlx_error(e, "webhook", id.to_string()))?;
-        Ok(res.rows_affected() > 0)
+        crate::delete_by_uuid(
+            &self.pool,
+            "DELETE FROM webhook_subscriptions WHERE id = $1",
+            id.as_uuid(),
+            "webhook",
+            id,
+        )
+        .await
     }
 
     async fn enqueue_webhook_delivery(&self, delivery: &WebhookDelivery) -> StorageResult<()> {

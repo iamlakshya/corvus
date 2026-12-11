@@ -5,8 +5,8 @@ use chrono::{DateTime, Duration, Utc};
 use core_model::{Page, PageCursor};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use sqlx::Row;
 use sqlx::postgres::PgRow;
+use sqlx::{PgPool, Row};
 use storage_core::{StorageError, StorageResult};
 use uuid::Uuid;
 
@@ -259,6 +259,37 @@ pub(crate) fn paginate_rows<T>(
         None
     };
     Ok(Page::new(items, next_cursor, None))
+}
+
+/// Executes a single-UUID `DELETE` statement and returns whether a row was removed.
+pub(crate) async fn delete_by_uuid(
+    pool: &PgPool,
+    sql: &'static str,
+    id: Uuid,
+    entity: &'static str,
+    label: impl std::fmt::Display,
+) -> StorageResult<bool> {
+    let res = sqlx::query(sql)
+        .bind(id)
+        .execute(pool)
+        .await
+        .map_err(|e| map_sqlx_error(e, entity, label.to_string()))?;
+    Ok(res.rows_affected() > 0)
+}
+
+/// Executes a single-string-key `DELETE` statement and returns whether a row was removed.
+pub(crate) async fn delete_by_str(
+    pool: &PgPool,
+    sql: &'static str,
+    key: &str,
+    entity: &'static str,
+) -> StorageResult<bool> {
+    let res = sqlx::query(sql)
+        .bind(key)
+        .execute(pool)
+        .await
+        .map_err(|e| map_sqlx_error(e, entity, key))?;
+    Ok(res.rows_affected() > 0)
 }
 
 /// Escapes `%`, `_`, and `\` for PostgreSQL `ILIKE ... ESCAPE '\'` patterns.

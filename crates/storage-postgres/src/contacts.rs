@@ -169,12 +169,14 @@ impl ContactsStore for PostgresStorage {
     }
 
     async fn delete_address_book(&self, id: AddressBookId) -> StorageResult<bool> {
-        let res = sqlx::query("DELETE FROM address_books WHERE id = $1")
-            .bind(id.as_uuid())
-            .execute(&self.pool)
-            .await
-            .map_err(|e| map_sqlx_error(e, "address_book", id.to_string()))?;
-        Ok(res.rows_affected() > 0)
+        crate::delete_by_uuid(
+            &self.pool,
+            "DELETE FROM address_books WHERE id = $1",
+            id.as_uuid(),
+            "address_book",
+            id,
+        )
+        .await
     }
 
     async fn upsert_contact(&self, contact: &SavedContact) -> StorageResult<()> {

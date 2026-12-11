@@ -13,7 +13,7 @@ use crate::dto::{
     CreateDraftRequest, DeleteResponse, DraftDto, PatchDraftRequest, PreflightReportDto,
     PreflightRequest, ReplyMessageRequest, SendDraftRequest, SendMessageRequest, SendOutcomeDto,
 };
-use crate::problem::{ApiError, parse_id};
+use crate::problem::{ApiError, parse_id, parse_optional_id};
 use crate::state::AppState;
 
 /// Maximum accepted length in bytes for an `Idempotency-Key` header.
@@ -91,16 +91,9 @@ pub async fn create_draft(
     Json(req): Json<CreateDraftRequest>,
 ) -> Result<(StatusCode, Json<DraftDto>), ApiError> {
     let acc_id: AccountId = parse_id(&acc)?;
-    let thread_id = req
-        .thread_id
-        .as_deref()
-        .map(parse_id::<ThreadId>)
-        .transpose()?;
-    let in_reply_to_message_id = req
-        .in_reply_to_message_id
-        .as_deref()
-        .map(parse_id::<MessageId>)
-        .transpose()?;
+    let thread_id: Option<ThreadId> = parse_optional_id(req.thread_id.as_deref())?;
+    let in_reply_to_message_id: Option<MessageId> =
+        parse_optional_id(req.in_reply_to_message_id.as_deref())?;
     let mail = auth.workspace.mail(acc_id).await?;
     let draft = mail
         .create_draft(DraftInput {

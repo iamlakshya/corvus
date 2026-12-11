@@ -206,6 +206,11 @@ fn decode_utf7_b64_chunk(b64: &[u8]) -> Option<String> {
     Some(String::from_utf16_lossy(&utf16))
 }
 
+fn is_utf7_charset(charset: &str) -> bool {
+    let trimmed = charset.trim();
+    trimmed.eq_ignore_ascii_case("utf-7") || trimmed.eq_ignore_ascii_case("unicode-1-1-utf-7")
+}
+
 /// Gmail REST double-UTF-8 guard for inline body parts.
 ///
 /// Gmail REST API `format=full` often transcodes inline bodies to UTF-8 while leaving
@@ -215,11 +220,10 @@ fn decode_utf7_b64_chunk(b64: &[u8]) -> Option<String> {
 #[must_use]
 pub fn decode_gmail_inline_part(bytes: &[u8], declared_charset: Option<&str>) -> String {
     if let Some(cs) = declared_charset {
-        let lower = cs.trim().to_ascii_lowercase();
-        if lower == "utf-7" || lower == "unicode-1-1-utf-7" {
+        if is_utf7_charset(cs) {
             return decode_utf7(bytes);
         }
-        if lower.starts_with("iso-2022-") && bytes.contains(&0x1B) {
+        if cs.trim().to_ascii_lowercase().starts_with("iso-2022-") && bytes.contains(&0x1B) {
             return decode_raw_charset_part(bytes, declared_charset);
         }
     }
@@ -236,8 +240,7 @@ pub fn decode_gmail_inline_part(bytes: &[u8], declared_charset: Option<&str>) ->
 pub fn decode_raw_charset_part(bytes: &[u8], declared_charset: Option<&str>) -> String {
     if let Some(cs) = declared_charset {
         let trimmed = cs.trim();
-        let lower = trimmed.to_ascii_lowercase();
-        if lower == "utf-7" || lower == "unicode-1-1-utf-7" {
+        if is_utf7_charset(trimmed) {
             return decode_utf7(bytes);
         }
         if let Some(enc) = Encoding::for_label(trimmed.as_bytes()) {
@@ -575,10 +578,7 @@ impl PartCollector {
             .and_then(|ct| ct.attribute("charset"))
             .map(str::trim);
 
-        let is_utf7 = declared_charset.is_some_and(|cs| {
-            cs.eq_ignore_ascii_case("utf-7") || cs.eq_ignore_ascii_case("unicode-1-1-utf-7")
-        });
-        let initial = if is_utf7 {
+        let initial = if declared_charset.is_some_and(is_utf7_charset) {
             self.record_repair("predecoded_utf7");
             decode_utf7(&part.decoded())
         } else if let Some(text) = part.text() {

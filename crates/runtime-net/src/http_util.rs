@@ -149,7 +149,7 @@ fn percent_decode_once(input: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&out).into_owned())
 }
 
-const fn hex_nibble(b: u8) -> Option<u8> {
+pub(crate) const fn hex_nibble(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
         b'a'..=b'f' => Some(b - b'a' + 10),

@@ -17,7 +17,6 @@ chrono.workspace = true
 core-model.workspace = true
 engine.workspace = true
 futures = "0.3"
-hex = "0.4"
 hmac = "0.12"
 mime-context.workspace = true
 rand = "0.9"

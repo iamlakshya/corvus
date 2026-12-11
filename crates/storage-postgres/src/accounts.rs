@@ -19,7 +19,8 @@ use uuid::Uuid;
 
 use crate::accounts_audit;
 use crate::{
-    PostgresStorage, RowReader, SCHEMA_VERSION, enum_to_str, map_sqlx_error, to_json_value,
+    PostgresStorage, RowReader, SCHEMA_VERSION, delete_by_uuid, enum_to_str, map_sqlx_error,
+    to_json_value,
 };
 
 fn row_to_profile(row: &PgRow) -> StorageResult<Profile> {
@@ -205,12 +206,14 @@ impl AccountAndPrincipalStore for PostgresStorage {
     }
 
     async fn delete_profile(&self, id: ProfileId) -> StorageResult<bool> {
-        let res = sqlx::query("DELETE FROM profiles WHERE id = $1")
-            .bind(id.as_uuid())
-            .execute(&self.pool)
-            .await
-            .map_err(|e| map_sqlx_error(e, "profile", id.to_string()))?;
-        Ok(res.rows_affected() > 0)
+        delete_by_uuid(
+            &self.pool,
+            "DELETE FROM profiles WHERE id = $1",
+            id.as_uuid(),
+            "profile",
+            id,
+        )
+        .await
     }
 
     async fn upsert_account(&self, account: &ConnectedAccount) -> StorageResult<()> {
@@ -382,12 +385,14 @@ impl AccountAndPrincipalStore for PostgresStorage {
     }
 
     async fn delete_binding(&self, id: BindingId) -> StorageResult<bool> {
-        let res = sqlx::query("DELETE FROM endpoint_bindings WHERE id = $1")
-            .bind(id.as_uuid())
-            .execute(&self.pool)
-            .await
-            .map_err(|e| map_sqlx_error(e, "endpoint_binding", id.to_string()))?;
-        Ok(res.rows_affected() > 0)
+        delete_by_uuid(
+            &self.pool,
+            "DELETE FROM endpoint_bindings WHERE id = $1",
+            id.as_uuid(),
+            "endpoint_binding",
+            id,
+        )
+        .await
     }
 
     async fn upsert_mta_relay(&self, relay: &MtaRelay) -> StorageResult<()> {
@@ -464,12 +469,14 @@ impl AccountAndPrincipalStore for PostgresStorage {
     }
 
     async fn delete_mta_relay(&self, id: MtaId) -> StorageResult<bool> {
-        let res = sqlx::query("DELETE FROM mta_relays WHERE id = $1")
-            .bind(id.as_uuid())
-            .execute(&self.pool)
-            .await
-            .map_err(|e| map_sqlx_error(e, "mta_relay", id.to_string()))?;
-        Ok(res.rows_affected() > 0)
+        delete_by_uuid(
+            &self.pool,
+            "DELETE FROM mta_relays WHERE id = $1",
+            id.as_uuid(),
+            "mta_relay",
+            id,
+        )
+        .await
     }
 
     async fn upsert_principal(&self, principal: &Principal) -> StorageResult<()> {

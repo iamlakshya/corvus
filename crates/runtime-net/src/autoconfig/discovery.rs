@@ -7,6 +7,7 @@ use hickory_resolver::TokioResolver;
 use url::Url;
 
 use crate::error::NetError;
+use crate::http_util::{HttpUtilError, read_bounded_bytes};
 use crate::ssrf::SsrfSafeHttpClient;
 
 use super::{
@@ -42,7 +43,7 @@ impl SsrfAutoconfigFetcher {
 #[async_trait]
 impl AutoconfigHttpFetcher for SsrfAutoconfigFetcher {
     async fn fetch_xml(&self, url: &Url) -> Result<Vec<u8>, NetError> {
-        let mut resp = self
+        let resp = self
             .client
             .get(url)?
             .send()
@@ -56,31 +57,14 @@ impl AutoconfigHttpFetcher for SsrfAutoconfigFetcher {
             )));
         }
 
-        let initial_cap = match resp.content_length() {
-            Some(len) if len > MAX_AUTOCONFIG_XML_BYTES as u64 => {
-                return Err(NetError::XmlSecurityViolation(format!(
-                    "autoconfig response Content-Length {len} exceeds {MAX_AUTOCONFIG_XML_BYTES} bytes"
-                )));
-            }
-            Some(len) => len as usize,
-            None => 0,
-        };
-
-        let mut out = Vec::with_capacity(initial_cap);
-        while let Some(chunk) = resp
-            .chunk()
+        read_bounded_bytes(resp, MAX_AUTOCONFIG_XML_BYTES)
             .await
-            .map_err(|e| NetError::Http(format!("failed reading autoconfig body: {e}")))?
-        {
-            if out.len().saturating_add(chunk.len()) > MAX_AUTOCONFIG_XML_BYTES {
-                return Err(NetError::XmlSecurityViolation(format!(
-                    "autoconfig response body exceeded {MAX_AUTOCONFIG_XML_BYTES} bytes"
-                )));
-            }
-            out.extend_from_slice(&chunk);
-        }
-
-        Ok(out)
+            .map_err(|err| match err {
+                HttpUtilError::ResponseTooLarge { limit } => NetError::XmlSecurityViolation(
+                    format!("autoconfig response exceeded {limit} bytes"),
+                ),
+                other => NetError::Http(format!("failed reading autoconfig body: {other}")),
+            })
     }
 }
 

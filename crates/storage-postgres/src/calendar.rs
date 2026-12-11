@@ -181,12 +181,14 @@ impl CalendarStore for PostgresStorage {
     }
 
     async fn delete_calendar(&self, id: CalendarId) -> StorageResult<bool> {
-        let res = sqlx::query("DELETE FROM calendars WHERE id = $1")
-            .bind(id.as_uuid())
-            .execute(&self.pool)
-            .await
-            .map_err(|e| map_sqlx_error(e, "calendar", id.to_string()))?;
-        Ok(res.rows_affected() > 0)
+        crate::delete_by_uuid(
+            &self.pool,
+            "DELETE FROM calendars WHERE id = $1",
+            id.as_uuid(),
+            "calendar",
+            id,
+        )
+        .await
     }
 
     async fn upsert_event(&self, event: &CalendarEvent) -> StorageResult<()> {
@@ -310,12 +312,14 @@ impl CalendarStore for PostgresStorage {
     }
 
     async fn delete_event(&self, id: EventId) -> StorageResult<bool> {
-        let res = sqlx::query("DELETE FROM calendar_events WHERE id = $1")
-            .bind(id.as_uuid())
-            .execute(&self.pool)
-            .await
-            .map_err(|e| map_sqlx_error(e, "calendar_event", id.to_string()))?;
-        Ok(res.rows_affected() > 0)
+        crate::delete_by_uuid(
+            &self.pool,
+            "DELETE FROM calendar_events WHERE id = $1",
+            id.as_uuid(),
+            "calendar_event",
+            id,
+        )
+        .await
     }
 
     async fn upsert_occurrence_override(

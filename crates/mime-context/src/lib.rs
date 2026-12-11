@@ -41,16 +41,7 @@ pub enum MimeContextError {
     Image(String),
 }
 
-/// Lowercase hexadecimal encoder shared across crate modules.
-pub(crate) fn hex_encode(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut hex = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        hex.push(HEX[(b >> 4) as usize] as char);
-        hex.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    hex
-}
+pub(crate) use core_model::hex_encode;
 
 /// Strips CR, LF, and NUL bytes from an untrusted RFC 5322 header value.
 #[must_use]
@@ -67,11 +58,7 @@ pub fn sanitize_header_value(raw: &str) -> String {
 /// header. If absent, prepends `Auto-Submitted: auto-generated\r\n`.
 #[must_use]
 pub fn ensure_auto_submitted_header(raw_mime: &[u8]) -> std::borrow::Cow<'_, [u8]> {
-    let header_end = raw_mime
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .or_else(|| raw_mime.windows(2).position(|w| w == b"\n\n"))
-        .unwrap_or(raw_mime.len());
+    let (header_end, _) = find_header_body_split(raw_mime);
     let header_block = &raw_mime[..header_end];
 
     let has_header = header_block.split(|&b| b == b'\n').any(|raw_line| {
@@ -91,6 +78,17 @@ pub fn ensure_auto_submitted_header(raw_mime: &[u8]) -> std::borrow::Cow<'_, [u8
     out.extend_from_slice(STAMP);
     out.extend_from_slice(raw_mime);
     std::borrow::Cow::Owned(out)
+}
+
+/// Returns `(header_end, separator_len)` for the first RFC 5322 header/body boundary.
+pub(crate) fn find_header_body_split(bytes: &[u8]) -> (usize, usize) {
+    if let Some(pos) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+        return (pos, 4);
+    }
+    if let Some(pos) = bytes.windows(2).position(|w| w == b"\n\n") {
+        return (pos, 2);
+    }
+    (bytes.len(), 0)
 }
 
 /// Zero-allocation O(n) ASCII case-insensitive substring search.

@@ -97,12 +97,13 @@ pub(crate) async fn list_sender_identities(
 }
 
 pub(crate) async fn delete_sender_identity(pool: &PgPool, id: &str) -> StorageResult<bool> {
-    let res = sqlx::query("DELETE FROM sender_identities WHERE id = $1")
-        .bind(id)
-        .execute(pool)
-        .await
-        .map_err(|e| map_sqlx_error(e, "sender_identity", id))?;
-    Ok(res.rows_affected() > 0)
+    crate::delete_by_str(
+        pool,
+        "DELETE FROM sender_identities WHERE id = $1",
+        id,
+        "sender_identity",
+    )
+    .await
 }
 
 fn row_to_signature(row: &PgRow) -> StorageResult<Signature> {
@@ -172,12 +173,13 @@ pub(crate) async fn list_signatures(
 }
 
 pub(crate) async fn delete_signature(pool: &PgPool, id: &str) -> StorageResult<bool> {
-    let res = sqlx::query("DELETE FROM signatures WHERE id = $1")
-        .bind(id)
-        .execute(pool)
-        .await
-        .map_err(|e| map_sqlx_error(e, "signature", id))?;
-    Ok(res.rows_affected() > 0)
+    crate::delete_by_str(
+        pool,
+        "DELETE FROM signatures WHERE id = $1",
+        id,
+        "signature",
+    )
+    .await
 }
 
 fn row_to_template(row: &PgRow) -> StorageResult<EmailTemplate> {
@@ -251,12 +253,13 @@ pub(crate) async fn list_templates(
 }
 
 pub(crate) async fn delete_template(pool: &PgPool, id: &str) -> StorageResult<bool> {
-    let res = sqlx::query("DELETE FROM email_templates WHERE id = $1")
-        .bind(id)
-        .execute(pool)
-        .await
-        .map_err(|e| map_sqlx_error(e, "email_template", id))?;
-    Ok(res.rows_affected() > 0)
+    crate::delete_by_str(
+        pool,
+        "DELETE FROM email_templates WHERE id = $1",
+        id,
+        "email_template",
+    )
+    .await
 }
 
 pub(crate) async fn add_blocked_sender(

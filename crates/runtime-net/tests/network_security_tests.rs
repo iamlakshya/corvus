@@ -470,6 +470,7 @@ async fn tls_custom_ca_pem_and_pinned_sha256_handshake_verification() {
     let key_der = rustls_pki_types::PrivateKeyDer::Pkcs8(cert.key_pair.serialize_der().into());
     let fingerprint = sha256_fingerprint_hex(cert_der.as_ref());
 
+    // rustls 0.23.48+ marks `ring::default_provider` deprecated; runtime-net builds with `ring` only.
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let server_cfg = rustls::ServerConfig::builder_with_provider(provider)

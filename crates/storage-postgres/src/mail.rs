@@ -179,12 +179,14 @@ impl MailStore for PostgresStorage {
     }
 
     async fn delete_container(&self, id: ContainerId) -> StorageResult<bool> {
-        let res = sqlx::query("DELETE FROM containers WHERE id = $1")
-            .bind(id.as_uuid())
-            .execute(&self.pool)
-            .await
-            .map_err(|e| map_sqlx_error(e, "container", id.to_string()))?;
-        Ok(res.rows_affected() > 0)
+        crate::delete_by_uuid(
+            &self.pool,
+            "DELETE FROM containers WHERE id = $1",
+            id.as_uuid(),
+            "container",
+            id,
+        )
+        .await
     }
 
     async fn upsert_label(&self, label: &Label) -> StorageResult<()> {
@@ -222,12 +224,14 @@ impl MailStore for PostgresStorage {
     }
 
     async fn delete_label(&self, id: LabelId) -> StorageResult<bool> {
-        let res = sqlx::query("DELETE FROM labels WHERE id = $1")
-            .bind(id.as_uuid())
-            .execute(&self.pool)
-            .await
-            .map_err(|e| map_sqlx_error(e, "label", id.to_string()))?;
-        Ok(res.rows_affected() > 0)
+        crate::delete_by_uuid(
+            &self.pool,
+            "DELETE FROM labels WHERE id = $1",
+            id.as_uuid(),
+            "label",
+            id,
+        )
+        .await
     }
 
     async fn upsert_sender_identity(&self, identity: &SenderIdentity) -> StorageResult<()> {

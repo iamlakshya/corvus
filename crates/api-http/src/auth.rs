@@ -20,7 +20,7 @@ pub const BEARER_TOKEN_PREFIX: &str = "cvk_";
 #[must_use]
 pub fn hash_bearer_token(raw_token: &str) -> String {
     let digest = Sha256::digest(raw_token.as_bytes());
-    format!("sha256:{}", hex::encode(digest))
+    format!("sha256:{}", core_model::hex_encode(&digest))
 }
 
 /// Generates a fresh 256-bit CSPRNG Bearer token (`cvk_<hex>`) alongside its stored `token_hash`.
@@ -28,7 +28,7 @@ pub fn hash_bearer_token(raw_token: &str) -> String {
 pub fn generate_bearer_token() -> (String, String) {
     let mut bytes = [0u8; 32];
     rand::rng().fill_bytes(&mut bytes);
-    let raw = format!("{BEARER_TOKEN_PREFIX}{}", hex::encode(bytes));
+    let raw = format!("{BEARER_TOKEN_PREFIX}{}", core_model::hex_encode(&bytes));
     let hash = hash_bearer_token(&raw);
     (raw, hash)
 }

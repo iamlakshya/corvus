@@ -453,12 +453,14 @@ pub(crate) async fn list_drafts(pool: &PgPool, account_id: AccountId) -> Storage
 }
 
 pub(crate) async fn delete_draft(pool: &PgPool, id: DraftId) -> StorageResult<bool> {
-    let res = sqlx::query("DELETE FROM drafts WHERE id = $1")
-        .bind(id.as_uuid())
-        .execute(pool)
-        .await
-        .map_err(|e| map_sqlx_error(e, "draft", id.to_string()))?;
-    Ok(res.rows_affected() > 0)
+    crate::delete_by_uuid(
+        pool,
+        "DELETE FROM drafts WHERE id = $1",
+        id.as_uuid(),
+        "draft",
+        id,
+    )
+    .await
 }
 
 pub(crate) async fn compare_and_swap_draft_owner(
