@@ -27,9 +27,10 @@ use crate::drivers::graph_models::{
     GraphCalendarsResponse, GraphDeltaResponse, graph_event_to_model,
 };
 use crate::drivers::{
-    HttpTransport, MAX_RESPONSE_BYTES, body_snippet, build_api_url, deterministic_calendar_id,
-    encode_path_segment, map_http_status, parse_base_url, read_body_by_status,
-    read_response_or_error, validate_path_segment, validate_same_origin,
+    HttpTransport, MAX_RESPONSE_BYTES, apply_bearer_auth, body_snippet, build_api_url,
+    deterministic_calendar_id, encode_path_segment, map_http_status, parse_base_url,
+    read_body_by_status, read_response_or_error, send_with_breaker, validate_path_segment,
+    validate_same_origin,
 };
 use crate::edit_ics::build_graph_event_patch;
 use crate::ical::parse_ics;
@@ -299,20 +300,18 @@ impl GraphCalendarDriver {
 
         for _ in 0..200 {
             ctx.check_cancelled().map_err(DeltaError::Driver)?;
-            let resp = self
+            let req = self
                 .config
                 .transport
                 .prepare_request(ctx, Method::GET, &next_url)
+                .map_err(DeltaError::Driver)?;
+            let req = apply_bearer_auth(req, &self.config.access_token)
                 .map_err(DeltaError::Driver)?
-                .bearer_auth(&self.config.access_token)
-                .header("Prefer", "outlook.timezone=\"UTC\"")
-                .send()
+                .header("Prefer", "outlook.timezone=\"UTC\"");
+            let endpoint_key = format!("graph-calendar:{}", ctx.account_id);
+            let resp = send_with_breaker(ctx, &endpoint_key, req, "Graph calendarView/delta")
                 .await
-                .map_err(|err| {
-                    DeltaError::Driver(DriverError::Transport {
-                        detail: format!("Graph calendarView/delta failed: {}", err.without_url()),
-                    })
-                })?;
+                .map_err(DeltaError::Driver)?;
 
             let (status, bytes) =
                 read_body_by_status(resp, MAX_RESPONSE_BYTES, false, "Graph calendarView/delta")
@@ -395,11 +394,8 @@ impl GraphCalendarDriver {
         resource: &'static str,
         id: &str,
     ) -> DriverResult<Vec<u8>> {
-        let mut req = self
-            .config
-            .transport
-            .prepare_request(ctx, method, url)?
-            .bearer_auth(&self.config.access_token)
+        let req = self.config.transport.prepare_request(ctx, method, url)?;
+        let mut req = apply_bearer_auth(req, &self.config.access_token)?
             .header("Prefer", "outlook.timezone=\"UTC\"");
         if let Some(val) = body {
             let encoded = serde_json::to_vec(val).map_err(|err| DriverError::InvalidInput {
@@ -407,9 +403,8 @@ impl GraphCalendarDriver {
             })?;
             req = req.header("Content-Type", "application/json").body(encoded);
         }
-        let resp = req.send().await.map_err(|err| DriverError::Transport {
-            detail: format!("Graph Calendar HTTP error: {}", err.without_url()),
-        })?;
+        let endpoint_key = format!("graph-calendar:{}", ctx.account_id);
+        let resp = send_with_breaker(ctx, &endpoint_key, req, "Graph Calendar").await?;
         read_response_or_error(
             resp,
             MAX_RESPONSE_BYTES,

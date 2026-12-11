@@ -484,3 +484,181 @@ async fn calendar_drivers_preserve_status_and_truncate_oversized_error_bodies() 
     let jmap_err = jmap.sync_calendars(&ctx).await.unwrap_err();
     assert!(matches!(jmap_err, DriverError::AuthRequired { .. }));
 }
+
+#[tokio::test]
+async fn calendar_drivers_circuit_breaker_locks_out_401_and_trips_on_repeated_5xx() {
+    let server = MockHttpServer::start(|req, _idx| match req.path.as_str() {
+        "/caldav-401/" => MockResponse::empty(401),
+        "/google-5xx/users/me/calendarList" => MockResponse::empty(503),
+        "/graph-401/me/calendars" => MockResponse::empty(401),
+        "/jmap-5xx" => MockResponse::empty(502),
+        _ => MockResponse::empty(404),
+    })
+    .await;
+
+    let account_id = AccountId::new_v7();
+    let ctx = make_driver_ctx(account_id);
+
+    // 1. CalDAV 401 triggers AuthLockedOut; second call fails fast without hitting server.
+    let caldav = CalDavDriver::new(
+        CalDavConfig::new(
+            format!("{}/caldav-401/", server.base_url()),
+            CalDavAuth::Basic {
+                username: "alice".to_owned(),
+                password: "wrong".to_owned(),
+            },
+        )
+        .with_transport(HttpTransport::Custom(reqwest::Client::new())),
+    )
+    .unwrap();
+    let first_401 = caldav.discover_home_and_outbox(&ctx).await.unwrap_err();
+    assert!(matches!(first_401, DriverError::AuthRequired { .. }));
+    let count_after_first = server.recorded_requests().len();
+    assert_eq!(count_after_first, 1);
+
+    let second_401 = caldav.discover_home_and_outbox(&ctx).await.unwrap_err();
+    match second_401 {
+        DriverError::AuthRequired { detail } => {
+            assert!(
+                detail.contains("locked out"),
+                "expected AuthLockedOut detail, got: {detail}"
+            );
+        }
+        other => panic!("expected DriverError::AuthRequired (AuthLockedOut), got: {other:?}"),
+    }
+    assert_eq!(
+        server.recorded_requests().len(),
+        count_after_first,
+        "locked-out CalDAV endpoint must fail fast without sending a second HTTP request"
+    );
+    let caldav_breaker = ctx.runtime.circuit_breaker(&format!("caldav:{account_id}"));
+    assert!(matches!(
+        caldav_breaker.check_allowed(),
+        Err(runtime_net::NetError::AuthLockedOut { .. })
+    ));
+
+    // 2. Graph 401 also triggers AuthLockedOut on its own endpoint key.
+    let graph = GraphCalendarDriver::new(
+        GraphCalendarConfig::new("bad-tok")
+            .with_base_url(format!("{}/graph-401", server.base_url()))
+            .with_transport(HttpTransport::Custom(reqwest::Client::new())),
+    )
+    .unwrap();
+    assert!(matches!(
+        graph.sync_calendars(&ctx).await,
+        Err(DriverError::AuthRequired { .. })
+    ));
+    let before_graph_retry = server.recorded_requests().len();
+    assert!(matches!(
+        graph.sync_calendars(&ctx).await,
+        Err(DriverError::AuthRequired { ref detail }) if detail.contains("locked out")
+    ));
+    assert_eq!(server.recorded_requests().len(), before_graph_retry);
+
+    // 3. Google repeated 5xx (5 consecutive failures) trips circuit breaker -> RateLimited.
+    let google = GoogleCalendarHybridDriver::new(
+        GoogleCalendarConfig::new("tok")
+            .with_base_url(format!("{}/google-5xx", server.base_url()))
+            .with_transport(HttpTransport::Custom(reqwest::Client::new())),
+    )
+    .unwrap();
+    for _ in 0..5 {
+        let err = google.sync_calendars(&ctx).await.unwrap_err();
+        assert!(
+            matches!(err, DriverError::Transient { .. }),
+            "expected Transient for 503 before trip, got: {err:?}"
+        );
+    }
+    let count_at_trip = server.recorded_requests().len();
+    let tripped = google.sync_calendars(&ctx).await.unwrap_err();
+    match tripped {
+        DriverError::RateLimited {
+            detail,
+            retry_after_secs,
+        } => {
+            assert!(
+                detail.contains("circuit breaker open"),
+                "expected CircuitOpen detail, got: {detail}"
+            );
+            assert!(retry_after_secs.is_some());
+        }
+        other => panic!("expected DriverError::RateLimited (CircuitOpen), got: {other:?}"),
+    }
+    assert_eq!(
+        server.recorded_requests().len(),
+        count_at_trip,
+        "open Google Calendar circuit breaker must fail fast without hitting server"
+    );
+    let google_breaker = ctx
+        .runtime
+        .circuit_breaker(&format!("google-calendar:{account_id}"));
+    assert!(matches!(
+        google_breaker.check_allowed(),
+        Err(runtime_net::NetError::CircuitOpen { .. })
+    ));
+
+    // 4. JMAP repeated 5xx (5 consecutive failures) also trips its circuit breaker -> RateLimited.
+    let jmap = JmapCalendarDriver::new(
+        JmapCalendarConfig::new(format!("{}/jmap-5xx", server.base_url()), "acc1", "tok")
+            .with_transport(HttpTransport::Custom(reqwest::Client::new())),
+    )
+    .unwrap();
+    for _ in 0..5 {
+        assert!(matches!(
+            jmap.sync_calendars(&ctx).await,
+            Err(DriverError::Transient { .. })
+        ));
+    }
+    let count_before_jmap_open = server.recorded_requests().len();
+    assert!(matches!(
+        jmap.sync_calendars(&ctx).await,
+        Err(DriverError::RateLimited { .. })
+    ));
+    assert_eq!(server.recorded_requests().len(), count_before_jmap_open);
+}
+
+#[tokio::test]
+async fn calendar_auth_headers_reject_rfc7617_and_control_char_injections() {
+    let ctx = make_driver_ctx(AccountId::new_v7());
+
+    for (user, pass) in [
+        ("", "pass"),
+        ("alice:bob", "pass"),
+        ("alice\r\nX-Evil: 1", "pass"),
+        ("alice\0", "pass"),
+        ("alice", "pass\r\n"),
+        ("alice", "pass\0"),
+    ] {
+        let driver = CalDavDriver::new(
+            CalDavConfig::new(
+                "https://cal.example.test/dav/",
+                CalDavAuth::Basic {
+                    username: user.to_owned(),
+                    password: pass.to_owned(),
+                },
+            )
+            .with_transport(HttpTransport::Custom(reqwest::Client::new())),
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                driver.discover_home_and_outbox(&ctx).await,
+                Err(DriverError::InvalidInput { .. })
+            ),
+            "expected InvalidInput for CalDAV Basic user={user:?}, pass={pass:?}"
+        );
+    }
+
+    for bad_tok in ["", "tok with space", "tok\r\nX: 1", "tok\0"] {
+        let g = GoogleCalendarHybridDriver::new(
+            GoogleCalendarConfig::new(bad_tok)
+                .with_base_url("https://cal.example.test/google")
+                .with_transport(HttpTransport::Custom(reqwest::Client::new())),
+        )
+        .unwrap();
+        assert!(matches!(
+            g.sync_calendars(&ctx).await,
+            Err(DriverError::InvalidInput { .. })
+        ));
+    }
+}

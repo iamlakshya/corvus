@@ -14,6 +14,7 @@ pub mod jmap_cal;
 
 use core_model::{AccountId, CalendarId, EventId};
 use engine::{DriverCtx, DriverError, DriverResult};
+use reqwest::header::{AUTHORIZATION, HeaderValue};
 use reqwest::{Method, StatusCode};
 use runtime_net::http_util::{self, HttpUtilError};
 use sha2::{Digest, Sha256};
@@ -80,6 +81,70 @@ impl HttpTransport {
             Self::Custom(client) => Ok(client.request(method, url.clone())),
         }
     }
+}
+
+/// Validates and attaches an RFC 7617 HTTP Basic `Authorization` header.
+pub(crate) fn apply_basic_auth(
+    req: reqwest::RequestBuilder,
+    username: &str,
+    password: &str,
+) -> DriverResult<reqwest::RequestBuilder> {
+    let raw =
+        http_util::build_basic_auth_header(username, password).map_err(map_http_util_error)?;
+    let val = HeaderValue::from_str(&raw).map_err(|err| DriverError::InvalidInput {
+        detail: format!("invalid Authorization header value: {err}"),
+    })?;
+    Ok(req.header(AUTHORIZATION, val))
+}
+
+/// Validates and attaches an HTTP Bearer `Authorization` header.
+pub(crate) fn apply_bearer_auth(
+    req: reqwest::RequestBuilder,
+    token: &str,
+) -> DriverResult<reqwest::RequestBuilder> {
+    let raw = http_util::build_bearer_auth_header(token).map_err(map_http_util_error)?;
+    let val = HeaderValue::from_str(&raw).map_err(|err| DriverError::InvalidInput {
+        detail: format!("invalid Authorization header value: {err}"),
+    })?;
+    Ok(req.header(AUTHORIZATION, val))
+}
+
+/// Sends an HTTP request guarded by `ctx`'s cancellation token and per-endpoint
+/// [`runtime_net::CircuitBreaker`].
+///
+/// Outcome recording:
+/// - Transport error -> `record_failure()`
+/// - `401 Unauthorized` -> `record_auth_refusal()`
+/// - `5xx` -> `record_failure()`
+/// - `2xx` or `207 Multi-Status` -> `record_success()`
+/// - Other `4xx` -> neutral
+pub(crate) async fn send_with_breaker(
+    ctx: &DriverCtx,
+    endpoint_key: &str,
+    req: reqwest::RequestBuilder,
+    op: &str,
+) -> DriverResult<reqwest::Response> {
+    ctx.check_cancelled()?;
+    let breaker = ctx.runtime.circuit_breaker(endpoint_key);
+    breaker.check_allowed().map_err(DriverError::from)?;
+
+    let resp = req.send().await.map_err(|err| {
+        breaker.record_failure();
+        DriverError::Transport {
+            detail: format!("{op} transport error: {}", err.without_url()),
+        }
+    })?;
+
+    let status = resp.status();
+    if status == StatusCode::UNAUTHORIZED {
+        let _ = breaker.record_auth_refusal();
+    } else if status.is_server_error() {
+        breaker.record_failure();
+    } else if status.is_success() || status == StatusCode::MULTI_STATUS {
+        breaker.record_success();
+    }
+
+    Ok(resp)
 }
 
 /// Validates and parses an HTTP(S) base URL without embedded credentials.

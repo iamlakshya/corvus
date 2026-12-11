@@ -25,9 +25,9 @@ use crate::drivers::google_models::{
     GoogleCalendarListResponse, GoogleEventsListResponse, google_event_to_model,
 };
 use crate::drivers::{
-    HttpTransport, MAX_RESPONSE_BYTES, body_snippet, build_api_url, deterministic_calendar_id,
-    encode_path_segment, map_http_status, parse_base_url, read_body_by_status,
-    validate_path_segment,
+    HttpTransport, MAX_RESPONSE_BYTES, apply_bearer_auth, body_snippet, build_api_url,
+    deterministic_calendar_id, encode_path_segment, map_http_status, parse_base_url,
+    read_body_by_status, send_with_breaker, validate_path_segment,
 };
 use crate::edit_ics::build_google_event_patch;
 use crate::ical::parse_ics;
@@ -292,20 +292,16 @@ impl GoogleCalendarHybridDriver {
         body: Option<&Value>,
         context: &str,
     ) -> DriverResult<(StatusCode, Vec<u8>)> {
-        let mut req = self
-            .config
-            .transport
-            .prepare_request(ctx, method, url)?
-            .bearer_auth(&self.config.access_token);
+        let req = self.config.transport.prepare_request(ctx, method, url)?;
+        let mut req = apply_bearer_auth(req, &self.config.access_token)?;
         if let Some(val) = body {
             let encoded = serde_json::to_vec(val).map_err(|err| DriverError::InvalidInput {
                 detail: format!("failed serializing Google Calendar JSON: {err}"),
             })?;
             req = req.header("Content-Type", "application/json").body(encoded);
         }
-        let resp = req.send().await.map_err(|err| DriverError::Transport {
-            detail: format!("{context} HTTP error: {}", err.without_url()),
-        })?;
+        let endpoint_key = format!("google-calendar:{}", ctx.account_id);
+        let resp = send_with_breaker(ctx, &endpoint_key, req, context).await?;
         read_body_by_status(resp, MAX_RESPONSE_BYTES, false, context).await
     }
 

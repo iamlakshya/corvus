@@ -10,18 +10,18 @@ pub mod webdav_xml;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use core_model::{FileNode, FileNodeKind};
-use drivers_jmap::JmapTokenProvider;
 use engine::{BoxAsyncRead, DriverCtx, DriverError, DriverResult, FilesDriver};
 use reqwest::header::HeaderValue;
 use reqwest::{Method, StatusCode};
 use runtime_net::http_util::{self, HttpUtilError};
 use serde::{Deserialize, Serialize};
 use url::Url;
+
+/// Object-safe bridge to [`runtime_net::TokenBroker`] for single-flight OAuth token refresh.
+pub use runtime_net::OAuthTokenProvider as FilesTokenProvider;
 
 pub use jmap_files::{
     CAPABILITY_FILENODE, JmapFileNode, JmapFileNodeChanges, JmapFileNodeQuery, JmapFilesConfig,
@@ -41,7 +41,7 @@ pub enum FilesAuth {
     Basic { username: String, password: String },
     /// Managed OAuth 2.0 credentials backed by `runtime-net`'s `TokenBroker`.
     OAuth {
-        broker: Arc<dyn JmapTokenProvider>,
+        broker: Arc<dyn FilesTokenProvider>,
         account_key: String,
         audience_key: String,
     },
@@ -76,11 +76,22 @@ impl FilesAuth {
     pub(crate) async fn build_header(&self) -> DriverResult<Option<(HeaderValue, Option<String>)>> {
         let (raw, oauth_token) = match self {
             Self::None => return Ok(None),
-            Self::Bearer(token) => (format!("Bearer {token}"), None),
-            Self::Basic { username, password } => {
-                let encoded = BASE64_STANDARD.encode(format!("{username}:{password}"));
-                (format!("Basic {encoded}"), None)
-            }
+            Self::Bearer(token) => (
+                http_util::build_bearer_auth_header(token).map_err(|err| {
+                    DriverError::InvalidInput {
+                        detail: err.to_string(),
+                    }
+                })?,
+                None,
+            ),
+            Self::Basic { username, password } => (
+                http_util::build_basic_auth_header(username, password).map_err(|err| {
+                    DriverError::InvalidInput {
+                        detail: err.to_string(),
+                    }
+                })?,
+                None,
+            ),
             Self::OAuth {
                 broker,
                 account_key,
@@ -90,7 +101,12 @@ impl FilesAuth {
                     .get_access_token(account_key, audience_key)
                     .await
                     .map_err(DriverError::from)?;
-                (format!("Bearer {token}"), Some(token))
+                let header = http_util::build_bearer_auth_header(&token).map_err(|err| {
+                    DriverError::InvalidInput {
+                        detail: err.to_string(),
+                    }
+                })?;
+                (header, Some(token))
             }
         };
         let value = HeaderValue::from_str(&raw).map_err(|err| DriverError::InvalidInput {
@@ -435,5 +451,57 @@ pub fn map_http_status(
         _ => DriverError::Transport {
             detail: format!("unexpected HTTP {status} for {resource} '{id}': {snippet}"),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn files_auth_basic_enforces_rfc7617_and_rejects_control_chars() {
+        let valid = FilesAuth::Basic {
+            username: "alice".to_owned(),
+            password: "secret:with:colon".to_owned(),
+        };
+        let (hdr, oauth) = valid
+            .build_header()
+            .await
+            .expect("valid basic auth")
+            .expect("header present");
+        assert!(hdr.to_str().expect("ascii header").starts_with("Basic "));
+        assert!(oauth.is_none());
+
+        for (user, pass) in [
+            ("", "pass"),
+            ("alice:bob", "pass"),
+            ("alice\r\nX-Evil: 1", "pass"),
+            ("alice\0", "pass"),
+            ("alice", "pass\r\n"),
+            ("alice", "pass\0"),
+        ] {
+            let auth = FilesAuth::Basic {
+                username: user.to_owned(),
+                password: pass.to_owned(),
+            };
+            assert!(
+                matches!(
+                    auth.build_header().await,
+                    Err(DriverError::InvalidInput { .. })
+                ),
+                "expected InvalidInput for user={user:?}, pass={pass:?}"
+            );
+        }
+
+        for bad_tok in ["", "tok with space", "tok\r\nX: 1", "tok\0"] {
+            let auth = FilesAuth::Bearer(bad_tok.to_owned());
+            assert!(
+                matches!(
+                    auth.build_header().await,
+                    Err(DriverError::InvalidInput { .. })
+                ),
+                "expected InvalidInput for bearer={bad_tok:?}"
+            );
+        }
     }
 }

@@ -34,10 +34,10 @@ pub use attachment_drive::{
 };
 pub use drivers::{
     CAPABILITY_FILENODE, ConditionalUpload, DirectReqwestFilesTransport, ExtendedFilesDriver,
-    FilesAuth, FilesHttpTransport, JmapFileNode, JmapFileNodeChanges, JmapFileNodeQuery,
-    JmapFilesConfig, JmapFilesDriver, LockRequest, OverwritePolicy, RemoteNodeStat,
-    RuntimeNetFilesTransport, WebDavActiveLock, WebDavConfig, WebDavDepth, WebDavEntry,
-    WebDavFilesDriver, WebDavLockGrant, WebDavPrivileges,
+    FilesAuth, FilesHttpTransport, FilesTokenProvider, JmapFileNode, JmapFileNodeChanges,
+    JmapFileNodeQuery, JmapFilesConfig, JmapFilesDriver, LockRequest, OverwritePolicy,
+    RemoteNodeStat, RuntimeNetFilesTransport, WebDavActiveLock, WebDavConfig, WebDavDepth,
+    WebDavEntry, WebDavFilesDriver, WebDavLockGrant, WebDavPrivileges,
 };
 pub use path::{
     MAX_PATH_BYTES, basename, build_origin_url, derive_node_id, derive_space_id, encode_url_path,

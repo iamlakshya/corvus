@@ -453,7 +453,7 @@ async fn webdav_oauth_post_refresh_401_triggers_auth_lockout() {
     struct AlwaysRejectedOAuth(AtomicUsize);
 
     #[async_trait::async_trait]
-    impl drivers_jmap::JmapTokenProvider for AlwaysRejectedOAuth {
+    impl runtime_net::OAuthTokenProvider for AlwaysRejectedOAuth {
         async fn get_access_token(
             &self,
             _account_key: &str,

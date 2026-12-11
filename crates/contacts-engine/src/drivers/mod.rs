@@ -21,15 +21,12 @@ pub mod jscontact;
 
 use std::sync::Arc;
 
-use async_trait::async_trait;
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use chrono::Utc;
 use engine::{DriverCtx, DriverError, DriverResult};
 use reqwest::header::{HeaderMap, HeaderValue};
 use reqwest::{Method, StatusCode};
 use runtime_net::http_util::{self, HttpUtilError};
-use runtime_net::{NetError, TokenBroker, TokenRefreshBackend, parse_retry_after};
+use runtime_net::parse_retry_after;
 use url::Url;
 
 pub use carddav::{
@@ -48,45 +45,7 @@ pub use jmap_contacts::{
 };
 
 /// Object-safe bridge to [`runtime_net::TokenBroker`] for single-flight OAuth token refresh.
-#[async_trait]
-pub trait ContactsTokenProvider: Send + Sync {
-    async fn get_access_token(
-        &self,
-        account_key: &str,
-        audience_key: &str,
-    ) -> Result<String, NetError>;
-
-    async fn refresh_after_rejection(
-        &self,
-        account_key: &str,
-        audience_key: &str,
-        rejected_token: &str,
-    ) -> Result<String, NetError>;
-}
-
-#[async_trait]
-impl<B: TokenRefreshBackend + 'static> ContactsTokenProvider for TokenBroker<B> {
-    async fn get_access_token(
-        &self,
-        account_key: &str,
-        audience_key: &str,
-    ) -> Result<String, NetError> {
-        let grant = self.get_token(account_key, audience_key).await?;
-        Ok(grant.access_token)
-    }
-
-    async fn refresh_after_rejection(
-        &self,
-        account_key: &str,
-        audience_key: &str,
-        rejected_token: &str,
-    ) -> Result<String, NetError> {
-        let grant =
-            TokenBroker::refresh_after_rejection(self, account_key, audience_key, rejected_token)
-                .await?;
-        Ok(grant.access_token)
-    }
-}
+pub use runtime_net::OAuthTokenProvider as ContactsTokenProvider;
 
 /// Authentication strategy shared across all four contacts drivers.
 #[derive(Clone)]
@@ -128,11 +87,15 @@ impl std::fmt::Debug for ContactsAuth {
 impl ContactsAuth {
     pub(crate) async fn authorization_header(&self) -> DriverResult<(HeaderValue, Option<String>)> {
         let (raw, oauth_token) = match self {
-            Self::Bearer(tok) => (format!("Bearer {tok}"), None),
-            Self::Basic { username, password } => {
-                let b64 = BASE64_STANDARD.encode(format!("{username}:{password}"));
-                (format!("Basic {b64}"), None)
-            }
+            Self::Bearer(tok) => (
+                http_util::build_bearer_auth_header(tok).map_err(map_http_util_error)?,
+                None,
+            ),
+            Self::Basic { username, password } => (
+                http_util::build_basic_auth_header(username, password)
+                    .map_err(map_http_util_error)?,
+                None,
+            ),
             Self::OAuth {
                 broker,
                 account_key,
@@ -142,7 +105,9 @@ impl ContactsAuth {
                     .get_access_token(account_key, audience_key)
                     .await
                     .map_err(DriverError::from)?;
-                (format!("Bearer {tok}"), Some(tok))
+                let header =
+                    http_util::build_bearer_auth_header(&tok).map_err(map_http_util_error)?;
+                (header, Some(tok))
             }
         };
         let header = HeaderValue::from_str(&raw).map_err(|err| DriverError::InvalidInput {
@@ -162,10 +127,10 @@ impl ContactsAuth {
                     .refresh_after_rejection(account_key, audience_key, rejected_token)
                     .await
                     .map_err(DriverError::from)?;
-                HeaderValue::from_str(&format!("Bearer {fresh}")).map_err(|err| {
-                    DriverError::InvalidInput {
-                        detail: format!("invalid refreshed Authorization header: {err}"),
-                    }
+                let raw =
+                    http_util::build_bearer_auth_header(&fresh).map_err(map_http_util_error)?;
+                HeaderValue::from_str(&raw).map_err(|err| DriverError::InvalidInput {
+                    detail: format!("invalid refreshed Authorization header: {err}"),
                 })
             }
             _ => Err(DriverError::AuthRequired {
@@ -514,5 +479,53 @@ pub(crate) async fn send_authenticated(
         }
 
         return Ok(resp);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn contacts_auth_basic_enforces_rfc7617_and_rejects_control_chars() {
+        let valid = ContactsAuth::Basic {
+            username: "alice".to_owned(),
+            password: "secret:with:colon".to_owned(),
+        };
+        let (hdr, oauth) = valid.authorization_header().await.unwrap();
+        assert!(hdr.to_str().unwrap().starts_with("Basic "));
+        assert!(oauth.is_none());
+
+        for (user, pass) in [
+            ("", "pass"),
+            ("alice:bob", "pass"),
+            ("alice\r\nX-Evil: 1", "pass"),
+            ("alice\0", "pass"),
+            ("alice", "pass\r\n"),
+            ("alice", "pass\0"),
+        ] {
+            let auth = ContactsAuth::Basic {
+                username: user.to_owned(),
+                password: pass.to_owned(),
+            };
+            assert!(
+                matches!(
+                    auth.authorization_header().await,
+                    Err(DriverError::InvalidInput { .. })
+                ),
+                "expected InvalidInput for user={user:?}, pass={pass:?}"
+            );
+        }
+
+        for bad_tok in ["", "tok with space", "tok\r\nX: 1", "tok\0"] {
+            let auth = ContactsAuth::Bearer(bad_tok.to_owned());
+            assert!(
+                matches!(
+                    auth.authorization_header().await,
+                    Err(DriverError::InvalidInput { .. })
+                ),
+                "expected InvalidInput for bearer={bad_tok:?}"
+            );
+        }
     }
 }

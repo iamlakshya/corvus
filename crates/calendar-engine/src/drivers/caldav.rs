@@ -24,9 +24,10 @@ use url::Url;
 use crate::drivers::caldav_xml::{parse_multistatus, parse_multistatus_with_token};
 
 use crate::drivers::{
-    HttpTransport, MAX_RESPONSE_BYTES, deterministic_calendar_id, deterministic_event_id,
-    encode_path_segment, parse_base_url, read_error_response, read_response_or_error,
-    validate_caldav_href, validate_header_value, validate_path_segment,
+    HttpTransport, MAX_RESPONSE_BYTES, apply_basic_auth, apply_bearer_auth,
+    deterministic_calendar_id, deterministic_event_id, encode_path_segment, parse_base_url,
+    read_error_response, read_response_or_error, send_with_breaker, validate_caldav_href,
+    validate_header_value, validate_path_segment,
 };
 use crate::ical::{emit_ics_from_event, parse_ics, vevent_to_calendar_event};
 
@@ -299,9 +300,8 @@ impl CalDavDriver {
             req = req.header("If-None-Match", "*");
         }
 
-        let resp = req.send().await.map_err(|err| DriverError::Transport {
-            detail: format!("CalDAV PUT failed: {}", err.without_url()),
-        })?;
+        let endpoint_key = self.endpoint_key(ctx);
+        let resp = send_with_breaker(ctx, &endpoint_key, req, "CalDAV PUT").await?;
         let status = resp.status();
         let new_etag = resp
             .headers()
@@ -352,17 +352,17 @@ impl CalDavDriver {
         if let Some(d) = depth {
             req = req.header("Depth", d);
         }
-        let resp = req.send().await.map_err(|err| DriverError::Transport {
-            detail: format!(
-                "CalDAV {method_name} transport error: {}",
-                err.without_url()
-            ),
-        })?;
         let op = format!("CalDAV {method_name}");
+        let endpoint_key = self.endpoint_key(ctx);
+        let resp = send_with_breaker(ctx, &endpoint_key, req, &op).await?;
         let bytes =
             read_response_or_error(resp, MAX_RESPONSE_BYTES, true, &op, "caldav", url.path())
                 .await?;
         Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    fn endpoint_key(&self, ctx: &DriverCtx) -> String {
+        format!("caldav:{}", ctx.account_id)
     }
 
     fn prepare_authenticated(
@@ -372,11 +372,11 @@ impl CalDavDriver {
         url: &Url,
     ) -> DriverResult<reqwest::RequestBuilder> {
         let req = self.config.transport.prepare_request(ctx, method, url)?;
-        Ok(match &self.config.auth {
-            CalDavAuth::Bearer(tok) => req.bearer_auth(tok),
-            CalDavAuth::Basic { username, password } => req.basic_auth(username, Some(password)),
-            CalDavAuth::None => req,
-        })
+        match &self.config.auth {
+            CalDavAuth::Bearer(tok) => apply_bearer_auth(req, tok),
+            CalDavAuth::Basic { username, password } => apply_basic_auth(req, username, password),
+            CalDavAuth::None => Ok(req),
+        }
     }
 
     fn resolve_href(&self, href: &str) -> DriverResult<Url> {
@@ -475,15 +475,12 @@ impl CalendarDriver for CalDavDriver {
         let raw_ics = emit_ics_from_event(event, None);
         let url = self.resolve_href(&event_href)?;
 
-        let resp = self
+        let req = self
             .prepare_authenticated(ctx, Method::PUT, &url)?
             .header("Content-Type", "text/calendar; charset=utf-8")
-            .body(raw_ics)
-            .send()
-            .await
-            .map_err(|err| DriverError::Transport {
-                detail: format!("CalDAV upsert PUT failed: {}", err.without_url()),
-            })?;
+            .body(raw_ics);
+        let endpoint_key = self.endpoint_key(ctx);
+        let resp = send_with_breaker(ctx, &endpoint_key, req, "CalDAV upsert PUT").await?;
         if resp.status().is_success() {
             return Ok(event_href);
         }
@@ -509,13 +506,9 @@ impl CalendarDriver for CalDavDriver {
             )
         };
         let url = self.resolve_href(&href)?;
-        let resp = self
-            .prepare_authenticated(ctx, Method::DELETE, &url)?
-            .send()
-            .await
-            .map_err(|err| DriverError::Transport {
-                detail: format!("CalDAV DELETE failed: {}", err.without_url()),
-            })?;
+        let req = self.prepare_authenticated(ctx, Method::DELETE, &url)?;
+        let endpoint_key = self.endpoint_key(ctx);
+        let resp = send_with_breaker(ctx, &endpoint_key, req, "CalDAV DELETE").await?;
         let status = resp.status();
         if status.is_success() || status == StatusCode::NOT_FOUND {
             return Ok(());
@@ -574,9 +567,9 @@ impl CalendarDriver for CalDavDriver {
             req = req.header("Recipient", format!("mailto:{recipient}"));
         }
 
-        let resp = req.send().await.map_err(|err| DriverError::Transport {
-            detail: format!("CalDAV schedule-outbox POST failed: {}", err.without_url()),
-        })?;
+        let endpoint_key = self.endpoint_key(ctx);
+        let resp =
+            send_with_breaker(ctx, &endpoint_key, req, "CalDAV schedule-outbox POST").await?;
         if resp.status().is_success() {
             return Ok(());
         }

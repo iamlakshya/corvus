@@ -20,8 +20,8 @@ use serde_json::{Map, Value, json};
 use url::Url;
 
 use crate::drivers::{
-    HttpTransport, MAX_RESPONSE_BYTES, deterministic_calendar_id, deterministic_event_id,
-    parse_base_url, read_response_or_error,
+    HttpTransport, MAX_RESPONSE_BYTES, apply_bearer_auth, deterministic_calendar_id,
+    deterministic_event_id, parse_base_url, read_response_or_error, send_with_breaker,
 };
 use crate::ical::parse_ics;
 use crate::jscalendar::{
@@ -274,18 +274,15 @@ impl JmapCalendarDriver {
         let encoded = serde_json::to_vec(payload).map_err(|err| DriverError::InvalidInput {
             detail: format!("failed serializing JMAP request: {err}"),
         })?;
-        let resp = self
+        let req = self
             .config
             .transport
-            .prepare_request(ctx, Method::POST, &self.api_url)?
-            .bearer_auth(&self.config.access_token)
+            .prepare_request(ctx, Method::POST, &self.api_url)?;
+        let req = apply_bearer_auth(req, &self.config.access_token)?
             .header("Content-Type", "application/json")
-            .body(encoded)
-            .send()
-            .await
-            .map_err(|err| DriverError::Transport {
-                detail: format!("JMAP Calendar HTTP error: {}", err.without_url()),
-            })?;
+            .body(encoded);
+        let endpoint_key = format!("jmap-calendar:{}", ctx.account_id);
+        let resp = send_with_breaker(ctx, &endpoint_key, req, "JMAP Calendar").await?;
         let bytes = read_response_or_error(
             resp,
             MAX_RESPONSE_BYTES,
