@@ -6,7 +6,7 @@ use core_model::{
 
 use crate::StorageResult;
 
-/// Segregated persistence port for mounted file spaces, tree nodes, async file
+/// Storage trait for mounted file spaces, tree nodes, async file
 /// operation logs, and cloud share links.
 #[async_trait]
 pub trait FilesStore: Send + Sync {

@@ -100,7 +100,7 @@ pub struct ScheduledAutomation {
     pub updated_at: DateTime<Utc>,
 }
 
-/// Segregated persistence port for mail rules, server rule mirrors, CAS auto-replies,
+/// Storage trait for mail rules, server rule mirrors, CAS auto-replies,
 /// snoozes, reply reminders, sync checkpoints, fenced sync leases, and scheduled automations.
 #[async_trait]
 pub trait WorkflowAndLeaseStore: Send + Sync {

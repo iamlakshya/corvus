@@ -35,7 +35,7 @@ pub struct SealedSecret {
     pub ciphertext: String,
 }
 
-/// Segregated port for HKDF-SHA256 + AES-256-GCM AAD credential sealing and key rotation.
+/// Storage trait for HKDF-SHA256 + AES-256-GCM AAD credential sealing and key rotation.
 #[async_trait]
 pub trait SecretVaultStore: Send + Sync {
     async fn seal(&self, aad: &SecretAad, plaintext: &[u8]) -> StorageResult<SealedSecret>;
@@ -62,8 +62,8 @@ pub struct BlobMeta {
     pub created_at: DateTime<Utc>,
 }
 
-/// Segregated port for SHA-256 content-addressed binary attachment and raw MIME storage
-/// (implemented by `LocalPosixCas` and `S3CompatibleCas` in `crates/blob-cas`).
+/// Storage trait for SHA-256 content-addressed binary attachment and raw MIME storage
+/// (implemented by `LocalPosixCas` and `ObjectStoreCas` in `crates/blob-cas`).
 #[async_trait]
 pub trait BlobCasStore: Send + Sync {
     async fn put_bytes(&self, data: Bytes) -> StorageResult<BlobMeta>;

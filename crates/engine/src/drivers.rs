@@ -59,7 +59,7 @@ pub enum DriverError {
     #[error("invalid driver input: {detail}")]
     InvalidInput { detail: String },
 
-    /// Transport dropped after transmitting outbound message data (e.g. pre-dot SMTP timeout)
+    /// Transport dropped after transmitting outbound message data (e.g. post-dot SMTP timeout)
     /// so delivery status is ambiguous. Callers MUST transition to `AutomationState::MaybeSent`
     /// and never silently retry.
     #[error("ambiguous outbound send outcome (maybe sent): {reason}")]

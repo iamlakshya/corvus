@@ -129,7 +129,7 @@ pub enum SendMailOutcome {
     },
     /// Intercepted by `SendMode::ApprovalQueue`; awaiting headless human/admin approval.
     ApprovalRequired(ApprovalRequest),
-    /// Transport dropped ambiguously (e.g. pre-dot timeout); parked as `MaybeSent`
+    /// Transport dropped ambiguously (e.g. post-dot timeout); parked as `MaybeSent`
     /// so background workers never silently duplicate-send.
     MaybeSent {
         automation_id: String,

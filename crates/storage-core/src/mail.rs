@@ -92,7 +92,7 @@ impl Default for ThreadListFilter {
     }
 }
 
-/// Segregated persistence port for mail containers, labels, identities, threads,
+/// Storage trait for mail containers, labels, identities, threads,
 /// messages, bodies, drafts, attachments, transfers, receipts, and upstream locators.
 #[async_trait]
 pub trait MailStore: Send + Sync {

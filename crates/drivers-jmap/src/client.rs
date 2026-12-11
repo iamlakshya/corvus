@@ -609,7 +609,10 @@ impl JmapClient {
                     let _ = broker
                         .refresh_after_rejection(account_key, audience_key, rejected)
                         .await
-                        .map_err(DriverError::from)?;
+                        .map_err(|err| {
+                            let _ = breaker.record_auth_refusal();
+                            DriverError::from(err)
+                        })?;
                     auth_refreshed = true;
                     continue;
                 }

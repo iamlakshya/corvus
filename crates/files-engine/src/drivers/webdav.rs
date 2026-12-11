@@ -598,7 +598,10 @@ impl WebDavFilesDriver {
             let refreshed = broker
                 .refresh_after_rejection(account_key, audience_key, rejected)
                 .await
-                .map_err(DriverError::from)?;
+                .map_err(|err| {
+                    let _ = breaker.record_auth_refusal();
+                    DriverError::from(err)
+                })?;
             let retry_hdr = HeaderValue::from_str(&format!("Bearer {refreshed}")).map_err(|e| {
                 DriverError::InvalidInput {
                     detail: format!("invalid refreshed Bearer header: {e}"),

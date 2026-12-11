@@ -499,7 +499,9 @@ pub(crate) async fn send_authenticated(
             && let Some(ref rejected) = oauth_token
         {
             refreshed = true;
-            auth_header = auth.refresh_oauth(rejected).await?;
+            auth_header = auth.refresh_oauth(rejected).await.inspect_err(|_| {
+                let _ = breaker.record_auth_refusal();
+            })?;
             continue;
         }
 

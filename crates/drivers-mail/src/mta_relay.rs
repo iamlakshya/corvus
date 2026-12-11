@@ -91,7 +91,7 @@ pub enum HttpMtaProvider {
 }
 
 /// Configuration for [`HttpMtaRelay`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HttpMtaConfig {
     pub provider: HttpMtaProvider,
     /// Base URL of the transactional relay API (e.g. `https://api.resend.com`).
@@ -101,6 +101,17 @@ pub struct HttpMtaConfig {
     /// Optional sending domain (used by Mailgun `/v3/<domain>/messages.mime`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub domain: Option<String>,
+}
+
+impl std::fmt::Debug for HttpMtaConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpMtaConfig")
+            .field("provider", &self.provider)
+            .field("base_url", &self.base_url)
+            .field("api_key", &"[REDACTED]")
+            .field("domain", &self.domain)
+            .finish()
+    }
 }
 
 /// Outbound HTTP request built by [`HttpMtaRelay`] for transport execution.
@@ -673,5 +684,23 @@ fn redact_driver_error(err: DriverError, api_key: &str) -> DriverError {
             detail: redact_secret(&detail, api_key),
         },
         other => other,
+    }
+}
+
+#[cfg(test)]
+mod debug_tests {
+    use super::{HttpMtaConfig, HttpMtaProvider};
+
+    #[test]
+    fn http_mta_config_debug_redacts_api_key() {
+        let cfg = HttpMtaConfig {
+            provider: HttpMtaProvider::Resend,
+            base_url: "https://api.resend.com".to_owned(),
+            api_key: "re_live_super_secret".to_owned(),
+            domain: None,
+        };
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("re_live_super_secret"));
+        assert!(dbg.contains("[REDACTED]"));
     }
 }

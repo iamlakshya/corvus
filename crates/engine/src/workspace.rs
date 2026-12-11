@@ -47,7 +47,7 @@ pub struct AccountCapabilitySummary {
     pub server_rules_driver: Option<ServerRulesCapabilities>,
 }
 
-/// Core provider-agnostic, DB-agnostic domain engine holding segregated storage ports,
+/// Core provider-agnostic, DB-agnostic domain engine holding storage traits,
 /// the coarse driver registry, the shared `EndpointRuntime`, and live-reconfigurable
 /// L1 instance policy (defaulting to [`core_model::PermissionPreset::Standard`]).
 #[derive(Clone)]

@@ -7,7 +7,7 @@ use core_model::{
 
 use crate::StorageResult;
 
-/// Segregated persistence port for address books, authoritative saved contacts,
+/// Storage trait for address books, authoritative saved contacts,
 /// ETag sync conflicts, and mail-derived learned contact affinity records.
 #[async_trait]
 pub trait ContactsStore: Send + Sync {

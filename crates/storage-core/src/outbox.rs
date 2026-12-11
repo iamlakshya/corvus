@@ -123,7 +123,7 @@ pub struct WebhookDeliveryOutcome<'a> {
     pub updated_at: DateTime<Utc>,
 }
 
-/// Segregated persistence port for the monotonic event outbox, SSE/pull cursors,
+/// Storage trait for the monotonic event outbox, SSE/pull cursors,
 /// webhook subscriptions, and webhook delivery queues.
 #[async_trait]
 pub trait EventOutboxStore: Send + Sync {

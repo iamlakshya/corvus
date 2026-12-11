@@ -1,5 +1,5 @@
 //! Outbound transmission, Undo-Send / Send-Later scheduling, JMAP `HOLDFOR`
-//! handling, `Sent` container filing, and pre-dot `MaybeSent` crash recovery.
+//! handling, `Sent` container filing, and post-dot `MaybeSent` crash recovery.
 
 use bytes::Bytes;
 use chrono::{Duration, Utc};
@@ -52,7 +52,7 @@ impl ScopedMail {
     }
 
     /// Executes a due claimed scheduled send job (Undo-Send / Send-Later) through the driver,
-    /// refusing cancelled/completed/unclaimed jobs and handling pre-dot `AmbiguousSend` ->
+    /// refusing cancelled/completed/unclaimed jobs and handling post-dot `AmbiguousSend` ->
     /// `AutomationState::MaybeSent` safely.
     pub async fn dispatch_scheduled_send(
         &self,

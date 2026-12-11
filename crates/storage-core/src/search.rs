@@ -179,7 +179,7 @@ pub fn compute_rrf_fusion(
     results
 }
 
-/// Segregated persistence port for full-text indexing, vector embeddings, hybrid search,
+/// Storage trait for full-text indexing, vector embeddings, hybrid search,
 /// and saved searches.
 #[async_trait]
 pub trait SearchAndVectorStore: Send + Sync {

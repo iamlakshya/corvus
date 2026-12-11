@@ -7,7 +7,7 @@ use core_model::{
 
 use crate::StorageResult;
 
-/// Segregated persistence port for calendars, events, recurrence overrides,
+/// Storage trait for calendars, events, recurrence overrides,
 /// iTIP/iMIP invitations, and cross-client event reminders.
 #[async_trait]
 pub trait CalendarStore: Send + Sync {

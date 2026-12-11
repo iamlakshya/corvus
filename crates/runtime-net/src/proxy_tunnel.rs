@@ -24,12 +24,21 @@ pub const HAPPY_EYEBALLS_STAGGER: Duration = Duration::from_millis(250);
 pub const MAX_PROXY_RESPONSE_BYTES: usize = 16 * 1024;
 
 /// Optional username/password credentials for HTTP CONNECT or SOCKS5 proxies.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProxyCredentials {
     /// Proxy username.
     pub username: String,
     /// Proxy password.
     pub password: String,
+}
+
+impl std::fmt::Debug for ProxyCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProxyCredentials")
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .finish()
+    }
 }
 
 /// Proxy configuration for outbound mail/API TCP streams.

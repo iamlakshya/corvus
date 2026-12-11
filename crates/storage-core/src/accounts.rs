@@ -9,7 +9,7 @@ use core_model::{
 use crate::StorageResult;
 use crate::tx::{AuditUndoOp, IdempotencyRecord, IdempotencyReservation, StorageHealth};
 
-/// Segregated persistence port for profiles, connected accounts, endpoint bindings,
+/// Storage trait for profiles, connected accounts, endpoint bindings,
 /// MTA relays, principals, idempotency records, audit logs, and send approvals.
 #[async_trait]
 pub trait AccountAndPrincipalStore: Send + Sync {

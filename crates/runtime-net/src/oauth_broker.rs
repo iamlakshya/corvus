@@ -299,7 +299,7 @@ fn contains_forbidden_xoauth2_byte(s: &str) -> bool {
 }
 
 /// Standard OAuth 2.0 JSON token endpoint response payload.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct OAuthTokenResponsePayload {
     /// Issued bearer access token.
     pub access_token: String,
@@ -313,8 +313,23 @@ pub struct OAuthTokenResponsePayload {
     pub token_type: Option<String>,
 }
 
+impl std::fmt::Debug for OAuthTokenResponsePayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OAuthTokenResponsePayload")
+            .field("access_token", &"[REDACTED]")
+            .field("expires_in", &self.expires_in)
+            .field("scope", &self.scope)
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("token_type", &self.token_type)
+            .finish()
+    }
+}
+
 /// Cached OAuth access token grant with parsed actually-granted scopes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OAuthTokenGrant {
     /// Active access token string.
     pub access_token: String,
@@ -324,6 +339,20 @@ pub struct OAuthTokenGrant {
     pub granted_scopes: BTreeSet<String>,
     /// Optional rotated refresh token returned by the provider.
     pub rotated_refresh_token: Option<String>,
+}
+
+impl std::fmt::Debug for OAuthTokenGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OAuthTokenGrant")
+            .field("access_token", &"[REDACTED]")
+            .field("expires_at", &self.expires_at)
+            .field("granted_scopes", &self.granted_scopes)
+            .field(
+                "rotated_refresh_token",
+                &self.rotated_refresh_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 impl OAuthTokenGrant {
@@ -628,4 +657,44 @@ fn constant_time_eq_str(a: &str, b: &str) -> bool {
         diff |= ab[i] ^ bb[i];
     }
     diff == 0
+}
+
+#[cfg(test)]
+mod debug_redaction_tests {
+    use super::*;
+    use crate::proxy_tunnel::ProxyCredentials;
+
+    #[test]
+    fn oauth_and_proxy_debug_impls_redact_secrets() {
+        let payload = OAuthTokenResponsePayload {
+            access_token: "tok-secret-access".to_owned(),
+            expires_in: Some(3600),
+            scope: Some("mail.read".to_owned()),
+            refresh_token: Some("tok-secret-refresh".to_owned()),
+            token_type: Some("Bearer".to_owned()),
+        };
+        let payload_dbg = format!("{payload:?}");
+        assert!(!payload_dbg.contains("tok-secret-access"));
+        assert!(!payload_dbg.contains("tok-secret-refresh"));
+        assert!(payload_dbg.contains("[REDACTED]"));
+
+        let grant = OAuthTokenGrant::from_raw(
+            "grant-secret-access",
+            Utc::now(),
+            Some("mail.read"),
+            Some("grant-secret-refresh".to_owned()),
+        );
+        let grant_dbg = format!("{grant:?}");
+        assert!(!grant_dbg.contains("grant-secret-access"));
+        assert!(!grant_dbg.contains("grant-secret-refresh"));
+
+        let proxy = ProxyCredentials {
+            username: "proxy-user".to_owned(),
+            password: "proxy-secret-password".to_owned(),
+        };
+        let proxy_dbg = format!("{proxy:?}");
+        assert!(proxy_dbg.contains("proxy-user"));
+        assert!(!proxy_dbg.contains("proxy-secret-password"));
+        assert!(proxy_dbg.contains("[REDACTED]"));
+    }
 }
