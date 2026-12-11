@@ -7,7 +7,7 @@ use bytes::Bytes;
 use chrono::{DateTime, Duration, Utc};
 use core_model::{
     AccountId, ActorKind, ApprovalRequest, AuditId, AutoReplySafety, CorvusError, DraftId,
-    EmailAddress, Message, MessageId, SenderIdentity,
+    EmailAddress, Message, MessageId, SenderIdentity, hex_encode,
 };
 use mime_context::inbound::EmailAddress as MimeEmailAddress;
 use mime_context::outbound::{
@@ -23,7 +23,6 @@ use uuid::Uuid;
 use crate::drivers::{RawMimePayload, SentCopyPolicy};
 use crate::guardrails::{
     GuardrailGate, MailOutboundVerifyInput, OutboundDecision, OutboundSubmission, VerifiedOutbound,
-    hex_encode,
 };
 use crate::mail::ScopedMail;
 use crate::mail::dispatch::ScheduledSendPayload;

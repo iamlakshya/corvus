@@ -2,25 +2,41 @@
 
 use chrono::{DateTime, Utc};
 use core_model::{
-    AccountId, ContainerId, ContentSegment, ContentSegmentKind, EmailAddress, Keyword, Message,
-    MessageBody, MessageId, MessageSignals, SearchExpr, SearchFilterField, Thread, ThreadId,
+    AccountId, AttachmentAvailability, AttachmentId, AttachmentLocation, AttachmentMeta, Container,
+    ContainerId, ContainerKind, ContentSegment, ContentSegmentKind, Draft, DraftId, EmailAddress,
+    Keyword, Message, MessageBody, MessageId, MessageSignals, SearchExpr, SearchFilterField,
+    StandardContainerRole, Thread, ThreadId,
 };
-use engine::{DriverError, normalize_thread_subject};
-use mime_context::inbound::ParsedMimeMessage;
+use engine::{DriverError, DriverResult, normalize_thread_subject};
+use mime_context::inbound::{AttachmentDisposition, ParsedAttachment, ParsedMimeMessage};
 use storage_core::StorageError;
 
-#[allow(clippy::too_many_arguments)]
+pub(crate) struct ArchivedRecordInput<'a> {
+    pub account_id: AccountId,
+    pub container_id: ContainerId,
+    pub message_id: MessageId,
+    pub thread_id: ThreadId,
+    pub raw_mime: &'a [u8],
+    pub parsed: Option<&'a ParsedMimeMessage>,
+    pub keywords: &'a [Keyword],
+    pub has_attachments: bool,
+    pub now: DateTime<Utc>,
+}
+
 pub(crate) fn build_archived_records(
-    account_id: AccountId,
-    container_id: ContainerId,
-    message_id: MessageId,
-    thread_id: ThreadId,
-    raw_mime: &[u8],
-    parsed: Option<&ParsedMimeMessage>,
-    keywords: &[Keyword],
-    has_attachments: bool,
-    now: DateTime<Utc>,
+    input: ArchivedRecordInput<'_>,
 ) -> (Thread, Message, MessageBody) {
+    let ArchivedRecordInput {
+        account_id,
+        container_id,
+        message_id,
+        thread_id,
+        raw_mime,
+        parsed,
+        keywords,
+        has_attachments,
+        now,
+    } = input;
     let subject = parsed.and_then(|p| p.subject.clone());
     let (normalized_subject, _) = normalize_thread_subject(subject.as_deref());
     let from = parsed
@@ -174,6 +190,98 @@ pub(crate) fn convert_addresses(
     addrs: &[mime_context::inbound::EmailAddress],
 ) -> Vec<EmailAddress> {
     addrs.iter().map(convert_addr).collect()
+}
+
+pub(crate) fn new_folder_container(
+    account_id: AccountId,
+    parent_id: Option<ContainerId>,
+    name: String,
+    full_path: String,
+    role: Option<StandardContainerRole>,
+    color: Option<String>,
+) -> Container {
+    Container {
+        id: ContainerId::new_v7(),
+        account_id,
+        parent_id,
+        name,
+        full_path,
+        kind: ContainerKind::Folder,
+        role,
+        role_override: None,
+        is_exclusive: true,
+        is_selectable: true,
+        sync_enabled: true,
+        visible: true,
+        oldest_first: false,
+        color,
+        total_messages: 0,
+        unread_messages: 0,
+    }
+}
+
+pub(crate) fn build_attachment_meta(
+    account_id: AccountId,
+    message_id: MessageId,
+    blob_sha256: String,
+    att: &ParsedAttachment,
+) -> AttachmentMeta {
+    AttachmentMeta {
+        id: AttachmentId::new_v7(),
+        message_id: Some(message_id),
+        draft_id: None,
+        account_id,
+        blob_sha256: Some(blob_sha256),
+        filename: att.filename.clone(),
+        mime_type: att.mime_type.clone(),
+        size_bytes: att.size_bytes as u64,
+        disposition: match att.disposition {
+            AttachmentDisposition::Attachment => "attachment".to_owned(),
+            AttachmentDisposition::Inline => "inline".to_owned(),
+        },
+        content_id: att.content_id.clone(),
+        location: AttachmentLocation::StandaloneAttachment,
+        is_likely_decorative: false,
+        availability: AttachmentAvailability::Stored,
+    }
+}
+
+pub(crate) fn build_draft_record(
+    account_id: AccountId,
+    draft_id: DraftId,
+    parsed: Option<&ParsedMimeMessage>,
+    now: DateTime<Utc>,
+) -> Draft {
+    Draft {
+        id: draft_id,
+        account_id,
+        thread_id: None,
+        in_reply_to_message_id: None,
+        owner_principal: None,
+        version: 1,
+        from: parsed.and_then(|p| p.from.first()).map(convert_addr),
+        to: parsed.map(|p| convert_addresses(&p.to)).unwrap_or_default(),
+        cc: parsed.map(|p| convert_addresses(&p.cc)).unwrap_or_default(),
+        bcc: parsed
+            .map(|p| convert_addresses(&p.bcc))
+            .unwrap_or_default(),
+        subject: parsed.and_then(|p| p.subject.clone()).unwrap_or_default(),
+        body_markdown: parsed.and_then(|p| p.text_body.clone()).unwrap_or_default(),
+        body_html: parsed.and_then(|p| p.html_body.clone()),
+        attachment_ids: Vec::new(),
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+pub(crate) fn parse_local_draft_id(remote_id: &str) -> DriverResult<DraftId> {
+    remote_id
+        .strip_prefix("local-draft:")
+        .unwrap_or(remote_id)
+        .parse::<DraftId>()
+        .map_err(|_| DriverError::InvalidInput {
+            detail: format!("invalid local archive draft id '{remote_id}'"),
+        })
 }
 
 pub(crate) fn map_storage_err(err: StorageError) -> DriverError {

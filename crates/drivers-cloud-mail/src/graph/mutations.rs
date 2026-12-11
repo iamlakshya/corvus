@@ -15,7 +15,7 @@ use runtime_net::TokenRefreshBackend;
 use serde::Deserialize;
 
 use crate::common::{encode_path_segment, ensure_auto_submitted_header, require_non_empty_segment};
-use crate::graph::client::{GraphClient, GraphRequestOptions};
+use crate::graph::client::{GraphClient, GraphRequest};
 
 pub use super::search::{GraphSearchPlan, server_search, translate_graph_search_query};
 
@@ -89,19 +89,11 @@ pub async fn mutate_message<B: TokenRefreshBackend>(
                 detail: format!("failed to serialize Graph PATCH body: {err}"),
             }
         })?;
-        let opts = GraphRequestOptions {
-            content_type: Some("application/json"),
-            ..GraphRequestOptions::default()
-        };
         client
             .request_empty(
                 ctx,
-                Method::PATCH,
-                &url,
-                Some(Bytes::from(body)),
-                &opts,
-                "message",
-                msg_id,
+                GraphRequest::new(Method::PATCH, &url, "message", msg_id)
+                    .with_json_body(Bytes::from(body)),
             )
             .await?;
     }
@@ -119,19 +111,11 @@ pub async fn mutate_message<B: TokenRefreshBackend>(
         .map_err(|err| DriverError::InvalidInput {
             detail: format!("failed to serialize Graph move body: {err}"),
         })?;
-        let opts = GraphRequestOptions {
-            content_type: Some("application/json"),
-            ..GraphRequestOptions::default()
-        };
         client
             .request_empty(
                 ctx,
-                Method::POST,
-                &move_url,
-                Some(Bytes::from(body)),
-                &opts,
-                "message",
-                msg_id,
+                GraphRequest::new(Method::POST, &move_url, "message", msg_id)
+                    .with_json_body(Bytes::from(body)),
             )
             .await?;
     }
@@ -157,20 +141,11 @@ pub async fn append_raw_message<B: TokenRefreshBackend>(
     };
     let url = client.mailbox_url(&path, &[])?;
     let encoded = BASE64_STANDARD.encode(&raw_mime);
-    let opts = GraphRequestOptions {
-        content_type: Some("text/plain"),
-        ..GraphRequestOptions::default()
-    };
-
     let created: GraphIdResponse = client
         .request_json(
             ctx,
-            Method::POST,
-            &url,
-            Some(Bytes::from(encoded)),
-            &opts,
-            "message",
-            "append",
+            GraphRequest::new(Method::POST, &url, "message", "append")
+                .with_body(Bytes::from(encoded), "text/plain"),
         )
         .await?;
 
@@ -194,9 +169,11 @@ pub async fn purge_message<B: TokenRefreshBackend>(
     let msg_id = require_non_empty_segment("Microsoft Graph message", remote_id)?;
     let path = format!("messages/{}", encode_path_segment(msg_id));
     let url = client.mailbox_url(&path, &[])?;
-    let opts = GraphRequestOptions::default();
     match client
-        .request_empty(ctx, Method::DELETE, &url, None, &opts, "message", msg_id)
+        .request_empty(
+            ctx,
+            GraphRequest::new(Method::DELETE, &url, "message", msg_id),
+        )
         .await
     {
         Ok(()) | Err(DriverError::NotFound { .. }) => Ok(()),
@@ -215,20 +192,11 @@ pub async fn upsert_draft<B: TokenRefreshBackend>(
 ) -> DriverResult<DraftUploadResult> {
     let url = client.mailbox_url("messages", &[])?;
     let encoded = BASE64_STANDARD.encode(&raw_mime);
-    let opts = GraphRequestOptions {
-        content_type: Some("text/plain"),
-        ..GraphRequestOptions::default()
-    };
-
     let created: GraphIdResponse = client
         .request_json(
             ctx,
-            Method::POST,
-            &url,
-            Some(Bytes::from(encoded)),
-            &opts,
-            "draft",
-            "create",
+            GraphRequest::new(Method::POST, &url, "draft", "create")
+                .with_body(Bytes::from(encoded), "text/plain"),
         )
         .await?;
 
@@ -323,19 +291,11 @@ async fn send_large_via_draft_session<B: TokenRefreshBackend>(
     })?;
 
     let create_url = client.mailbox_url("messages", &[])?;
-    let json_opts = GraphRequestOptions {
-        content_type: Some("application/json"),
-        ..GraphRequestOptions::default()
-    };
     let draft: GraphIdResponse = client
         .request_json(
             ctx,
-            Method::POST,
-            &create_url,
-            Some(Bytes::from(draft_body)),
-            &json_opts,
-            "draft",
-            "large_send",
+            GraphRequest::new(Method::POST, &create_url, "draft", "large_send")
+                .with_json_body(Bytes::from(draft_body)),
         )
         .await?;
 
@@ -382,19 +342,11 @@ async fn upload_large_draft_attachment<B: TokenRefreshBackend>(
         detail: format!("failed to serialize Graph upload session request: {err}"),
     })?;
 
-    let json_opts = GraphRequestOptions {
-        content_type: Some("application/json"),
-        ..GraphRequestOptions::default()
-    };
     let session: GraphUploadSessionResponse = client
         .request_json(
             ctx,
-            Method::POST,
-            &session_url,
-            Some(Bytes::from(session_body)),
-            &json_opts,
-            "upload_session",
-            draft_id,
+            GraphRequest::new(Method::POST, &session_url, "upload_session", draft_id)
+                .with_json_body(Bytes::from(session_body)),
         )
         .await?;
 
@@ -405,20 +357,12 @@ async fn upload_large_draft_attachment<B: TokenRefreshBackend>(
         let end_exclusive = (offset + chunk_size).min(total_size);
         let chunk = raw_mime.slice(offset..end_exclusive);
         let range = format!("bytes {offset}-{}/{total_size}", end_exclusive - 1);
-        let put_opts = GraphRequestOptions {
-            content_type: Some("application/octet-stream"),
-            content_range: Some(&range),
-            ..GraphRequestOptions::default()
-        };
         client
             .request_empty(
                 ctx,
-                Method::PUT,
-                &upload_url,
-                Some(chunk),
-                &put_opts,
-                "upload_chunk",
-                draft_id,
+                GraphRequest::new(Method::PUT, &upload_url, "upload_chunk", draft_id)
+                    .with_body(chunk, "application/octet-stream")
+                    .with_content_range(&range),
             )
             .await?;
         offset = end_exclusive;

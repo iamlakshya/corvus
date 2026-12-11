@@ -210,7 +210,7 @@ async fn execute_reqwest(
     method: &reqwest::Method,
     body: Vec<u8>,
 ) -> DriverResult<HttpRelayResponse> {
-    let mut resp = match builder.body(body).send().await {
+    let resp = match builder.body(body).send().await {
         Ok(resp) => resp,
         Err(err) => {
             if *method == reqwest::Method::POST && !err.is_connect() {
@@ -238,15 +238,21 @@ async fn execute_reqwest(
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<u64>().ok());
 
-    let mut raw_body = Vec::new();
-    while let Ok(Some(chunk)) = resp.chunk().await {
-        let remaining = MAX_HTTP_RELAY_RESPONSE_BYTES.saturating_sub(raw_body.len());
-        if remaining == 0 {
-            break;
-        }
-        let take = chunk.len().min(remaining);
-        raw_body.extend_from_slice(&chunk[..take]);
-    }
+    let raw_body = runtime_net::http_util::read_bounded_bytes(resp, MAX_HTTP_RELAY_RESPONSE_BYTES)
+        .await
+        .map_err(|err| {
+            if *method == reqwest::Method::POST {
+                DriverError::AmbiguousSend {
+                    reason: format!(
+                        "HTTP MTA relay response read failed after status {status}: {err}"
+                    ),
+                }
+            } else {
+                DriverError::Transport {
+                    detail: format!("HTTP MTA relay response read failed: {err}"),
+                }
+            }
+        })?;
     let body = String::from_utf8_lossy(&raw_body).into_owned();
     Ok(HttpRelayResponse {
         status,
@@ -587,13 +593,12 @@ fn validate_http_api_key(api_key: &str) -> DriverResult<()> {
     Ok(())
 }
 
-fn validate_header_value(value: &str, label: &str) -> DriverResult<()> {
-    if value.is_empty() || value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
-        return Err(DriverError::InvalidInput {
-            detail: format!("HTTP MTA relay {label} is empty or contains forbidden control bytes"),
-        });
-    }
-    Ok(())
+fn validate_header_value(value: &str, label: &'static str) -> DriverResult<()> {
+    runtime_net::http_util::validate_header_value(label, value).map_err(|err| {
+        DriverError::InvalidInput {
+            detail: format!("HTTP MTA relay {err}"),
+        }
+    })
 }
 
 fn validate_mailgun_domain(domain: &str) -> DriverResult<&str> {

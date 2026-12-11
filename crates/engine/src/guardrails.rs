@@ -8,7 +8,7 @@
 //! `VerifiedOutbound<T>` by value, making guardrail bypass or witness replay a
 //! compile-time error.
 
-use std::fmt::Write as _;
+use std::borrow::Cow;
 
 use bytes::Bytes;
 use chrono::{DateTime, Duration, Utc};
@@ -584,40 +584,15 @@ fn handle_existing_idempotency(
 
 /// Ensures `raw_mime` carries an RFC 3834 `Auto-Submitted` header before witness minting.
 fn ensure_auto_submitted_header(payload: &mut RawMimePayload) {
-    let raw = payload.raw_mime.as_ref();
-    let header_end = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .or_else(|| raw.windows(2).position(|w| w == b"\n\n"))
-        .unwrap_or(raw.len());
-    let header_block = String::from_utf8_lossy(&raw[..header_end]);
-    let already_present = header_block.lines().any(|line| {
-        line.split_once(':')
-            .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("Auto-Submitted"))
-    });
-    if already_present {
-        return;
+    if let Cow::Owned(stamped) = mime_context::ensure_auto_submitted_header(&payload.raw_mime) {
+        payload.raw_mime = Bytes::from(stamped);
     }
-    let mut stamped = Vec::with_capacity(raw.len() + 32);
-    stamped.extend_from_slice(b"Auto-Submitted: auto-generated\r\n");
-    stamped.extend_from_slice(raw);
-    payload.raw_mime = Bytes::from(stamped);
-}
-
-/// Encodes `bytes` as lowercase hexadecimal.
-#[must_use]
-pub(crate) fn hex_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        let _ = write!(out, "{b:02x}");
-    }
-    out
 }
 
 /// Computes lowercase hex SHA-256 digest of `bytes`.
 #[must_use]
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
-    hex_encode(&Sha256::digest(bytes))
+    core_model::hex_encode(&Sha256::digest(bytes))
 }
 
 /// Constructs a canonical RFC 9457-ready [`CorvusError::PolicyDenied`] for a failed layer check.

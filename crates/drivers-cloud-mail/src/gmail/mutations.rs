@@ -19,7 +19,7 @@ use crate::common::{
     encode_path_segment, ensure_auto_submitted_header, is_falsy_flag, require_non_empty_segment,
     strip_control_chars,
 };
-use crate::gmail::{GmailClient, GmailQuotaCost};
+use crate::gmail::{GmailClient, GmailQuotaCost, GmailRequest};
 
 #[derive(Debug, Deserialize)]
 struct GmailMessageIdResponse {
@@ -69,49 +69,10 @@ pub async fn mutate_message<B: TokenRefreshBackend>(
     }
 
     for kw in &mutation.add_keywords {
-        match kw {
-            // Positive Keyword::Seen removes Gmail's negative UNREAD label.
-            Keyword::Seen => {
-                remove_labels.insert("UNREAD".to_owned());
-            }
-            Keyword::Flagged => {
-                add_labels.insert("STARRED".to_owned());
-            }
-            Keyword::Junk => {
-                add_labels.insert("SPAM".to_owned());
-            }
-            Keyword::Draft => {
-                add_labels.insert("DRAFT".to_owned());
-            }
-            Keyword::Answered | Keyword::Forwarded => {}
-            Keyword::Custom(tag) if !tag.is_empty() => {
-                add_labels.insert(tag.clone());
-            }
-            Keyword::Custom(_) => {}
-        }
+        apply_keyword_label(kw, &mut add_labels, &mut remove_labels);
     }
-
     for kw in &mutation.remove_keywords {
-        match kw {
-            // Removing Keyword::Seen restores Gmail's UNREAD label.
-            Keyword::Seen => {
-                add_labels.insert("UNREAD".to_owned());
-            }
-            Keyword::Flagged => {
-                remove_labels.insert("STARRED".to_owned());
-            }
-            Keyword::Junk => {
-                remove_labels.insert("SPAM".to_owned());
-            }
-            Keyword::Draft => {
-                remove_labels.insert("DRAFT".to_owned());
-            }
-            Keyword::Answered | Keyword::Forwarded => {}
-            Keyword::Custom(tag) if !tag.is_empty() => {
-                remove_labels.insert(tag.clone());
-            }
-            Keyword::Custom(_) => {}
-        }
+        apply_keyword_label(kw, &mut remove_labels, &mut add_labels);
     }
 
     remove_labels.retain(|id| !add_labels.contains(id));
@@ -130,15 +91,41 @@ pub async fn mutate_message<B: TokenRefreshBackend>(
     client
         .request_empty(
             ctx,
-            Method::POST,
-            &url,
-            Some(&body),
-            GmailQuotaCost::MESSAGES_MODIFY,
-            false,
-            "message",
-            msg_id,
+            GmailRequest::new(
+                Method::POST,
+                &url,
+                GmailQuotaCost::MESSAGES_MODIFY,
+                "message",
+                msg_id,
+            )
+            .with_json(&body),
         )
         .await
+}
+
+fn apply_keyword_label(
+    kw: &Keyword,
+    positive: &mut BTreeSet<String>,
+    inverted_unread: &mut BTreeSet<String>,
+) {
+    match kw {
+        Keyword::Seen => {
+            inverted_unread.insert("UNREAD".to_owned());
+        }
+        Keyword::Flagged => {
+            positive.insert("STARRED".to_owned());
+        }
+        Keyword::Junk => {
+            positive.insert("SPAM".to_owned());
+        }
+        Keyword::Draft => {
+            positive.insert("DRAFT".to_owned());
+        }
+        Keyword::Custom(tag) if !tag.is_empty() => {
+            positive.insert(tag.clone());
+        }
+        Keyword::Answered | Keyword::Forwarded | Keyword::Custom(_) => {}
+    }
 }
 
 /// Inserts a raw RFC 5322 message directly into Gmail via `messages.insert` (25 quota units).
@@ -185,13 +172,14 @@ pub async fn append_raw_message<B: TokenRefreshBackend>(
     let resp: GmailMessageIdResponse = client
         .request_json(
             ctx,
-            Method::POST,
-            &url,
-            Some(&body),
-            GmailQuotaCost::MESSAGES_INSERT,
-            false,
-            "message",
-            "insert",
+            GmailRequest::new(
+                Method::POST,
+                &url,
+                GmailQuotaCost::MESSAGES_INSERT,
+                "message",
+                "insert",
+            )
+            .with_json(&body),
         )
         .await?;
     Ok(resp.id)
@@ -209,13 +197,13 @@ pub async fn purge_message<B: TokenRefreshBackend>(
     match client
         .request_empty(
             ctx,
-            Method::DELETE,
-            &url,
-            None,
-            GmailQuotaCost::MESSAGES_DELETE,
-            false,
-            "message",
-            msg_id,
+            GmailRequest::new(
+                Method::DELETE,
+                &url,
+                GmailQuotaCost::MESSAGES_DELETE,
+                "message",
+                msg_id,
+            ),
         )
         .await
     {
@@ -251,13 +239,14 @@ pub async fn upsert_draft<B: TokenRefreshBackend>(
         match client
             .request_json::<GmailDraftResponse>(
                 ctx,
-                Method::PUT,
-                &url,
-                Some(&body),
-                GmailQuotaCost::DRAFTS_UPDATE,
-                false,
-                "draft",
-                draft_id,
+                GmailRequest::new(
+                    Method::PUT,
+                    &url,
+                    GmailQuotaCost::DRAFTS_UPDATE,
+                    "draft",
+                    draft_id,
+                )
+                .with_json(&body),
             )
             .await
         {
@@ -276,13 +265,14 @@ pub async fn upsert_draft<B: TokenRefreshBackend>(
     let created: GmailDraftResponse = client
         .request_json(
             ctx,
-            Method::POST,
-            &url,
-            Some(&body),
-            GmailQuotaCost::DRAFTS_CREATE,
-            false,
-            "draft",
-            "create",
+            GmailRequest::new(
+                Method::POST,
+                &url,
+                GmailQuotaCost::DRAFTS_CREATE,
+                "draft",
+                "create",
+            )
+            .with_json(&body),
         )
         .await?;
 
@@ -304,13 +294,13 @@ pub async fn delete_draft<B: TokenRefreshBackend>(
     match client
         .request_empty(
             ctx,
-            Method::DELETE,
-            &url,
-            None,
-            GmailQuotaCost::DRAFTS_DELETE,
-            false,
-            "draft",
-            draft_id,
+            GmailRequest::new(
+                Method::DELETE,
+                &url,
+                GmailQuotaCost::DRAFTS_DELETE,
+                "draft",
+                draft_id,
+            ),
         )
         .await
     {
@@ -427,13 +417,13 @@ pub async fn server_search<B: TokenRefreshBackend>(
     let resp: GmailSearchResponse = client
         .request_json(
             ctx,
-            Method::GET,
-            &url,
-            None,
-            GmailQuotaCost::MESSAGES_LIST,
-            false,
-            "search",
-            &q,
+            GmailRequest::new(
+                Method::GET,
+                &url,
+                GmailQuotaCost::MESSAGES_LIST,
+                "search",
+                &q,
+            ),
         )
         .await?;
 

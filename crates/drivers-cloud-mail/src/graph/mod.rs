@@ -39,7 +39,7 @@ use crate::common::{
     DEFAULT_MAX_PAGINATION_PAGES, HttpTransport, RetryPolicy, encode_path_segment,
 };
 
-pub use client::{GraphClient, GraphRequestOutcome};
+pub use client::{GraphClient, GraphRequest, GraphRequestOutcome};
 pub use search::{GraphSearchPlan, translate_graph_search_query};
 pub use sync::{
     GraphDeltaCheckpoint, GraphDeltaPage, GraphFolderCursor, GraphMessageMetadata,

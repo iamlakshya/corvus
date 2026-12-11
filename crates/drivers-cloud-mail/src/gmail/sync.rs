@@ -20,7 +20,7 @@ use tracing::{debug, warn};
 use crate::common::{
     bytes_to_async_read, deterministic_container_id, encode_path_segment, require_non_empty_segment,
 };
-use crate::gmail::{GmailClient, GmailQuotaCost};
+use crate::gmail::{GmailClient, GmailQuotaCost, GmailRequest};
 
 pub use super::history::{
     CoalescedHistoryDelta, GmailHistoryLabelEvent, GmailHistoryMessageEvent, GmailHistoryRecord,
@@ -165,13 +165,13 @@ pub async fn sync_containers<B: TokenRefreshBackend>(
     let resp: GmailLabelsListResponse = client
         .request_json(
             ctx,
-            Method::GET,
-            &url,
-            None,
-            GmailQuotaCost::LABELS_LIST,
-            false,
-            "label",
-            "list",
+            GmailRequest::new(
+                Method::GET,
+                &url,
+                GmailQuotaCost::LABELS_LIST,
+                "label",
+                "list",
+            ),
         )
         .await?;
 
@@ -217,13 +217,14 @@ pub async fn create_container<B: TokenRefreshBackend>(
     let created: GmailLabelResource = client
         .request_json(
             ctx,
-            Method::POST,
-            &url,
-            Some(&body),
-            GmailQuotaCost::LABELS_CREATE,
-            false,
-            "label",
-            &full_name,
+            GmailRequest::new(
+                Method::POST,
+                &url,
+                GmailQuotaCost::LABELS_CREATE,
+                "label",
+                &full_name,
+            )
+            .with_json(&body),
         )
         .await?;
 
@@ -276,13 +277,14 @@ pub async fn update_container<B: TokenRefreshBackend>(
     let updated: GmailLabelResource = client
         .request_json(
             ctx,
-            Method::PATCH,
-            &url,
-            Some(&body),
-            GmailQuotaCost::LABELS_PATCH,
-            false,
-            "label",
-            label_id,
+            GmailRequest::new(
+                Method::PATCH,
+                &url,
+                GmailQuotaCost::LABELS_PATCH,
+                "label",
+                label_id,
+            )
+            .with_json(&body),
         )
         .await?;
 
@@ -305,13 +307,13 @@ pub async fn delete_container<B: TokenRefreshBackend>(
     client
         .request_empty(
             ctx,
-            Method::DELETE,
-            &url,
-            None,
-            GmailQuotaCost::LABELS_DELETE,
-            false,
-            "label",
-            label_id,
+            GmailRequest::new(
+                Method::DELETE,
+                &url,
+                GmailQuotaCost::LABELS_DELETE,
+                "label",
+                label_id,
+            ),
         )
         .await
 }
@@ -358,13 +360,14 @@ async fn run_full_reconcile<B: TokenRefreshBackend>(
             let profile: GmailProfileResponse = client
                 .request_json(
                     ctx,
-                    Method::GET,
-                    &profile_url,
-                    None,
-                    GmailQuotaCost::USERS_GET_PROFILE,
-                    true,
-                    "profile",
-                    &client.config().user_id,
+                    GmailRequest::new(
+                        Method::GET,
+                        &profile_url,
+                        GmailQuotaCost::USERS_GET_PROFILE,
+                        "profile",
+                        &client.config().user_id,
+                    )
+                    .background(true),
                 )
                 .await?;
             profile.history_id
@@ -383,13 +386,14 @@ async fn run_full_reconcile<B: TokenRefreshBackend>(
     let list_resp: GmailMessageListResponse = client
         .request_json(
             ctx,
-            Method::GET,
-            &list_url,
-            None,
-            GmailQuotaCost::MESSAGES_LIST,
-            true,
-            "message",
-            "list",
+            GmailRequest::new(
+                Method::GET,
+                &list_url,
+                GmailQuotaCost::MESSAGES_LIST,
+                "message",
+                "list",
+            )
+            .background(true),
         )
         .await?;
 
@@ -464,13 +468,14 @@ async fn run_incremental_history<B: TokenRefreshBackend>(
         let page = match client
             .request_json::<GmailHistoryListResponse>(
                 ctx,
-                Method::GET,
-                &url,
-                None,
-                GmailQuotaCost::HISTORY_LIST,
-                true,
-                "history",
-                &cursor.history_id,
+                GmailRequest::new(
+                    Method::GET,
+                    &url,
+                    GmailQuotaCost::HISTORY_LIST,
+                    "history",
+                    &cursor.history_id,
+                )
+                .background(true),
             )
             .await
         {
@@ -558,13 +563,14 @@ async fn fetch_message_metadata_tolerant<B: TokenRefreshBackend>(
     match client
         .request_json::<serde_json::Value>(
             ctx,
-            Method::GET,
-            &url,
-            None,
-            GmailQuotaCost::MESSAGES_GET,
-            true,
-            "message",
-            msg_id,
+            GmailRequest::new(
+                Method::GET,
+                &url,
+                GmailQuotaCost::MESSAGES_GET,
+                "message",
+                msg_id,
+            )
+            .background(true),
         )
         .await
     {
@@ -586,13 +592,13 @@ pub async fn fetch_raw_message<B: TokenRefreshBackend>(
     let resp: GmailRawMessageResponse = client
         .request_json(
             ctx,
-            Method::GET,
-            &url,
-            None,
-            GmailQuotaCost::MESSAGES_GET,
-            false,
-            "message",
-            msg_id,
+            GmailRequest::new(
+                Method::GET,
+                &url,
+                GmailQuotaCost::MESSAGES_GET,
+                "message",
+                msg_id,
+            ),
         )
         .await?;
 
@@ -621,13 +627,13 @@ pub async fn fetch_attachment_stream<B: TokenRefreshBackend>(
     let resp: GmailAttachmentResponse = client
         .request_json(
             ctx,
-            Method::GET,
-            &url,
-            None,
-            GmailQuotaCost::ATTACHMENTS_GET,
-            false,
-            "attachment",
-            att_id,
+            GmailRequest::new(
+                Method::GET,
+                &url,
+                GmailQuotaCost::ATTACHMENTS_GET,
+                "attachment",
+                att_id,
+            ),
         )
         .await?;
 

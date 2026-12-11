@@ -2,6 +2,7 @@
 //! and RFC 3834 outbound header helpers used by both the Gmail REST and
 //! Microsoft Graph mail drivers.
 
+use std::borrow::Cow;
 use std::io::Cursor;
 use std::time::Duration;
 
@@ -12,8 +13,10 @@ use reqwest::StatusCode;
 use reqwest::header::HeaderMap;
 use runtime_net::NetError;
 use sha2::{Digest, Sha256};
-use url::{Origin, Url};
+use url::Url;
 use uuid::Uuid;
+
+pub(crate) use runtime_net::http_util::strip_control_chars;
 
 /// Default upper bound on consecutive pagination pages followed in a single sync pass.
 pub const DEFAULT_MAX_PAGINATION_PAGES: usize = 500;
@@ -299,29 +302,11 @@ pub fn bytes_to_async_read(bytes: Bytes) -> BoxAsyncRead {
 /// API `base_url` and contains no embedded userinfo, preventing Bearer token
 /// exfiltration to attacker-controlled hosts.
 pub fn validate_same_origin(base_url: &Url, candidate: &Url) -> DriverResult<()> {
-    if !candidate.username().is_empty() || candidate.password().is_some() {
-        return Err(DriverError::InvalidInput {
-            detail: format!(
-                "refusing upstream URL with embedded credentials (expected origin '{}')",
-                base_url.origin().ascii_serialization()
-            ),
-        });
-    }
-    let base_origin = base_url.origin();
-    let cand_origin = candidate.origin();
-    if matches!(base_origin, Origin::Opaque(_))
-        || matches!(cand_origin, Origin::Opaque(_))
-        || base_origin != cand_origin
-    {
-        return Err(DriverError::InvalidInput {
-            detail: format!(
-                "refusing cross-origin upstream URL '{}' (expected origin '{}')",
-                candidate,
-                base_origin.ascii_serialization()
-            ),
-        });
-    }
-    Ok(())
+    runtime_net::http_util::validate_same_origin(base_url, candidate).map_err(|err| {
+        DriverError::InvalidInput {
+            detail: err.to_string(),
+        }
+    })
 }
 
 /// Classifies a `reqwest::Error` raised during outbound mail transmission.
@@ -347,24 +332,10 @@ pub fn classify_outbound_send_error(err: &reqwest::Error) -> DriverError {
 /// block of an RFC 5322 raw MIME message if no `Auto-Submitted` header is present.
 #[must_use]
 pub fn ensure_auto_submitted_header(raw_mime: Bytes) -> Bytes {
-    let raw = raw_mime.as_ref();
-    let header_end = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .or_else(|| raw.windows(2).position(|w| w == b"\n\n"))
-        .unwrap_or(raw.len());
-    let header_block = String::from_utf8_lossy(&raw[..header_end]);
-    let already_present = header_block.lines().any(|line| {
-        line.split_once(':')
-            .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("Auto-Submitted"))
-    });
-    if already_present {
-        return raw_mime;
+    match mime_context::ensure_auto_submitted_header(&raw_mime) {
+        Cow::Borrowed(_) => raw_mime,
+        Cow::Owned(stamped) => Bytes::from(stamped),
     }
-    let mut stamped = Vec::with_capacity(raw.len() + 32);
-    stamped.extend_from_slice(b"Auto-Submitted: auto-generated\r\n");
-    stamped.extend_from_slice(raw);
-    Bytes::from(stamped)
 }
 
 /// Computes a bounded exponential backoff delay for transient `5xx` retries.
@@ -372,14 +343,6 @@ pub fn ensure_auto_submitted_header(raw_mime: Bytes) -> Bytes {
 pub fn transient_backoff_delay(base: Duration, attempt: u32, cap: Duration) -> Duration {
     let multiplier = 1u32 << attempt.min(6);
     base.saturating_mul(multiplier).min(cap)
-}
-
-/// Strips NUL and CR/LF control characters from search query fragments.
-#[must_use]
-pub(crate) fn strip_control_chars(raw: &str) -> String {
-    raw.chars()
-        .filter(|c| !matches!(c, '\0' | '\r' | '\n'))
-        .collect()
 }
 
 /// Returns `true` when a string flag value represents a boolean false (`false`, `0`, `no`, `off`).

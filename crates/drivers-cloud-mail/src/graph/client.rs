@@ -18,7 +18,9 @@ use crate::common::{
     truncate_body_snippet, validate_same_origin,
 };
 use crate::graph::{GRAPH_IMMUTABLE_ID_HEADER, GraphConfig, GraphMailboxTarget};
-use crate::http_core::{CloudAuthClient, IdempotentOutcome, NonSuccessDisposition};
+use crate::http_core::{
+    CloudAuthClient, IdempotentOutcome, IdempotentRequest, NonSuccessDisposition,
+};
 
 /// Parsed Microsoft Graph error envelope (`{ "error": { "code": "...", "message": "..." } }`).
 #[derive(Debug, Deserialize)]
@@ -39,6 +41,65 @@ pub struct GraphRequestOptions<'a> {
     pub max_page_size: Option<u32>,
     pub eventual_consistency: bool,
     pub content_range: Option<&'a str>,
+}
+
+/// Typed specification for an idempotent Microsoft Graph API request.
+#[derive(Debug, Clone)]
+pub struct GraphRequest<'a> {
+    pub method: Method,
+    pub url: &'a Url,
+    pub body: Option<Bytes>,
+    pub options: GraphRequestOptions<'a>,
+    pub resource_kind: &'static str,
+    pub resource_id: &'a str,
+}
+
+impl<'a> GraphRequest<'a> {
+    /// Creates an idempotent Microsoft Graph request specification without a body.
+    #[must_use]
+    pub fn new(
+        method: Method,
+        url: &'a Url,
+        resource_kind: &'static str,
+        resource_id: &'a str,
+    ) -> Self {
+        Self {
+            method,
+            url,
+            body: None,
+            options: GraphRequestOptions::default(),
+            resource_kind,
+            resource_id,
+        }
+    }
+
+    /// Attaches a raw request body with an explicit `Content-Type`.
+    #[must_use]
+    pub fn with_body(mut self, body: Bytes, content_type: &'a str) -> Self {
+        self.body = Some(body);
+        self.options.content_type = Some(content_type);
+        self
+    }
+
+    /// Attaches a JSON request body (`Content-Type: application/json`).
+    #[must_use]
+    pub fn with_json_body(self, body: Bytes) -> Self {
+        self.with_body(body, "application/json")
+    }
+
+    /// Sets an explicit `Content-Range` header for chunked upload sessions.
+    #[must_use]
+    pub const fn with_content_range(mut self, range: &'a str) -> Self {
+        self.options.content_range = Some(range);
+        self
+    }
+
+    /// Overrides the per-request [`GraphRequestOptions`].
+    #[must_use]
+    pub const fn with_options(mut self, options: GraphRequestOptions<'a>) -> Self {
+        self.options = options;
+        self
+    }
 }
 
 /// Outcome of a Graph API request allowing delta sync callers to distinguish an
@@ -123,20 +184,13 @@ impl<B: TokenRefreshBackend> GraphClient<B> {
     }
 
     /// Executes an idempotent Graph request returning a JSON-deserialized body.
-    #[allow(clippy::too_many_arguments)]
     pub async fn request_json<T: DeserializeOwned>(
         &self,
         ctx: &DriverCtx,
-        method: Method,
-        url: &Url,
-        body: Option<Bytes>,
-        opts: &GraphRequestOptions<'_>,
-        resource_kind: &'static str,
-        resource_id: &str,
+        request: GraphRequest<'_>,
     ) -> DriverResult<T> {
-        let raw = self
-            .execute_raw(ctx, method, url, body, opts, resource_kind, resource_id)
-            .await?;
+        let resource_kind = request.resource_kind;
+        let raw = self.execute_raw(ctx, request).await?;
         serde_json::from_slice(&raw).map_err(|err| DriverError::Transient {
             detail: format!("failed to decode Graph JSON response for {resource_kind}: {err}"),
         })
@@ -150,14 +204,13 @@ impl<B: TokenRefreshBackend> GraphClient<B> {
         url: &Url,
         folder_id: &str,
     ) -> DriverResult<GraphRequestOutcome<T>> {
-        let opts = GraphRequestOptions {
-            max_page_size: Some(self.config.delta_page_size),
-            ..GraphRequestOptions::default()
-        };
-        match self
-            .execute_raw_checked(ctx, Method::GET, url, None, &opts, "delta", folder_id, true)
-            .await?
-        {
+        let request = GraphRequest::new(Method::GET, url, "delta", folder_id).with_options(
+            GraphRequestOptions {
+                max_page_size: Some(self.config.delta_page_size),
+                ..GraphRequestOptions::default()
+            },
+        );
+        match self.execute_raw_checked(ctx, request, true).await? {
             GraphRequestOutcome::Ok(bytes) => {
                 let parsed =
                     serde_json::from_slice(&bytes).map_err(|err| DriverError::Transient {
@@ -172,35 +225,21 @@ impl<B: TokenRefreshBackend> GraphClient<B> {
     }
 
     /// Executes an idempotent Graph request returning raw response bytes (e.g. `/$value` MIME).
-    #[allow(clippy::too_many_arguments)]
     pub async fn request_bytes(
         &self,
         ctx: &DriverCtx,
-        method: Method,
-        url: &Url,
-        body: Option<Bytes>,
-        opts: &GraphRequestOptions<'_>,
-        resource_kind: &'static str,
-        resource_id: &str,
+        request: GraphRequest<'_>,
     ) -> DriverResult<Bytes> {
-        self.execute_raw(ctx, method, url, body, opts, resource_kind, resource_id)
-            .await
+        self.execute_raw(ctx, request).await
     }
 
     /// Executes an idempotent Graph request expecting `202`/`204` or an ignored response body.
-    #[allow(clippy::too_many_arguments)]
     pub async fn request_empty(
         &self,
         ctx: &DriverCtx,
-        method: Method,
-        url: &Url,
-        body: Option<Bytes>,
-        opts: &GraphRequestOptions<'_>,
-        resource_kind: &'static str,
-        resource_id: &str,
+        request: GraphRequest<'_>,
     ) -> DriverResult<()> {
-        self.execute_raw(ctx, method, url, body, opts, resource_kind, resource_id)
-            .await?;
+        self.execute_raw(ctx, request).await?;
         Ok(())
     }
 
@@ -234,30 +273,8 @@ impl<B: TokenRefreshBackend> GraphClient<B> {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn execute_raw(
-        &self,
-        ctx: &DriverCtx,
-        method: Method,
-        url: &Url,
-        body: Option<Bytes>,
-        opts: &GraphRequestOptions<'_>,
-        resource_kind: &'static str,
-        resource_id: &str,
-    ) -> DriverResult<Bytes> {
-        match self
-            .execute_raw_checked(
-                ctx,
-                method,
-                url,
-                body,
-                opts,
-                resource_kind,
-                resource_id,
-                false,
-            )
-            .await?
-        {
+    async fn execute_raw(&self, ctx: &DriverCtx, request: GraphRequest<'_>) -> DriverResult<Bytes> {
+        match self.execute_raw_checked(ctx, request, false).await? {
             GraphRequestOutcome::Ok(bytes) => Ok(bytes),
             GraphRequestOutcome::DeltaSyncExpired { detail } => {
                 Err(DriverError::PreconditionFailed { detail })
@@ -265,27 +282,21 @@ impl<B: TokenRefreshBackend> GraphClient<B> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn execute_raw_checked(
         &self,
         ctx: &DriverCtx,
-        method: Method,
-        url: &Url,
-        body: Option<Bytes>,
-        opts: &GraphRequestOptions<'_>,
-        resource_kind: &'static str,
-        resource_id: &str,
+        request: GraphRequest<'_>,
         detect_delta_expiry: bool,
     ) -> DriverResult<GraphRequestOutcome<Bytes>> {
-        let prefer_value = build_prefer_header(opts.max_page_size);
+        let prefer_value = build_prefer_header(request.options.max_page_size);
         let mut headers: Vec<(&str, &str)> = vec![("Prefer", prefer_value.as_str())];
-        if let Some(ct) = opts.content_type {
+        if let Some(ct) = request.options.content_type {
             headers.push(("Content-Type", ct));
         }
-        if opts.eventual_consistency {
+        if request.options.eventual_consistency {
             headers.push(("ConsistencyLevel", "eventual"));
         }
-        if let Some(range) = opts.content_range {
+        if let Some(range) = request.options.content_range {
             headers.push(("Content-Range", range));
         }
 
@@ -293,12 +304,14 @@ impl<B: TokenRefreshBackend> GraphClient<B> {
             .http
             .execute_idempotent(
                 ctx,
-                method,
-                url,
-                body,
-                &headers,
-                resource_kind,
-                resource_id,
+                IdempotentRequest {
+                    method: request.method,
+                    url: request.url,
+                    body: request.body,
+                    headers: &headers,
+                    resource_kind: request.resource_kind,
+                    resource_id: request.resource_id,
+                },
                 || async { Ok(()) },
                 |status, resp_body| classify_graph_error(status, resp_body, detect_delta_expiry),
             )

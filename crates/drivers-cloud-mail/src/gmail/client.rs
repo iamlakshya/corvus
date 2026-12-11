@@ -18,7 +18,57 @@ use crate::common::{
     require_non_empty_segment, truncate_body_snippet,
 };
 use crate::gmail::GmailConfig;
-use crate::http_core::{CloudAuthClient, IdempotentOutcome, NonSuccessDisposition};
+use crate::http_core::{
+    CloudAuthClient, IdempotentOutcome, IdempotentRequest, NonSuccessDisposition,
+};
+
+/// Typed specification for an idempotent Gmail REST API request.
+#[derive(Debug, Clone)]
+pub struct GmailRequest<'a> {
+    pub method: Method,
+    pub url: &'a Url,
+    pub json_body: Option<&'a serde_json::Value>,
+    pub quota_units: u64,
+    pub is_background: bool,
+    pub resource_kind: &'static str,
+    pub resource_id: &'a str,
+}
+
+impl<'a> GmailRequest<'a> {
+    /// Creates an idempotent Gmail request specification without a JSON body.
+    #[must_use]
+    pub const fn new(
+        method: Method,
+        url: &'a Url,
+        quota_units: u64,
+        resource_kind: &'static str,
+        resource_id: &'a str,
+    ) -> Self {
+        Self {
+            method,
+            url,
+            json_body: None,
+            quota_units,
+            is_background: false,
+            resource_kind,
+            resource_id,
+        }
+    }
+
+    /// Attaches a JSON request payload.
+    #[must_use]
+    pub const fn with_json(mut self, body: &'a serde_json::Value) -> Self {
+        self.json_body = Some(body);
+        self
+    }
+
+    /// Marks whether this request should draw from background quota pacing.
+    #[must_use]
+    pub const fn background(mut self, is_background: bool) -> Self {
+        self.is_background = is_background;
+        self
+    }
+}
 
 /// Parsed Google API error envelope (`{ "error": { "code": ..., "message": ..., "status": ..., "errors": [...] } }`).
 #[derive(Debug, Deserialize)]
@@ -100,59 +150,25 @@ impl<B: TokenRefreshBackend> GmailClient<B> {
     }
 
     /// Execute an idempotent Gmail REST API request returning a JSON-deserialized body.
-    #[allow(clippy::too_many_arguments)]
     pub async fn request_json<T: DeserializeOwned>(
         &self,
         ctx: &DriverCtx,
-        method: Method,
-        url: &Url,
-        json_body: Option<&serde_json::Value>,
-        quota_units: u64,
-        is_background: bool,
-        resource_kind: &'static str,
-        resource_id: &str,
+        request: GmailRequest<'_>,
     ) -> DriverResult<T> {
-        let bytes = self
-            .execute_with_retry(
-                ctx,
-                method,
-                url,
-                json_body,
-                quota_units,
-                is_background,
-                resource_kind,
-                resource_id,
-            )
-            .await?;
+        let resource_kind = request.resource_kind;
+        let bytes = self.execute_with_retry(ctx, request).await?;
         serde_json::from_slice(&bytes).map_err(|err| DriverError::Transient {
             detail: format!("failed to decode Gmail JSON response for {resource_kind}: {err}"),
         })
     }
 
     /// Execute an idempotent Gmail REST API request expecting an empty / ignored response body.
-    #[allow(clippy::too_many_arguments)]
     pub async fn request_empty(
         &self,
         ctx: &DriverCtx,
-        method: Method,
-        url: &Url,
-        json_body: Option<&serde_json::Value>,
-        quota_units: u64,
-        is_background: bool,
-        resource_kind: &'static str,
-        resource_id: &str,
+        request: GmailRequest<'_>,
     ) -> DriverResult<()> {
-        self.execute_with_retry(
-            ctx,
-            method,
-            url,
-            json_body,
-            quota_units,
-            is_background,
-            resource_kind,
-            resource_id,
-        )
-        .await?;
+        self.execute_with_retry(ctx, request).await?;
         Ok(())
     }
 
@@ -189,19 +205,12 @@ impl<B: TokenRefreshBackend> GmailClient<B> {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn execute_with_retry(
         &self,
         ctx: &DriverCtx,
-        method: Method,
-        url: &Url,
-        json_body: Option<&serde_json::Value>,
-        quota_units: u64,
-        is_background: bool,
-        resource_kind: &'static str,
-        resource_id: &str,
+        request: GmailRequest<'_>,
     ) -> DriverResult<Bytes> {
-        let (body, headers): (Option<Bytes>, &[(&str, &str)]) = match json_body {
+        let (body, headers): (Option<Bytes>, &[(&str, &str)]) = match request.json_body {
             Some(val) => {
                 let raw = serde_json::to_vec(val).map_err(|err| DriverError::InvalidInput {
                     detail: format!("failed to serialize Gmail JSON body: {err}"),
@@ -214,16 +223,20 @@ impl<B: TokenRefreshBackend> GmailClient<B> {
             None => (None, &[]),
         };
 
+        let quota_units = request.quota_units;
+        let is_background = request.is_background;
         match self
             .http
             .execute_idempotent(
                 ctx,
-                method,
-                url,
-                body,
-                headers,
-                resource_kind,
-                resource_id,
+                IdempotentRequest {
+                    method: request.method,
+                    url: request.url,
+                    body,
+                    headers,
+                    resource_kind: request.resource_kind,
+                    resource_id: request.resource_id,
+                },
                 || self.acquire_quota(ctx, quota_units, is_background),
                 classify_gmail_error,
             )

@@ -22,7 +22,7 @@ use tracing::{debug, warn};
 use crate::common::{
     bytes_to_async_read, deterministic_container_id, encode_path_segment, require_non_empty_segment,
 };
-use crate::graph::client::{GraphClient, GraphRequestOptions, GraphRequestOutcome};
+use crate::graph::client::{GraphClient, GraphRequest, GraphRequestOutcome};
 
 const GRAPH_CONTAINER_NAMESPACE: &str = "ms-graph-folder";
 
@@ -254,7 +254,6 @@ async fn fetch_folder_pages<B: TokenRefreshBackend>(
     let mut current_url = first_url;
     let mut visited_urls: HashSet<String> = HashSet::from([current_url.as_str().to_owned()]);
     let mut pages_fetched = 0usize;
-    let opts = GraphRequestOptions::default();
 
     loop {
         if pages_fetched >= max_pages {
@@ -269,12 +268,7 @@ async fn fetch_folder_pages<B: TokenRefreshBackend>(
         let page: GraphFolderListResponse = client
             .request_json(
                 ctx,
-                Method::GET,
-                &current_url,
-                None,
-                &opts,
-                "mail_folder",
-                "list",
+                GraphRequest::new(Method::GET, &current_url, "mail_folder", "list"),
             )
             .await?;
         out.extend(page.value);
@@ -382,19 +376,11 @@ pub async fn create_container<B: TokenRefreshBackend>(
         detail: format!("failed to serialize Graph folder creation payload: {err}"),
     })?;
 
-    let opts = GraphRequestOptions {
-        content_type: Some("application/json"),
-        ..GraphRequestOptions::default()
-    };
     let created: GraphMailFolder = client
         .request_json(
             ctx,
-            Method::POST,
-            &url,
-            Some(Bytes::from(body)),
-            &opts,
-            "mail_folder",
-            trimmed,
+            GraphRequest::new(Method::POST, &url, "mail_folder", trimmed)
+                .with_json_body(Bytes::from(body)),
         )
         .await?;
 
@@ -430,19 +416,11 @@ pub async fn update_container<B: TokenRefreshBackend>(
         }
     })?;
 
-    let opts = GraphRequestOptions {
-        content_type: Some("application/json"),
-        ..GraphRequestOptions::default()
-    };
     let updated: GraphMailFolder = client
         .request_json(
             ctx,
-            Method::PATCH,
-            &url,
-            Some(Bytes::from(body)),
-            &opts,
-            "mail_folder",
-            folder_id,
+            GraphRequest::new(Method::PATCH, &url, "mail_folder", folder_id)
+                .with_json_body(Bytes::from(body)),
         )
         .await?;
 
@@ -462,16 +440,10 @@ pub async fn delete_container<B: TokenRefreshBackend>(
     let folder_id = require_non_empty_segment("Microsoft Graph mail folder", remote_id)?;
     let path = format!("mailFolders/{}", encode_path_segment(folder_id));
     let url = client.mailbox_url(&path, &[])?;
-    let opts = GraphRequestOptions::default();
     client
         .request_empty(
             ctx,
-            Method::DELETE,
-            &url,
-            None,
-            &opts,
-            "mail_folder",
-            folder_id,
+            GraphRequest::new(Method::DELETE, &url, "mail_folder", folder_id),
         )
         .await
 }
@@ -669,9 +641,8 @@ pub async fn fetch_raw_message<B: TokenRefreshBackend>(
     let msg_id = require_non_empty_segment("Microsoft Graph message", remote_id)?;
     let path = format!("messages/{}/$value", encode_path_segment(msg_id));
     let url = client.mailbox_url(&path, &[])?;
-    let opts = GraphRequestOptions::default();
     client
-        .request_bytes(ctx, Method::GET, &url, None, &opts, "message", msg_id)
+        .request_bytes(ctx, GraphRequest::new(Method::GET, &url, "message", msg_id))
         .await
 }
 
@@ -690,9 +661,8 @@ pub async fn fetch_message_metadata<B: TokenRefreshBackend>(
             "id,conversationId,parentFolderId,internetMessageId,subject,isRead,hasAttachments,flag",
         )],
     )?;
-    let opts = GraphRequestOptions::default();
     client
-        .request_json(ctx, Method::GET, &url, None, &opts, "message", msg_id)
+        .request_json(ctx, GraphRequest::new(Method::GET, &url, "message", msg_id))
         .await
 }
 
@@ -712,9 +682,11 @@ pub async fn fetch_attachment_stream<B: TokenRefreshBackend>(
         encode_path_segment(att_id)
     );
     let url = client.mailbox_url(&path, &[])?;
-    let opts = GraphRequestOptions::default();
     let bytes = client
-        .request_bytes(ctx, Method::GET, &url, None, &opts, "attachment", att_id)
+        .request_bytes(
+            ctx,
+            GraphRequest::new(Method::GET, &url, "attachment", att_id),
+        )
         .await?;
 
     // If a server responds with Graph JSON containing base64 `contentBytes`, decode it.

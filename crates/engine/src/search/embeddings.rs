@@ -194,7 +194,7 @@ impl EmbeddingHttpTransport for RuntimeNetEmbeddingTransport {
             detail: format!("failed to serialize embedding request: {err}"),
         })?;
 
-        let mut resp = req
+        let resp = req
             .body(body_bytes)
             .send()
             .await
@@ -209,32 +209,11 @@ impl EmbeddingHttpTransport for RuntimeNetEmbeddingTransport {
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.trim().parse::<u64>().ok());
 
-        if let Some(len) = resp.content_length()
-            && len > MAX_EMBEDDING_RESPONSE_BYTES as u64
-        {
-            return Err(CorvusError::Internal {
-                detail: format!(
-                    "embedding response body ({len} bytes) exceeded maximum allowed ({MAX_EMBEDDING_RESPONSE_BYTES} bytes)"
-                ),
-            });
-        }
-
-        let mut buf = Vec::new();
-        while let Some(chunk) = resp.chunk().await.map_err(|err| CorvusError::Internal {
-            detail: format!(
-                "failed to read embedding response body: {}",
-                err.without_url()
-            ),
-        })? {
-            if buf.len().saturating_add(chunk.len()) > MAX_EMBEDDING_RESPONSE_BYTES {
-                return Err(CorvusError::Internal {
-                    detail: format!(
-                        "embedding response body exceeded maximum allowed ({MAX_EMBEDDING_RESPONSE_BYTES} bytes)"
-                    ),
-                });
-            }
-            buf.extend_from_slice(&chunk);
-        }
+        let buf = runtime_net::http_util::read_bounded_bytes(resp, MAX_EMBEDDING_RESPONSE_BYTES)
+            .await
+            .map_err(|err| CorvusError::Internal {
+                detail: format!("failed to read embedding response body: {err}"),
+            })?;
         let body = String::from_utf8(buf).map_err(|_| CorvusError::Internal {
             detail: "embedding response body was not valid UTF-8".to_owned(),
         })?;

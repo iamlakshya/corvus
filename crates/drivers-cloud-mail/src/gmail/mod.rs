@@ -38,7 +38,7 @@ use runtime_net::{QuotaBucketConfig, TokenBroker, TokenRefreshBackend};
 
 use crate::common::{DEFAULT_MAX_PAGINATION_PAGES, HttpTransport, RetryPolicy};
 
-pub use client::GmailClient;
+pub use client::{GmailClient, GmailRequest};
 pub use history::{
     CoalescedHistoryDelta, GmailHistoryRecord, GmailMessageRef, GmailSyncCursor, GmailSyncMode,
     coalesce_history_records,

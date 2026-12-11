@@ -411,8 +411,8 @@ impl ScopedMail {
                 self.account.primary_email.clone(),
             )
         });
-        let safe_from = sanitize_header_value(&from.address);
-        let safe_subject = sanitize_header_value(&draft.subject);
+        let safe_from = mime_context::sanitize_header_value(&from.address);
+        let safe_subject = mime_context::sanitize_header_value(&draft.subject);
         let raw_draft = format!(
             "From: {safe_from}\r\nSubject: {safe_subject}\r\n\r\n{}",
             draft.body_markdown
@@ -439,8 +439,4 @@ impl ScopedMail {
             .await?;
         Ok(())
     }
-}
-
-fn sanitize_header_value(raw: &str) -> String {
-    raw.replace(['\r', '\n', '\0'], " ")
 }

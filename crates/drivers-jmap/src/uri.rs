@@ -107,12 +107,31 @@ pub fn validate_endpoint_url(
     Ok(())
 }
 
-/// Validates that a URI template segment variable is non-empty and not a dot-segment (`"."`/`".."`).
-pub(crate) fn validate_template_segment(var_name: &str, value: &str) -> DriverResult<()> {
-    if value.is_empty() || value == "." || value == ".." {
+/// Validates a URI template path-segment variable via canonical `runtime_net::http_util::validate_path_segment`
+/// (blocking empty strings, `.`/`..`, separators, control chars, drive prefixes, and nested `%2e%2e`).
+pub(crate) fn validate_template_segment(var_name: &'static str, value: &str) -> DriverResult<()> {
+    runtime_net::http_util::validate_path_segment(var_name, value).map_err(|err| {
+        DriverError::InvalidInput {
+            detail: format!("JMAP URI template variable: {err}"),
+        }
+    })
+}
+
+/// Validates a URI template MIME media-type variable (which legitimately contains `/`, e.g.
+/// `application/pdf`) against empty values, dot-segments, and control characters.
+pub(crate) fn validate_template_media_type(
+    var_name: &'static str,
+    value: &str,
+) -> DriverResult<()> {
+    runtime_net::http_util::validate_header_value(var_name, value).map_err(|err| {
+        DriverError::InvalidInput {
+            detail: format!("JMAP URI template variable: {err}"),
+        }
+    })?;
+    if value == "." || value == ".." {
         return Err(DriverError::InvalidInput {
             detail: format!(
-                "JMAP URI template variable '{var_name}' must not be empty or a dot-segment ('{value}')"
+                "JMAP URI template variable '{var_name}' must not be a dot-segment ('{value}')"
             ),
         });
     }

@@ -11,8 +11,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::Utc;
 use core_model::{
-    AccountId, AttachmentAvailability, AttachmentId, AttachmentLocation, AttachmentMeta, Container,
-    ContainerId, ContainerKind, Draft, DraftId, Keyword, MessageId, SearchQueryAst,
+    AccountId, Container, ContainerId, DraftId, Keyword, MessageId, SearchQueryAst,
     StandardContainerRole, ThreadId,
 };
 use engine::{
@@ -20,12 +19,13 @@ use engine::{
     DriverError, DriverResult, MailDriver, MailDriverCapabilities, MessageMutation, RawMimePayload,
     SendResult, ServerQuirkProfile, SyncBatch, VerifiedOutbound,
 };
-use mime_context::inbound::{AttachmentDisposition, ParsedMimeMessage, parse_raw_mime};
+use mime_context::inbound::{ParsedMimeMessage, parse_raw_mime};
 use storage_core::{BlobCasStore, LocatorKind, LocatorRecord, MailStore, MessageListFilter};
 
 use crate::local_archive_helpers::{
-    build_archived_records, convert_addr, convert_addresses, eval_local_search_expr,
-    map_storage_err, message_contains_ci,
+    ArchivedRecordInput, build_archived_records, build_attachment_meta, build_draft_record,
+    eval_local_search_expr, map_storage_err, message_contains_ci, new_folder_container,
+    parse_local_draft_id,
 };
 
 /// Offline, server-local mail archive driver backed by `MailStore` + `BlobCasStore`.
@@ -82,32 +82,17 @@ impl LocalArchiveDriver {
             .map_err(map_storage_err)
     }
 
-    fn new_folder_container(
-        &self,
-        parent_id: Option<ContainerId>,
-        name: String,
-        full_path: String,
-        role: Option<StandardContainerRole>,
-        color: Option<String>,
-    ) -> Container {
-        Container {
-            id: ContainerId::new_v7(),
-            account_id: self.account_id,
-            parent_id,
-            name,
-            full_path,
-            kind: ContainerKind::Folder,
-            role,
-            role_override: None,
-            is_exclusive: true,
-            is_selectable: true,
-            sync_enabled: true,
-            visible: true,
-            oldest_first: false,
-            color,
-            total_messages: 0,
-            unread_messages: 0,
-        }
+    async fn get_owned_container(&self, remote_id: &str) -> DriverResult<Container> {
+        let cid = self.resolve_container_id(remote_id).await?;
+        self.mail_store
+            .get_container(cid)
+            .await
+            .map_err(map_storage_err)?
+            .filter(|c| c.account_id == self.account_id)
+            .ok_or_else(|| DriverError::NotFound {
+                resource: "local_archive_container",
+                id: remote_id.to_owned(),
+            })
     }
 
     async fn resolve_container_id(&self, remote_container_id: &str) -> DriverResult<ContainerId> {
@@ -206,8 +191,14 @@ impl LocalArchiveDriver {
 
         let mut created = Vec::with_capacity(defaults.len());
         for (name, role) in defaults {
-            let container =
-                self.new_folder_container(None, name.to_owned(), name.to_owned(), role, None);
+            let container = new_folder_container(
+                self.account_id,
+                None,
+                name.to_owned(),
+                name.to_owned(),
+                role,
+                None,
+            );
             self.mail_store
                 .upsert_container(&container)
                 .await
@@ -237,24 +228,7 @@ impl LocalArchiveDriver {
                 .put_bytes(Bytes::from(att.bytes.clone()))
                 .await
                 .map_err(map_storage_err)?;
-            let meta = AttachmentMeta {
-                id: AttachmentId::new_v7(),
-                message_id: Some(message_id),
-                draft_id: None,
-                account_id: self.account_id,
-                blob_sha256: Some(att_blob.sha256),
-                filename: att.filename.clone(),
-                mime_type: att.mime_type.clone(),
-                size_bytes: att.size_bytes as u64,
-                disposition: match att.disposition {
-                    AttachmentDisposition::Attachment => "attachment".to_owned(),
-                    AttachmentDisposition::Inline => "inline".to_owned(),
-                },
-                content_id: att.content_id.clone(),
-                location: AttachmentLocation::StandaloneAttachment,
-                is_likely_decorative: false,
-                availability: AttachmentAvailability::Stored,
-            };
+            let meta = build_attachment_meta(self.account_id, message_id, att_blob.sha256, att);
             self.mail_store
                 .upsert_attachment_meta(&meta)
                 .await
@@ -314,7 +288,8 @@ impl MailDriver for LocalArchiveDriver {
             _ => (None, input.name.clone()),
         };
 
-        let container = self.new_folder_container(
+        let container = new_folder_container(
+            self.account_id,
             parent_id,
             input.name.clone(),
             full_path.clone(),
@@ -343,17 +318,7 @@ impl MailDriver for LocalArchiveDriver {
         input: &ContainerUpdateInput,
     ) -> DriverResult<Container> {
         self.ensure_account(ctx)?;
-        let cid = self.resolve_container_id(remote_id).await?;
-        let mut container = self
-            .mail_store
-            .get_container(cid)
-            .await
-            .map_err(map_storage_err)?
-            .filter(|c| c.account_id == self.account_id)
-            .ok_or_else(|| DriverError::NotFound {
-                resource: "local_archive_container",
-                id: remote_id.to_owned(),
-            })?;
+        let mut container = self.get_owned_container(remote_id).await?;
 
         if let Some(name) = &input.name {
             container.name = name.clone();
@@ -395,19 +360,7 @@ impl MailDriver for LocalArchiveDriver {
 
     async fn delete_container(&self, ctx: &DriverCtx, remote_id: &str) -> DriverResult<()> {
         self.ensure_account(ctx)?;
-        let cid = self.resolve_container_id(remote_id).await?;
-        if !self
-            .mail_store
-            .get_container(cid)
-            .await
-            .map_err(map_storage_err)?
-            .is_some_and(|c| c.account_id == self.account_id)
-        {
-            return Err(DriverError::NotFound {
-                resource: "local_archive_container",
-                id: remote_id.to_owned(),
-            });
-        }
+        let cid = self.get_owned_container(remote_id).await?.id;
         if !self
             .mail_store
             .delete_container(cid)
@@ -595,17 +548,17 @@ impl MailDriver for LocalArchiveDriver {
             None => false,
         };
 
-        let (thread, message, body) = build_archived_records(
-            self.account_id,
+        let (thread, message, body) = build_archived_records(ArchivedRecordInput {
+            account_id: self.account_id,
             container_id,
             message_id,
             thread_id,
-            &raw_mime,
-            parsed.as_ref(),
+            raw_mime: &raw_mime,
+            parsed: parsed.as_ref(),
             keywords,
             has_attachments,
             now,
-        );
+        });
         self.mail_store
             .upsert_thread(&thread)
             .await
@@ -684,13 +637,7 @@ impl MailDriver for LocalArchiveDriver {
 
         let (draft_id, prev_blob_sha) = match existing_remote_id {
             Some(existing_raw) => {
-                let id = existing_raw
-                    .strip_prefix("local-draft:")
-                    .unwrap_or(existing_raw)
-                    .parse::<DraftId>()
-                    .map_err(|_| DriverError::InvalidInput {
-                        detail: format!("invalid local archive draft id '{existing_raw}'"),
-                    })?;
+                let id = parse_local_draft_id(existing_raw)?;
                 if let Some(existing) = self
                     .mail_store
                     .get_draft(id)
@@ -720,43 +667,7 @@ impl MailDriver for LocalArchiveDriver {
             .await
             .map_err(map_storage_err)?;
         let parsed = parse_raw_mime(&raw_mime).ok();
-
-        let draft = Draft {
-            id: draft_id,
-            account_id: self.account_id,
-            thread_id: None,
-            in_reply_to_message_id: None,
-            owner_principal: None,
-            version: 1,
-            from: parsed
-                .as_ref()
-                .and_then(|p| p.from.first())
-                .map(convert_addr),
-            to: parsed
-                .as_ref()
-                .map(|p| convert_addresses(&p.to))
-                .unwrap_or_default(),
-            cc: parsed
-                .as_ref()
-                .map(|p| convert_addresses(&p.cc))
-                .unwrap_or_default(),
-            bcc: parsed
-                .as_ref()
-                .map(|p| convert_addresses(&p.bcc))
-                .unwrap_or_default(),
-            subject: parsed
-                .as_ref()
-                .and_then(|p| p.subject.clone())
-                .unwrap_or_default(),
-            body_markdown: parsed
-                .as_ref()
-                .and_then(|p| p.text_body.clone())
-                .unwrap_or_default(),
-            body_html: parsed.as_ref().and_then(|p| p.html_body.clone()),
-            attachment_ids: Vec::new(),
-            created_at: now,
-            updated_at: now,
-        };
+        let draft = build_draft_record(self.account_id, draft_id, parsed.as_ref(), now);
         self.mail_store
             .upsert_draft(&draft)
             .await
@@ -782,12 +693,7 @@ impl MailDriver for LocalArchiveDriver {
 
     async fn delete_draft(&self, ctx: &DriverCtx, remote_id: &str) -> DriverResult<()> {
         self.ensure_account(ctx)?;
-        let raw_id = remote_id.strip_prefix("local-draft:").unwrap_or(remote_id);
-        let draft_id = raw_id
-            .parse::<DraftId>()
-            .map_err(|_| DriverError::InvalidInput {
-                detail: format!("invalid local archive draft id '{remote_id}'"),
-            })?;
+        let draft_id = parse_local_draft_id(remote_id)?;
         if !self
             .mail_store
             .get_draft(draft_id)

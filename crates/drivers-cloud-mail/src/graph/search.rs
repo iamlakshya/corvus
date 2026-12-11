@@ -11,7 +11,7 @@ use serde::Deserialize;
 use crate::common::{
     encode_path_segment, is_falsy_flag, require_non_empty_segment, strip_control_chars,
 };
-use crate::graph::client::{GraphClient, GraphRequestOptions};
+use crate::graph::client::{GraphClient, GraphRequest, GraphRequestOptions};
 
 #[derive(Debug, Deserialize)]
 struct GraphSearchIdItem {
@@ -94,12 +94,16 @@ pub async fn server_search<B: TokenRefreshBackend>(
     };
     let url = client.mailbox_url(&path, &params)?;
 
-    let opts = GraphRequestOptions {
-        eventual_consistency,
-        ..GraphRequestOptions::default()
-    };
     let resp: GraphSearchListResponse = client
-        .request_json(ctx, Method::GET, &url, None, &opts, "search", &path)
+        .request_json(
+            ctx,
+            GraphRequest::new(Method::GET, &url, "search", &path).with_options(
+                GraphRequestOptions {
+                    eventual_consistency,
+                    ..GraphRequestOptions::default()
+                },
+            ),
+        )
         .await?;
 
     Ok(resp.value.into_iter().map(|m| m.id).collect())

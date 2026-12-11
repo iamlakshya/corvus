@@ -53,6 +53,16 @@ pub(crate) enum IdempotentOutcome {
     DeltaSyncExpired { detail: String },
 }
 
+/// Parameters describing an idempotent authenticated cloud HTTP request.
+pub(crate) struct IdempotentRequest<'a> {
+    pub method: Method,
+    pub url: &'a Url,
+    pub body: Option<Bytes>,
+    pub headers: &'a [(&'a str, &'a str)],
+    pub resource_kind: &'static str,
+    pub resource_id: &'a str,
+}
+
 /// Shared authenticated cloud REST executor parameterized over [`TokenRefreshBackend`].
 pub(crate) struct CloudAuthClient<B: TokenRefreshBackend> {
     pub provider_name: &'static str,
@@ -69,16 +79,10 @@ impl<B: TokenRefreshBackend> CloudAuthClient<B> {
     /// Executes an idempotent HTTP request with circuit-breaker gating, single-flight
     /// `401` OAuth refresh (bounded to 1 attempt), `Retry-After` throttling backoff,
     /// and bounded exponential retries on transient `5xx` / transport errors.
-    #[allow(clippy::too_many_arguments)]
     pub async fn execute_idempotent<FPre, FutPre, FClassify>(
         &self,
         ctx: &DriverCtx,
-        method: Method,
-        url: &Url,
-        body: Option<Bytes>,
-        headers: &[(&str, &str)],
-        resource_kind: &'static str,
-        resource_id: &str,
+        request: IdempotentRequest<'_>,
         mut pre_attempt: FPre,
         classify_non_success: FClassify,
     ) -> DriverResult<IdempotentOutcome>
@@ -100,7 +104,13 @@ impl<B: TokenRefreshBackend> CloudAuthClient<B> {
             pre_attempt().await?;
 
             let (access_token, req) = self
-                .build_authenticated_request(ctx, method.clone(), url, body.as_ref(), headers)
+                .build_authenticated_request(
+                    ctx,
+                    request.method.clone(),
+                    request.url,
+                    request.body.as_ref(),
+                    request.headers,
+                )
                 .await?;
 
             let resp = match req.send().await {
@@ -190,8 +200,8 @@ impl<B: TokenRefreshBackend> CloudAuthClient<B> {
                     return Err(map_common_http_status(
                         status,
                         detail,
-                        resource_kind,
-                        resource_id,
+                        request.resource_kind,
+                        request.resource_id,
                     ));
                 }
             }

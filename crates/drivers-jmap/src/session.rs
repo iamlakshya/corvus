@@ -7,10 +7,10 @@ use engine::{DriverError, DriverResult, MailDriverCapabilities, ServerQuirkProfi
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::uri::validate_template_segment;
 pub use crate::uri::{
     expand_uri_template, resolve_session_url, validate_endpoint_url, validate_http_url,
 };
+use crate::uri::{validate_template_media_type, validate_template_segment};
 
 /// RFC 8620 Core capability URN.
 pub const CAPABILITY_CORE: &str = "urn:ietf:params:jmap:core";
@@ -392,7 +392,7 @@ impl JmapSession {
         validate_template_segment("accountId", account_id)?;
         validate_template_segment("blobId", blob_id)?;
         validate_template_segment("name", name)?;
-        validate_template_segment("type", content_type)?;
+        validate_template_media_type("type", content_type)?;
         let vars = [
             ("accountId", account_id),
             ("blobId", blob_id),

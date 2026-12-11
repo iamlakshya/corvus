@@ -645,27 +645,22 @@ fn validate_auth_secret(value: &str, label: &str) -> DriverResult<()> {
 /// Returns `true` if `raw` RFC 5322 headers already include an `Auto-Submitted` header.
 #[must_use]
 pub(crate) fn has_auto_submitted_header(raw: &[u8]) -> bool {
-    let header_end = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .or_else(|| raw.windows(2).position(|w| w == b"\n\n"))
-        .unwrap_or(raw.len());
-    let header_block = String::from_utf8_lossy(&raw[..header_end]);
-    header_block.lines().any(|line| {
-        line.split_once(':')
-            .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("Auto-Submitted"))
-    })
+    matches!(
+        mime_context::ensure_auto_submitted_header(raw),
+        std::borrow::Cow::Borrowed(_)
+    )
 }
 
 /// Defense-in-depth RFC 3834 stamping: if `VerifiedOutbound::stamp_auto_submitted()` is `true`
 /// and `payload.raw_mime` does not already carry an `Auto-Submitted` header, prepends
 /// `Auto-Submitted: auto-generated\r\n`.
 pub(crate) fn apply_auto_submitted_if_required(payload: &mut RawMimePayload, stamp: bool) {
-    if !stamp || has_auto_submitted_header(&payload.raw_mime) {
+    if !stamp {
         return;
     }
-    let mut stamped = Vec::with_capacity(payload.raw_mime.len() + 32);
-    stamped.extend_from_slice(b"Auto-Submitted: auto-generated\r\n");
-    stamped.extend_from_slice(&payload.raw_mime);
-    payload.raw_mime = Bytes::from(stamped);
+    if let std::borrow::Cow::Owned(stamped) =
+        mime_context::ensure_auto_submitted_header(&payload.raw_mime)
+    {
+        payload.raw_mime = Bytes::from(stamped);
+    }
 }

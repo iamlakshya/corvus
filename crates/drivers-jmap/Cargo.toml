@@ -17,6 +17,7 @@ bytes.workspace = true
 chrono.workspace = true
 core-model.workspace = true
 engine.workspace = true
+mime-context.workspace = true
 futures-util = "0.3"
 percent-encoding = "2.3"
 rand = "0.9"

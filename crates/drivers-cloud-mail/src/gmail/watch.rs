@@ -11,7 +11,7 @@ use reqwest::Method;
 use runtime_net::TokenRefreshBackend;
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::gmail::{GmailClient, GmailQuotaCost};
+use crate::gmail::{GmailClient, GmailQuotaCost, GmailRequest};
 
 /// Gmail `users.watch` hard maximum lifetime (7 days).
 pub const GMAIL_WATCH_MAX_LIFETIME_SECS: i64 = 7 * 24 * 60 * 60;
@@ -84,13 +84,14 @@ pub async fn watch_mailbox<B: TokenRefreshBackend>(
     let raw: RawWatchResponse = client
         .request_json(
             ctx,
-            Method::POST,
-            &url,
-            Some(&body),
-            GmailQuotaCost::USERS_WATCH,
-            false,
-            "watch",
-            &request.topic_name,
+            GmailRequest::new(
+                Method::POST,
+                &url,
+                GmailQuotaCost::USERS_WATCH,
+                "watch",
+                &request.topic_name,
+            )
+            .with_json(&body),
         )
         .await?;
 
@@ -126,13 +127,13 @@ pub async fn stop_watch<B: TokenRefreshBackend>(
     client
         .request_empty(
             ctx,
-            Method::POST,
-            &url,
-            None,
-            GmailQuotaCost::USERS_STOP,
-            false,
-            "watch",
-            "stop",
+            GmailRequest::new(
+                Method::POST,
+                &url,
+                GmailQuotaCost::USERS_STOP,
+                "watch",
+                "stop",
+            ),
         )
         .await
 }

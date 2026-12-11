@@ -3,6 +3,7 @@
 //! RFC 4865/8621 `HOLDFOR` delayed sends (clamped to `maxDelayedSend`),
 //! `undoStatus: "canceled"` cancellation, and crash-safe [`DriverError::AmbiguousSend`] semantics.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use bytes::Bytes;
@@ -86,26 +87,10 @@ pub fn clamp_hold_for_secs(requested_secs: Option<u32>, max_delayed_send: u32) -
 /// block before blob upload when `VerifiedOutbound::stamp_auto_submitted()` is `true`.
 #[must_use]
 pub fn ensure_auto_submitted_header(raw_mime: Bytes) -> Bytes {
-    let raw = raw_mime.as_ref();
-    let header_end = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .or_else(|| raw.windows(2).position(|w| w == b"\n\n"))
-        .unwrap_or(raw.len());
-    let header_block = String::from_utf8_lossy(&raw[..header_end]);
-    let already_present = header_block.lines().any(|line| {
-        !line.starts_with([' ', '\t'])
-            && line
-                .split_once(':')
-                .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("Auto-Submitted"))
-    });
-    if already_present {
-        return raw_mime;
+    match mime_context::ensure_auto_submitted_header(&raw_mime) {
+        Cow::Borrowed(_) => raw_mime,
+        Cow::Owned(stamped) => Bytes::from(stamped),
     }
-    let mut stamped = Vec::with_capacity(raw.len() + 32);
-    stamped.extend_from_slice(b"Auto-Submitted: auto-generated\r\n");
-    stamped.extend_from_slice(raw);
-    Bytes::from(stamped)
 }
 
 /// Dispatches an outbound RFC 5322 message guarded by an unforgeable [`VerifiedOutbound`] witness:
