@@ -268,7 +268,6 @@ impl TranslationProvider for DeepLProvider {
             );
         }
 
-        validate_deepl_api_key(&self.config.api_key)?;
         let headers = vec![(
             "Authorization".to_owned(),
             format!("DeepL-Auth-Key {}", self.config.api_key),

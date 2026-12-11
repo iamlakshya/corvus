@@ -496,18 +496,13 @@ impl JmapClient {
         };
 
         let validated_content_type = match &payload {
-            RequestPayload::Post { content_type, .. } => {
-                runtime_net::http_util::validate_header_value("content-type", content_type)
-                    .map_err(|e| DriverError::InvalidInput {
+            RequestPayload::Post { content_type, .. } => Some(
+                runtime_net::http_util::build_header_value("content-type", content_type).map_err(
+                    |e| DriverError::InvalidInput {
                         detail: e.to_string(),
-                    })?;
-                let hdr = reqwest::header::HeaderValue::from_str(content_type).map_err(|e| {
-                    DriverError::InvalidInput {
-                        detail: format!("invalid JMAP Content-Type header: {e}"),
-                    }
-                })?;
-                Some(hdr)
-            }
+                    },
+                )?,
+            ),
             _ => None,
         };
 

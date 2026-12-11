@@ -117,6 +117,7 @@ impl CloudLinkProvider for NextcloudLinkProvider {
             )
         };
 
+        let content_type_hdr = super::validate_content_type_header(content_type)?;
         let dav_path = format!("remote.php/dav/files/{safe_user}/{dav_rel_path}");
         let dav_url = join_base_url(&self.config.base_url, &dav_path)?;
         let put_req = self
@@ -127,7 +128,7 @@ impl CloudLinkProvider for NextcloudLinkProvider {
             .config
             .auth
             .apply(put_req)?
-            .header(CONTENT_TYPE, content_type)
+            .header(CONTENT_TYPE, content_type_hdr)
             .body(payload);
         let endpoint_key = endpoint_key_for_url("nextcloud", &self.config.base_url);
         send_checked(

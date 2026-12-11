@@ -696,12 +696,11 @@ fn map_http_status_error(
 }
 
 fn validate_http_api_key(api_key: &str) -> DriverResult<()> {
-    runtime_net::http_util::build_bearer_auth_header(api_key).map_err(|err| {
+    runtime_net::http_util::validate_auth_token("HTTP MTA relay API key", api_key).map_err(|err| {
         DriverError::AuthRequired {
             detail: format!("invalid HTTP MTA relay API key: {err}"),
         }
-    })?;
-    Ok(())
+    })
 }
 
 fn validate_header_value(value: &str, label: &'static str) -> DriverResult<()> {

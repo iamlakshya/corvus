@@ -542,11 +542,11 @@ impl CalendarDriver for CalDavDriver {
         };
         let outbox_url = self.resolve_href(&outbox_href)?;
         let payload = outbound.into_payload();
-        validate_header_value("scheduling method", &payload.method)?;
-        if !payload
-            .method
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        if payload.method.is_empty()
+            || !payload
+                .method
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
         {
             return Err(DriverError::InvalidInput {
                 detail: "invalid iTIP scheduling method token".to_owned(),
@@ -554,9 +554,15 @@ impl CalendarDriver for CalDavDriver {
         }
         let mut recipient_headers = Vec::with_capacity(payload.recipients.len());
         for recipient in &payload.recipients {
+            let trimmed = recipient.trim();
+            if trimmed.is_empty() {
+                return Err(DriverError::InvalidInput {
+                    detail: "invalid header value for Recipient: must not be empty".to_owned(),
+                });
+            }
             recipient_headers.push(validate_header_value(
                 "Recipient",
-                &format!("mailto:{recipient}"),
+                &format!("mailto:{trimmed}"),
             )?);
         }
 

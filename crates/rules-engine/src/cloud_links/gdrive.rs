@@ -105,12 +105,13 @@ impl CloudLinkProvider for GoogleDriveLinkProvider {
             .config
             .transport
             .prepare_request(ctx, Method::POST, &init_url)?;
+        let content_type_hdr = super::validate_content_type_header(content_type)?;
         let authed_init = self
             .config
             .auth
             .apply(init_req)?
             .header(CONTENT_TYPE, "application/json; charset=UTF-8")
-            .header("X-Upload-Content-Type", content_type)
+            .header("X-Upload-Content-Type", content_type_hdr.clone())
             .header("X-Upload-Content-Length", total_len.to_string())
             .body(meta_bytes);
         let endpoint_key = endpoint_key_for_url("gdrive", &self.config.api_base_url);
@@ -144,7 +145,7 @@ impl CloudLinkProvider for GoogleDriveLinkProvider {
                 endpoint_key: &endpoint_key,
                 auth: Some(&self.config.auth),
                 upload_url: &session_url,
-                content_type,
+                content_type: &content_type_hdr,
                 chunk_size_bytes: self.config.chunk_size_bytes,
                 intermediate_status: 308,
                 resource: "gdrive_upload",

@@ -478,3 +478,49 @@ async fn watch_events_handles_broken_pipe_and_caps_sse_line_length() {
     assert!(matches!(err, mailctl::ApiClientError::Transport(_)));
     server.abort();
 }
+
+#[tokio::test]
+async fn auth_set_token_validates_and_recovers_from_corrupt_stored_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    let creds_file = dir.path().join("creds.json");
+    std::fs::write(
+        &creds_file,
+        r#"{"server_url":"not a url","bearer_token":"bad token with space"}"#,
+    )
+    .unwrap();
+
+    // Rejects invalid token with EXIT_USAGE_OR_VALIDATION (2).
+    let bad_cli = Cli::try_parse_from([
+        "mailctl",
+        "--credentials-file",
+        creds_file.to_str().unwrap(),
+        "--url",
+        "https://corvus.example.com",
+        "auth",
+        "set-token",
+        "--bearer-token",
+        "cvk_invalid space",
+    ])
+    .unwrap();
+    let mut out = Vec::new();
+    let err = run_cli(bad_cli, &mut out).await.unwrap_err();
+    assert_eq!(err.exit_code(), mailctl::EXIT_USAGE_OR_VALIDATION);
+
+    // Offline set-token overwrites corrupt stored credentials cleanly without invoking CorvusClient.
+    let fix_cli = Cli::try_parse_from([
+        "mailctl",
+        "--credentials-file",
+        creds_file.to_str().unwrap(),
+        "--url",
+        "https://corvus.example.com",
+        "auth",
+        "set-token",
+        "--bearer-token",
+        "cvk_valid_replacement",
+    ])
+    .unwrap();
+    let mut out = Vec::new();
+    assert_eq!(run_cli(fix_cli, &mut out).await.unwrap(), EXIT_OK);
+    let saved: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(saved["saved"], true);
+}

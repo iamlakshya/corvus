@@ -217,13 +217,10 @@ pub(crate) async fn read_error_snippet(resp: reqwest::Response) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Validates a non-empty HTTP header value, rejecting CR/LF/NUL/control bytes up front.
+/// Validates a non-empty HTTP header value, rejecting control and non-ASCII bytes up front.
 pub(crate) fn validate_header_value(raw: &str, label: &'static str) -> DriverResult<HeaderValue> {
-    http_util::validate_header_value(label, raw).map_err(|err| DriverError::InvalidInput {
+    http_util::build_header_value(label, raw).map_err(|err| DriverError::InvalidInput {
         detail: err.to_string(),
-    })?;
-    HeaderValue::from_str(raw).map_err(|err| DriverError::InvalidInput {
-        detail: format!("invalid {label} header value: {err}"),
     })
 }
 

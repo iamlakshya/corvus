@@ -436,13 +436,10 @@ pub(crate) async fn send_authenticated(
                 detail: format!("invalid contacts HTTP header name '{k}': {err}"),
             }
         })?;
-        http_util::validate_header_value("contacts header", v).map_err(|err| {
+        let val = http_util::build_header_value("contacts header", v).map_err(|err| {
             DriverError::InvalidInput {
-                detail: err.to_string(),
+                detail: format!("invalid contacts HTTP header value for '{k}': {err}"),
             }
-        })?;
-        let val = HeaderValue::from_str(v).map_err(|err| DriverError::InvalidInput {
-            detail: format!("invalid contacts HTTP header value for '{k}': {err}"),
         })?;
         validated_headers.push((name, val));
     }

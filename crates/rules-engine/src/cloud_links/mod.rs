@@ -109,12 +109,22 @@ pub(crate) fn compute_chunks(total_len: usize, chunk_size: usize) -> Vec<(usize,
     chunks
 }
 
+pub(crate) fn validate_content_type_header(
+    content_type: &str,
+) -> DriverResult<reqwest::header::HeaderValue> {
+    runtime_net::http_util::build_header_value("Content-Type", content_type).map_err(|err| {
+        DriverError::InvalidInput {
+            detail: err.to_string(),
+        }
+    })
+}
+
 pub(crate) struct ResumableUploadSpec<'a> {
     pub transport: &'a RulesHttpTransport,
     pub endpoint_key: &'a str,
     pub auth: Option<&'a HttpAuth>,
     pub upload_url: &'a Url,
-    pub content_type: &'a str,
+    pub content_type: &'a reqwest::header::HeaderValue,
     pub chunk_size_bytes: usize,
     pub intermediate_status: u16,
     pub resource: &'static str,
@@ -140,7 +150,7 @@ pub(crate) async fn upload_resumable_chunks<T: DeserializeOwned>(
             Some(auth) => auth.apply(req)?,
             None => req,
         }
-        .header(CONTENT_TYPE, spec.content_type)
+        .header(CONTENT_TYPE, spec.content_type.clone())
         .body(Vec::<u8>::new());
 
         let (status, headers, bytes) = send_bounded(
@@ -175,7 +185,7 @@ pub(crate) async fn upload_resumable_chunks<T: DeserializeOwned>(
             Some(auth) => auth.apply(req)?,
             None => req,
         }
-        .header(CONTENT_TYPE, spec.content_type)
+        .header(CONTENT_TYPE, spec.content_type.clone())
         .header(CONTENT_RANGE, format!("bytes {start}-{end}/{total_len}"))
         .body(payload.slice(*start..=*end));
 

@@ -108,6 +108,7 @@ impl CloudLinkProvider for OneDriveLinkProvider {
         payload: Bytes,
     ) -> DriverResult<CloudShareLink> {
         ctx.check_cancelled()?;
+        let content_type_hdr = super::validate_content_type_header(content_type)?;
         let req = outbound.into_payload();
         let filename = sanitize_filename(&req.filename)?;
         let total_len = payload.len();
@@ -179,7 +180,7 @@ impl CloudLinkProvider for OneDriveLinkProvider {
                 endpoint_key: &endpoint_key,
                 auth: None,
                 upload_url: &upload_url,
-                content_type,
+                content_type: &content_type_hdr,
                 chunk_size_bytes: self.config.chunk_size_bytes,
                 intermediate_status: 202,
                 resource: "onedrive_upload",

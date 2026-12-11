@@ -11,7 +11,7 @@ pub mod jq;
 pub mod oauth;
 
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use clap::CommandFactory;
@@ -69,58 +69,71 @@ impl CliError {
 
 /// Executes a parsed [`Cli`] command, writing formatted (and optionally `--jq` filtered) output to `out`.
 pub async fn run_cli(cli: Cli, out: &mut dyn Write) -> Result<u8, CliError> {
-    let creds_path = cli
-        .credentials_file
-        .clone()
-        .unwrap_or_else(default_credentials_path);
+    let Cli {
+        url,
+        token,
+        token_file,
+        credentials_file,
+        output,
+        jq,
+        command,
+    } = cli;
+    let creds_path = credentials_file.unwrap_or_else(default_credentials_path);
 
-    if let Command::Completion { shell } = cli.command {
+    if let Command::Completion { shell } = command {
         let mut cmd = Cli::command();
         generate(shell, &mut cmd, "mailctl", out);
         return Ok(EXIT_OK);
     }
 
-    let (resolved_url, resolved_token) = resolve_connection(&cli, &creds_path)?;
-    let client = CorvusClient::new(resolved_url.clone(), resolved_token.clone())?;
-
-    if let Command::Events {
-        action:
-            EventsCommand::Watch {
-                after_seq,
-                account,
-                event_types,
-                max_events,
-            },
-    } = cli.command
-    {
-        let _ = client
-            .watch_events(
-                after_seq,
-                account.as_deref(),
-                event_types.as_deref(),
-                max_events,
-                out,
+    let value = match command {
+        Command::Auth {
+            action: action @ (AuthCommand::SetToken { .. } | AuthCommand::Login { .. }),
+        } => {
+            handle_offline_auth(
+                action,
+                &url,
+                token.as_deref(),
+                token_file.as_deref(),
+                &creds_path,
             )
-            .await?;
-        return Ok(EXIT_OK);
-    }
+            .await?
+        }
+        command => {
+            let (resolved_url, resolved_token) =
+                resolve_connection(&url, token.as_deref(), token_file.as_deref(), &creds_path)?;
+            let client = CorvusClient::new(resolved_url, resolved_token)?;
 
-    let fallback_token = cli.token.clone();
-    let fallback_token_file = cli.token_file.clone();
-    let value = dispatch_command(
-        cli.command,
-        &client,
-        &resolved_url,
-        &creds_path,
-        fallback_token,
-        fallback_token_file,
-    )
-    .await?;
-    let projected = match cli.jq.as_deref() {
+            if let Command::Events {
+                action:
+                    EventsCommand::Watch {
+                        after_seq,
+                        account,
+                        event_types,
+                        max_events,
+                    },
+            } = command
+            {
+                let _ = client
+                    .watch_events(
+                        after_seq,
+                        account.as_deref(),
+                        event_types.as_deref(),
+                        max_events,
+                        out,
+                    )
+                    .await?;
+                return Ok(EXIT_OK);
+            }
+
+            dispatch_command(command, &client).await?
+        }
+    };
+    let projected = match jq.as_deref() {
         Some(expr) => eval_jq(expr, &value)?,
         None => vec![value],
     };
-    let rendered = render_values(&projected, cli.output)?;
+    let rendered = render_values(&projected, output)?;
     match out
         .write_all(rendered.as_bytes())
         .and_then(|()| out.flush())
@@ -131,26 +144,14 @@ pub async fn run_cli(cli: Cli, out: &mut dyn Write) -> Result<u8, CliError> {
     }
 }
 
-async fn dispatch_command(
-    command: Command,
-    client: &CorvusClient,
-    resolved_url: &str,
-    creds_path: &Path,
-    fallback_token: Option<String>,
-    fallback_token_file: Option<PathBuf>,
-) -> Result<Value, CliError> {
+async fn dispatch_command(command: Command, client: &CorvusClient) -> Result<Value, CliError> {
     match command {
-        Command::Auth { action } => {
-            handle_auth(
-                action,
-                client,
-                resolved_url,
-                creds_path,
-                fallback_token,
-                fallback_token_file,
-            )
-            .await
-        }
+        Command::Auth {
+            action: AuthCommand::Whoami,
+        } => Ok(client
+            .request_json(Method::GET, "/v1/capabilities", None, None)
+            .await?),
+        Command::Auth { .. } => Ok(Value::Null),
         Command::Status => {
             let healthz = client
                 .request_json(Method::GET, "/healthz", None, None)
@@ -187,24 +188,20 @@ async fn dispatch_command(
     }
 }
 
-async fn handle_auth(
+async fn handle_offline_auth(
     action: AuthCommand,
-    client: &CorvusClient,
-    resolved_url: &str,
+    cli_url: &str,
+    cli_token: Option<&str>,
+    cli_token_file: Option<&Path>,
     creds_path: &Path,
-    fallback_token: Option<String>,
-    fallback_token_file: Option<PathBuf>,
 ) -> Result<Value, CliError> {
     match action {
-        AuthCommand::Whoami => Ok(client
-            .request_json(Method::GET, "/v1/capabilities", None, None)
-            .await?),
+        AuthCommand::Whoami => Ok(Value::Null),
         AuthCommand::SetToken { bearer_token } => {
             let raw = bearer_token
-                .or(fallback_token)
+                .or_else(|| cli_token.map(ToOwned::to_owned))
                 .or_else(|| {
-                    fallback_token_file
-                        .as_ref()
+                    cli_token_file
                         .and_then(|p| std::fs::read_to_string(p).ok())
                         .map(|s| s.trim().to_owned())
                 })
@@ -215,10 +212,27 @@ async fn handle_auth(
                     )
                 })?;
 
+            runtime_net::http_util::validate_auth_token("bearer token", &raw)
+                .map_err(|err| CliError::Usage(err.to_string()))?;
+
+            let stored_url = load_credentials(creds_path)
+                .ok()
+                .flatten()
+                .and_then(|c| c.server_url)
+                .filter(|u| !u.is_empty());
+            let candidate_url = if cli_url != "http://127.0.0.1:8080" {
+                cli_url.to_owned()
+            } else {
+                stored_url.unwrap_or_else(|| cli_url.to_owned())
+            };
+            let parsed_url = runtime_net::http_util::parse_http_base_url(candidate_url.trim())
+                .map_err(|err| CliError::Usage(err.to_string()))?;
+            let resolved_url = parsed_url.as_str().trim_end_matches('/').to_owned();
+
             save_credentials(
                 creds_path,
                 &StoredCredentials {
-                    server_url: Some(resolved_url.to_owned()),
+                    server_url: Some(resolved_url.clone()),
                     bearer_token: Some(raw),
                 },
             )?;
@@ -632,20 +646,25 @@ fn build_path_with_query(path: &str, params: &[(&str, Option<&str>)]) -> String 
     }
 }
 
-fn resolve_connection(cli: &Cli, creds_path: &Path) -> Result<(String, Option<String>), CliError> {
+fn resolve_connection(
+    cli_url: &str,
+    cli_token: Option<&str>,
+    cli_token_file: Option<&Path>,
+    creds_path: &Path,
+) -> Result<(String, Option<String>), CliError> {
     let saved = load_credentials(creds_path)?;
-    let url = if cli.url != "http://127.0.0.1:8080" {
-        cli.url.clone()
+    let url = if cli_url != "http://127.0.0.1:8080" {
+        cli_url.to_owned()
     } else {
         saved
             .as_ref()
             .and_then(|c| c.server_url.clone())
-            .unwrap_or_else(|| cli.url.clone())
+            .unwrap_or_else(|| cli_url.to_owned())
     };
 
-    let token = if let Some(tok) = &cli.token {
-        Some(tok.clone())
-    } else if let Some(path) = &cli.token_file {
+    let token = if let Some(tok) = cli_token {
+        Some(tok.to_owned())
+    } else if let Some(path) = cli_token_file {
         let content = std::fs::read_to_string(path)?;
         let trimmed = content.trim().to_owned();
         (!trimmed.is_empty()).then_some(trimmed)
