@@ -71,27 +71,27 @@ impl std::fmt::Debug for FilesAuth {
 }
 
 impl FilesAuth {
-    /// Produces the HTTP `Authorization` header value (if configured) and optional raw OAuth token
-    /// for single-flight 401 refresh.
+    /// Produces the sensitive HTTP `Authorization` header value (if configured) and optional raw
+    /// OAuth token for single-flight 401 refresh.
     pub(crate) async fn build_header(&self) -> DriverResult<Option<(HeaderValue, Option<String>)>> {
-        let (raw, oauth_token) = match self {
-            Self::None => return Ok(None),
-            Self::Bearer(token) => (
-                http_util::build_bearer_auth_header(token).map_err(|err| {
+        match self {
+            Self::None => Ok(None),
+            Self::Bearer(token) => {
+                let value = http_util::build_bearer_auth_header_value(token).map_err(|err| {
                     DriverError::InvalidInput {
                         detail: err.to_string(),
                     }
-                })?,
-                None,
-            ),
-            Self::Basic { username, password } => (
-                http_util::build_basic_auth_header(username, password).map_err(|err| {
-                    DriverError::InvalidInput {
+                })?;
+                Ok(Some((value, None)))
+            }
+            Self::Basic { username, password } => {
+                let value = http_util::build_basic_auth_header_value(username, password).map_err(
+                    |err| DriverError::InvalidInput {
                         detail: err.to_string(),
-                    }
-                })?,
-                None,
-            ),
+                    },
+                )?;
+                Ok(Some((value, None)))
+            }
             Self::OAuth {
                 broker,
                 account_key,
@@ -101,18 +101,14 @@ impl FilesAuth {
                     .get_access_token(account_key, audience_key)
                     .await
                     .map_err(DriverError::from)?;
-                let header = http_util::build_bearer_auth_header(&token).map_err(|err| {
+                let value = http_util::build_bearer_auth_header_value(&token).map_err(|err| {
                     DriverError::InvalidInput {
                         detail: err.to_string(),
                     }
                 })?;
-                (header, Some(token))
+                Ok(Some((value, Some(token))))
             }
-        };
-        let value = HeaderValue::from_str(&raw).map_err(|err| DriverError::InvalidInput {
-            detail: format!("invalid Authorization header value: {err}"),
-        })?;
-        Ok(Some((value, oauth_token)))
+        }
     }
 }
 
@@ -457,6 +453,29 @@ pub fn map_http_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use runtime_net::NetError;
+
+    struct StaticOAuthProvider;
+
+    #[async_trait]
+    impl FilesTokenProvider for StaticOAuthProvider {
+        async fn get_access_token(
+            &self,
+            _account_key: &str,
+            _audience_key: &str,
+        ) -> Result<String, NetError> {
+            Ok("files_oauth_tok".to_owned())
+        }
+
+        async fn refresh_after_rejection(
+            &self,
+            _account_key: &str,
+            _audience_key: &str,
+            _rejected_token: &str,
+        ) -> Result<String, NetError> {
+            Ok("files_oauth_refreshed".to_owned())
+        }
+    }
 
     #[tokio::test]
     async fn files_auth_basic_enforces_rfc7617_and_rejects_control_chars() {
@@ -469,8 +488,39 @@ mod tests {
             .await
             .expect("valid basic auth")
             .expect("header present");
+        assert!(hdr.is_sensitive());
         assert!(hdr.to_str().expect("ascii header").starts_with("Basic "));
         assert!(oauth.is_none());
+
+        let bearer = FilesAuth::Bearer("tok_files".to_owned());
+        let (bearer_hdr, bearer_oauth) = bearer
+            .build_header()
+            .await
+            .expect("valid bearer auth")
+            .expect("header present");
+        assert!(bearer_hdr.is_sensitive());
+        assert_eq!(
+            bearer_hdr.to_str().expect("ascii header"),
+            "Bearer tok_files"
+        );
+        assert!(bearer_oauth.is_none());
+
+        let oauth_auth = FilesAuth::OAuth {
+            broker: Arc::new(StaticOAuthProvider),
+            account_key: "acct".to_owned(),
+            audience_key: "aud".to_owned(),
+        };
+        let (oauth_hdr, tok) = oauth_auth
+            .build_header()
+            .await
+            .expect("valid oauth auth")
+            .expect("header present");
+        assert!(oauth_hdr.is_sensitive());
+        assert_eq!(
+            oauth_hdr.to_str().expect("ascii header"),
+            "Bearer files_oauth_tok"
+        );
+        assert_eq!(tok.as_deref(), Some("files_oauth_tok"));
 
         for (user, pass) in [
             ("", "pass"),

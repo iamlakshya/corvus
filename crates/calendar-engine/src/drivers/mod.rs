@@ -14,7 +14,7 @@ pub mod jmap_cal;
 
 use core_model::{AccountId, CalendarId, EventId};
 use engine::{DriverCtx, DriverError, DriverResult};
-use reqwest::header::{AUTHORIZATION, HeaderValue};
+use reqwest::header::AUTHORIZATION;
 use reqwest::{Method, StatusCode};
 use runtime_net::http_util::{self, HttpUtilError};
 use sha2::{Digest, Sha256};
@@ -83,29 +83,23 @@ impl HttpTransport {
     }
 }
 
-/// Validates and attaches an RFC 7617 HTTP Basic `Authorization` header.
+/// Validates and attaches a sensitive RFC 7617 HTTP Basic `Authorization` header.
 pub(crate) fn apply_basic_auth(
     req: reqwest::RequestBuilder,
     username: &str,
     password: &str,
 ) -> DriverResult<reqwest::RequestBuilder> {
-    let raw =
-        http_util::build_basic_auth_header(username, password).map_err(map_http_util_error)?;
-    let val = HeaderValue::from_str(&raw).map_err(|err| DriverError::InvalidInput {
-        detail: format!("invalid Authorization header value: {err}"),
-    })?;
+    let val = http_util::build_basic_auth_header_value(username, password)
+        .map_err(map_http_util_error)?;
     Ok(req.header(AUTHORIZATION, val))
 }
 
-/// Validates and attaches an HTTP Bearer `Authorization` header.
+/// Validates and attaches a sensitive HTTP Bearer `Authorization` header.
 pub(crate) fn apply_bearer_auth(
     req: reqwest::RequestBuilder,
     token: &str,
 ) -> DriverResult<reqwest::RequestBuilder> {
-    let raw = http_util::build_bearer_auth_header(token).map_err(map_http_util_error)?;
-    let val = HeaderValue::from_str(&raw).map_err(|err| DriverError::InvalidInput {
-        detail: format!("invalid Authorization header value: {err}"),
-    })?;
+    let val = http_util::build_bearer_auth_header_value(token).map_err(map_http_util_error)?;
     Ok(req.header(AUTHORIZATION, val))
 }
 
@@ -381,5 +375,37 @@ pub fn body_snippet(bytes: &[u8]) -> String {
         "empty response body".to_owned()
     } else {
         trimmed.chars().take(256).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auth_helpers_mark_authorization_header_sensitive() {
+        let client = reqwest::Client::new();
+
+        let basic_req = apply_basic_auth(client.get("https://example.com/"), "alice", "s3cr3t")
+            .expect("valid basic auth")
+            .build()
+            .expect("build basic request");
+        let basic_hdr = basic_req
+            .headers()
+            .get(AUTHORIZATION)
+            .expect("Authorization header present");
+        assert!(basic_hdr.is_sensitive());
+        assert!(basic_hdr.to_str().unwrap().starts_with("Basic "));
+
+        let bearer_req = apply_bearer_auth(client.get("https://example.com/"), "tok_123")
+            .expect("valid bearer auth")
+            .build()
+            .expect("build bearer request");
+        let bearer_hdr = bearer_req
+            .headers()
+            .get(AUTHORIZATION)
+            .expect("Authorization header present");
+        assert!(bearer_hdr.is_sensitive());
+        assert_eq!(bearer_hdr.to_str().unwrap(), "Bearer tok_123");
     }
 }

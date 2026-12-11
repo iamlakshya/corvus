@@ -602,15 +602,9 @@ impl WebDavFilesDriver {
                     let _ = breaker.record_auth_refusal();
                     DriverError::from(err)
                 })?;
-            let retry_raw =
-                runtime_net::http_util::build_bearer_auth_header(&refreshed).map_err(|err| {
-                    DriverError::InvalidInput {
-                        detail: format!("invalid refreshed Bearer header: {err}"),
-                    }
-                })?;
-            let retry_hdr =
-                HeaderValue::from_str(&retry_raw).map_err(|e| DriverError::InvalidInput {
-                    detail: format!("invalid refreshed Bearer header: {e}"),
+            let retry_hdr = runtime_net::http_util::build_bearer_auth_header_value(&refreshed)
+                .map_err(|err| DriverError::InvalidInput {
+                    detail: format!("invalid refreshed Bearer header: {err}"),
                 })?;
             let retry_req = configure(
                 self.transport

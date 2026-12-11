@@ -86,16 +86,16 @@ impl std::fmt::Debug for ContactsAuth {
 
 impl ContactsAuth {
     pub(crate) async fn authorization_header(&self) -> DriverResult<(HeaderValue, Option<String>)> {
-        let (raw, oauth_token) = match self {
-            Self::Bearer(tok) => (
-                http_util::build_bearer_auth_header(tok).map_err(map_http_util_error)?,
+        match self {
+            Self::Bearer(tok) => Ok((
+                http_util::build_bearer_auth_header_value(tok).map_err(map_http_util_error)?,
                 None,
-            ),
-            Self::Basic { username, password } => (
-                http_util::build_basic_auth_header(username, password)
+            )),
+            Self::Basic { username, password } => Ok((
+                http_util::build_basic_auth_header_value(username, password)
                     .map_err(map_http_util_error)?,
                 None,
-            ),
+            )),
             Self::OAuth {
                 broker,
                 account_key,
@@ -106,14 +106,10 @@ impl ContactsAuth {
                     .await
                     .map_err(DriverError::from)?;
                 let header =
-                    http_util::build_bearer_auth_header(&tok).map_err(map_http_util_error)?;
-                (header, Some(tok))
+                    http_util::build_bearer_auth_header_value(&tok).map_err(map_http_util_error)?;
+                Ok((header, Some(tok)))
             }
-        };
-        let header = HeaderValue::from_str(&raw).map_err(|err| DriverError::InvalidInput {
-            detail: format!("invalid Authorization header value: {err}"),
-        })?;
-        Ok((header, oauth_token))
+        }
     }
 
     pub(crate) async fn refresh_oauth(&self, rejected_token: &str) -> DriverResult<HeaderValue> {
@@ -127,11 +123,7 @@ impl ContactsAuth {
                     .refresh_after_rejection(account_key, audience_key, rejected_token)
                     .await
                     .map_err(DriverError::from)?;
-                let raw =
-                    http_util::build_bearer_auth_header(&fresh).map_err(map_http_util_error)?;
-                HeaderValue::from_str(&raw).map_err(|err| DriverError::InvalidInput {
-                    detail: format!("invalid refreshed Authorization header: {err}"),
-                })
+                http_util::build_bearer_auth_header_value(&fresh).map_err(map_http_util_error)
             }
             _ => Err(DriverError::AuthRequired {
                 detail: "upstream rejected credentials with 401 Unauthorized".to_owned(),
@@ -485,6 +477,30 @@ pub(crate) async fn send_authenticated(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use async_trait::async_trait;
+    use runtime_net::NetError;
+
+    struct StaticOAuthProvider;
+
+    #[async_trait]
+    impl ContactsTokenProvider for StaticOAuthProvider {
+        async fn get_access_token(
+            &self,
+            _account_key: &str,
+            _audience_key: &str,
+        ) -> Result<String, NetError> {
+            Ok("initial_tok".to_owned())
+        }
+
+        async fn refresh_after_rejection(
+            &self,
+            _account_key: &str,
+            _audience_key: &str,
+            _rejected_token: &str,
+        ) -> Result<String, NetError> {
+            Ok("refreshed_tok".to_owned())
+        }
+    }
 
     #[tokio::test]
     async fn contacts_auth_basic_enforces_rfc7617_and_rejects_control_chars() {
@@ -493,8 +509,29 @@ mod tests {
             password: "secret:with:colon".to_owned(),
         };
         let (hdr, oauth) = valid.authorization_header().await.unwrap();
+        assert!(hdr.is_sensitive());
         assert!(hdr.to_str().unwrap().starts_with("Basic "));
         assert!(oauth.is_none());
+
+        let bearer = ContactsAuth::Bearer("tok_valid".to_owned());
+        let (bearer_hdr, bearer_oauth) = bearer.authorization_header().await.unwrap();
+        assert!(bearer_hdr.is_sensitive());
+        assert_eq!(bearer_hdr.to_str().unwrap(), "Bearer tok_valid");
+        assert!(bearer_oauth.is_none());
+
+        let oauth_auth = ContactsAuth::OAuth {
+            broker: Arc::new(StaticOAuthProvider),
+            account_key: "acct".to_owned(),
+            audience_key: "aud".to_owned(),
+        };
+        let (oauth_hdr, tok) = oauth_auth.authorization_header().await.unwrap();
+        assert!(oauth_hdr.is_sensitive());
+        assert_eq!(oauth_hdr.to_str().unwrap(), "Bearer initial_tok");
+        assert_eq!(tok.as_deref(), Some("initial_tok"));
+
+        let refreshed_hdr = oauth_auth.refresh_oauth("initial_tok").await.unwrap();
+        assert!(refreshed_hdr.is_sensitive());
+        assert_eq!(refreshed_hdr.to_str().unwrap(), "Bearer refreshed_tok");
 
         for (user, pass) in [
             ("", "pass"),
