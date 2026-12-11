@@ -70,7 +70,7 @@ sequenceDiagram
     Gate->>Store: reserve idempotency key, check rate caps & RFC 3834
     alt SendMode::ApprovalQueue
         Gate->>Store: store MIME blob & open ApprovalRequest
-        Gate-->>Caller: 202 PendingApproval
+        Gate-->>Caller: 200 approval_required
         Caller->>WS: approve_send (must be a distinct principal)
         WS->>Gate: mint VerifiedOutbound
     else SendMode::Autonomous
@@ -82,7 +82,7 @@ sequenceDiagram
         WS->>Store: park MaybeSent + audit record
     else accepted
         Driver-->>WS: receipt (or JMAP HOLDFOR id)
-        WS->>Store: complete idempotency, append 7d undo audit & outbox event
+        WS->>Store: complete idempotency & emit message.sent outbox event
     end
 ```
 
@@ -90,8 +90,8 @@ Presets can be changed live via `PUT /v1/policy` or `mailctl policy set`:
 
 | Preset | Read | Triage & drafts | Outbound send | Admin |
 | --- | --- | --- | --- | --- |
-| `full` | Yes | Yes | Yes | Yes |
-| `standard` (default) | Yes | Yes | Subject to `SendMode` | Account-scoped |
+| `full` | Yes | Yes | Subject to `SendMode` | Yes |
+| `standard` (default) | Yes | Yes | Subject to `SendMode` | No (opt-in) |
 | `triage_and_draft` | Yes | Yes | No | No |
 | `triage_only` | Yes | Triage only | No | No |
 | `read_only` | Yes | No | No | No |

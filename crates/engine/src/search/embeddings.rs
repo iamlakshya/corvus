@@ -8,7 +8,6 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use core_model::CorvusError;
-use reqwest::header::HeaderValue;
 use runtime_net::EndpointRuntime;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -181,13 +180,14 @@ impl EmbeddingHttpTransport for RuntimeNetEmbeddingTransport {
         if let Some(token) = bearer_token
             && !token.is_empty()
         {
-            let mut auth_val = HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| {
-                CorvusError::Validation {
-                    code: "embeddings.invalid_api_key".to_owned(),
-                    detail: "embedding API key contains invalid HTTP header characters".to_owned(),
-                }
-            })?;
-            auth_val.set_sensitive(true);
+            let auth_val =
+                runtime_net::http_util::build_bearer_auth_header_value(token).map_err(|_| {
+                    CorvusError::Validation {
+                        code: "embeddings.invalid_api_key".to_owned(),
+                        detail: "embedding API key contains invalid HTTP header characters"
+                            .to_owned(),
+                    }
+                })?;
             req = req.header(reqwest::header::AUTHORIZATION, auth_val);
         }
         let body_bytes = serde_json::to_vec(payload).map_err(|err| CorvusError::Internal {
@@ -276,7 +276,7 @@ impl OpenAiCompatibleEmbedder {
         }
         if let Some(ref key) = config.api_key
             && !key.is_empty()
-            && HeaderValue::from_str(&format!("Bearer {key}")).is_err()
+            && runtime_net::http_util::build_bearer_auth_header_value(key).is_err()
         {
             return Err(CorvusError::Validation {
                 code: "embeddings.invalid_api_key".to_owned(),

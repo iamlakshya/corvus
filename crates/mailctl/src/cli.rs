@@ -8,7 +8,7 @@ use clap_complete::Shell;
 use crate::format::OutputFormat;
 
 /// Corvus operator & automation CLI (`mailctl`).
-#[derive(Debug, Parser)]
+#[derive(Parser)]
 #[command(
     name = "mailctl",
     version,
@@ -46,6 +46,20 @@ pub struct Cli {
 
     #[command(subcommand)]
     pub command: Command,
+}
+
+impl std::fmt::Debug for Cli {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Cli")
+            .field("url", &self.url)
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .field("token_file", &self.token_file)
+            .field("credentials_file", &self.credentials_file)
+            .field("output", &self.output)
+            .field("jq", &self.jq)
+            .field("command", &self.command)
+            .finish()
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -103,7 +117,7 @@ pub enum OAuthMode {
     Headless,
 }
 
-#[derive(Debug, Subcommand)]
+#[derive(Subcommand)]
 pub enum AuthCommand {
     /// Run a 3-path PKCE OAuth helper (`loopback`, `manual`, or `headless`).
     Login {
@@ -135,6 +149,38 @@ pub enum AuthCommand {
     },
     /// Display caller principal identity and effective capabilities (`GET /v1/capabilities`).
     Whoami,
+}
+
+impl std::fmt::Debug for AuthCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Login {
+                mode,
+                auth_endpoint,
+                client_id,
+                redirect_uri,
+                scopes,
+                callback_url,
+                expected_state,
+                timeout_secs,
+            } => f
+                .debug_struct("Login")
+                .field("mode", mode)
+                .field("auth_endpoint", auth_endpoint)
+                .field("client_id", client_id)
+                .field("redirect_uri", redirect_uri)
+                .field("scopes", scopes)
+                .field("callback_url", &callback_url.as_ref().map(|_| "[REDACTED]"))
+                .field("expected_state", expected_state)
+                .field("timeout_secs", timeout_secs)
+                .finish(),
+            Self::SetToken { bearer_token } => f
+                .debug_struct("SetToken")
+                .field("bearer_token", &bearer_token.as_ref().map(|_| "[REDACTED]"))
+                .finish(),
+            Self::Whoami => f.write_str("Whoami"),
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]

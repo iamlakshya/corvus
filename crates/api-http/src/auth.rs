@@ -149,7 +149,11 @@ fn is_valid_bearer_token(candidate: &str) -> bool {
 }
 
 fn extract_bearer_token(parts: &Parts) -> Option<String> {
-    if let Some(header_val) = parts.headers.get(AUTHORIZATION) {
+    let mut auth_headers = parts.headers.get_all(AUTHORIZATION).iter();
+    if let Some(header_val) = auth_headers.next() {
+        if auth_headers.next().is_some() {
+            return None;
+        }
         let text = header_val.to_str().ok()?;
         let mut split = text.splitn(2, char::is_whitespace);
         let scheme = split.next()?;
@@ -161,19 +165,58 @@ fn extract_bearer_token(parts: &Parts) -> Option<String> {
     }
 
     // Browser SSE (`EventSource`) and WebSocket clients cannot attach custom Authorization
-    // headers; allow `?access_token=<token>` strictly on streaming endpoints.
+    // headers; allow a single `?access_token=<token>` strictly on streaming endpoints.
     let path = parts.uri.path();
     if matches!(path, "/v1/events/stream" | "/v1/ws")
         && let Some(query) = parts.uri.query()
     {
+        let mut found: Option<&str> = None;
         for pair in query.split('&') {
             if let Some((k, v)) = pair.split_once('=')
                 && k == "access_token"
             {
-                return is_valid_bearer_token(v).then(|| v.to_owned());
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(v);
             }
         }
+        return found.and_then(|v| is_valid_bearer_token(v).then(|| v.to_owned()));
     }
 
     None
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod auth_extract_tests {
+    use axum::http::Request;
+
+    use super::extract_bearer_token;
+
+    #[test]
+    fn rejects_duplicate_authorization_headers_and_duplicate_query_tokens() {
+        let req = Request::builder()
+            .uri("/v1/messages")
+            .header("authorization", "Bearer cvk_first")
+            .header("authorization", "Bearer cvk_second")
+            .body(())
+            .unwrap();
+        let (parts, ()) = req.into_parts();
+        assert_eq!(extract_bearer_token(&parts), None);
+
+        let dup_query = Request::builder()
+            .uri("/v1/events/stream?access_token=cvk_first&access_token=cvk_second")
+            .body(())
+            .unwrap();
+        let (parts, ()) = dup_query.into_parts();
+        assert_eq!(extract_bearer_token(&parts), None);
+
+        let single_query = Request::builder()
+            .uri("/v1/events/stream?access_token=cvk_only")
+            .body(())
+            .unwrap();
+        let (parts, ()) = single_query.into_parts();
+        assert_eq!(extract_bearer_token(&parts).as_deref(), Some("cvk_only"));
+    }
 }

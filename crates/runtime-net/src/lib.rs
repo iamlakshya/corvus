@@ -24,7 +24,8 @@ pub use autoconfig::{
 };
 pub use error::NetError;
 pub use http_util::{
-    HttpUtilError, build_basic_auth_header, build_bearer_auth_header, encode_path_segment,
+    HttpUtilError, build_basic_auth_header, build_basic_auth_header_value,
+    build_bearer_auth_header, build_bearer_auth_header_value, encode_path_segment,
     parse_http_base_url, read_bounded_bytes, read_truncated_bytes, strip_control_chars,
     validate_header_value, validate_http_url, validate_path_segment, validate_same_origin,
 };

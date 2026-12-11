@@ -315,7 +315,8 @@ pub fn build_xoauth2_initial_response(user: &str, access_token: &str) -> Result<
 }
 
 fn contains_forbidden_xoauth2_byte(s: &str) -> bool {
-    s.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0x01)
+    s.bytes()
+        .any(|b| b == 0x00 || b == b'\r' || b == b'\n' || b == 0x01)
 }
 
 /// Standard OAuth 2.0 JSON token endpoint response payload.
@@ -779,5 +780,12 @@ mod debug_redaction_tests {
         assert!(!cb_dbg.contains("oauth-secret-code"));
         assert!(cb_dbg.contains("csrf-state"));
         assert!(cb_dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn xoauth2_rejects_nul_bytes_in_user_or_token() {
+        assert!(build_xoauth2_raw_bytes("user\0evil", "tok").is_err());
+        assert!(build_xoauth2_raw_bytes("user@example.com", "tok\0evil").is_err());
+        assert!(build_xoauth2_initial_response("user@example.com", "tok\0evil").is_err());
     }
 }

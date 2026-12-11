@@ -271,16 +271,48 @@ pub fn build_bearer_auth_header(token: &str) -> Result<String, HttpUtilError> {
             detail: "must not be empty".to_owned(),
         });
     }
-    if token
-        .bytes()
-        .any(|b| b <= 0x20 || b == 0x7f || b.is_ascii_whitespace())
-    {
+    if token.bytes().any(|b| b <= 0x20 || b == 0x7f) {
         return Err(HttpUtilError::InvalidHeaderValue {
             label: "bearer token",
             detail: "whitespace and control characters are forbidden".to_owned(),
         });
     }
     Ok(format!("Bearer {token}"))
+}
+
+/// Validates and constructs a sensitive RFC 7617 HTTP Basic `Authorization`
+/// [`reqwest::header::HeaderValue`] (marked `set_sensitive(true)` so debug
+/// dumps of `HeaderMap` mask the credentials).
+pub fn build_basic_auth_header_value(
+    username: &str,
+    password: &str,
+) -> Result<reqwest::header::HeaderValue, HttpUtilError> {
+    let raw = build_basic_auth_header(username, password)?;
+    let mut val = reqwest::header::HeaderValue::from_str(&raw).map_err(|e| {
+        HttpUtilError::InvalidHeaderValue {
+            label: "basic auth header",
+            detail: e.to_string(),
+        }
+    })?;
+    val.set_sensitive(true);
+    Ok(val)
+}
+
+/// Validates and constructs a sensitive HTTP Bearer `Authorization`
+/// [`reqwest::header::HeaderValue`] (marked `set_sensitive(true)` so debug
+/// dumps of `HeaderMap` mask the token).
+pub fn build_bearer_auth_header_value(
+    token: &str,
+) -> Result<reqwest::header::HeaderValue, HttpUtilError> {
+    let raw = build_bearer_auth_header(token)?;
+    let mut val = reqwest::header::HeaderValue::from_str(&raw).map_err(|e| {
+        HttpUtilError::InvalidHeaderValue {
+            label: "bearer auth header",
+            detail: e.to_string(),
+        }
+    })?;
+    val.set_sensitive(true);
+    Ok(val)
 }
 
 /// Strips ASCII control characters (`< 0x20` or `0x7f`) from untrusted strings.
@@ -421,5 +453,10 @@ mod tests {
         assert!(build_bearer_auth_header("").is_err());
         assert!(build_bearer_auth_header("tok 123").is_err());
         assert!(build_bearer_auth_header("tok\r\nX: 1").is_err());
+
+        let basic_val = build_basic_auth_header_value("alice", "s3cr3t").unwrap();
+        assert!(basic_val.is_sensitive());
+        let bearer_val = build_bearer_auth_header_value("tok_123").unwrap();
+        assert!(bearer_val.is_sensitive());
     }
 }
