@@ -15,6 +15,7 @@ on:
       - "docs/**"
       - "LICENSE-*"
       - ".gitignore"
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -31,58 +32,81 @@ env:
 
 jobs:
   ci:
-    name: Check & Test (SQLite + PostgreSQL 17)
+    name: Affected Graph Check & Test
     runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: pgvector/pgvector:pg17
-        env:
-          POSTGRES_USER: corvus
-          POSTGRES_PASSWORD: corvus_ci_password
-          POSTGRES_DB: corvus_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd="pg_isready -U corvus -d corvus_test"
-          --health-interval=5s
-          --health-timeout=5s
-          --health-retries=10
     steps:
       - uses: actions/checkout@v7
-
-      - name: Enforce <1,000 LOC Rust file ceiling
-        run: ./scripts/check_file_lengths.sh --max-lines 999
+        with:
+          fetch-depth: 0
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
 
+      - name: Compute affected crate graph
+        id: affected
+        env:
+          BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          python3 scripts/affected_crates.py --base "$BASE_SHA" --head HEAD
+
+      - name: Enforce <1,000 LOC ceiling & rustfmt
+        if: steps.affected.outputs.mode != 'none'
+        run: |
+          ./scripts/check_file_lengths.sh --max-lines 999
+          cargo fmt --all -- --check
+
       - name: Cache Cargo registry & target
+        if: steps.affected.outputs.mode != 'none'
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: ci
 
-      - name: Install cargo-deny & cargo-nextest
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-deny,nextest
+      - name: Install cargo-nextest
+        if: steps.affected.outputs.mode != 'none'
+        uses: taiki-e/install-action@nextest
 
-      - name: Format & dependency policy
-        run: |
-          cargo fmt --all -- --check
-          cargo deny check
+      - name: Install & run cargo-deny (manifest changes only)
+        if: steps.affected.outputs.run_deny == 'true'
+        uses: taiki-e/install-action@cargo-deny
 
-      - name: Clippy & rustdoc
+      - name: Dependency policy check
+        if: steps.affected.outputs.run_deny == 'true'
+        run: cargo deny check
+
+      - name: Clippy & rustdoc (affected crates)
+        if: steps.affected.outputs.mode != 'none'
         env:
+          CARGO_ARGS: ${{ steps.affected.outputs.cargo_args }}
           RUSTDOCFLAGS: "-D warnings"
         run: |
-          cargo clippy --workspace --all-targets --all-features -- -D warnings
-          cargo doc --workspace --no-deps
+          cargo clippy $CARGO_ARGS --all-targets --all-features -- -D warnings
+          cargo doc $CARGO_ARGS --no-deps
 
-      - name: Run workspace test suite (SQLite + live PostgreSQL 17)
+      - name: Run unit & integration tests (affected crates)
+        if: steps.affected.outputs.mode != 'none'
+        env:
+          CARGO_ARGS: ${{ steps.affected.outputs.cargo_args }}
+        run: cargo nextest run $CARGO_ARGS --all-features --no-tests=pass
+
+      - name: Run live PostgreSQL 17 conformance suite (when storage-postgres is affected)
+        if: steps.affected.outputs.run_pg == 'true'
         env:
           TEST_POSTGRES_URL: postgres://corvus:corvus_ci_password@127.0.0.1:5432/corvus_test
         run: |
-          cargo nextest run --workspace --all-features --no-tests=pass
+          trap 'docker rm -f corvus-ci-pg >/dev/null 2>&1 || true' EXIT
+          docker run -d --rm --name corvus-ci-pg \
+            -e POSTGRES_USER=corvus \
+            -e POSTGRES_PASSWORD=corvus_ci_password \
+            -e POSTGRES_DB=corvus_test \
+            -p 127.0.0.1:5432:5432 \
+            pgvector/pgvector:pg17
+          for i in $(seq 1 30); do
+            if docker exec corvus-ci-pg pg_isready -U corvus -d corvus_test >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          docker exec corvus-ci-pg pg_isready -U corvus -d corvus_test
           cargo nextest run -p storage-postgres --all-features --run-ignored ignored-only --test-threads=1
