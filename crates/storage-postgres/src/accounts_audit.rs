@@ -355,7 +355,7 @@ pub(crate) async fn mark_audit_undone(
     undone_at: DateTime<Utc>,
 ) -> StorageResult<bool> {
     let res = sqlx::query(
-        "UPDATE principal_audit_log SET undone_at = $2 WHERE id = $1 AND undone_at IS NULL",
+        "UPDATE principal_audit_log SET undone_at = $2 WHERE id = $1 AND undoable = TRUE AND undone_at IS NULL",
     )
     .bind(id.as_uuid())
     .bind(undone_at)

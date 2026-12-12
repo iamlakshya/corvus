@@ -7,12 +7,13 @@
 //! `TEST_POSTGRES_URL=postgres://user:pass@localhost:5432/corvus_test cargo nextest run -p storage-postgres -- --ignored`
 
 use std::collections::HashMap;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use blob_cas::{KeyringVault, ObjectStoreCas};
 use bytes::Bytes;
-use chrono::Utc;
+use chrono::{SubsecRound, Utc};
 use core_model::{
     AccountId, AccountStatus, AddressBook, AddressBookId, Calendar, CalendarEvent, CalendarId,
     ConnectedAccount, ContactId, ContactValueKind, ContactValueLine, Container, ContainerId,
@@ -22,17 +23,80 @@ use core_model::{
     PrincipalId, ResourceDomain, SavedContact, SearchExpr, SearchMode, SearchQueryAst,
     StandardContainerRole, ThreadId, WebhookId,
 };
+use sqlx::PgPool;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use storage_core::{
     AutomationKind, AutomationState, NewOutboxEvent, QueryEmbedding, RrfConfig,
     ScheduledAutomation, SecretAad, SecretPurpose, WebhookDelivery, WebhookDeliveryOutcome,
     WebhookDeliveryState, WebhookPayloadMode, WebhookSubscription,
 };
-use storage_postgres::{PostgresConfig, PostgresStorage};
+use storage_postgres::{DEFAULT_MAX_BLOB_BYTES, PostgresConfig, PostgresStorage};
 
 fn test_database_url() -> Option<String> {
     std::env::var("TEST_POSTGRES_URL")
         .ok()
         .filter(|v| !v.trim().is_empty())
+}
+
+struct EphemeralPgGuard {
+    admin_pool: PgPool,
+    db_name: String,
+}
+
+impl EphemeralPgGuard {
+    async fn cleanup(self, test_pool: PgPool) {
+        test_pool.close().await;
+        let drop_sql = format!("DROP DATABASE IF EXISTS \"{}\" WITH (FORCE)", self.db_name);
+        let _ = sqlx::query(sqlx::AssertSqlSafe(drop_sql))
+            .execute(&self.admin_pool)
+            .await;
+        self.admin_pool.close().await;
+    }
+}
+
+async fn connect_isolated_postgres(
+    database_url: &str,
+    vault: Arc<KeyringVault>,
+    cas: Arc<ObjectStoreCas>,
+) -> (PostgresStorage, Option<EphemeralPgGuard>) {
+    if let Ok(base_opts) = PgConnectOptions::from_str(database_url)
+        && let Ok(admin_pool) = PgPoolOptions::new()
+            .max_connections(2)
+            .connect_with(base_opts.clone())
+            .await
+    {
+        let db_name = format!("corvus_it_{}", uuid::Uuid::now_v7().simple());
+        let create_sql = format!("CREATE DATABASE \"{db_name}\"");
+        if sqlx::query(sqlx::AssertSqlSafe(create_sql))
+            .execute(&admin_pool)
+            .await
+            .is_ok()
+        {
+            let test_pool = PgPoolOptions::new()
+                .max_connections(8)
+                .connect_with(base_opts.database(&db_name))
+                .await
+                .expect("connect to ephemeral postgres test database");
+            let storage =
+                PostgresStorage::from_pool(test_pool, vault, cas, true, DEFAULT_MAX_BLOB_BYTES)
+                    .await
+                    .expect("migrate ephemeral postgres test database");
+            return (
+                storage,
+                Some(EphemeralPgGuard {
+                    admin_pool,
+                    db_name,
+                }),
+            );
+        }
+        admin_pool.close().await;
+    }
+
+    let storage =
+        PostgresStorage::connect_with_config(database_url, vault, cas, PostgresConfig::default())
+            .await
+            .expect("connect and migrate postgres");
+    (storage, None)
 }
 
 #[tokio::test]
@@ -48,10 +112,8 @@ async fn postgres_end_to_end_all_ten_ports_skip_locked_and_listen_notify() {
     );
     let cas = Arc::new(ObjectStoreCas::in_memory());
 
-    let storage =
-        PostgresStorage::connect_with_config(&database_url, vault, cas, PostgresConfig::default())
-            .await
-            .expect("connect and migrate postgres");
+    let (storage, guard) = connect_isolated_postgres(&database_url, vault, cas).await;
+    let pool = storage.pool().clone();
 
     // 1. Subscribe to LISTEN corvus_events before appending an outbox event.
     let mut listener = storage
@@ -60,7 +122,8 @@ async fn postgres_end_to_end_all_ten_ports_skip_locked_and_listen_notify() {
         .expect("listen corvus_events");
 
     let bundle = storage.into_storage_bundle();
-    let now = Utc::now();
+    // PostgreSQL TIMESTAMPTZ stores microsecond precision (6 fractional digits).
+    let now = Utc::now().trunc_subsecs(6);
 
     // 2. AccountAndPrincipalStore health + account roundtrip
     let health = bundle.accounts.health_check().await.expect("health_check");
@@ -490,10 +553,20 @@ async fn postgres_end_to_end_all_ten_ports_skip_locked_and_listen_notify() {
         .await
         .expect("append_event");
 
-    let notif = tokio::time::timeout(Duration::from_secs(5), listener.next_notification())
-        .await
-        .expect("timeout waiting for NOTIFY corvus_events")
-        .expect("valid notification");
+    let expected_event_id = outbox_evt.id.to_string();
+    let notif = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let n = listener
+                .next_notification()
+                .await
+                .expect("valid notification");
+            if n.id == expected_event_id {
+                return n;
+            }
+        }
+    })
+    .await
+    .expect("timeout waiting for NOTIFY corvus_events");
     assert_eq!(notif.seq, outbox_evt.seq);
     assert_eq!(notif.event_type, "message.received");
 
@@ -577,9 +650,10 @@ async fn postgres_end_to_end_all_ten_ports_skip_locked_and_listen_notify() {
         b"tok-123"
     );
 
+    let cas_payload = Bytes::from(format!("hello postgres cas {}", uuid::Uuid::now_v7()));
     let meta = bundle
         .blobs
-        .put_bytes(Bytes::from_static(b"hello postgres cas"))
+        .put_bytes(cas_payload.clone())
         .await
         .expect("put_bytes");
     assert_eq!(meta.ref_count, 1);
@@ -589,7 +663,7 @@ async fn postgres_end_to_end_all_ten_ports_skip_locked_and_listen_notify() {
             .get_bytes(&meta.sha256)
             .await
             .expect("get_bytes"),
-        Some(Bytes::from_static(b"hello postgres cas"))
+        Some(cas_payload)
     );
     assert_eq!(
         bundle
@@ -605,6 +679,12 @@ async fn postgres_end_to_end_all_ten_ports_skip_locked_and_listen_notify() {
         .await
         .expect("sweep_unreferenced");
     assert!(swept >= 1);
+
+    drop(listener);
+    drop(bundle);
+    if let Some(guard) = guard {
+        guard.cleanup(pool).await;
+    }
 }
 
 #[tokio::test]
@@ -620,10 +700,13 @@ async fn postgres_passes_shared_storage_conformance_suite() {
     );
     let cas = Arc::new(ObjectStoreCas::in_memory());
 
-    let storage =
-        PostgresStorage::connect_with_config(&database_url, vault, cas, PostgresConfig::default())
-            .await
-            .expect("connect and migrate postgres");
+    let (storage, guard) = connect_isolated_postgres(&database_url, vault, cas).await;
+    let pool = storage.pool().clone();
     let bundle = storage.into_storage_bundle();
     storage_conformance::run_full_conformance_suite(&bundle).await;
+
+    drop(bundle);
+    if let Some(guard) = guard {
+        guard.cleanup(pool).await;
+    }
 }

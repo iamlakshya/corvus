@@ -513,7 +513,7 @@ pub(crate) async fn cancel_automation(pool: &PgPool, id: &str) -> StorageResult<
             claim_expires_at = NULL,
             updated_at = NOW()
         WHERE id = $1
-          AND state = 'pending'
+          AND state IN ('pending', 'claimed')
         ",
     )
     .bind(id)
