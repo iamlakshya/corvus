@@ -198,19 +198,21 @@ async fn handle_offline_auth(
     match action {
         AuthCommand::Whoami => Ok(Value::Null),
         AuthCommand::SetToken { bearer_token } => {
-            let raw = bearer_token
-                .or_else(|| cli_token.map(ToOwned::to_owned))
-                .or_else(|| {
-                    cli_token_file
-                        .and_then(|p| std::fs::read_to_string(p).ok())
-                        .map(|s| s.trim().to_owned())
-                })
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    CliError::Usage(
-                        "provide --bearer-token, --token, --token-file, or CORVUS_TOKEN".to_owned(),
-                    )
-                })?;
+            let raw = if let Some(tok) = bearer_token {
+                Some(tok)
+            } else if let Some(tok) = cli_token {
+                Some(tok.to_owned())
+            } else if let Some(path) = cli_token_file {
+                Some(std::fs::read_to_string(path)?.trim().to_owned())
+            } else {
+                None
+            }
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CliError::Usage(
+                    "provide --bearer-token, --token, --token-file, or CORVUS_TOKEN".to_owned(),
+                )
+            })?;
 
             runtime_net::http_util::validate_auth_token("bearer token", &raw)
                 .map_err(|err| CliError::Usage(err.to_string()))?;
