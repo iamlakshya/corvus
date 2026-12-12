@@ -22,7 +22,9 @@ use crate::dto::{
     SendAgentMessageResponseDto, parse_agent_mailbox_status, parse_agent_message_kind,
     parse_agent_message_priority, parse_agent_runtime,
 };
-use crate::problem::{ApiError, parse_id, parse_optional_id};
+use crate::problem::{
+    ApiError, extract_idempotency_key, parse_id, parse_optional_id, trim_non_empty,
+};
 use crate::state::AppState;
 
 /// Query parameters for `GET /v1/agent-mail/mailboxes`.
@@ -88,10 +90,7 @@ pub async fn enable_mailbox(
     State(state): State<AppState>,
     Json(req): Json<EnableMailboxRequest>,
 ) -> Result<(StatusCode, Json<AgentMailboxDto>), ApiError> {
-    let runtime = req
-        .runtime
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
+    let runtime = trim_non_empty(req.runtime.as_deref())
         .map(parse_agent_runtime)
         .transpose()?
         .unwrap_or(AgentRuntimeKind::Custom);
@@ -144,25 +143,19 @@ pub async fn list_mailboxes(
     auth: AuthContext,
     Query(query): Query<ListAgentMailboxesQuery>,
 ) -> Result<Json<Vec<AgentMailboxDto>>, ApiError> {
-    let status = query
-        .status
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
+    let status = trim_non_empty(query.status.as_deref())
         .map(parse_agent_mailbox_status)
         .transpose()?;
-    let runtime = query
-        .runtime
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
+    let runtime = trim_non_empty(query.runtime.as_deref())
         .map(parse_agent_runtime)
         .transpose()?;
 
     let filter = AgentMailboxFilter {
-        swarm_id: query.swarm_id.filter(|s| !s.trim().is_empty()),
+        swarm_id: trim_non_empty(query.swarm_id.as_deref()).map(ToOwned::to_owned),
         status,
         runtime,
-        role: query.role.filter(|s| !s.trim().is_empty()),
-        capability: query.capability.filter(|s| !s.trim().is_empty()),
+        role: trim_non_empty(query.role.as_deref()).map(ToOwned::to_owned),
+        capability: trim_non_empty(query.capability.as_deref()).map(ToOwned::to_owned),
         include_archived: query.include_archived.unwrap_or(false),
         limit: query.limit.unwrap_or(DEFAULT_PAGE_LIMIT).clamp(1, 500),
         ..AgentMailboxFilter::default()
@@ -402,7 +395,7 @@ pub async fn list_channels(
     auth: AuthContext,
     Query(query): Query<ListAgentChannelsQuery>,
 ) -> Result<Json<Vec<AgentChannelDto>>, ApiError> {
-    let swarm_id = query.swarm_id.as_deref().filter(|s| !s.trim().is_empty());
+    let swarm_id = trim_non_empty(query.swarm_id.as_deref());
     let channels = auth.workspace.agent_mail().list_channels(swarm_id).await?;
     Ok(Json(
         channels.into_iter().map(AgentChannelDto::from).collect(),
@@ -496,27 +489,19 @@ pub async fn send_message(
     Json(req): Json<SendAgentMessageRequest>,
 ) -> Result<(StatusCode, Json<SendAgentMessageResponseDto>), ApiError> {
     let header_idempotency_key = extract_idempotency_key(&headers)?;
-    let idempotency_key = req
-        .idempotency_key
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
+    let idempotency_key = trim_non_empty(req.idempotency_key.as_deref())
+        .map(ToOwned::to_owned)
         .or(header_idempotency_key);
     let sender_mailbox_id: AgentMailboxId = parse_id(&req.sender_mailbox_id)?;
     let channel_id: Option<AgentChannelId> = parse_optional_id(req.channel_id.as_deref())?;
     let thread_id: Option<AgentThreadId> = parse_optional_id(req.thread_id.as_deref())?;
     let in_reply_to: Option<AgentMessageId> = parse_optional_id(req.in_reply_to.as_deref())?;
     let task_id: Option<AgentTaskId> = parse_optional_id(req.task_id.as_deref())?;
-    let kind = req
-        .kind
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
+    let kind = trim_non_empty(req.kind.as_deref())
         .map(parse_agent_message_kind)
         .transpose()?
         .unwrap_or(AgentMessageKind::Chat);
-    let priority = req
-        .priority
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
+    let priority = trim_non_empty(req.priority.as_deref())
         .map(parse_agent_message_priority)
         .transpose()?
         .unwrap_or(AgentMessagePriority::Normal);
@@ -552,37 +537,6 @@ pub async fn send_message(
     Ok((status, Json(SendAgentMessageResponseDto::from(result))))
 }
 
-const MAX_IDEMPOTENCY_KEY_LEN: usize = 128;
-
-fn extract_idempotency_key(headers: &HeaderMap) -> Result<Option<String>, ApiError> {
-    let Some(raw_val) = headers.get("idempotency-key") else {
-        return Ok(None);
-    };
-    let text = raw_val.to_str().map_err(|_| {
-        ApiError::bad_request(
-            "request.invalid_idempotency_key",
-            "Idempotency-Key header must be valid ASCII/UTF-8",
-        )
-    })?;
-    let trimmed = text.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_IDEMPOTENCY_KEY_LEN {
-        return Err(ApiError::bad_request(
-            "request.invalid_idempotency_key",
-            format!("Idempotency-Key must be between 1 and {MAX_IDEMPOTENCY_KEY_LEN} characters"),
-        ));
-    }
-    if !trimmed
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
-    {
-        return Err(ApiError::bad_request(
-            "request.invalid_idempotency_key",
-            "Idempotency-Key may contain only ASCII letters, digits, '-', '_', '.', and ':'",
-        ));
-    }
-    Ok(Some(trimmed.to_owned()))
-}
-
 /// Polls an owned agent mailbox inbox (`GET /v1/agent-mail/mailboxes/{id}/inbox`).
 #[utoipa::path(
     get,
@@ -606,10 +560,7 @@ pub async fn poll_inbox(
     Query(query): Query<PollAgentInboxQuery>,
 ) -> Result<Json<Vec<AgentInboxItemDto>>, ApiError> {
     let mailbox_id: AgentMailboxId = parse_id(&id)?;
-    let min_priority = query
-        .min_priority
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
+    let min_priority = trim_non_empty(query.min_priority.as_deref())
         .map(parse_agent_message_priority)
         .transpose()?;
     let mark_delivered = query.mark_delivered.unwrap_or(true);

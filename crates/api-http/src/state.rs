@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use drivers_cloud_mail::HttpTransport;
-use engine::CorvusEngine;
+use engine::{CorvusEngine, SyncSupervisor};
 use storage_core::{EventOutboxStore, OutboxEvent};
 use tokio::sync::broadcast;
 
@@ -169,5 +169,16 @@ impl AppState {
             .events
             .sync_from_outbox(self.engine.storage().outbox.as_ref())
             .await;
+    }
+
+    /// Constructs a fenced [`SyncSupervisor`] bound to this state's storage, drivers, and runtime.
+    #[must_use]
+    pub fn sync_supervisor(&self, tag: impl Into<String>) -> SyncSupervisor {
+        SyncSupervisor::new(
+            self.engine.storage().clone(),
+            Arc::clone(self.engine.drivers()),
+            Arc::clone(self.engine.runtime()),
+            tag.into(),
+        )
     }
 }

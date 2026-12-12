@@ -5,10 +5,9 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use chrono::Utc;
 use core_model::{AccountId, PermissionSet, PolicyLayerKind, ResourceScope, WebhookId};
-use runtime_net::IpPolicy;
 use storage_core::{WebhookPayloadMode, WebhookSubscription};
-use url::Url;
 
+use super::url_policy::validate_outbound_https_or_allowlisted;
 use crate::auth::AuthContext;
 use crate::dto::{
     CreateWebhookRequest, DeleteResponse, PatchWebhookRequest, WebhookDto,
@@ -68,7 +67,12 @@ pub async fn create_webhook(
         auth.require_workspace_capability(PermissionSet::WEBHOOKS_CONTEXT)?;
     }
 
-    validate_webhook_url(&req.url, state.engine.runtime().policy())?;
+    validate_outbound_https_or_allowlisted(
+        &req.url,
+        state.engine.runtime().policy(),
+        "webhook",
+        "webhook URL",
+    )?;
     let targets_human = event_patterns_target_human_plane(&req.event_types);
     let account_ids = parse_and_validate_webhook_accounts(&req.account_ids, &auth, targets_human)?;
 
@@ -134,7 +138,12 @@ pub async fn patch_webhook(
     let mut sub = load_visible_webhook(&state, webhook_id, &id, &auth).await?;
 
     if let Some(url) = req.url {
-        validate_webhook_url(&url, state.engine.runtime().policy())?;
+        validate_outbound_https_or_allowlisted(
+            &url,
+            state.engine.runtime().policy(),
+            "webhook",
+            "webhook URL",
+        )?;
         sub.url = url;
     }
     if let Some(event_types) = req.event_types {
@@ -144,16 +153,12 @@ pub async fn patch_webhook(
     let targets_human = event_patterns_target_human_plane(&sub.event_types);
     if let Some(account_ids) = req.account_ids {
         sub.account_ids = parse_and_validate_webhook_accounts(&account_ids, &auth, targets_human)?;
-    } else if targets_human
-        && sub.account_ids.is_empty()
-        && is_account_scope_restricted(&auth.principal.scope)
-    {
-        return Err(ApiError::forbidden(
-            "webhook.account_scope_required",
-            "account-scoped principals must explicitly specify visible account_ids for webhooks",
-            Some(PolicyLayerKind::Principal),
-            Some("webhooks:manage".to_owned()),
-        ));
+    } else {
+        require_explicit_account_scope(
+            targets_human,
+            sub.account_ids.is_empty(),
+            &auth.principal.scope,
+        )?;
     }
     if let Some(mode_raw) = req.payload_mode {
         let mode = parse_webhook_payload_mode(&mode_raw)?;
@@ -283,7 +288,7 @@ fn event_patterns_target_human_plane(event_types: &[String]) -> bool {
     event_types.is_empty() || event_types.iter().any(|p| !is_agent_mail_event_pattern(p))
 }
 
-/// P0-4: Enforces plane isolation on webhook event subscriptions:
+/// Enforces plane isolation on webhook event subscriptions:
 /// - Any pattern targeting `agent_mail*` requires `AGENT_MAIL_ADMIN`.
 /// - Wildcard (`[]`, `"*"`) or non-`agent_mail*` patterns require human-plane capability
 ///   (`HUMAN_PLANE_READ | ADMIN`).
@@ -356,6 +361,22 @@ async fn load_visible_webhook(
     Ok(sub)
 }
 
+fn require_explicit_account_scope(
+    targets_human_plane: bool,
+    account_ids_empty: bool,
+    scope: &ResourceScope,
+) -> Result<(), ApiError> {
+    if targets_human_plane && account_ids_empty && is_account_scope_restricted(scope) {
+        return Err(ApiError::forbidden(
+            "webhook.account_scope_required",
+            "account-scoped principals must explicitly specify visible account_ids for webhooks",
+            Some(PolicyLayerKind::Principal),
+            Some("webhooks:manage".to_owned()),
+        ));
+    }
+    Ok(())
+}
+
 fn parse_and_validate_webhook_accounts(
     raw_ids: &[String],
     auth: &AuthContext,
@@ -363,14 +384,7 @@ fn parse_and_validate_webhook_accounts(
 ) -> Result<Vec<AccountId>, ApiError> {
     let scope = &auth.principal.scope;
     if raw_ids.is_empty() {
-        if targets_human_plane && is_account_scope_restricted(scope) {
-            return Err(ApiError::forbidden(
-                "webhook.account_scope_required",
-                "account-scoped principals must explicitly specify visible account_ids for webhooks",
-                Some(PolicyLayerKind::Principal),
-                Some("webhooks:manage".to_owned()),
-            ));
-        }
+        require_explicit_account_scope(targets_human_plane, true, scope)?;
         return Ok(Vec::new());
     }
     if !auth.has_any_workspace_capability(PermissionSet::HUMAN_PLANE_READ | PermissionSet::ADMIN) {
@@ -391,47 +405,4 @@ fn parse_and_validate_webhook_accounts(
             Ok(aid)
         })
         .collect()
-}
-
-/// Validates a webhook target URL against SSRF policy: requires `https://` unless the host
-/// is explicitly allowlisted in `policy.allowed_hosts` with `allow_http_scheme`, and enforces
-/// `IpPolicy::verify_url` (blocking loopback, link-local/IMDS, private CIDRs, and credentials).
-fn validate_webhook_url(raw: &str, policy: &IpPolicy) -> Result<(), ApiError> {
-    let parsed = Url::parse(raw).map_err(|e| {
-        ApiError::bad_request("webhook.invalid_url", format!("invalid webhook URL: {e}"))
-    })?;
-
-    let host_allowlisted = parsed.host_str().is_some_and(|h| {
-        let norm = h.trim_end_matches('.').to_ascii_lowercase();
-        policy
-            .allowed_hosts
-            .iter()
-            .any(|allowed| allowed.eq_ignore_ascii_case(&norm))
-    });
-
-    match parsed.scheme() {
-        "https" => {}
-        "http" if policy.allow_http_scheme && host_allowlisted => {}
-        "http" => {
-            return Err(ApiError::bad_request(
-                "webhook.https_required",
-                "webhook URL must use https:// unless host is explicitly allowlisted",
-            ));
-        }
-        other => {
-            return Err(ApiError::bad_request(
-                "webhook.invalid_scheme",
-                format!("unsupported webhook URL scheme '{other}'; expected https://"),
-            ));
-        }
-    }
-
-    policy.verify_url(&parsed).map_err(|err| {
-        ApiError::bad_request(
-            "webhook.ssrf_blocked",
-            format!("webhook URL rejected by SSRF policy: {err}"),
-        )
-    })?;
-
-    Ok(())
 }

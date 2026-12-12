@@ -3,15 +3,16 @@
 use std::sync::Arc;
 
 use axum::Router;
-use axum::body::{Body, HttpBody as _};
-use axum::extract::{Request, State};
-use axum::http::header::{AUTHORIZATION, CONTENT_LENGTH, HeaderName, WWW_AUTHENTICATE};
+use axum::body::{Body, Bytes};
+use axum::extract::rejection::{BytesRejection, FailedToBufferBody};
+use axum::extract::{DefaultBodyLimit, FromRequest, Request, State};
+use axum::http::header::{AUTHORIZATION, HeaderName, WWW_AUTHENTICATE};
 use axum::http::{HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use chrono::Utc;
 use core_model::Principal;
-use engine::{CorvusEngine, ScopedWorkspace};
+use engine::{CorvusEngine, ScopedWorkspace, parse_bearer_header_value};
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, Implementation, ListToolsResult,
@@ -30,6 +31,8 @@ use tower_http::trace::TraceLayer;
 
 use crate::tools::{invoke_tool, list_permitted_tools};
 
+pub use engine::hash_bearer_token;
+
 /// Default maximum HTTP request payload size enforced on `/mcp` (16 MiB).
 pub const DEFAULT_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 
@@ -41,7 +44,7 @@ const REQUEST_ID_HEADER: &str = "x-request-id";
 pub enum PrincipalSource {
     /// Bound to a fixed principal (used for local `stdio` transport).
     Static(Box<Principal>),
-    /// Resolved per HTTP request from `http::request::Parts` (Bearer token auth middleware).
+    /// Resolved per HTTP request from the `Principal` extension injected by Bearer auth middleware.
     HttpRequestExtension,
 }
 
@@ -106,7 +109,7 @@ impl CorvusMcpHandler {
         context: &RequestContext<RoleServer>,
     ) -> Result<ScopedWorkspace, McpError> {
         let principal = match &self.principal_source {
-            // P0-11: Re-fetch static stdio principals from storage on every call so revocations,
+            // Re-fetch static stdio principals from storage on every call so revocations,
             // expirations, and policy/scope downgrades take effect immediately.
             PrincipalSource::Static(p) => self
                 .engine
@@ -136,18 +139,20 @@ impl CorvusMcpHandler {
                         )
                     })?;
 
-                if let Some(principal) = parts.extensions.get::<Principal>() {
-                    principal.clone()
-                } else {
-                    authenticate_from_parts(&self.engine, parts)
-                        .await
-                        .map_err(|msg| McpError::invalid_request(msg, None))?
-                }
+                parts
+                    .extensions
+                    .get::<Principal>()
+                    .cloned()
+                    .ok_or_else(|| {
+                        McpError::invalid_request(
+                            "missing authenticated principal in HTTP request context",
+                            None,
+                        )
+                    })?
             }
         };
 
-        let now = Utc::now();
-        if !principal.is_active(now) {
+        if !principal.is_active(Utc::now()) {
             return Err(McpError::invalid_request(
                 "authenticated principal is revoked or expired",
                 None,
@@ -289,42 +294,24 @@ pub fn mcp_http_router_with_config(engine: CorvusEngine, config: McpHttpConfig) 
 }
 
 async fn mcp_body_limit_middleware(max_body_bytes: usize, req: Request, next: Next) -> Response {
-    if let Some(len) = req
-        .headers()
-        .get(CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        && len > max_body_bytes as u64
-    {
-        return (StatusCode::PAYLOAD_TOO_LARGE, "request body too large").into_response();
-    }
-    if req.body().size_hint().lower() > max_body_bytes as u64 {
-        return (StatusCode::PAYLOAD_TOO_LARGE, "request body too large").into_response();
+    if req.method() != Method::POST {
+        return next.run(req).await;
     }
 
-    if req.method() == Method::POST {
-        let (parts, body) = req.into_parts();
-        match axum::body::to_bytes(body, max_body_bytes).await {
-            Ok(bytes) => {
-                let rebuilt = Request::from_parts(parts, Body::from(bytes));
-                return next.run(rebuilt).await;
-            }
-            Err(err) => {
-                if err
-                    .to_string()
-                    .to_ascii_lowercase()
-                    .contains("length limit exceeded")
-                {
-                    return (StatusCode::PAYLOAD_TOO_LARGE, "request body too large")
-                        .into_response();
-                }
-                return (StatusCode::BAD_REQUEST, "failed to read MCP request body")
-                    .into_response();
-            }
+    let (parts, body) = req.into_parts();
+    let mut body_req = Request::new(body);
+    DefaultBodyLimit::max(max_body_bytes).apply(&mut body_req);
+
+    match Bytes::from_request(body_req, &()).await {
+        Ok(bytes) => {
+            next.run(Request::from_parts(parts, Body::from(bytes)))
+                .await
         }
+        Err(BytesRejection::FailedToBufferBody(FailedToBufferBody::LengthLimitError(_))) => {
+            (StatusCode::PAYLOAD_TOO_LARGE, "request body too large").into_response()
+        }
+        Err(_) => (StatusCode::BAD_REQUEST, "failed to read MCP request body").into_response(),
     }
-
-    next.run(req).await
 }
 
 fn build_cors_layer(origins: &[String]) -> CorsLayer {
@@ -363,7 +350,7 @@ async fn mcp_bearer_auth_middleware(
     mut req: Request,
     next: Next,
 ) -> Response {
-    let Some(token) = extract_bearer_from_headers(req.headers()) else {
+    let Some(token) = extract_bearer_from_headers(req.headers()).map(str::to_owned) else {
         return unauthorized_response("missing or malformed Authorization Bearer token");
     };
 
@@ -395,20 +382,6 @@ enum AuthFailure {
     BackendUnavailable,
 }
 
-async fn authenticate_from_parts(
-    engine: &CorvusEngine,
-    parts: &http::request::Parts,
-) -> Result<Principal, &'static str> {
-    let token = extract_bearer_from_headers(&parts.headers)
-        .ok_or("missing or malformed Authorization Bearer token")?;
-    authenticate_bearer_token(engine, &token)
-        .await
-        .map_err(|err| match err {
-            AuthFailure::Unauthorized(msg) => msg,
-            AuthFailure::BackendUnavailable => "authentication backend temporarily unavailable",
-        })
-}
-
 async fn authenticate_bearer_token(
     engine: &CorvusEngine,
     raw_token: &str,
@@ -425,8 +398,7 @@ async fn authenticate_bearer_token(
         })?
         .ok_or(AuthFailure::Unauthorized("bearer token is not recognized"))?;
 
-    let now = Utc::now();
-    if !principal.is_active(now) {
+    if !principal.is_active(Utc::now()) {
         return Err(AuthFailure::Unauthorized(
             "bearer token is revoked or expired",
         ));
@@ -434,25 +406,12 @@ async fn authenticate_bearer_token(
     Ok(principal)
 }
 
-pub use engine::hash_bearer_token;
-
-fn extract_bearer_from_headers(headers: &http::HeaderMap) -> Option<String> {
+fn extract_bearer_from_headers(headers: &http::HeaderMap) -> Option<&str> {
     let mut all = headers.get_all(AUTHORIZATION).iter();
-    let val = all.next()?.to_str().ok()?;
+    let raw = all.next()?.to_str().ok()?;
     // Reject ambiguous duplicate Authorization headers.
     if all.next().is_some() {
         return None;
     }
-    let mut split = val.splitn(2, char::is_whitespace);
-    let scheme = split.next()?;
-    let creds = split.next()?.trim();
-    if scheme.eq_ignore_ascii_case("bearer")
-        && !creds.is_empty()
-        && creds.len() <= 512
-        && creds.bytes().all(|b| b.is_ascii_graphic())
-    {
-        Some(creds.to_owned())
-    } else {
-        None
-    }
+    parse_bearer_header_value(raw)
 }

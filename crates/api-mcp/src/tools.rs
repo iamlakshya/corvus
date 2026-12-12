@@ -50,54 +50,38 @@ impl CallerEffectiveSummary {
     /// across all visible connected accounts.
     pub async fn resolve(workspace: &ScopedWorkspace) -> Result<Self, CorvusError> {
         let principal = workspace.principal();
-        let workspace_permissions = workspace
-            .engine()
-            .instance_policy()
-            .resolve()
-            .intersection(principal.policy.resolve());
+        let workspace_permissions = workspace.workspace_capabilities();
 
-        // P1-13: Check HUMAN_PLANE_ALL | ADMIN (not only HUMAN_PLANE_READ | ADMIN) so custom
+        // Check HUMAN_PLANE_ALL | ADMIN (not only HUMAN_PLANE_READ | ADMIN) so custom
         // write-only human principals (e.g. MAIL_SEND or MAIL_DRAFT_OWN without MAIL_READ)
         // still resolve their four-layer account permissions.
-        let has_human_plane_access =
-            workspace_permissions.intersects(PermissionSet::HUMAN_PLANE_ALL | PermissionSet::ADMIN);
+        if !workspace_permissions.intersects(PermissionSet::HUMAN_PLANE_ALL | PermissionSet::ADMIN)
+        {
+            return Ok(Self {
+                workspace_permissions,
+                account_union_permissions: PermissionSet::empty(),
+                actor_kind: principal.actor_kind,
+                send_mode: principal.send_mode,
+            });
+        }
 
-        let all_accounts = if has_human_plane_access {
-            workspace
-                .engine()
-                .storage()
-                .accounts
-                .list_accounts(None)
-                .await
-                .map_err(|err| CorvusError::Internal {
-                    detail: err.to_string(),
-                })?
-        } else {
-            Vec::new()
-        };
-        let visible_accounts: Vec<_> = all_accounts
-            .iter()
-            .filter(|acc| principal.scope.is_account_visible(acc.id))
-            .collect();
-
-        let account_union_permissions = if !has_human_plane_access {
-            PermissionSet::empty()
-        } else if visible_accounts.is_empty() {
+        let visible = workspace.list_visible_account_capabilities().await?;
+        let account_union_permissions = if visible.is_empty() {
             // Only fall back to `L1 ∩ L4` when the instance genuinely has zero accounts
-            // enrolled AND the principal is not restricted to a disallowed/empty scope.
-            if !all_accounts.is_empty() || principal.scope.allowed_accounts.is_some() {
+            // enrolled AND the principal has no explicit account allow/deny restriction.
+            if principal.scope.allowed_accounts.is_some()
+                || !principal.scope.denied_accounts.is_empty()
+            {
                 PermissionSet::empty()
             } else {
                 workspace_permissions
             }
         } else {
-            let mut acc_union = PermissionSet::empty();
-            for acc in visible_accounts {
-                if let Ok((_, eff)) = workspace.resolve_account_permissions(acc.id).await {
-                    acc_union |= eff.bits();
-                }
-            }
-            acc_union
+            visible
+                .iter()
+                .fold(PermissionSet::empty(), |acc, (_, cap)| {
+                    acc | cap.effective_permissions.bits()
+                })
         };
 
         Ok(Self {
@@ -192,13 +176,7 @@ pub async fn invoke_tool(
         TOOL_MAIL_SEND => handle_mail_send(workspace, args_value).await,
         TOOL_APPROVALS_LIST => handle_approvals_list(workspace, args_value).await,
         TOOL_APPROVALS_DECIDE => handle_approvals_decide(workspace, args_value).await,
-        other if allows_agent_tool(summary.workspace_permissions, other) => {
-            invoke_agent_tool(workspace, other, args_value).await
-        }
-        other => Err(McpError::invalid_params(
-            format!("unknown MCP tool '{other}'"),
-            None,
-        )),
+        other => invoke_agent_tool(workspace, other, args_value).await,
     }
 }
 
@@ -207,26 +185,13 @@ async fn handle_workspace_capabilities(
     summary: &CallerEffectiveSummary,
 ) -> Result<CallToolResult, McpError> {
     let principal = workspace.principal();
-    let has_human_plane_access = summary
-        .workspace_permissions
-        .intersects(PermissionSet::HUMAN_PLANE_READ | PermissionSet::ADMIN);
-
-    let mut account_caps = Vec::new();
-    if has_human_plane_access {
-        let accounts = workspace
-            .accounts()
-            .list_accounts(None)
-            .await
-            .map_err(corvus_err_to_mcp)?;
-        account_caps.reserve(accounts.len());
-        for acc in accounts {
-            let cap = workspace
-                .effective_capabilities(acc.id)
-                .await
-                .map_err(corvus_err_to_mcp)?;
-            account_caps.push(cap);
-        }
-    }
+    let account_caps: Vec<_> = workspace
+        .list_visible_account_capabilities()
+        .await
+        .map_err(corvus_err_to_mcp)?
+        .into_iter()
+        .map(|(_, cap)| cap)
+        .collect();
 
     let permitted_tools: Vec<String> = permitted_tool_definitions(summary)
         .into_iter()
@@ -385,7 +350,6 @@ struct MailSearchArgs {
     query: String,
     #[serde(default)]
     account_ids: Vec<String>,
-    #[serde(default)]
     mode: Option<SearchMode>,
     #[serde(default = "default_limit")]
     limit: u32,
@@ -396,10 +360,7 @@ async fn handle_mail_search(
     args: Value,
 ) -> Result<CallToolResult, McpError> {
     let req: MailSearchArgs = parse_args(args)?;
-    let mut account_ids = Vec::with_capacity(req.account_ids.len());
-    for raw in &req.account_ids {
-        account_ids.push(parse_prefixed_id("account_ids", raw)?);
-    }
+    let account_ids = parse_id_list("account_ids", &req.account_ids)?;
 
     let search_resp = workspace
         .search()
@@ -451,9 +412,7 @@ struct DraftCreateArgs {
     cc: Vec<String>,
     subject: String,
     body_markdown: String,
-    #[serde(default)]
     thread_id: Option<String>,
-    #[serde(default)]
     in_reply_to_message_id: Option<String>,
 }
 
@@ -463,16 +422,11 @@ async fn handle_mail_draft_create(
 ) -> Result<CallToolResult, McpError> {
     let req: DraftCreateArgs = parse_args(args)?;
     let account_id: AccountId = parse_prefixed_id("account_id", &req.account_id)?;
-    let thread_id = req
-        .thread_id
-        .as_deref()
-        .map(|s| parse_prefixed_id("thread_id", s))
-        .transpose()?;
-    let in_reply_to_message_id = req
-        .in_reply_to_message_id
-        .as_deref()
-        .map(|s| parse_prefixed_id("in_reply_to_message_id", s))
-        .transpose()?;
+    let thread_id = parse_optional_id("thread_id", req.thread_id.as_deref())?;
+    let in_reply_to_message_id = parse_optional_id(
+        "in_reply_to_message_id",
+        req.in_reply_to_message_id.as_deref(),
+    )?;
 
     let mail = workspace
         .mail(account_id)
@@ -543,7 +497,6 @@ struct MailSendArgs {
     cc: Vec<String>,
     subject: String,
     body_markdown: String,
-    #[serde(default)]
     idempotency_key: Option<String>,
 }
 
@@ -587,9 +540,7 @@ async fn handle_mail_send(
 
 #[derive(Debug, Deserialize)]
 struct ApprovalsListArgs {
-    #[serde(default)]
     status: Option<ApprovalStatus>,
-    #[serde(default)]
     account_id: Option<String>,
     #[serde(default = "default_limit")]
     limit: u32,
@@ -600,11 +551,7 @@ async fn handle_approvals_list(
     args: Value,
 ) -> Result<CallToolResult, McpError> {
     let req: ApprovalsListArgs = parse_args(args)?;
-    let account_id = req
-        .account_id
-        .as_deref()
-        .map(|s| parse_prefixed_id("account_id", s))
-        .transpose()?;
+    let account_id = parse_optional_id("account_id", req.account_id.as_deref())?;
 
     let page = workspace
         .approvals()
@@ -643,7 +590,6 @@ async fn handle_approvals_list(
 struct ApprovalsDecideArgs {
     approval_id: String,
     decision: String,
-    #[serde(default)]
     review_note: Option<String>,
 }
 
@@ -691,6 +637,24 @@ where
     raw.trim()
         .parse::<T>()
         .map_err(|err| McpError::invalid_params(format!("invalid {field} '{raw}': {err}"), None))
+}
+
+pub(crate) fn parse_optional_id<T>(field: &str, raw: Option<&str>) -> Result<Option<T>, McpError>
+where
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+{
+    raw.map(|s| parse_prefixed_id(field, s)).transpose()
+}
+
+pub(crate) fn parse_id_list<T>(field: &str, raw: &[String]) -> Result<Vec<T>, McpError>
+where
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+{
+    raw.iter()
+        .map(|item| parse_prefixed_id(field, item))
+        .collect()
 }
 
 fn spotlight_addresses(spotlight: &mut ResponseSpotlighter, addrs: &[EmailAddress]) -> Vec<Value> {

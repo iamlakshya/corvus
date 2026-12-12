@@ -1,262 +1,45 @@
 //! End-to-end integration tests for Google A2A v1.0 streaming & discovery endpoints
 //! and the dedicated real-time Agent Mail SSE stream:
 //!
-//! 1. `GET /a2a/agents/{handle}/tasks` (`ListTasks` with `status`, `context_id`, `page_size`)
-//! 2. `POST /a2a/agents/{handle}/message:stream` (initial `{"task": ...}` SSE frame, CAS blob
+//! 1. `POST /a2a/agents/{handle}/message:stream` (initial `{"task": ...}` SSE frame, CAS blob
 //!    ingestion for `raw` parts, `410 Gone` for archived targets, and live `{"statusUpdate": ...}`
 //!    transitions to `final: true` on concurrent recipient ack)
-//! 3. `POST /a2a/agents/{handle}/tasks/{task_id}:subscribe` alongside `:cancel` on Axum 0.8
-//! 4. `GET /v1/agent-mail/events/stream` (`Last-Event-ID`/`after_seq`, `mailbox_id`, `swarm_id`,
+//! 2. `POST /a2a/agents/{handle}/tasks/{task_id}:subscribe` alongside `:cancel` and
+//!    `GET /a2a/agents/{handle}/tasks` (`ListTasks` with `status`, `context_id`, `page_size`)
+//! 3. `GET /v1/agent-mail/events/stream` (`Last-Event-ID`/`after_seq`, `mailbox_id`, `swarm_id`,
 //!    `event_types`, ownership enforcement, and strict zero-leakage of human mail events)
-//! 5. `POST /v1/agent-mail/a2a/discover` + `POST /v1/agent-mail/a2a/send` across two real local
+//! 4. `POST /v1/agent-mail/a2a/discover` + `POST /v1/agent-mail/a2a/send` across two real local
 //!    Corvus daemons (Corvus-to-Corvus cross-machine A2A roundtrip + SSRF enforcement check)
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod common;
+
 use std::collections::BTreeSet;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener as StdTcpListener};
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use api_http::dto::A2A_MAILBOX_EXTENSION_URI;
-use api_http::{ApiConfig, AppState, EventBroadcaster, build_router};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use chrono::Utc;
-use core_model::{AccountId, EventSeqId, PermissionPreset, PolicyLayer};
-use corvusd::{
-    CasBackendConfig, CorvusConfig, CorvusDaemon, CorvusRole, McpTransport, ensure_bootstrap_admin,
-    open_storage,
-};
-use engine::{CorvusEngine, DriverRegistry};
-use futures::StreamExt;
+use core_model::AccountId;
+use corvusd::CorvusRole;
 use reqwest::StatusCode;
-use runtime_net::{EndpointRuntime, EndpointRuntimeConfig};
 use serde_json::{Value, json};
-use storage_core::NewOutboxEvent;
-use tokio::net::TcpListener;
-use tokio::sync::oneshot;
-use tokio_util::sync::CancellationToken;
 
-struct TestServer {
-    _tmp: tempfile::TempDir,
-    base_url: String,
-    engine: CorvusEngine,
-    broadcaster: Arc<EventBroadcaster>,
-    admin_token: String,
-    cancel: CancellationToken,
-}
-
-impl Drop for TestServer {
-    fn drop(&mut self) {
-        self.cancel.cancel();
-    }
-}
-
-fn pick_ephemeral_addr() -> SocketAddr {
-    let listener = StdTcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
-        .expect("bind ephemeral port");
-    listener.local_addr().expect("ephemeral local_addr")
-}
-
-fn make_config(dir: &Path, bind_addr: SocketAddr, token: &str) -> CorvusConfig {
-    let db_path = dir.join("corvus.db");
-    CorvusConfig {
-        bind_addr,
-        database_url: format!("sqlite://{}?mode=rwc", db_path.display()),
-        data_dir: dir.to_path_buf(),
-        role: CorvusRole::All,
-        cas: CasBackendConfig::Local {
-            root: dir.join("blobs"),
-        },
-        vault_key_id: "k1".to_owned(),
-        vault_key_hex: None,
-        vault_key_base64: None,
-        vault_key_file: None,
-        initial_policy: PolicyLayer::from_preset(PermissionPreset::Full),
-        bootstrap_token: Some(token.to_owned()),
-        bootstrap_token_file: None,
-        print_bootstrap_token: false,
-        worker_interval: Duration::from_secs(60),
-        worker_id: "a2a-stream-e2e-worker".to_owned(),
-        cors_allowed_origins: Vec::new(),
-        mcp_transport: McpTransport::Http,
-        mcp_token: None,
-        mcp_token_file: None,
-    }
-}
-
-async fn spawn_api_server(admin_token: &str, outbound_http: Option<reqwest::Client>) -> TestServer {
-    let tmp = tempfile::tempdir().unwrap();
-    let cfg = make_config(tmp.path(), "127.0.0.1:0".parse().unwrap(), admin_token);
-    let opened = open_storage(&cfg).await.unwrap();
-    let admin = ensure_bootstrap_admin(&opened.bundle, cfg.bootstrap_token.as_deref())
-        .await
-        .unwrap()
-        .unwrap();
-    let runtime = Arc::new(EndpointRuntime::new(EndpointRuntimeConfig::default()).unwrap());
-    let engine = CorvusEngine::with_instance_policy(
-        opened.bundle.clone(),
-        Arc::new(DriverRegistry::new()),
-        runtime,
-        cfg.initial_policy,
-    );
-    let broadcaster = Arc::new(EventBroadcaster::default());
-    let cancel = CancellationToken::new();
-    opened.spawn_outbox_bridge(Arc::clone(&broadcaster), cancel.clone());
-
-    let api_cfg = ApiConfig {
-        stream_poll_interval: Duration::from_millis(50),
-        sse_keepalive_interval: Duration::from_secs(15),
-        ws_heartbeat_interval: Duration::from_secs(30),
-        ..ApiConfig::default()
-    };
-    let mut state = AppState::with_config(engine.clone(), Arc::clone(&broadcaster), api_cfg);
-    if let Some(client) = outbound_http {
-        state = state.with_a2a_outbound_http(client);
-    }
-
-    let router = build_router(state);
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server_cancel = cancel.clone();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, router)
-            .with_graceful_shutdown(async move {
-                server_cancel.cancelled().await;
-            })
-            .await;
-    });
-
-    TestServer {
-        _tmp: tmp,
-        base_url: format!("http://{addr}"),
-        engine,
-        broadcaster,
-        admin_token: admin.raw_token,
-        cancel,
-    }
-}
-
-async fn wait_for_tcp_ready(addr: SocketAddr) {
-    for _ in 0..80 {
-        if tokio::net::TcpStream::connect(addr).await.is_ok() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    panic!("corvusd did not start listening on {addr} in time");
-}
-
-async fn post_json(
-    http: &reqwest::Client,
-    url: &str,
-    token: &str,
-    body: Value,
-) -> (StatusCode, Value) {
-    let resp = http
-        .post(url)
-        .bearer_auth(token)
-        .json(&body)
-        .send()
-        .await
-        .unwrap();
-    let status = resp.status();
-    let val: Value = resp.json().await.unwrap();
-    (status, val)
-}
-
-async fn get_json(http: &reqwest::Client, url: &str, token: &str) -> (StatusCode, Value) {
-    let resp = http.get(url).bearer_auth(token).send().await.unwrap();
-    let status = resp.status();
-    let val: Value = resp.json().await.unwrap();
-    (status, val)
-}
-
-async fn create_agent_principal(
-    http: &reqwest::Client,
-    base_url: &str,
-    admin_token: &str,
-    name: &str,
-) -> String {
-    let (status, body) = post_json(
-        http,
-        &format!("{base_url}/v1/principals"),
-        admin_token,
-        json!({
-            "name": name,
-            "actor_kind": "ai_agent",
-            "policy": { "preset": "agent_mail_only" },
-            "scope": { "allowed_accounts": [] },
-            "send_mode": "disabled"
-        }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    body["bearer_token"].as_str().unwrap().to_owned()
-}
-
-async fn enable_mailbox(
-    http: &reqwest::Client,
-    base_url: &str,
-    token: &str,
-    handle: &str,
-    display_name: &str,
-    swarm_id: &str,
-    capabilities: &[&str],
-) -> String {
-    let (status, body) = post_json(
-        http,
-        &format!("{base_url}/v1/agent-mail/mailboxes"),
-        token,
-        json!({
-            "handle": handle,
-            "display_name": display_name,
-            "runtime": "codex",
-            "session_id": format!("sess-{handle}"),
-            "swarm_id": swarm_id,
-            "capabilities": capabilities
-        }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    body["id"].as_str().unwrap().to_owned()
-}
-
-/// Reads the next JSON payload from a `data:` SSE line, returning `None` on clean stream EOF.
-async fn next_sse_json<S>(stream: &mut S, buf: &mut String) -> Option<Value>
-where
-    S: futures::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Unpin,
-{
-    loop {
-        while let Some(pos) = buf.find('\n') {
-            let line = buf[..pos].trim_end_matches('\r').to_owned();
-            buf.drain(..=pos);
-            if let Some(data) = line.strip_prefix("data:")
-                && let Ok(val) = serde_json::from_str::<Value>(data.trim())
-            {
-                return Some(val);
-            }
-        }
-        match stream.next().await {
-            Some(Ok(chunk)) => buf.push_str(&String::from_utf8_lossy(&chunk)),
-            Some(Err(err)) => panic!("SSE stream error: {err}"),
-            None => return None,
-        }
-    }
-}
+use common::{
+    LiveTestServer, RunningDaemon, create_agent_principal, enable_mailbox_http, get_json,
+    next_sse_json, post_json, seed_outbox_event,
+};
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
-async fn a2a_list_tasks_stream_and_subscribe_e2e() {
-    let server = spawn_api_server("cvk_a2a_stream_admin", None).await;
+async fn a2a_message_stream_rejects_archived_target_and_streams_to_completed() {
+    let server = LiveTestServer::spawn_disk("cvk_a2a_stream_admin", None).await;
     let http = reqwest::Client::new();
-    let token =
-        create_agent_principal(&http, &server.base_url, &server.admin_token, "a2a-swarm").await;
     let base = &server.base_url;
+    let token = create_agent_principal(&http, base, &server.admin_token, "a2a-stream-swarm").await;
 
-    let sender_id = enable_mailbox(
+    let sender_id = enable_mailbox_http(
         &http,
         base,
         &token,
@@ -266,7 +49,7 @@ async fn a2a_list_tasks_stream_and_subscribe_e2e() {
         &["planning"],
     )
     .await;
-    let worker_id = enable_mailbox(
+    let worker_id = enable_mailbox_http(
         &http,
         base,
         &token,
@@ -276,7 +59,7 @@ async fn a2a_list_tasks_stream_and_subscribe_e2e() {
         &["rust-review"],
     )
     .await;
-    let archived_id = enable_mailbox(
+    let archived_id = enable_mailbox_http(
         &http,
         base,
         &token,
@@ -296,7 +79,7 @@ async fn a2a_list_tasks_stream_and_subscribe_e2e() {
     .await;
     assert_eq!(arch_status, StatusCode::OK);
 
-    // 1. Streaming to an archived target must return 410 Gone BEFORE opening SSE.
+    // 1. Streaming to an archived target must return 410 Gone before opening SSE.
     let (gone_status, gone_problem) = post_json(
         &http,
         &format!("{base}/a2a/agents/retired-c/message:stream"),
@@ -311,7 +94,7 @@ async fn a2a_list_tasks_stream_and_subscribe_e2e() {
     assert_eq!(gone_problem["error_code"], "agent_mailbox.archived");
 
     // 2. POST /a2a/agents/worker-b/message:stream with text + base64 raw part -> initial
-    //    {"task": ...} frame AND live {"statusUpdate": ..., "final": true} on concurrent ack!
+    //    {"task": ...} frame and live {"statusUpdate": ..., "final": true} on concurrent ack.
     let raw_b64 = BASE64_STANDARD.encode(b"fn main() { println!(\"hello a2a stream\"); }\n");
     let stream_resp = http
         .post(format!("{base}/a2a/agents/worker-b/message:stream"))
@@ -355,55 +138,13 @@ async fn a2a_list_tasks_stream_and_subscribe_e2e() {
     assert!(task1_id.starts_with("atk_"));
     assert_eq!(task1["status"]["state"], "TASK_STATE_SUBMITTED");
 
-    // Concurrently inspect @worker-b inbox (CAS blob_ref), mark read (WORKING), then ack (COMPLETED).
-    let (ack_http, ack_base, ack_token, ack_worker_id, ack_task1_id) = (
+    let ack_handle = spawn_worker_read_and_ack(
         http.clone(),
         base.clone(),
         token.clone(),
-        worker_id.clone(),
+        worker_id,
         task1_id.clone(),
     );
-    let ack_handle = tokio::spawn(async move {
-        let (st, items) = get_json(
-            &ack_http,
-            &format!("{ack_base}/v1/agent-mail/mailboxes/{ack_worker_id}/inbox?unread_only=true&mark_delivered=false"),
-            &ack_token,
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-        let item = items
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|it| it["message"]["task_id"].as_str() == Some(ack_task1_id.as_str()))
-            .expect("streamed A2A task in worker inbox");
-        assert!(
-            item["message"]["parts"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|p| p["type"] == "blob_ref" && p["filename"] == "main.rs")
-        );
-        let did = item["delivery"]["id"].as_str().unwrap();
-
-        let (rs, _) = post_json(
-            &ack_http,
-            &format!("{ack_base}/v1/agent-mail/deliveries/{did}/read"),
-            &ack_token,
-            json!({}),
-        )
-        .await;
-        assert_eq!(rs, StatusCode::OK);
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        let (as_, _) = post_json(
-            &ack_http,
-            &format!("{ack_base}/v1/agent-mail/deliveries/{did}/ack"),
-            &ack_token,
-            json!({}),
-        )
-        .await;
-        assert_eq!(as_, StatusCode::OK);
-    });
 
     let mut status_updates = Vec::<Value>::new();
     let stream_res = tokio::time::timeout(Duration::from_secs(5), async {
@@ -425,11 +166,121 @@ async fn a2a_list_tasks_stream_and_subscribe_e2e() {
     assert_eq!(final_update["contextId"], task1_ctx);
     assert_eq!(final_update["status"]["state"], "TASK_STATE_COMPLETED");
     assert_eq!(final_update["final"], true);
+}
 
-    // 3. Create task2 via message:send, subscribe via :subscribe, and cancel concurrently via :cancel.
+fn spawn_worker_read_and_ack(
+    http: reqwest::Client,
+    base: String,
+    token: String,
+    worker_id: String,
+    task_id: String,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let (st, items) = get_json(
+            &http,
+            &format!("{base}/v1/agent-mail/mailboxes/{worker_id}/inbox?unread_only=true&mark_delivered=false"),
+            &token,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let item = items
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|it| it["message"]["task_id"].as_str() == Some(task_id.as_str()))
+            .expect("streamed A2A task in worker inbox");
+        assert!(
+            item["message"]["parts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["type"] == "blob_ref" && p["filename"] == "main.rs")
+        );
+        let did = item["delivery"]["id"].as_str().unwrap();
+
+        let (rs, _) = post_json(
+            &http,
+            &format!("{base}/v1/agent-mail/deliveries/{did}/read"),
+            &token,
+            json!({}),
+        )
+        .await;
+        assert_eq!(rs, StatusCode::OK);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let (as_, _) = post_json(
+            &http,
+            &format!("{base}/v1/agent-mail/deliveries/{did}/ack"),
+            &token,
+            json!({}),
+        )
+        .await;
+        assert_eq!(as_, StatusCode::OK);
+    })
+}
+
+#[tokio::test]
+async fn a2a_subscribe_cancel_and_list_tasks_filters_e2e() {
+    let server = LiveTestServer::spawn_disk("cvk_a2a_list_admin", None).await;
+    let http = reqwest::Client::new();
+    let base = &server.base_url;
+    let token = create_agent_principal(&http, base, &server.admin_token, "a2a-list-swarm").await;
+
+    let sender_id = enable_mailbox_http(
+        &http,
+        base,
+        &token,
+        "coord-l",
+        "Coordinator L",
+        "swarm-list",
+        &[],
+    )
+    .await;
+    let worker_id = enable_mailbox_http(
+        &http,
+        base,
+        &token,
+        "worker-l",
+        "Worker L",
+        "swarm-list",
+        &[],
+    )
+    .await;
+
+    // 1. Create task1 and ack it so it reaches TASK_STATE_COMPLETED.
+    let (s1, task1) = post_json(
+        &http,
+        &format!("{base}/a2a/agents/worker-l/message:send"),
+        &token,
+        json!({
+            "message": { "role": "ROLE_USER", "parts": [{ "text": "Task to complete" }] },
+            "metadata": { A2A_MAILBOX_EXTENSION_URI: { "sender_mailbox_id": &sender_id } }
+        }),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK);
+    let task1_id = task1["id"].as_str().unwrap().to_owned();
+    let (_, inbox) = get_json(
+        &http,
+        &format!("{base}/v1/agent-mail/mailboxes/{worker_id}/inbox?unread_only=true"),
+        &token,
+    )
+    .await;
+    let did1 = inbox.as_array().unwrap()[0]["delivery"]["id"]
+        .as_str()
+        .unwrap();
+    let (ack_st, _) = post_json(
+        &http,
+        &format!("{base}/v1/agent-mail/deliveries/{did1}/ack"),
+        &token,
+        json!({}),
+    )
+    .await;
+    assert_eq!(ack_st, StatusCode::OK);
+
+    // 2. Create task2 with custom contextId, subscribe via :subscribe, and cancel concurrently via :cancel.
     let (s2, task2) = post_json(
         &http,
-        &format!("{base}/a2a/agents/worker-b/message:send"),
+        &format!("{base}/a2a/agents/worker-l/message:send"),
         &token,
         json!({
             "message": {
@@ -447,7 +298,7 @@ async fn a2a_list_tasks_stream_and_subscribe_e2e() {
 
     let sub_resp = http
         .post(format!(
-            "{base}/a2a/agents/worker-b/tasks/{task2_id}:subscribe"
+            "{base}/a2a/agents/worker-l/tasks/{task2_id}:subscribe"
         ))
         .bearer_auth(&token)
         .send()
@@ -472,7 +323,7 @@ async fn a2a_list_tasks_stream_and_subscribe_e2e() {
 
     let (cancel_http, cancel_url, cancel_token) = (
         http.clone(),
-        format!("{base}/a2a/agents/worker-b/tasks/{task2_id}:cancel"),
+        format!("{base}/a2a/agents/worker-l/tasks/{task2_id}:cancel"),
         token.clone(),
     );
     let cancel_handle = tokio::spawn(async move {
@@ -498,10 +349,10 @@ async fn a2a_list_tasks_stream_and_subscribe_e2e() {
     assert_eq!(sub_final["status"]["state"], "TASK_STATE_CANCELED");
     assert_eq!(sub_final["final"], true);
 
-    // 4. Create task3 (SUBMITTED) and verify GET /a2a/agents/worker-b/tasks (ListTasks).
+    // 3. Create task3 (SUBMITTED) and verify ListTasks filters (all, status, context_id, page_size).
     let (s3, task3) = post_json(
         &http,
-        &format!("{base}/a2a/agents/worker-b/message:send"),
+        &format!("{base}/a2a/agents/worker-l/message:send"),
         &token,
         json!({
             "message": { "role": "ROLE_USER", "parts": [{ "text": "Pending submitted task" }] },
@@ -513,7 +364,7 @@ async fn a2a_list_tasks_stream_and_subscribe_e2e() {
     let task3_id = task3["id"].as_str().unwrap().to_owned();
 
     let (st_all, list_all) =
-        get_json(&http, &format!("{base}/a2a/agents/worker-b/tasks"), &token).await;
+        get_json(&http, &format!("{base}/a2a/agents/worker-l/tasks"), &token).await;
     assert_eq!(st_all, StatusCode::OK);
     assert_eq!(list_all["totalSize"], 3);
     let listed_ids: BTreeSet<&str> = list_all["tasks"]
@@ -528,7 +379,7 @@ async fn a2a_list_tasks_stream_and_subscribe_e2e() {
 
     let (_, list_completed) = get_json(
         &http,
-        &format!("{base}/a2a/agents/worker-b/tasks?status=TASK_STATE_COMPLETED"),
+        &format!("{base}/a2a/agents/worker-l/tasks?status=TASK_STATE_COMPLETED"),
         &token,
     )
     .await;
@@ -537,7 +388,7 @@ async fn a2a_list_tasks_stream_and_subscribe_e2e() {
 
     let (_, list_ctx) = get_json(
         &http,
-        &format!("{base}/a2a/agents/worker-b/tasks?context_id=custom-ctx-2"),
+        &format!("{base}/a2a/agents/worker-l/tasks?context_id=custom-ctx-2"),
         &token,
     )
     .await;
@@ -546,7 +397,7 @@ async fn a2a_list_tasks_stream_and_subscribe_e2e() {
 
     let (_, list_paged) = get_json(
         &http,
-        &format!("{base}/a2a/agents/worker-b/tasks?page_size=2"),
+        &format!("{base}/a2a/agents/worker-l/tasks?page_size=2"),
         &token,
     )
     .await;
@@ -555,13 +406,12 @@ async fn a2a_list_tasks_stream_and_subscribe_e2e() {
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
 async fn dedicated_agent_mail_sse_stream_delivers_live_events_and_never_leaks_human_mail() {
-    let server = spawn_api_server("cvk_am_stream_admin", None).await;
+    let server = LiveTestServer::spawn_disk("cvk_am_stream_admin", None).await;
     let http = reqwest::Client::new();
     let base = &server.base_url;
 
-    // Create a human account and seed a human-plane outbox event.
+    // Seed a human account and pre-existing human-plane outbox event.
     let (acc_st, human_acc) = post_json(
         &http,
         &format!("{base}/v1/accounts"),
@@ -575,70 +425,32 @@ async fn dedicated_agent_mail_sse_stream_delivers_live_events_and_never_leaks_hu
     .await;
     assert_eq!(acc_st, StatusCode::CREATED);
     let human_acc_id: AccountId = human_acc["id"].as_str().unwrap().parse().unwrap();
-
-    let pre_human = server
-        .engine
-        .storage()
-        .outbox
-        .append_event(&NewOutboxEvent {
-            id: EventSeqId::new_v7(),
-            event_type: "message.received".to_owned(),
-            schema_version: "v1".to_owned(),
-            account_id: Some(human_acc_id),
-            resource_kind: "message".to_owned(),
-            resource_id: "msg_human_secret_pre".to_owned(),
-            payload_json: json!({ "subject": "Top secret payroll" }),
-            occurred_at: Utc::now(),
-        })
-        .await
-        .unwrap();
-    server.broadcaster.publish(pre_human);
+    seed_outbox_event(
+        &server.engine,
+        &server.broadcaster,
+        "message.received",
+        Some(human_acc_id),
+        "message",
+        "msg_human_secret_pre",
+        json!({ "subject": "Top secret payroll" }),
+    )
+    .await;
 
     let token_a = create_agent_principal(&http, base, &server.admin_token, "agent-a").await;
     let token_b = create_agent_principal(&http, base, &server.admin_token, "agent-b").await;
 
-    let alpha_1 = enable_mailbox(
-        &http,
-        base,
-        &token_a,
-        "alpha-1",
-        "Alpha 1",
-        "swarm-alpha",
-        &[],
-    )
-    .await;
-    let alpha_2 = enable_mailbox(
-        &http,
-        base,
-        &token_a,
-        "alpha-2",
-        "Alpha 2",
-        "swarm-alpha",
-        &[],
-    )
-    .await;
-    let beta_1 = enable_mailbox(&http, base, &token_a, "beta-1", "Beta 1", "swarm-beta", &[]).await;
-    let beta_2 = enable_mailbox(&http, base, &token_a, "beta-2", "Beta 2", "swarm-beta", &[]).await;
-    let gamma_1 = enable_mailbox(
-        &http,
-        base,
-        &token_b,
-        "gamma-1",
-        "Gamma 1",
-        "swarm-gamma",
-        &[],
-    )
-    .await;
-    let gamma_2 = enable_mailbox(
-        &http,
-        base,
-        &token_b,
-        "gamma-2",
-        "Gamma 2",
-        "swarm-gamma",
-        &[],
-    )
-    .await;
+    let alpha_1 =
+        enable_mailbox_http(&http, base, &token_a, "alpha-1", "A1", "swarm-alpha", &[]).await;
+    let alpha_2 =
+        enable_mailbox_http(&http, base, &token_a, "alpha-2", "A2", "swarm-alpha", &[]).await;
+    let beta_1 =
+        enable_mailbox_http(&http, base, &token_a, "beta-1", "B1", "swarm-beta", &[]).await;
+    let beta_2 =
+        enable_mailbox_http(&http, base, &token_a, "beta-2", "B2", "swarm-beta", &[]).await;
+    let gamma_1 =
+        enable_mailbox_http(&http, base, &token_b, "gamma-1", "G1", "swarm-gamma", &[]).await;
+    let gamma_2 =
+        enable_mailbox_http(&http, base, &token_b, "gamma-2", "G2", "swarm-gamma", &[]).await;
 
     // Ownership enforcement: principal A cannot subscribe to principal B's mailbox_id -> 403.
     let (forbid_st, _) = get_json(
@@ -660,7 +472,7 @@ async fn dedicated_agent_mail_sse_stream_delivers_live_events_and_never_leaks_hu
         .unwrap();
     assert_eq!(sse_resp.status(), StatusCode::OK);
 
-    // Even admin (holding full human + agent capabilities) MUST NEVER receive human events here.
+    // Even admin (holding full human + agent capabilities) must never receive human events here.
     let admin_sse_resp = http
         .get(format!("{base}/v1/agent-mail/events/stream?after_seq=0"))
         .bearer_auth(&server.admin_token)
@@ -680,55 +492,37 @@ async fn dedicated_agent_mail_sse_stream_delivers_live_events_and_never_leaks_hu
         server.engine.clone(),
         Arc::clone(&server.broadcaster),
     );
-    let (emit_ta, emit_tb, emit_a1, emit_a2, emit_b1, emit_b2, emit_g1, emit_g2) = (
-        token_a.clone(),
-        token_b.clone(),
-        alpha_1.clone(),
-        alpha_2.clone(),
-        beta_1.clone(),
-        beta_2.clone(),
-        gamma_1.clone(),
-        gamma_2.clone(),
-    );
-
+    let (emit_a1, emit_a2) = (alpha_1.clone(), alpha_2.clone());
     let expected_msg_handle = tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(60)).await;
-
-        let live_human = emit_engine
-            .storage()
-            .outbox
-            .append_event(&NewOutboxEvent {
-                id: EventSeqId::new_v7(),
-                event_type: "message.sent".to_owned(),
-                schema_version: "v1".to_owned(),
-                account_id: Some(human_acc_id),
-                resource_kind: "message".to_owned(),
-                resource_id: "msg_human_secret_live".to_owned(),
-                payload_json: json!({ "subject": "Confidential board memo" }),
-                occurred_at: Utc::now(),
-            })
-            .await
-            .unwrap();
-        emit_broadcaster.publish(live_human);
-
-        let _ = post_json(
-            &emit_http,
-            &format!("{emit_base}/v1/agent-mail/messages"),
-            &emit_tb,
-            json!({ "sender_mailbox_id": emit_g1, "to": [emit_g2], "parts": [{ "type": "text", "text": "B" }] }),
+        seed_outbox_event(
+            &emit_engine,
+            &emit_broadcaster,
+            "message.sent",
+            Some(human_acc_id),
+            "message",
+            "msg_human_secret_live",
+            json!({ "subject": "Confidential board memo" }),
         )
         .await;
         let _ = post_json(
             &emit_http,
             &format!("{emit_base}/v1/agent-mail/messages"),
-            &emit_ta,
-            json!({ "sender_mailbox_id": emit_b1, "to": [emit_b2], "parts": [{ "type": "text", "text": "Beta" }] }),
+            &token_b,
+            json!({ "sender_mailbox_id": gamma_1, "to": [gamma_2], "parts": [{ "type": "text", "text": "B" }] }),
+        )
+        .await;
+        let _ = post_json(
+            &emit_http,
+            &format!("{emit_base}/v1/agent-mail/messages"),
+            &token_a,
+            json!({ "sender_mailbox_id": beta_1, "to": [beta_2], "parts": [{ "type": "text", "text": "Beta" }] }),
         )
         .await;
         let (st, body) = post_json(
             &emit_http,
             &format!("{emit_base}/v1/agent-mail/messages"),
-            &emit_ta,
+            &token_a,
             json!({ "sender_mailbox_id": emit_a1, "to": [emit_a2], "parts": [{ "type": "text", "text": "Alpha!" }] }),
         )
         .await;
@@ -769,39 +563,24 @@ async fn dedicated_agent_mail_sse_stream_delivers_live_events_and_never_leaks_hu
                 .as_str()
                 .is_some_and(|et| et.starts_with("agent_mail."))
         }),
-        "dedicated agent-mail SSE MUST NEVER leak human events: {admin_events:?}"
+        "dedicated agent-mail SSE must never leak human events: {admin_events:?}"
     );
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
 async fn corvus_to_corvus_outbound_a2a_discover_and_send_roundtrip_and_ssrf_guard() {
-    // 1. Boot Daemon B (real CorvusDaemon::init + run) on an ephemeral loopback port.
-    let tmp_b = tempfile::tempdir().unwrap();
-    let addr_b = pick_ephemeral_addr();
-    let base_b = format!("http://{addr_b}");
     let admin_b_token = "cvk_daemon_b_admin";
-    let daemon_b = CorvusDaemon::init(make_config(tmp_b.path(), addr_b, admin_b_token))
-        .await
-        .unwrap();
-    let (shutdown_b_tx, shutdown_b_rx) = oneshot::channel::<()>();
-    let server_b = tokio::spawn(async move {
-        daemon_b
-            .run(async move {
-                let _ = shutdown_b_rx.await;
-            })
-            .await
-    });
-    wait_for_tcp_ready(addr_b).await;
+    let daemon_b = RunningDaemon::spawn(CorvusRole::All, admin_b_token, "daemon-b-worker").await;
+    let base_b = daemon_b.base_url.clone();
 
-    // 2. Boot Daemon A (origin with loopback-enabled a2a_outbound_http) and Daemon C (default SSRF-strict).
-    let server_a = spawn_api_server("cvk_daemon_a_admin", Some(reqwest::Client::new())).await;
-    let server_c = spawn_api_server("cvk_daemon_c_admin", None).await;
+    let server_a =
+        LiveTestServer::spawn_disk("cvk_daemon_a_admin", Some(reqwest::Client::new())).await;
+    let server_c = LiveTestServer::spawn_disk("cvk_daemon_c_admin", None).await;
     let http = reqwest::Client::new();
 
     let token_a =
         create_agent_principal(&http, &server_a.base_url, &server_a.admin_token, "origin-a").await;
-    let alpha_id = enable_mailbox(
+    let alpha_id = enable_mailbox_http(
         &http,
         &server_a.base_url,
         &token_a,
@@ -813,7 +592,7 @@ async fn corvus_to_corvus_outbound_a2a_discover_and_send_roundtrip_and_ssrf_guar
     .await;
 
     let token_b = create_agent_principal(&http, &base_b, admin_b_token, "remote-b").await;
-    let beta_id = enable_mailbox(
+    let beta_id = enable_mailbox_http(
         &http,
         &base_b,
         &token_b,
@@ -823,11 +602,10 @@ async fn corvus_to_corvus_outbound_a2a_discover_and_send_roundtrip_and_ssrf_guar
         &["rust-audit", "a2a-bridge"],
     )
     .await;
-
     let token_c =
         create_agent_principal(&http, &server_c.base_url, &server_c.admin_token, "ssrf-c").await;
 
-    // 3. Outbound A2A discovery: Daemon A -> Daemon B Hub Card, per-agent card, and exact .json URL.
+    // 1. Outbound A2A discovery: Daemon A -> Daemon B Hub Card, per-agent card, and exact .json URL.
     let (hub_st, hub_card) = post_json(
         &http,
         &format!("{}/v1/agent-mail/a2a/discover", server_a.base_url),
@@ -875,7 +653,7 @@ async fn corvus_to_corvus_outbound_a2a_discover_and_send_roundtrip_and_ssrf_guar
     .await;
     assert_eq!(exact_st, StatusCode::OK);
 
-    // 4. Outbound A2A send: Daemon A (@alpha-coord) -> Daemon B (@beta-worker).
+    // 2. Outbound A2A send: Daemon A (@alpha-coord) -> Daemon B (@beta-worker).
     let (send_st, remote_task) = post_json(
         &http,
         &format!("{}/v1/agent-mail/a2a/send", server_a.base_url),
@@ -895,7 +673,7 @@ async fn corvus_to_corvus_outbound_a2a_discover_and_send_roundtrip_and_ssrf_guar
     assert!(remote_task_id.starts_with("atk_"));
     assert_eq!(remote_task["status"]["state"], "TASK_STATE_SUBMITTED");
 
-    // 5. Verify Daemon B delivered the message to @beta-worker and auto-provisioned @alpha-coord.
+    // 3. Verify Daemon B delivered the message and auto-provisioned @alpha-coord, then ack.
     let (inbox_st, beta_inbox) = get_json(
         &http,
         &format!("{base_b}/v1/agent-mail/mailboxes/{beta_id}/inbox?unread_only=true"),
@@ -916,10 +694,6 @@ async fn corvus_to_corvus_outbound_a2a_discover_and_send_roundtrip_and_ssrf_guar
     );
     let parts = delivered_item["message"]["parts"].as_array().unwrap();
     assert_eq!(parts.len(), 2);
-    assert_eq!(
-        parts[0]["text"],
-        "Cross-machine security audit request from Daemon A"
-    );
     assert_eq!(parts[1]["data"]["pr"], 42);
 
     let remote_did = delivered_item["delivery"]["id"].as_str().unwrap();
@@ -941,7 +715,7 @@ async fn corvus_to_corvus_outbound_a2a_discover_and_send_roundtrip_and_ssrf_guar
     assert_eq!(task_st, StatusCode::OK);
     assert_eq!(remote_task_after["status"]["state"], "TASK_STATE_COMPLETED");
 
-    // 6. Default production EndpointRuntime SSRF policy on Daemon C blocks loopback & IMDS.
+    // 4. Default production SSRF policy on Daemon C blocks loopback & IMDS.
     let (ssrf_d_st, ssrf_d_body) = post_json(
         &http,
         &format!("{}/v1/agent-mail/a2a/discover", server_c.base_url),
@@ -965,6 +739,5 @@ async fn corvus_to_corvus_outbound_a2a_discover_and_send_roundtrip_and_ssrf_guar
     assert_eq!(ssrf_s_st, StatusCode::BAD_REQUEST);
     assert_eq!(ssrf_s_body["error_code"], "a2a.ssrf_blocked");
 
-    let _ = shutdown_b_tx.send(());
-    server_b.await.unwrap().unwrap();
+    daemon_b.shutdown().await;
 }

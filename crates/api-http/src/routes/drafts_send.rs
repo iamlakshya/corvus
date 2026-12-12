@@ -13,42 +13,8 @@ use crate::dto::{
     CreateDraftRequest, DeleteResponse, DraftDto, PatchDraftRequest, PreflightReportDto,
     PreflightRequest, ReplyMessageRequest, SendDraftRequest, SendMessageRequest, SendOutcomeDto,
 };
-use crate::problem::{ApiError, parse_id, parse_optional_id};
+use crate::problem::{ApiError, extract_idempotency_key, parse_id, parse_optional_id};
 use crate::state::AppState;
-
-/// Maximum accepted length in bytes for an `Idempotency-Key` header.
-const MAX_IDEMPOTENCY_KEY_LEN: usize = 128;
-
-/// Extracts and validates the optional `Idempotency-Key` header (`1..=128` bytes,
-/// ASCII `[A-Za-z0-9._-:]`). Rejects malformed headers with `400 Bad Request`.
-fn extract_idempotency_key(headers: &HeaderMap) -> Result<Option<String>, ApiError> {
-    let Some(raw_val) = headers.get("idempotency-key") else {
-        return Ok(None);
-    };
-    let text = raw_val.to_str().map_err(|_| {
-        ApiError::bad_request(
-            "request.invalid_idempotency_key",
-            "Idempotency-Key header must be valid ASCII/UTF-8",
-        )
-    })?;
-    let trimmed = text.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_IDEMPOTENCY_KEY_LEN {
-        return Err(ApiError::bad_request(
-            "request.invalid_idempotency_key",
-            format!("Idempotency-Key must be between 1 and {MAX_IDEMPOTENCY_KEY_LEN} characters"),
-        ));
-    }
-    if !trimmed
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
-    {
-        return Err(ApiError::bad_request(
-            "request.invalid_idempotency_key",
-            "Idempotency-Key may contain only ASCII letters, digits, '-', '_', '.', and ':'",
-        ));
-    }
-    Ok(Some(trimmed.to_owned()))
-}
 
 /// Lists mutable drafts in `acc` visible to the caller.
 #[utoipa::path(

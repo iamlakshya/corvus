@@ -1,6 +1,10 @@
 //! Deterministic OpenAPI 3.1.0 specification generator (`utoipa 5`) backing `/openapi.json`,
-//! interactive Scalar UI (`/docs`), and the committed `openapi/openapi.v1.json` zero-drift contract.
+//! `/v1/agent-mail/openapi.json`, interactive Scalar UI (`/docs`), and the committed
+//! `openapi/openapi.v1.json` zero-drift contract.
 
+use std::sync::OnceLock;
+
+use axum::body::Bytes;
 use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
 use utoipa::{Modify, OpenApi};
 
@@ -33,6 +37,9 @@ use crate::dto::{
 };
 use crate::problem::ProblemDetails;
 
+static CACHED_OPENAPI_JSON: OnceLock<Bytes> = OnceLock::new();
+static CACHED_AGENT_MAIL_OPENAPI_JSON: OnceLock<Bytes> = OnceLock::new();
+
 struct BearerSecurityAddon;
 
 impl Modify for BearerSecurityAddon {
@@ -53,7 +60,8 @@ impl Modify for BearerSecurityAddon {
     }
 }
 
-/// Complete OpenAPI 3.1.0 contract for Corvus HTTP API v1.
+/// Core OpenAPI 3.1.0 contract for Corvus HTTP API v1 (merged with [`AgentMailApiDoc`]
+/// by [`openapi_spec`] so Agent Mail and A2A routes/schemas are registered in one place).
 #[derive(OpenApi)]
 #[openapi(
     info(
@@ -75,9 +83,7 @@ impl Modify for BearerSecurityAddon {
         (name = "Workflows", description = "Thread snooze, reply reminders, and blocked senders"),
         (name = "Approvals & Audit", description = "Headless send approval queue and 7-day reversible audit undo"),
         (name = "Webhooks", description = "Standard Webhooks v1 subscriptions and dual-secret rotation"),
-        (name = "Events", description = "Real-time SSE (`Last-Event-ID`) and authenticated WebSocket event streams"),
-        (name = "Agent Mail", description = "Isolated agent-to-agent mailboxes, channels, threads, and delivery receipts"),
-        (name = "A2A", description = "Google Agent2Agent (A2A) v1.0 HTTP+JSON interoperability gateway")
+        (name = "Events", description = "Real-time SSE (`Last-Event-ID`) and authenticated WebSocket event streams")
     ),
     paths(
         crate::routes::system::healthz,
@@ -148,36 +154,7 @@ impl Modify for BearerSecurityAddon {
         crate::routes::webhooks_routes::rotate_webhook_secret,
         crate::sse_ws::events_sse,
         crate::sse_ws::events_ws,
-        crate::routes::system::agent_mail_openapi_json,
-        crate::routes::agent_mail::enable_mailbox,
-        crate::routes::agent_mail::list_mailboxes,
-        crate::routes::agent_mail::get_mailbox,
-        crate::routes::agent_mail::get_agent_mailbox_status,
-        crate::routes::agent_mail::resume_mailbox,
-        crate::routes::agent_mail::deactivate_mailbox,
-        crate::routes::agent_mail::archive_mailbox,
-        crate::routes::agent_mail::heartbeat_mailbox,
-        crate::routes::agent_mail::poll_inbox,
-        crate::routes::agent_mail::create_channel,
-        crate::routes::agent_mail::list_channels,
-        crate::routes::agent_mail::add_channel_member,
-        crate::routes::agent_mail::remove_channel_member,
-        crate::routes::agent_mail::send_message,
-        crate::routes::agent_mail::read_thread,
-        crate::routes::agent_mail::mark_delivery_read,
-        crate::routes::agent_mail::ack_delivery,
-        crate::routes::agent_mail::nack_delivery,
-        crate::routes::agent_mail_stream::agent_mail_events_sse,
-        crate::routes::a2a_outbound::discover_a2a_agent,
-        crate::routes::a2a_outbound::send_outbound_a2a,
-        crate::routes::a2a::hub_agent_card,
-        crate::routes::a2a::agent_card,
-        crate::routes::a2a::send_a2a_message,
-        crate::routes::a2a_stream::stream_a2a_message,
-        crate::routes::a2a::list_a2a_tasks,
-        crate::routes::a2a::get_a2a_task,
-        crate::routes::a2a::cancel_a2a_task,
-        crate::routes::a2a_stream::subscribe_a2a_task
+        crate::routes::system::agent_mail_openapi_json
     ),
     components(schemas(
         ProblemDetails,
@@ -254,42 +231,7 @@ impl Modify for BearerSecurityAddon {
         GmailWatchApiResponse,
         GmailPubSubMessageDto,
         GmailPubSubPushRequest,
-        GmailPubSubAckResponse,
-        EnableMailboxRequest,
-        AgentMailboxDto,
-        HeartbeatMailboxRequest,
-        HeartbeatResultDto,
-        AgentResumeDigestDto,
-        CreateAgentChannelRequest,
-        AddChannelMemberRequest,
-        AgentChannelDto,
-        AgentMessagePartDto,
-        SenderContextSnapshotDto,
-        SendAgentMessageRequest,
-        AgentMessageDto,
-        AgentDeliveryDto,
-        SendAgentMessageResponseDto,
-        AgentInboxItemDto,
-        AgentThreadDetailDto,
-        NackDeliveryRequest,
-        A2aAgentInterfaceDto,
-        A2aAgentExtensionDto,
-        A2aAgentCapabilitiesDto,
-        A2aSecuritySchemeDto,
-        A2aAgentSkillDto,
-        A2aAgentCardDto,
-        A2aPartDto,
-        A2aMessageDto,
-        A2aSendMessageConfigurationDto,
-        A2aSendMessageRequest,
-        A2aTaskStatusDto,
-        A2aArtifactDto,
-        A2aTaskDto,
-        A2aListTasksResponse,
-        A2aTaskStatusUpdateEventDto,
-        A2aStreamResponseDto,
-        A2aDiscoverRequest,
-        A2aOutboundSendRequest
+        GmailPubSubAckResponse
     ))
 )]
 pub struct ApiDoc;
@@ -330,16 +272,16 @@ pub struct ApiDoc;
         crate::routes::agent_mail::ack_delivery,
         crate::routes::agent_mail::nack_delivery,
         crate::routes::agent_mail_stream::agent_mail_events_sse,
-        crate::routes::a2a_outbound::discover_a2a_agent,
-        crate::routes::a2a_outbound::send_outbound_a2a,
-        crate::routes::a2a::hub_agent_card,
-        crate::routes::a2a::agent_card,
+        crate::routes::a2a::outbound::discover_a2a_agent,
+        crate::routes::a2a::outbound::send_outbound_a2a,
+        crate::routes::a2a::card::hub_agent_card,
+        crate::routes::a2a::card::agent_card,
         crate::routes::a2a::send_a2a_message,
-        crate::routes::a2a_stream::stream_a2a_message,
+        crate::routes::a2a::stream::stream_a2a_message,
         crate::routes::a2a::list_a2a_tasks,
         crate::routes::a2a::get_a2a_task,
         crate::routes::a2a::cancel_a2a_task,
-        crate::routes::a2a_stream::subscribe_a2a_task
+        crate::routes::a2a::stream::subscribe_a2a_task
     ),
     components(schemas(
         ProblemDetails,
@@ -382,16 +324,34 @@ pub struct ApiDoc;
 )]
 pub struct AgentMailApiDoc;
 
-/// Builds the live OpenAPI 3.1.0 specification object.
+/// Builds the complete live OpenAPI 3.1.0 specification by merging [`AgentMailApiDoc`] into [`ApiDoc`].
 #[must_use]
 pub fn openapi_spec() -> utoipa::openapi::OpenApi {
-    ApiDoc::openapi()
+    let mut doc = ApiDoc::openapi();
+    doc.merge(AgentMailApiDoc::openapi());
+    doc
 }
 
 /// Builds the scoped OpenAPI 3.1.0 specification containing strictly Agent Mail and A2A v1.0 routes.
 #[must_use]
 pub fn agent_mail_openapi_spec() -> utoipa::openapi::OpenApi {
     AgentMailApiDoc::openapi()
+}
+
+/// Returns pre-serialized JSON bytes for `/openapi.json`, computed once per process.
+pub(crate) fn cached_openapi_json() -> Bytes {
+    CACHED_OPENAPI_JSON
+        .get_or_init(|| Bytes::from(serde_json::to_vec(&openapi_spec()).unwrap_or_default()))
+        .clone()
+}
+
+/// Returns pre-serialized JSON bytes for `/v1/agent-mail/openapi.json`, computed once per process.
+pub(crate) fn cached_agent_mail_openapi_json() -> Bytes {
+    CACHED_AGENT_MAIL_OPENAPI_JSON
+        .get_or_init(|| {
+            Bytes::from(serde_json::to_vec(&agent_mail_openapi_spec()).unwrap_or_default())
+        })
+        .clone()
 }
 
 /// Serializes the live OpenAPI 3.1.0 specification into deterministic pretty-printed JSON

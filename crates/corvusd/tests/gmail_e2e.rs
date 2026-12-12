@@ -13,23 +13,26 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod common;
+
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
-use api_http::{ApiConfig, AppState, build_router};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Form, Json, Router};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD};
-use core_model::{PermissionPreset, PolicyLayer};
-use corvusd::{CasBackendConfig, CorvusConfig, CorvusDaemon, CorvusRole, McpTransport};
+use corvusd::{CorvusDaemon, CorvusRole};
 use drivers_cloud_mail::HttpTransport;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
+
+use common::{base_config, delete_json, get_json, post_json, spawn_router_for_daemon};
+
+const GMAIL_ADMIN_TOKEN: &str = "cvk_test_gmail_admin_token";
 
 #[derive(Default)]
 struct MockGoogleState {
@@ -322,47 +325,14 @@ async fn spawn_mock_google_server(state: Arc<Mutex<MockGoogleState>>) -> String 
     format!("http://{addr}")
 }
 
-fn make_config(dir: &std::path::Path) -> CorvusConfig {
-    let db_path = dir.join("corvus.db");
-    CorvusConfig {
-        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        database_url: format!("sqlite://{}?mode=rwc", db_path.display()),
-        data_dir: dir.to_path_buf(),
-        role: CorvusRole::All,
-        cas: CasBackendConfig::Local {
-            root: dir.join("blobs"),
-        },
-        vault_key_id: "k1".to_owned(),
-        vault_key_hex: None,
-        vault_key_base64: None,
-        vault_key_file: None,
-        initial_policy: PolicyLayer::from_preset(PermissionPreset::Full),
-        bootstrap_token: Some("cvk_test_gmail_admin_token".to_owned()),
-        bootstrap_token_file: None,
-        print_bootstrap_token: false,
-        worker_interval: Duration::from_secs(60),
-        worker_id: "test-worker".to_owned(),
-        cors_allowed_origins: Vec::new(),
-        mcp_transport: McpTransport::Http,
-        mcp_token: None,
-        mcp_token_file: None,
-    }
-}
-
-async fn spawn_corvus_http(daemon: &CorvusDaemon) -> String {
-    let state = AppState::with_config(
-        daemon.engine.clone(),
-        Arc::clone(&daemon.broadcaster),
-        ApiConfig::default(),
+fn gmail_test_config(dir: &std::path::Path) -> corvusd::CorvusConfig {
+    base_config(
+        dir,
+        CorvusRole::All,
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        GMAIL_ADMIN_TOKEN,
+        "gmail-test-worker",
     )
-    .with_gmail_http_transport(HttpTransport::Custom(reqwest::Client::new()));
-    let router = build_router(state);
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, router).await;
-    });
-    format!("http://{addr}")
 }
 
 #[tokio::test]
@@ -371,32 +341,30 @@ async fn gmail_oauth_connect_sync_send_restart_refresh_watch_pubsub_and_disconne
     let google_base = spawn_mock_google_server(Arc::clone(&mock_state)).await;
     let tmp = tempfile::tempdir().unwrap();
     let http = reqwest::Client::new();
-    let auth_header = "Bearer cvk_test_gmail_admin_token";
 
     // Boot #1
     let daemon1 = CorvusDaemon::init_with_gmail_transport(
-        make_config(tmp.path()),
+        gmail_test_config(tmp.path()),
         HttpTransport::Custom(reqwest::Client::new()),
     )
     .await
     .unwrap();
-    let corvus_base = spawn_corvus_http(&daemon1).await;
+    let corvus_base =
+        spawn_router_for_daemon(&daemon1, HttpTransport::Custom(reqwest::Client::new())).await;
 
     // 1. Start Google OAuth 2.0 PKCE S256 flow
-    let oauth_start: Value = http
-        .post(format!("{corvus_base}/v1/providers/google/oauth/start"))
-        .header("Authorization", auth_header)
-        .json(&json!({
+    let (st, oauth_start) = post_json(
+        &http,
+        &format!("{corvus_base}/v1/providers/google/oauth/start"),
+        GMAIL_ADMIN_TOKEN,
+        json!({
             "client_id": "test-client-id.apps.googleusercontent.com",
             "redirect_uri": "http://127.0.0.1:8787/callback",
             "login_hint": "alice@gmail.com"
-        }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
     let auth_url = oauth_start["authorization_url"].as_str().unwrap();
     assert!(auth_url.starts_with("https://accounts.google.com/o/oauth2/v2/auth?"));
     assert!(auth_url.contains("access_type=offline"));
@@ -406,26 +374,25 @@ async fn gmail_oauth_connect_sync_send_restart_refresh_watch_pubsub_and_disconne
     let verifier = oauth_start["code_verifier"].as_str().unwrap().to_owned();
 
     // 2. Create account & connect Gmail via authorization code exchange
-    let account: Value = http
-        .post(format!("{corvus_base}/v1/accounts"))
-        .header("Authorization", auth_header)
-        .json(&json!({
+    let (st, account) = post_json(
+        &http,
+        &format!("{corvus_base}/v1/accounts"),
+        GMAIL_ADMIN_TOKEN,
+        json!({
             "display_name": "Alice Gmail",
             "primary_email": "alice@gmail.com",
             "provider_hint": "gmail"
-        }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
     let acc_id = account["id"].as_str().unwrap().to_owned();
 
-    let connect_resp = http
-        .post(format!("{corvus_base}/v1/accounts/{acc_id}/gmail/connect"))
-        .header("Authorization", auth_header)
-        .json(&json!({
+    let (st, connect_json) = post_json(
+        &http,
+        &format!("{corvus_base}/v1/accounts/{acc_id}/gmail/connect"),
+        GMAIL_ADMIN_TOKEN,
+        json!({
             "client_id": "test-client-id.apps.googleusercontent.com",
             "client_secret": "test-client-secret",
             "auth_code": "google_auth_code_123",
@@ -435,12 +402,10 @@ async fn gmail_oauth_connect_sync_send_restart_refresh_watch_pubsub_and_disconne
             "token_endpoint": format!("{google_base}/oauth2/token"),
             "verify": true,
             "sync_now": true
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(connect_resp.status(), StatusCode::OK);
-    let connect_json: Value = connect_resp.json().await.unwrap();
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
     assert_eq!(connect_json["connected"], true);
     assert_eq!(connect_json["verified"], true);
     assert_eq!(connect_json["email_address"], "alice@gmail.com");
@@ -448,58 +413,49 @@ async fn gmail_oauth_connect_sync_send_restart_refresh_watch_pubsub_and_disconne
     assert_eq!(connect_json["initial_sync"]["synced"], true);
 
     // 3. Verify persisted Gmail labels, threads, and parsed messages via REST API
-    let containers: Vec<Value> = http
-        .get(format!("{corvus_base}/v1/accounts/{acc_id}/containers"))
-        .header("Authorization", auth_header)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(containers.len(), 3);
+    let (_, containers) = get_json(
+        &http,
+        &format!("{corvus_base}/v1/accounts/{acc_id}/containers"),
+        GMAIL_ADMIN_TOKEN,
+    )
+    .await;
+    assert_eq!(containers.as_array().unwrap().len(), 3);
 
-    let messages_page: Value = http
-        .get(format!("{corvus_base}/v1/accounts/{acc_id}/messages"))
-        .header("Authorization", auth_header)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let (_, messages_page) = get_json(
+        &http,
+        &format!("{corvus_base}/v1/accounts/{acc_id}/messages"),
+        GMAIL_ADMIN_TOKEN,
+    )
+    .await;
     let items = messages_page["items"].as_array().unwrap();
     assert_eq!(items.len(), 1);
     assert_eq!(items[0]["subject"], "Welcome to Corvus Gmail");
     assert_eq!(items[0]["from"][0]["address"], "bob@example.com");
 
     // Verify gmail.modify scope narrowed grant_ceiling (mail:purge excluded)
-    let acc_after: Value = http
-        .get(format!("{corvus_base}/v1/accounts/{acc_id}"))
-        .header("Authorization", auth_header)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let (_, acc_after) = get_json(
+        &http,
+        &format!("{corvus_base}/v1/accounts/{acc_id}"),
+        GMAIL_ADMIN_TOKEN,
+    )
+    .await;
     let ceiling = acc_after["grant_ceiling"].as_array().unwrap();
     assert!(ceiling.iter().any(|v| v == "mail:send"));
     assert!(!ceiling.iter().any(|v| v == "mail:purge"));
 
     // 4. Send outbound mail via REST API -> mock Gmail messages/send
-    let send_resp = http
-        .post(format!("{corvus_base}/v1/accounts/{acc_id}/messages/send"))
-        .header("Authorization", auth_header)
-        .json(&json!({
+    let (send_st, _) = post_json(
+        &http,
+        &format!("{corvus_base}/v1/accounts/{acc_id}/messages/send"),
+        GMAIL_ADMIN_TOKEN,
+        json!({
             "to": [{ "address": "bob@example.com" }],
             "subject": "Re: Welcome to Corvus Gmail",
             "body_markdown": "Thanks Bob, sent via Corvus REST API!"
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(send_resp.status(), StatusCode::OK);
+        }),
+    )
+    .await;
+    assert_eq!(send_st, StatusCode::OK);
     assert_eq!(mock_state.lock().unwrap().sent_raw_payloads.len(), 1);
 
     // 5. Simulate full daemon restart: new CorvusDaemon against same data_dir + vault.key
@@ -507,7 +463,7 @@ async fn gmail_oauth_connect_sync_send_restart_refresh_watch_pubsub_and_disconne
     mock_state.lock().unwrap().incremental_phase = true;
 
     let daemon2 = CorvusDaemon::init_with_gmail_transport(
-        make_config(tmp.path()),
+        gmail_test_config(tmp.path()),
         HttpTransport::Custom(reqwest::Client::new()),
     )
     .await
@@ -520,16 +476,18 @@ async fn gmail_oauth_connect_sync_send_restart_refresh_watch_pubsub_and_disconne
             .is_some(),
         "GmailRest driver must be automatically restored on daemon restart"
     );
-    let corvus_base2 = spawn_corvus_http(&daemon2).await;
+    let corvus_base2 =
+        spawn_router_for_daemon(&daemon2, HttpTransport::Custom(reqwest::Client::new())).await;
 
-    // Trigger incremental sync via POST /v1/accounts/{acc}/sync -> must refresh token & fetch gm_msg_2
-    let sync_resp = http
-        .post(format!("{corvus_base2}/v1/accounts/{acc_id}/sync"))
-        .header("Authorization", auth_header)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(sync_resp.status(), StatusCode::OK);
+    // Trigger incremental sync via POST /v1/accounts/{acc}/sync -> refreshes token & fetches gm_msg_2
+    let (sync_st, _) = post_json(
+        &http,
+        &format!("{corvus_base2}/v1/accounts/{acc_id}/sync"),
+        GMAIL_ADMIN_TOKEN,
+        json!({}),
+    )
+    .await;
+    assert_eq!(sync_st, StatusCode::OK);
     assert_eq!(mock_state.lock().unwrap().refresh_calls, 1);
     assert_eq!(
         mock_state
@@ -540,30 +498,26 @@ async fn gmail_oauth_connect_sync_send_restart_refresh_watch_pubsub_and_disconne
         Some("1//initial_refresh_token")
     );
 
-    let messages_after_restart: Value = http
-        .get(format!("{corvus_base2}/v1/accounts/{acc_id}/messages"))
-        .header("Authorization", auth_header)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let items2 = messages_after_restart["items"].as_array().unwrap();
-    assert_eq!(items2.len(), 2);
+    let (_, messages_after_restart) = get_json(
+        &http,
+        &format!("{corvus_base2}/v1/accounts/{acc_id}/messages"),
+        GMAIL_ADMIN_TOKEN,
+    )
+    .await;
+    assert_eq!(messages_after_restart["items"].as_array().unwrap().len(), 2);
 
     // 6. Register Gmail Pub/Sub watch + deliver Pub/Sub push wakeup
-    let watch_resp = http
-        .post(format!("{corvus_base2}/v1/accounts/{acc_id}/gmail/watch"))
-        .header("Authorization", auth_header)
-        .json(&json!({
+    let (watch_st, _) = post_json(
+        &http,
+        &format!("{corvus_base2}/v1/accounts/{acc_id}/gmail/watch"),
+        GMAIL_ADMIN_TOKEN,
+        json!({
             "topic_name": "projects/corvus-demo/topics/gmail-events",
             "label_ids": ["INBOX"]
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(watch_resp.status(), StatusCode::OK);
+        }),
+    )
+    .await;
+    assert_eq!(watch_st, StatusCode::OK);
     assert_eq!(
         mock_state.lock().unwrap().watch_topics,
         vec!["projects/corvus-demo/topics/gmail-events".to_owned()]
@@ -576,33 +530,29 @@ async fn gmail_oauth_connect_sync_send_restart_refresh_watch_pubsub_and_disconne
         }))
         .unwrap(),
     );
-    let pubsub_resp = http
-        .post(format!("{corvus_base2}/v1/accounts/{acc_id}/gmail/pubsub"))
-        .header("Authorization", auth_header)
-        .json(&json!({
+    let (pubsub_st, pubsub_json) = post_json(
+        &http,
+        &format!("{corvus_base2}/v1/accounts/{acc_id}/gmail/pubsub"),
+        GMAIL_ADMIN_TOKEN,
+        json!({
             "message": { "data": pubsub_payload, "messageId": "pubsub-msg-1" },
             "subscription": "projects/corvus-demo/subscriptions/gmail-push"
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(pubsub_resp.status(), StatusCode::OK);
-    let pubsub_json: Value = pubsub_resp.json().await.unwrap();
+        }),
+    )
+    .await;
+    assert_eq!(pubsub_st, StatusCode::OK);
     assert_eq!(pubsub_json["accepted"], true);
     assert_eq!(pubsub_json["history_id"], "1055");
     assert!(pubsub_json["wakeup_seq"].as_u64().unwrap() >= 1);
 
     // 7. Disconnect Gmail cleanly
-    let disc_resp = http
-        .delete(format!(
-            "{corvus_base2}/v1/accounts/{acc_id}/gmail/disconnect"
-        ))
-        .header("Authorization", auth_header)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(disc_resp.status(), StatusCode::OK);
-    let disc_json: Value = disc_resp.json().await.unwrap();
+    let (disc_st, disc_json) = delete_json(
+        &http,
+        &format!("{corvus_base2}/v1/accounts/{acc_id}/gmail/disconnect"),
+        GMAIL_ADMIN_TOKEN,
+    )
+    .await;
+    assert_eq!(disc_st, StatusCode::OK);
     assert_eq!(disc_json["disconnected"], true);
     assert!(
         daemon2

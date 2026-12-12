@@ -10,8 +10,8 @@
 use std::collections::BTreeSet;
 
 use core_model::{
-    AccountId, AgentMailboxId, ContainerId, ContainerKind, MessageId, PermissionSet, PolicyLayer,
-    PrincipalId, ResourceScope, ThreadId,
+    AccountId, AgentMailboxId, ContainerId, ContainerKind, MessageId, PermissionSet, PrincipalId,
+    ResourceScope, ThreadId,
 };
 use serde_json::Value;
 use storage_core::OutboxEvent;
@@ -22,34 +22,41 @@ use crate::state::AppState;
 #[derive(Debug, Clone)]
 pub(crate) struct StreamSubscriber {
     pub principal_id: PrincipalId,
-    pub principal_policy: PolicyLayer,
     pub scope: ResourceScope,
 }
 
-/// Evaluates whether `event` is visible to `subscriber`, enforcing plane isolation and
-/// per-plane authorization (mailbox ownership for `agent_mail.*`, strict [`ResourceScope`]
-/// for human-plane events).
+/// Evaluates whether `event` is visible to `subscriber` under pre-resolved `effective_caps`,
+/// enforcing plane isolation and per-plane authorization (mailbox ownership for `agent_mail.*`,
+/// strict [`ResourceScope`] for human-plane events).
 pub(crate) async fn event_visible_to_subscriber(
     state: &AppState,
     event: &OutboxEvent,
     subscriber: &StreamSubscriber,
+    effective_caps: PermissionSet,
 ) -> bool {
-    let eff = state.engine.instance_policy().resolve() & subscriber.principal_policy.resolve();
-
     if event.event_type.starts_with("agent_mail.") {
-        return agent_mail_event_visible(state, event, subscriber.principal_id, eff).await;
+        let mailbox_ids = extract_event_mailbox_ids(&event.payload_json);
+        return agent_mail_mailboxes_visible(
+            state,
+            &mailbox_ids,
+            subscriber.principal_id,
+            effective_caps,
+        )
+        .await;
     }
 
-    if !eff.intersects(PermissionSet::HUMAN_PLANE_READ | PermissionSet::ADMIN) {
+    if !effective_caps.intersects(PermissionSet::HUMAN_PLANE_READ | PermissionSet::ADMIN) {
         return false;
     }
 
     event_visible_to_human_scope(state, event, &subscriber.scope).await
 }
 
-pub(crate) async fn agent_mail_event_visible(
+/// Evaluates whether an `agent_mail.*` event referencing `mailbox_ids` is visible to `principal_id`
+/// under pre-resolved `effective_caps`.
+pub(crate) async fn agent_mail_mailboxes_visible(
     state: &AppState,
-    event: &OutboxEvent,
+    mailbox_ids: &[AgentMailboxId],
     principal_id: PrincipalId,
     effective_caps: PermissionSet,
 ) -> bool {
@@ -60,13 +67,11 @@ pub(crate) async fn agent_mail_event_visible(
     if effective_caps.contains(PermissionSet::AGENT_MAIL_ADMIN) {
         return true;
     }
-
-    let mailbox_ids = extract_event_mailbox_ids(&event.payload_json);
     if mailbox_ids.is_empty() {
         return false;
     }
 
-    for mbx_id in mailbox_ids {
+    for &mbx_id in mailbox_ids {
         if let Ok(Some(mbx)) = state.engine.storage().agent_mail.get_mailbox(mbx_id).await
             && mbx.owner_principal_id == principal_id
         {

@@ -1,11 +1,11 @@
 //! Real-time Server-Sent Events (`GET /v1/events/stream`) with `Last-Event-ID` cursor replay
 //! and authenticated bidirectional WebSocket streaming (`GET /v1/ws`), strictly filtered by
 //! the caller's [`core_model::ResourceScope`] (account AND container scope) with bounded
-//! backpressure and frame size caps.
+//! backpressure, multi-page outbox replay, live principal revocation checks, and frame size caps.
 
 use std::collections::HashSet;
 use std::convert::Infallible;
-use std::time::Duration;
+use std::ops::ControlFlow;
 
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
@@ -25,9 +25,13 @@ use utoipa::IntoParams;
 
 use crate::auth::AuthContext;
 use crate::dto::OutboxEventDto;
-use crate::problem::{ApiError, parse_id};
+use crate::problem::{ApiError, parse_id, trim_non_empty};
 use crate::sse_ws_scope::{StreamSubscriber, event_visible_to_subscriber};
 use crate::state::AppState;
+use crate::stream_util::{
+    OutboxPager, STREAM_SEND_TIMEOUT, drain_outbox_after, parse_event_types_csv,
+    parse_last_event_id, send_outbox_sse_event, verify_active_stream_principal,
+};
 
 /// Capabilities permitting connection to the unified SSE / WebSocket event stream.
 const STREAM_ACCESS_CAPS: PermissionSet = PermissionSet::EVENTS_READ
@@ -39,9 +43,6 @@ const REPLAY_PAGE_SIZE: u32 = 256;
 
 /// Bounded per-SSE-connection channel capacity preventing slow subscribers from OOMing `corvusd`.
 const SSE_CHANNEL_CAPACITY: usize = 256;
-
-/// Maximum time to wait when flushing a frame to a slow SSE/WS client before disconnecting.
-const STREAM_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Maximum inbound WebSocket message & frame size (64 KiB; client control commands are tiny JSON).
 const MAX_WS_MESSAGE_BYTES: usize = 64 * 1024;
@@ -79,35 +80,6 @@ impl std::fmt::Debug for EventStreamQuery {
     }
 }
 
-/// Strictly parses an optional `Last-Event-ID` header, rejecting malformed values with `400`.
-pub(crate) fn parse_last_event_id(
-    headers: &HeaderMap,
-    fallback: Option<u64>,
-) -> Result<u64, ApiError> {
-    let Some(raw_val) = headers.get("last-event-id") else {
-        return Ok(fallback.unwrap_or(0));
-    };
-    let text = raw_val.to_str().map_err(|_| {
-        ApiError::bad_request(
-            "events.invalid_last_event_id",
-            "Last-Event-ID header must be valid ASCII/UTF-8",
-        )
-    })?;
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return Err(ApiError::bad_request(
-            "events.invalid_last_event_id",
-            "Last-Event-ID header must not be empty",
-        ));
-    }
-    trimmed.parse::<u64>().map_err(|_| {
-        ApiError::bad_request(
-            "events.invalid_last_event_id",
-            format!("Last-Event-ID '{trimmed}' must be an unsigned 64-bit integer"),
-        )
-    })
-}
-
 /// Server-Sent Events stream replaying from `Last-Event-ID` / `after_seq` and tailing live
 /// outbox events filtered by the caller's [`ResourceScope`].
 #[utoipa::path(
@@ -133,9 +105,7 @@ pub async fn events_sse(
     let last_event_id = parse_last_event_id(&headers, query.after_seq)?;
 
     let mut accounts = HashSet::new();
-    if let Some(raw) = query.account_id.as_deref()
-        && !raw.trim().is_empty()
-    {
+    if let Some(raw) = trim_non_empty(query.account_id.as_deref()) {
         let acc_id: AccountId = parse_id(raw)?;
         if !auth.principal.scope.is_account_visible(acc_id) {
             return Err(ApiError::not_found("account", raw));
@@ -143,24 +113,14 @@ pub async fn events_sse(
         accounts.insert(acc_id);
     }
 
-    let event_types: HashSet<String> = query
-        .event_types
-        .as_deref()
-        .map(|raw| {
-            raw.split(',')
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
+    let event_types = parse_event_types_csv(query.event_types.as_deref());
 
     let (tx, rx) = mpsc::channel::<Result<SseEvent, Infallible>>(SSE_CHANNEL_CAPACITY);
     let keepalive_interval = state.config.sse_keepalive_interval;
     let poll_interval = state.config.stream_poll_interval;
     let subscriber = StreamSubscriber {
         principal_id: auth.principal.id,
-        principal_policy: auth.principal.policy.clone(),
-        scope: auth.principal.scope.clone(),
+        scope: auth.principal.scope,
     };
     let mut cursor = EventCursor {
         state,
@@ -175,7 +135,7 @@ pub async fn events_sse(
     tokio::spawn(async move {
         let mut live_rx = cursor.state.events.subscribe();
 
-        if !replay_sse_batch(&mut cursor, &tx).await {
+        if replay_sse_batch(&mut cursor, &tx).await.is_break() {
             return;
         }
 
@@ -188,14 +148,12 @@ pub async fn events_sse(
                 recv = live_rx.recv() => {
                     match recv {
                         Ok(event) => {
-                            if let Some(event) = cursor.accept_live(event).await
-                                && !send_sse_event(&tx, &event).await
-                            {
+                            if handle_live_sse_event(&mut cursor, event, &tx).await.is_break() {
                                 break;
                             }
                         }
                         Err(RecvError::Lagged(_)) => {
-                            if !replay_sse_batch(&mut cursor, &tx).await {
+                            if replay_sse_batch(&mut cursor, &tx).await.is_break() {
                                 break;
                             }
                         }
@@ -203,7 +161,7 @@ pub async fn events_sse(
                     }
                 }
                 _ = ticker.tick() => {
-                    if !replay_sse_batch(&mut cursor, &tx).await {
+                    if replay_sse_batch(&mut cursor, &tx).await.is_break() {
                         break;
                     }
                 }
@@ -211,41 +169,64 @@ pub async fn events_sse(
         }
     });
 
-    let stream = ReceiverStream::new(rx);
-    Ok(Sse::new(stream).keep_alive(
+    Ok(Sse::new(ReceiverStream::new(rx)).keep_alive(
         KeepAlive::new()
             .interval(keepalive_interval)
             .text("keepalive"),
     ))
 }
 
+async fn handle_live_sse_event(
+    cursor: &mut EventCursor,
+    event: OutboxEvent,
+    tx: &mpsc::Sender<Result<SseEvent, Infallible>>,
+) -> ControlFlow<()> {
+    if event.seq <= cursor.last_sent_seq {
+        return ControlFlow::Continue(());
+    }
+    let Some(eff) = cursor.refresh_subscriber().await else {
+        return ControlFlow::Break(());
+    };
+    if event.seq > cursor.last_sent_seq.saturating_add(1) {
+        replay_sse_batch(cursor, tx).await?;
+    }
+    if let Some(ev) = cursor.accept_event(event, eff).await
+        && !send_outbox_sse_event(tx, &ev).await
+    {
+        return ControlFlow::Break(());
+    }
+    ControlFlow::Continue(())
+}
+
 async fn replay_sse_batch(
     cursor: &mut EventCursor,
     tx: &mpsc::Sender<Result<SseEvent, Infallible>>,
-) -> bool {
-    for event in cursor.replay_batch().await {
-        if !send_sse_event(tx, &event).await {
-            return false;
-        }
-    }
-    true
-}
-
-pub(crate) async fn send_sse_event(
-    tx: &mpsc::Sender<Result<SseEvent, Infallible>>,
-    event: &OutboxEvent,
-) -> bool {
-    let dto = OutboxEventDto::from(event.clone());
-    let Ok(json) = serde_json::to_string(&dto) else {
-        return true;
+) -> ControlFlow<()> {
+    let Some(eff) = cursor.refresh_subscriber().await else {
+        return ControlFlow::Break(());
     };
-    let sse = SseEvent::default()
-        .id(event.seq.to_string())
-        .event(event.event_type.clone())
-        .data(json);
-    tokio::time::timeout(STREAM_SEND_TIMEOUT, tx.send(Ok(sse)))
-        .await
-        .is_ok_and(|res| res.is_ok())
+    let EventCursor {
+        state,
+        subscriber,
+        filter,
+        last_sent_seq,
+    } = cursor;
+    let outbox = state.engine.storage().outbox.as_ref();
+    drain_outbox_after(outbox, last_sent_seq, REPLAY_PAGE_SIZE, |event| {
+        let state = &*state;
+        let subscriber = &*subscriber;
+        let filter = &*filter;
+        async move {
+            if filter.matches(&event)
+                && event_visible_to_subscriber(state, &event, subscriber, eff).await
+                && !send_outbox_sse_event(tx, &event).await
+            {
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        }
+    })
+    .await
 }
 
 /// Client-to-server control frame accepted on `GET /v1/ws`.
@@ -310,8 +291,7 @@ pub async fn events_ws(
     auth.require_any_workspace_capability(STREAM_ACCESS_CAPS, PermissionSet::EVENTS_READ)?;
     let subscriber = StreamSubscriber {
         principal_id: auth.principal.id,
-        principal_policy: auth.principal.policy.clone(),
-        scope: auth.principal.scope.clone(),
+        scope: auth.principal.scope,
     };
     Ok(ws
         .max_message_size(MAX_WS_MESSAGE_BYTES)
@@ -347,42 +327,37 @@ struct EventCursor {
 }
 
 impl EventCursor {
+    /// Re-validates the subscriber principal from storage, refreshing live policy and scope.
+    async fn refresh_subscriber(&mut self) -> Option<PermissionSet> {
+        let (principal, eff) = verify_active_stream_principal(
+            &self.state,
+            self.subscriber.principal_id,
+            STREAM_ACCESS_CAPS,
+        )
+        .await?;
+        self.subscriber.scope = principal.scope;
+        Some(eff)
+    }
+
     /// Advances `last_sent_seq` for a live broadcast event and returns it iff it matches
     /// the subscriber's filters and plane-isolated visibility rules.
-    async fn accept_live(&mut self, event: OutboxEvent) -> Option<OutboxEvent> {
+    async fn accept_event(
+        &mut self,
+        event: OutboxEvent,
+        effective_caps: PermissionSet,
+    ) -> Option<OutboxEvent> {
         if event.seq <= self.last_sent_seq {
             return None;
         }
         self.last_sent_seq = event.seq;
         if self.filter.matches(&event)
-            && event_visible_to_subscriber(&self.state, &event, &self.subscriber).await
+            && event_visible_to_subscriber(&self.state, &event, &self.subscriber, effective_caps)
+                .await
         {
             Some(event)
         } else {
             None
         }
-    }
-
-    /// Fetches a bounded page of outbox events strictly after `last_sent_seq`, advances
-    /// `last_sent_seq`, and returns only events matching both `filter` and subscriber scope.
-    async fn replay_batch(&mut self) -> Vec<OutboxEvent> {
-        let Ok(events) = self
-            .state
-            .engine
-            .storage()
-            .outbox
-            .list_events_after(self.last_sent_seq, REPLAY_PAGE_SIZE)
-            .await
-        else {
-            return Vec::new();
-        };
-        let mut matched = Vec::with_capacity(events.len());
-        for event in events {
-            if let Some(ev) = self.accept_live(event).await {
-                matched.push(ev);
-            }
-        }
-        matched
     }
 }
 
@@ -431,17 +406,12 @@ async fn handle_ws_connection(
             recv = live_rx.recv(), if subscribed => {
                 match recv {
                     Ok(event) => {
-                        if let Some(event) = cursor.accept_live(event).await {
-                            let frame = WsServerFrame::Event {
-                                event: OutboxEventDto::from(event),
-                            };
-                            if !send_ws_frame(&mut socket, &frame).await {
-                                break;
-                            }
+                        if handle_live_ws_event(&mut cursor, event, &mut socket).await.is_break() {
+                            break;
                         }
                     }
                     Err(RecvError::Lagged(_)) => {
-                        if !replay_ws_batch(&mut cursor, &mut socket).await {
+                        if replay_ws_batch(&mut cursor, &mut socket).await.is_break() {
                             break;
                         }
                     }
@@ -449,7 +419,7 @@ async fn handle_ws_connection(
                 }
             }
             _ = poll.tick(), if subscribed => {
-                if !replay_ws_batch(&mut cursor, &mut socket).await {
+                if replay_ws_batch(&mut cursor, &mut socket).await.is_break() {
                     break;
                 }
             }
@@ -460,6 +430,31 @@ async fn handle_ws_connection(
             }
         }
     }
+}
+
+async fn handle_live_ws_event(
+    cursor: &mut EventCursor,
+    event: OutboxEvent,
+    socket: &mut WebSocket,
+) -> ControlFlow<()> {
+    if event.seq <= cursor.last_sent_seq {
+        return ControlFlow::Continue(());
+    }
+    let Some(eff) = cursor.refresh_subscriber().await else {
+        return ControlFlow::Break(());
+    };
+    if event.seq > cursor.last_sent_seq.saturating_add(1) {
+        replay_ws_batch(cursor, socket).await?;
+    }
+    if let Some(ev) = cursor.accept_event(event, eff).await {
+        let frame = WsServerFrame::Event {
+            event: OutboxEventDto::from(ev),
+        };
+        if !send_ws_frame(socket, &frame).await {
+            return ControlFlow::Break(());
+        }
+    }
+    ControlFlow::Continue(())
 }
 
 async fn handle_ws_text_command(
@@ -485,6 +480,9 @@ async fn handle_ws_text_command(
             event_types,
             after_seq,
         } => {
+            if cursor.refresh_subscriber().await.is_none() {
+                return false;
+            }
             let validated_accounts = match parse_ws_accounts(&account_ids, &cursor.subscriber.scope)
             {
                 Ok(ids) => ids,
@@ -518,7 +516,7 @@ async fn handle_ws_text_command(
             if !send_ws_subscribed_ack(socket, cursor).await {
                 return false;
             }
-            replay_ws_batch(cursor, socket).await
+            replay_ws_batch(cursor, socket).await.is_continue()
         }
         WsClientCommand::Unsubscribe {
             account_ids,
@@ -585,21 +583,45 @@ async fn send_ws_subscribed_ack(socket: &mut WebSocket, cursor: &EventCursor) ->
     send_ws_frame(socket, &ack).await
 }
 
-async fn replay_ws_batch(cursor: &mut EventCursor, socket: &mut WebSocket) -> bool {
-    for event in cursor.replay_batch().await {
-        let frame = WsServerFrame::Event {
-            event: OutboxEventDto::from(event),
-        };
-        if !send_ws_frame(socket, &frame).await {
-            return false;
+async fn replay_ws_batch(cursor: &mut EventCursor, socket: &mut WebSocket) -> ControlFlow<()> {
+    let Some(eff) = cursor.refresh_subscriber().await else {
+        return ControlFlow::Break(());
+    };
+    let EventCursor {
+        state,
+        subscriber,
+        filter,
+        last_sent_seq,
+    } = cursor;
+    let mut pager = OutboxPager::new(
+        state.engine.storage().outbox.as_ref(),
+        last_sent_seq,
+        REPLAY_PAGE_SIZE,
+    );
+    while let Some(events) = pager.next_page().await {
+        for event in events {
+            if filter.matches(&event)
+                && event_visible_to_subscriber(state, &event, subscriber, eff).await
+            {
+                let frame = WsServerFrame::Event {
+                    event: OutboxEventDto::from(event),
+                };
+                if !send_ws_frame(socket, &frame).await {
+                    return ControlFlow::Break(());
+                }
+            }
         }
     }
-    true
+    ControlFlow::Continue(())
 }
 
 async fn send_ws_frame(socket: &mut WebSocket, frame: &WsServerFrame) -> bool {
-    let Ok(json) = serde_json::to_string(frame) else {
-        return true;
+    let json = match serde_json::to_string(frame) {
+        Ok(json) => json,
+        Err(err) => {
+            tracing::warn!(%err, "failed to serialize WebSocket server frame");
+            return true;
+        }
     };
     send_ws_raw(socket, WsMessage::Text(json.into())).await
 }

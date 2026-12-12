@@ -5,7 +5,7 @@ use axum::Json;
 use axum::body::{Body, to_bytes};
 use axum::extract::Request;
 use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE, RETRY_AFTER};
-use axum::http::{HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use core_model::{CorvusError, PolicyLayerKind};
@@ -21,6 +21,9 @@ pub const PROBLEM_TYPE_PREFIX: &str = "https://corvus.dev/problems/";
 
 /// Maximum problem response body size inspected by the enrichment middleware.
 const MAX_ENRICH_PROBLEM_BYTES: usize = 64 * 1024;
+
+/// Maximum accepted length in bytes for an `Idempotency-Key` header.
+const MAX_IDEMPOTENCY_KEY_LEN: usize = 128;
 
 /// RFC 9457 Problem Details object returned for every non-2xx HTTP response.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -231,10 +234,11 @@ impl From<CorvusError> for ApiError {
             } => *retry_after_secs,
             _ => None,
         };
-        let retryable = matches!(
-            err,
-            CorvusError::RateLimited { .. } | CorvusError::Internal { .. }
-        );
+        let retryable = match &err {
+            CorvusError::RateLimited { .. } | CorvusError::Internal { .. } => true,
+            CorvusError::BadGateway { retryable, .. } => *retryable,
+            _ => false,
+        };
         let spec = err.to_problem_detail();
         let code = spec.code;
         Self::new(ProblemDetails {
@@ -344,13 +348,48 @@ where
         .map_err(|err| ApiError::from(CorvusError::from(err)))
 }
 
+/// Trims an optional string slice and returns `None` when absent or whitespace-only.
+#[must_use]
+pub(crate) fn trim_non_empty(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// Extracts and validates the optional `Idempotency-Key` header (`1..=128` bytes,
+/// ASCII `[A-Za-z0-9._-:]`). Rejects malformed headers with `400 Bad Request`.
+pub(crate) fn extract_idempotency_key(headers: &HeaderMap) -> Result<Option<String>, ApiError> {
+    let Some(raw_val) = headers.get("idempotency-key") else {
+        return Ok(None);
+    };
+    let text = raw_val.to_str().map_err(|_| {
+        ApiError::bad_request(
+            "request.invalid_idempotency_key",
+            "Idempotency-Key header must be valid ASCII/UTF-8",
+        )
+    })?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_IDEMPOTENCY_KEY_LEN {
+        return Err(ApiError::bad_request(
+            "request.invalid_idempotency_key",
+            format!("Idempotency-Key must be between 1 and {MAX_IDEMPOTENCY_KEY_LEN} characters"),
+        ));
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    {
+        return Err(ApiError::bad_request(
+            "request.invalid_idempotency_key",
+            "Idempotency-Key may contain only ASCII letters, digits, '-', '_', '.', and ':'",
+        ));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
 pub(crate) fn parse_optional_id<T>(raw: Option<&str>) -> Result<Option<T>, ApiError>
 where
     T: std::str::FromStr<Err = core_model::IdParseError>,
 {
-    raw.filter(|s| !s.trim().is_empty())
-        .map(parse_id)
-        .transpose()
+    trim_non_empty(raw).map(parse_id).transpose()
 }
 
 pub(crate) const fn policy_layer_name(layer: PolicyLayerKind) -> &'static str {

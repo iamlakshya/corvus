@@ -5,14 +5,12 @@
 
 use std::collections::HashSet;
 use std::convert::Infallible;
+use std::ops::ControlFlow;
 
 use axum::extract::{Query, State};
 use axum::http::HeaderMap;
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
-use chrono::Utc;
-use core_model::{
-    AgentChannelId, AgentMailboxId, PermissionSet, PolicyLayer, PolicyLayerKind, PrincipalId,
-};
+use core_model::{AgentChannelId, AgentMailboxId, PermissionSet, PrincipalId};
 use futures::stream::Stream;
 use serde::Deserialize;
 use serde_json::Value;
@@ -23,10 +21,13 @@ use tokio_stream::wrappers::ReceiverStream;
 use utoipa::IntoParams;
 
 use crate::auth::AuthContext;
-use crate::problem::{ApiError, parse_id};
-use crate::sse_ws::{parse_last_event_id, send_sse_event};
-use crate::sse_ws_scope::{agent_mail_event_visible, extract_event_mailbox_ids};
+use crate::problem::{ApiError, parse_optional_id, trim_non_empty};
+use crate::sse_ws_scope::{agent_mail_mailboxes_visible, extract_event_mailbox_ids};
 use crate::state::AppState;
+use crate::stream_util::{
+    drain_outbox_after, parse_event_types_csv, parse_last_event_id, send_outbox_sse_event,
+    verify_active_stream_principal,
+};
 
 const AGENT_MAIL_STREAM_CAPS: PermissionSet =
     PermissionSet::AGENT_MAIL_READ.union(PermissionSet::AGENT_MAIL_ADMIN);
@@ -69,77 +70,36 @@ pub async fn agent_mail_events_sse(
     Query(query): Query<AgentMailEventStreamQuery>,
 ) -> Result<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>, ApiError> {
     auth.require_any_workspace_capability(AGENT_MAIL_STREAM_CAPS, PermissionSet::AGENT_MAIL_READ)?;
-    let last_event_id = parse_last_event_id(&headers, query.after_seq)?;
+    let mut cursor_seq = parse_last_event_id(&headers, query.after_seq)?;
 
-    let eff = state.engine.instance_policy().resolve() & auth.principal.policy.resolve();
-    let is_admin = eff.contains(PermissionSet::AGENT_MAIL_ADMIN);
+    let mailbox_filter: Option<AgentMailboxId> = parse_optional_id(query.mailbox_id.as_deref())?;
+    if let Some(mbx_id) = mailbox_filter {
+        let _ = auth
+            .workspace
+            .agent_mail()
+            .get_owned_mailbox(mbx_id, "agent_mail.events.stream")
+            .await?;
+    }
 
-    let mailbox_filter = if let Some(raw) = query
-        .mailbox_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let mbx_id: AgentMailboxId = parse_id(raw)?;
-        let mbx = state
-            .engine
-            .storage()
-            .agent_mail
-            .get_mailbox(mbx_id)
-            .await?
-            .ok_or_else(|| ApiError::not_found("agent_mailbox", raw))?;
-        if !is_admin && mbx.owner_principal_id != auth.principal.id {
-            return Err(ApiError::forbidden(
-                "policy.agent_mailbox_not_owned",
-                format!(
-                    "principal '{}' does not own agent mailbox '{}' ({})",
-                    auth.principal.id, mbx.handle, mbx.id
-                ),
-                Some(PolicyLayerKind::Principal),
-                Some("agent_mail:admin".to_owned()),
-            ));
-        }
-        Some(mbx_id)
-    } else {
-        None
-    };
-
-    let swarm_filter = query
-        .swarm_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-
-    let event_types: HashSet<String> = query
-        .event_types
-        .as_deref()
-        .map(|raw| {
-            raw.split(',')
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
+    let swarm_filter = trim_non_empty(query.swarm_id.as_deref()).map(ToOwned::to_owned);
+    let event_types = parse_event_types_csv(query.event_types.as_deref());
 
     let (tx, rx) = mpsc::channel::<Result<SseEvent, Infallible>>(AGENT_MAIL_SSE_CHANNEL_CAPACITY);
     let keepalive_interval = state.config.sse_keepalive_interval;
     let poll_interval = state.config.stream_poll_interval;
 
-    let mut cursor = AgentMailCursor {
+    let stream = AgentMailStream {
         state,
         principal_id: auth.principal.id,
-        principal_policy: auth.principal.policy,
         mailbox_filter,
         swarm_filter,
         event_types,
-        last_sent_seq: last_event_id,
     };
 
     tokio::spawn(async move {
-        let mut live_rx = cursor.state.events.subscribe();
+        let mut live_rx = stream.state.events.subscribe();
 
-        if !replay_agent_mail_batch(&mut cursor, &tx).await {
+        if stream.replay_outbox(&mut cursor_seq, &tx).await.is_break() {
             return;
         }
 
@@ -152,24 +112,35 @@ pub async fn agent_mail_events_sse(
                 recv = live_rx.recv() => {
                     match recv {
                         Ok(event) => {
-                            if event.event_type.starts_with("agent_mail.")
-                                && !cursor.refresh_principal().await
+                            if event.seq <= cursor_seq {
+                                continue;
+                            }
+                            let eff = if event.event_type.starts_with("agent_mail.") {
+                                let Some(eff) = stream.refresh_principal().await else {
+                                    break;
+                                };
+                                Some(eff)
+                            } else {
+                                None
+                            };
+                            if event.seq > cursor_seq.saturating_add(1)
+                                && stream.replay_outbox(&mut cursor_seq, &tx).await.is_break()
                             {
                                 break;
                             }
-                            if event.seq > cursor.last_sent_seq.saturating_add(1)
-                                && !replay_agent_mail_batch(&mut cursor, &tx).await
-                            {
-                                break;
+                            if event.seq <= cursor_seq {
+                                continue;
                             }
-                            if let Some(ev) = cursor.accept_event(event).await
-                                && !send_sse_event(&tx, &ev).await
+                            cursor_seq = event.seq;
+                            if let Some(eff) = eff
+                                && stream.matches_event(&event, eff).await
+                                && !send_outbox_sse_event(&tx, &event).await
                             {
                                 break;
                             }
                         }
                         Err(RecvError::Lagged(_)) => {
-                            if !replay_agent_mail_batch(&mut cursor, &tx).await {
+                            if stream.replay_outbox(&mut cursor_seq, &tx).await.is_break() {
                                 break;
                             }
                         }
@@ -177,7 +148,7 @@ pub async fn agent_mail_events_sse(
                     }
                 }
                 _ = ticker.tick() => {
-                    if !replay_agent_mail_batch(&mut cursor, &tx).await {
+                    if stream.replay_outbox(&mut cursor_seq, &tx).await.is_break() {
                         break;
                     }
                 }
@@ -192,133 +163,103 @@ pub async fn agent_mail_events_sse(
     ))
 }
 
-struct AgentMailCursor {
+struct AgentMailStream {
     state: AppState,
     principal_id: PrincipalId,
-    principal_policy: PolicyLayer,
     mailbox_filter: Option<AgentMailboxId>,
     swarm_filter: Option<String>,
     event_types: HashSet<String>,
-    last_sent_seq: u64,
 }
 
-impl AgentMailCursor {
-    /// Re-validates the subscriber principal from storage, updating cached policy and
-    /// returning `false` if the principal was deleted, revoked, expired, lost stream
-    /// capabilities, or lost ownership of a requested `mailbox_filter`.
-    async fn refresh_principal(&mut self) -> bool {
-        let Ok(Some(principal)) = self
-            .state
-            .engine
-            .storage()
-            .accounts
-            .get_principal(self.principal_id)
-            .await
-        else {
-            return false;
-        };
-        if !principal.is_active(Utc::now()) {
-            return false;
-        }
-        let eff = self.state.engine.instance_policy().resolve() & principal.policy.resolve();
-        if !eff.intersects(AGENT_MAIL_STREAM_CAPS) {
-            return false;
-        }
+impl AgentMailStream {
+    /// Re-validates the subscriber principal from storage, returning its effective workspace
+    /// capabilities or `None` if revoked, expired, lacking stream capabilities, or no longer
+    /// owning the requested `mailbox_filter`.
+    async fn refresh_principal(&self) -> Option<PermissionSet> {
+        let (_principal, eff) =
+            verify_active_stream_principal(&self.state, self.principal_id, AGENT_MAIL_STREAM_CAPS)
+                .await?;
         if let Some(mbx_id) = self.mailbox_filter
             && !eff.contains(PermissionSet::AGENT_MAIL_ADMIN)
         {
-            let Ok(Some(mbx)) = self
+            let mbx = self
                 .state
                 .engine
                 .storage()
                 .agent_mail
                 .get_mailbox(mbx_id)
                 .await
-            else {
-                return false;
-            };
+                .ok()??;
             if mbx.owner_principal_id != self.principal_id {
-                return false;
+                return None;
             }
         }
-        self.principal_policy = principal.policy;
+        Some(eff)
+    }
+
+    async fn matches_event(&self, event: &OutboxEvent, eff: PermissionSet) -> bool {
+        // Hard plane-isolation barrier: never emit human-plane events on this endpoint.
+        if !event.event_type.starts_with("agent_mail.") {
+            return false;
+        }
+        if !self.event_types.is_empty() && !self.event_types.contains(&event.event_type) {
+            return false;
+        }
+
+        let mailbox_ids = extract_event_mailbox_ids(&event.payload_json);
+        if let Some(mbx_id) = self.mailbox_filter
+            && !mailbox_ids.contains(&mbx_id)
+        {
+            return false;
+        }
+        if !agent_mail_mailboxes_visible(&self.state, &mailbox_ids, self.principal_id, eff).await {
+            return false;
+        }
+        if let Some(ref swarm_id) = self.swarm_filter
+            && !event_matches_swarm(&self.state, event, &mailbox_ids, swarm_id).await
+        {
+            return false;
+        }
         true
     }
 
-    async fn accept_event(&mut self, event: OutboxEvent) -> Option<OutboxEvent> {
-        if event.seq <= self.last_sent_seq {
-            return None;
-        }
-        self.last_sent_seq = event.seq;
-
-        // Hard plane-isolation barrier: never emit human-plane events on this endpoint.
-        if !event.event_type.starts_with("agent_mail.") {
-            return None;
-        }
-        if !self.event_types.is_empty() && !self.event_types.contains(&event.event_type) {
-            return None;
-        }
-        if let Some(mbx_id) = self.mailbox_filter
-            && !extract_event_mailbox_ids(&event.payload_json).contains(&mbx_id)
-        {
-            return None;
-        }
-
-        let eff = self.state.engine.instance_policy().resolve() & self.principal_policy.resolve();
-        if !agent_mail_event_visible(&self.state, &event, self.principal_id, eff).await {
-            return None;
-        }
-
-        if let Some(ref swarm_id) = self.swarm_filter
-            && !event_matches_swarm(&self.state, &event, swarm_id).await
-        {
-            return None;
-        }
-
-        Some(event)
-    }
-}
-
-async fn replay_agent_mail_batch(
-    cursor: &mut AgentMailCursor,
-    tx: &mpsc::Sender<Result<SseEvent, Infallible>>,
-) -> bool {
-    loop {
-        if !cursor.refresh_principal().await {
-            return false;
-        }
-        let prev_seq = cursor.last_sent_seq;
-        let Ok(events) = cursor
-            .state
-            .engine
-            .storage()
-            .outbox
-            .list_events_after(cursor.last_sent_seq, AGENT_MAIL_REPLAY_PAGE_SIZE)
-            .await
-        else {
-            return true;
+    async fn replay_outbox(
+        &self,
+        cursor_seq: &mut u64,
+        tx: &mpsc::Sender<Result<SseEvent, Infallible>>,
+    ) -> ControlFlow<()> {
+        let Some(eff) = self.refresh_principal().await else {
+            return ControlFlow::Break(());
         };
-        let raw_count = events.len();
-        for event in events {
-            if let Some(ev) = cursor.accept_event(event).await
-                && !send_sse_event(tx, &ev).await
-            {
-                return false;
-            }
-        }
-        if raw_count < AGENT_MAIL_REPLAY_PAGE_SIZE as usize || cursor.last_sent_seq <= prev_seq {
-            return true;
-        }
+        let outbox = self.state.engine.storage().outbox.as_ref();
+        drain_outbox_after(
+            outbox,
+            cursor_seq,
+            AGENT_MAIL_REPLAY_PAGE_SIZE,
+            |event| async move {
+                if self.matches_event(&event, eff).await && !send_outbox_sse_event(tx, &event).await
+                {
+                    return ControlFlow::Break(());
+                }
+                ControlFlow::Continue(())
+            },
+        )
+        .await
     }
 }
 
-async fn event_matches_swarm(state: &AppState, event: &OutboxEvent, wanted_swarm: &str) -> bool {
+async fn event_matches_swarm(
+    state: &AppState,
+    event: &OutboxEvent,
+    mailbox_ids: &[AgentMailboxId],
+    wanted_swarm: &str,
+) -> bool {
     if let Some(swarm) = event.payload_json.get("swarm_id").and_then(Value::as_str) {
         return swarm == wanted_swarm;
     }
 
     let store = &state.engine.storage().agent_mail;
-    for mbx_id in extract_event_mailbox_ids(&event.payload_json) {
+    for &mbx_id in mailbox_ids {
         if let Ok(Some(mbx)) = store.get_mailbox(mbx_id).await
             && mbx.swarm_id.as_deref() == Some(wanted_swarm)
         {

@@ -1,14 +1,13 @@
 //! Health, readiness, agent discovery (`/llms.txt`, `/v1/agent-mail/openapi.json`),
 //! caller capabilities, and live L1 instance policy endpoints.
 
-use std::sync::OnceLock;
-
 use axum::Json;
 use axum::extract::State;
 use axum::http::header::CONTENT_TYPE;
 use axum::response::IntoResponse;
 use chrono::Utc;
 use core_model::{PermissionSet, PolicyLayer, PolicyLayerKind};
+use futures::future::try_join_all;
 
 use crate::auth::AuthContext;
 use crate::dto::{
@@ -57,12 +56,11 @@ const LLMS_TXT_BODY: &str = "\
 - Task RPCs: `POST /a2a/agents/{handle}/message:send`, `POST /a2a/agents/{handle}/message:stream`,
   `GET /a2a/agents/{handle}/tasks`, `GET /a2a/agents/{handle}/tasks/{task_id}`,
   `POST /a2a/agents/{handle}/tasks/{task_id}:{cancel,subscribe}`
+- Outbound A2A: `POST /v1/agent-mail/a2a/discover`, `POST /v1/agent-mail/a2a/send`
 
 ## Optional Legacy MCP
 - Non-shell MCP clients may connect to Streamable HTTP `POST /mcp` with `Authorization: Bearer <token>`.
 ";
-
-static CACHED_AGENT_MAIL_OPENAPI: OnceLock<utoipa::openapi::OpenApi> = OnceLock::new();
 
 /// Unauthenticated concise agent discovery guide (`GET /llms.txt`) for Zero-MCP CLI,
 /// Code Mode / UTCP, and Google A2A v1.0 interoperability.
@@ -89,9 +87,11 @@ pub async fn llms_txt() -> impl IntoResponse {
         (status = 200, description = "Scoped OpenAPI 3.1.0 contract for Agent Mail and A2A v1.0", content_type = "application/json", body = serde_json::Value)
     )
 )]
-pub async fn agent_mail_openapi_json() -> Json<utoipa::openapi::OpenApi> {
-    let spec = CACHED_AGENT_MAIL_OPENAPI.get_or_init(crate::openapi::agent_mail_openapi_spec);
-    Json(spec.clone())
+pub async fn agent_mail_openapi_json() -> impl IntoResponse {
+    (
+        [(CONTENT_TYPE, "application/json")],
+        crate::openapi::cached_agent_mail_openapi_json(),
+    )
 }
 
 /// Unauthenticated liveness probe (`GET /healthz`).
@@ -161,18 +161,23 @@ pub async fn get_capabilities(
     State(state): State<AppState>,
 ) -> Result<Json<CapabilitiesResponse>, ApiError> {
     let instance_policy = state.engine.instance_policy();
-    let effective_workspace_caps = instance_policy.resolve() & auth.principal.policy.resolve();
+    let effective_workspace_caps = auth.workspace_capabilities();
 
     let account_caps = if effective_workspace_caps
         .intersects(PermissionSet::HUMAN_PLANE_READ | PermissionSet::ADMIN)
     {
         let visible_accounts = auth.workspace.accounts().list_accounts(None).await?;
-        let mut caps = Vec::with_capacity(visible_accounts.len());
-        for acc in visible_accounts {
-            let summary = auth.workspace.effective_capabilities(acc.id).await?;
-            caps.push(AccountCapabilityDto::from(summary));
-        }
-        caps
+        let workspace = &auth.workspace;
+        let summaries = try_join_all(
+            visible_accounts
+                .into_iter()
+                .map(|acc| workspace.effective_capabilities(acc.id)),
+        )
+        .await?;
+        summaries
+            .into_iter()
+            .map(AccountCapabilityDto::from)
+            .collect()
     } else {
         Vec::new()
     };

@@ -16,9 +16,7 @@ chrono.workspace = true
 core-model.workspace = true
 engine.workspace = true
 http = "1"
-rand = "0.9"
 rmcp = { version = "3.13", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server", "chrono"] }
-runtime-net.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 storage-core.workspace = true
@@ -32,6 +30,7 @@ tracing = "0.1"
 async-trait.workspace = true
 blob-cas.workspace = true
 bytes.workspace = true
+runtime-net.workspace = true
 storage-sqlite.workspace = true
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "time", "io-util"] }

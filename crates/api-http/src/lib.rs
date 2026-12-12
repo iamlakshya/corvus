@@ -15,14 +15,13 @@ pub mod routes;
 pub mod sse_ws;
 mod sse_ws_scope;
 pub mod state;
+mod stream_util;
 pub mod webhooks;
 
-use std::sync::Arc;
-
-use axum::http::header::HeaderName;
+use axum::http::header::{CONTENT_TYPE, HeaderName};
 use axum::http::{HeaderValue, Method, Request};
 use axum::routing::get;
-use axum::{Json, Router, middleware};
+use axum::{Router, middleware};
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer};
@@ -55,7 +54,6 @@ pub const REQUEST_ID_HEADER: &str = "x-request-id";
 /// request-ID propagation, query-redacted tracing, and body-size limiting.
 pub fn build_router(state: AppState) -> Router {
     let spec = openapi_spec();
-    let cached_spec = Arc::new(spec.clone());
     let max_body = state.config.max_body_bytes;
     let cors = build_cors_layer(&state.config.cors_allowed_origins);
     let x_request_id = HeaderName::from_static(REQUEST_ID_HEADER);
@@ -63,9 +61,11 @@ pub fn build_router(state: AppState) -> Router {
     let openapi_router: Router<AppState> = Router::new()
         .route(
             "/openapi.json",
-            get(move || {
-                let spec = Arc::clone(&cached_spec);
-                async move { Json((*spec).clone()) }
+            get(|| async {
+                (
+                    [(CONTENT_TYPE, "application/json")],
+                    openapi::cached_openapi_json(),
+                )
             }),
         )
         .merge(Scalar::with_url("/docs", spec));

@@ -1,205 +1,35 @@
 //! End-to-end Gmail hardening, Code Mode discovery, status/idempotency, and `/mcp` body-limit tests:
-//! - P0-5 & P1-6: Gmail HTTPS + Google host allowlist under `RuntimeSsrf`, verify-before-persist,
+//! - Gmail HTTPS + Google host allowlist under `RuntimeSsrf`, verify-before-persist,
 //!   4-layer `sync`, and `pubsub` write/admin gate + email mismatch rejection
-//! - P0-10: Merged `/mcp` endpoint enforces 16 MiB body limit (`413 Payload Too Large`)
-//! - P1-5 & Discovery: `Idempotency-Key` header (`201` -> `200`), `GET /v1/agent-mail/mailboxes/{id}/status`,
+//! - Merged `/mcp` endpoint enforces 16 MiB body limit (`413 Payload Too Large`)
+//! - `Idempotency-Key` header (`201` -> `200`), `GET /v1/agent-mail/mailboxes/{id}/status`,
 //!   `GET /llms.txt`, and `GET /v1/agent-mail/openapi.json`
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::collections::HashMap;
-use std::sync::Arc;
+mod common;
 
-use api_http::{ApiConfig, AppState, DEFAULT_MAX_BODY_BYTES, EventBroadcaster, build_router};
-use api_mcp::{McpHttpConfig, mcp_http_router_with_config};
+use std::collections::HashMap;
+
+use api_http::DEFAULT_MAX_BODY_BYTES;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use axum::routing::{get, post};
 use axum::{Form, Json, Router};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use blob_cas::{KeyringVault, LocalPosixCas};
-use chrono::Utc;
-use core_model::{
-    AccountId, AccountStatus, ActorKind, ConnectedAccount, ContentFraming, E2eePolicy,
-    GuardrailConfig, PermissionPreset, PermissionSet, PolicyLayer, Principal, PrincipalId,
-    ResourceScope, SendMode,
-};
+use core_model::{ActorKind, PermissionPreset, PolicyLayer, ResourceScope};
 use drivers_cloud_mail::HttpTransport;
-use engine::{CorvusEngine, DriverRegistry, hash_bearer_token};
-use runtime_net::{EndpointRuntime, EndpointRuntimeConfig};
-use serde_json::{Value, json};
-use storage_sqlite::SqliteStorage;
-use tempfile::TempDir;
+use serde_json::json;
 use tokio::net::TcpListener;
 use tower::ServiceExt as _;
 
-struct Harness {
-    _tmp: TempDir,
-    engine: CorvusEngine,
-    router: Router,
-    admin_token: String,
-    human_account_id: AccountId,
-}
-
-impl Harness {
-    async fn new(gmail_transport: HttpTransport) -> Self {
-        let tmp = TempDir::new().unwrap();
-        let sqlite = SqliteStorage::open_handle("sqlite::memory:").await.unwrap();
-        let cas = Arc::new(LocalPosixCas::open(tmp.path().join("blobs")).await.unwrap());
-        let vault =
-            Arc::new(KeyringVault::from_raw_keys("k1", [0x42u8; 32], HashMap::new()).unwrap());
-        let bundle = sqlite.into_bundle(vault, cas);
-
-        let runtime = Arc::new(EndpointRuntime::new(EndpointRuntimeConfig::default()).unwrap());
-        let engine = CorvusEngine::with_instance_policy(
-            bundle.clone(),
-            Arc::new(DriverRegistry::new()),
-            runtime,
-            PolicyLayer::from_preset(PermissionPreset::Full),
-        );
-
-        let now = Utc::now();
-        let human_account_id = AccountId::new_v7();
-        bundle
-            .accounts
-            .upsert_account(&ConnectedAccount {
-                id: human_account_id,
-                display_name: "Alice Gmail".to_owned(),
-                primary_email: "alice@gmail.com".to_owned(),
-                provider_hint: Some("gmail".to_owned()),
-                status: AccountStatus::Active,
-                policy: PolicyLayer::from_preset(PermissionPreset::Full),
-                grant_ceiling: PermissionSet::all(),
-                profile_ids: Vec::new(),
-                created_at: now,
-                updated_at: now,
-            })
-            .await
-            .unwrap();
-
-        let admin_token = "cvk_gmail_hardening_admin_tok".to_owned();
-        let admin = make_principal(
-            "admin",
-            ActorKind::Human,
-            PolicyLayer::from_preset(PermissionPreset::Full),
-            ResourceScope::default(),
-            &admin_token,
-        );
-        bundle.accounts.upsert_principal(&admin).await.unwrap();
-
-        let state = AppState::with_config(
-            engine.clone(),
-            Arc::new(EventBroadcaster::default()),
-            ApiConfig::default(),
-        )
-        .with_gmail_http_transport(gmail_transport);
-        let router = build_router(state).merge(mcp_http_router_with_config(
-            engine.clone(),
-            McpHttpConfig::default(),
-        ));
-
-        Self {
-            _tmp: tmp,
-            engine,
-            router,
-            admin_token,
-            human_account_id,
-        }
-    }
-
-    async fn add_principal(
-        &self,
-        name: &str,
-        actor_kind: ActorKind,
-        policy: PolicyLayer,
-        scope: ResourceScope,
-        token: &str,
-    ) -> Principal {
-        let p = make_principal(name, actor_kind, policy, scope, token);
-        self.engine
-            .storage()
-            .accounts
-            .upsert_principal(&p)
-            .await
-            .unwrap();
-        p
-    }
-
-    async fn call(
-        &self,
-        method: Method,
-        uri: &str,
-        token: Option<&str>,
-        body: Option<Value>,
-        extra_headers: &[(&str, &str)],
-    ) -> (StatusCode, String, Value) {
-        let mut builder = Request::builder().method(method).uri(uri);
-        if let Some(tok) = token {
-            builder = builder.header("authorization", format!("Bearer {tok}"));
-        }
-        for (k, v) in extra_headers {
-            builder = builder.header(*k, *v);
-        }
-        let req_body = match body {
-            Some(val) => {
-                builder = builder.header("content-type", "application/json");
-                Body::from(serde_json::to_vec(&val).unwrap())
-            }
-            None => Body::empty(),
-        };
-        let resp = self
-            .router
-            .clone()
-            .oneshot(builder.body(req_body).unwrap())
-            .await
-            .unwrap();
-        let status = resp.status();
-        let content_type = resp
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or_default()
-            .to_owned();
-        let bytes = axum::body::to_bytes(resp.into_body(), 16 * 1024 * 1024)
-            .await
-            .unwrap();
-        let parsed = serde_json::from_slice(&bytes)
-            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
-        (status, content_type, parsed)
-    }
-}
-
-fn make_principal(
-    name: &str,
-    actor_kind: ActorKind,
-    policy: PolicyLayer,
-    scope: ResourceScope,
-    raw_token: &str,
-) -> Principal {
-    let now = Utc::now();
-    Principal {
-        id: PrincipalId::new_v7(),
-        name: name.to_owned(),
-        actor_kind,
-        policy,
-        scope,
-        send_mode: SendMode::Autonomous,
-        e2ee_policy: E2eePolicy::default(),
-        content_framing: ContentFraming::UntrustedSpotlighting,
-        guardrails: GuardrailConfig::default(),
-        token_hash: hash_bearer_token(raw_token),
-        revoked: false,
-        expires_at: None,
-        created_at: now,
-        updated_at: now,
-    }
-}
+use common::InProcessHarness;
 
 #[tokio::test]
-async fn p0_5_and_p1_6_gmail_https_allowlist_verify_before_persist_sync_and_pubsub_gates() {
+async fn gmail_https_allowlist_verify_before_persist_sync_and_pubsub_gates() {
     // Part A: Strict RuntimeSsrf rejects plaintext HTTP, non-Google hosts, and IMDS SSRF even with verify=false.
-    let h = Harness::new(HttpTransport::RuntimeSsrf).await;
+    let h = InProcessHarness::new(HttpTransport::RuntimeSsrf, true).await;
     let acc = h.human_account_id.to_string();
 
     for bad_auth in [
@@ -270,7 +100,7 @@ async fn p0_5_and_p1_6_gmail_https_allowlist_verify_before_persist_sync_and_pubs
             .is_empty()
     );
 
-    // Part B: Verify-before-persist leaves ZERO bindings/drivers when fetch_profile fails!
+    // Part B: Verify-before-persist leaves zero bindings/drivers when fetch_profile fails.
     let mock_app = Router::new()
         .route(
             "/oauth2/token",
@@ -301,7 +131,7 @@ async fn p0_5_and_p1_6_gmail_https_allowlist_verify_before_persist_sync_and_pubs
         let _ = axum::serve(listener, mock_app).await;
     });
 
-    let h_mock = Harness::new(HttpTransport::Custom(reqwest::Client::new())).await;
+    let h_mock = InProcessHarness::new(HttpTransport::Custom(reqwest::Client::new()), true).await;
     let mock_acc = h_mock.human_account_id.to_string();
     let (st, _, _) = h_mock
         .call(
@@ -340,7 +170,7 @@ async fn p0_5_and_p1_6_gmail_https_allowlist_verify_before_persist_sync_and_pubs
         "failed verification must register ZERO drivers"
     );
 
-    // Part C: 4-layer sync blocks gmail.send-only L3 grant ceiling, and pubsub rejects ReadOnly + email mismatch!
+    // Part C: 4-layer sync blocks gmail.send-only L3 grant ceiling, and pubsub rejects ReadOnly + email mismatch.
     let (st, _, _) = h_mock
         .call(
             Method::POST,
@@ -372,7 +202,7 @@ async fn p0_5_and_p1_6_gmail_https_allowlist_verify_before_persist_sync_and_pubs
     assert_eq!(st, StatusCode::FORBIDDEN);
     assert_eq!(sync_err["violated_layer"], "provider_grant");
 
-    let ro_tok = "cvk_p1_6_readonly";
+    let ro_tok = "cvk_gmail_readonly_human";
     let _ro = h_mock
         .add_principal(
             "readonly-human",
@@ -417,7 +247,7 @@ async fn p0_5_and_p1_6_gmail_https_allowlist_verify_before_persist_sync_and_pubs
 
 #[tokio::test]
 async fn discovery_endpoints_status_idempotency_header_and_merged_mcp_body_limit() {
-    let h = Harness::new(HttpTransport::RuntimeSsrf).await;
+    let h = InProcessHarness::new(HttpTransport::RuntimeSsrf, true).await;
 
     // 1. Unauthenticated GET /llms.txt
     let (st, ct, llms_val) = h.call(Method::GET, "/llms.txt", None, None, &[]).await;
@@ -429,6 +259,8 @@ async fn discovery_endpoints_status_idempotency_header_and_merged_mcp_body_limit
     assert!(llms_text.contains("/.well-known/agent-card.json"));
     assert!(llms_text.contains("agent_mail_only"));
     assert!(llms_text.contains("/v1/agent-mail/events/stream"));
+    assert!(llms_text.contains("/v1/agent-mail/a2a/discover"));
+    assert!(llms_text.contains("/v1/agent-mail/a2a/send"));
     assert!(llms_text.contains("/mcp"));
     assert!(llms_text.len() < 3_000, "llms.txt should stay concise");
 
@@ -445,7 +277,7 @@ async fn discovery_endpoints_status_idempotency_header_and_merged_mcp_body_limit
     assert!(!paths.contains_key("/v1/accounts"));
     assert!(!paths.contains_key("/v1/webhooks"));
 
-    // 3. Idempotency-Key HTTP header returns 201 first, 200 on replay + GET .../status works read-only!
+    // 3. Idempotency-Key HTTP header returns 201 first, 200 on replay + read-only GET .../status.
     let agent_tok = "cvk_discovery_agent";
     let _agent_p = h
         .add_principal(
@@ -524,10 +356,9 @@ async fn discovery_endpoints_status_idempotency_header_and_merged_mcp_body_limit
     assert_eq!(digest["unread_count"], 1);
     assert_eq!(digest["pending_ack_count"], 1);
     assert_eq!(digest["recent_unread"].as_array().unwrap().len(), 1);
-    // Read-only status endpoint MUST NOT transition queued -> delivered!
     assert_eq!(digest["recent_unread"][0]["delivery"]["state"], "queued");
 
-    // 4. Merged /mcp router enforces 16 MiB RequestBodyLimitLayer -> 413 Payload Too Large!
+    // 4. Merged /mcp router enforces 16 MiB RequestBodyLimitLayer -> 413 Payload Too Large.
     let oversized = vec![b'x'; DEFAULT_MAX_BODY_BYTES + 2048];
     let mcp_req = Request::builder()
         .method(Method::POST)

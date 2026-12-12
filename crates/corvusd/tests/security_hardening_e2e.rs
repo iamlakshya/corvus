@@ -1,200 +1,37 @@
 //! End-to-end A2A and Webhooks security hardening regression tests:
-//! - P0-1: Human blob exfil blocked over A2A, cumulative 4 MiB inline budget, auth before blob CAS writes
-//! - P0-3: Send-only / cancel-only A2A callers get no history/artifacts; non-participant hijack blocked
-//! - P0-4: Non-admin webhooks cannot subscribe to or view `agent_mail.*`; agent-mail-admin isolated from human events
+//! - Human-plane blob exfiltration blocked over A2A, cumulative 4 MiB inline budget,
+//!   and authorization before blob CAS writes
+//! - Send-only / cancel-only A2A callers receive no task history or artifacts
+//! - Non-admin webhooks cannot subscribe to or view `agent_mail.*`; agent-mail-admin
+//!   principals are strictly isolated from human-plane events
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::collections::HashMap;
-use std::sync::Arc;
+mod common;
 
 use api_http::dto::A2A_MAILBOX_EXTENSION_URI;
-use api_http::{ApiConfig, AppState, EventBroadcaster, build_router};
-use axum::Router;
-use axum::body::Body;
-use axum::http::{Method, Request, StatusCode};
+use axum::http::{Method, StatusCode};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use blob_cas::{KeyringVault, LocalPosixCas};
 use bytes::Bytes;
 use chrono::Utc;
 use core_model::{
-    AccountId, AccountStatus, ActorKind, AgentDelivery, AgentDeliveryId, AgentDeliveryState,
-    AgentMailboxId, AgentMessage, AgentMessageId, AgentMessageKind, AgentMessagePart,
-    AgentMessagePriority, AgentTaskId, AgentThreadId, ConnectedAccount, ContentFraming, E2eePolicy,
-    GuardrailConfig, PermissionPreset, PermissionSet, PolicyLayer, Principal, PrincipalId,
-    ResourceScope, SendMode, SenderContextSnapshot,
+    ActorKind, AgentDelivery, AgentDeliveryId, AgentDeliveryState, AgentMailboxId, AgentMessage,
+    AgentMessageId, AgentMessageKind, AgentMessagePart, AgentMessagePriority, AgentTaskId,
+    AgentThreadId, PermissionPreset, PermissionSet, PolicyLayer, ResourceScope,
+    SenderContextSnapshot,
 };
 use drivers_cloud_mail::HttpTransport;
-use engine::{CorvusEngine, DriverRegistry, hash_bearer_token};
-use runtime_net::{EndpointRuntime, EndpointRuntimeConfig};
+use engine::hash_bearer_token;
 use serde_json::{Value, json};
-use storage_sqlite::SqliteStorage;
-use tempfile::TempDir;
-use tower::ServiceExt as _;
 
-struct Harness {
-    _tmp: TempDir,
-    engine: CorvusEngine,
-    router: Router,
-    admin_token: String,
-}
-
-impl Harness {
-    async fn new(gmail_transport: HttpTransport) -> Self {
-        let tmp = TempDir::new().unwrap();
-        let sqlite = SqliteStorage::open_handle("sqlite::memory:").await.unwrap();
-        let cas = Arc::new(LocalPosixCas::open(tmp.path().join("blobs")).await.unwrap());
-        let vault =
-            Arc::new(KeyringVault::from_raw_keys("k1", [0x42u8; 32], HashMap::new()).unwrap());
-        let bundle = sqlite.into_bundle(vault, cas);
-
-        let runtime = Arc::new(EndpointRuntime::new(EndpointRuntimeConfig::default()).unwrap());
-        let engine = CorvusEngine::with_instance_policy(
-            bundle.clone(),
-            Arc::new(DriverRegistry::new()),
-            runtime,
-            PolicyLayer::from_preset(PermissionPreset::Full),
-        );
-
-        let now = Utc::now();
-        let human_account_id = AccountId::new_v7();
-        bundle
-            .accounts
-            .upsert_account(&ConnectedAccount {
-                id: human_account_id,
-                display_name: "Alice Gmail".to_owned(),
-                primary_email: "alice@gmail.com".to_owned(),
-                provider_hint: Some("gmail".to_owned()),
-                status: AccountStatus::Active,
-                policy: PolicyLayer::from_preset(PermissionPreset::Full),
-                grant_ceiling: PermissionSet::all(),
-                profile_ids: Vec::new(),
-                created_at: now,
-                updated_at: now,
-            })
-            .await
-            .unwrap();
-
-        let admin_token = "cvk_hardening_admin_tok".to_owned();
-        let admin = make_principal(
-            "admin",
-            ActorKind::Human,
-            PolicyLayer::from_preset(PermissionPreset::Full),
-            ResourceScope::default(),
-            &admin_token,
-        );
-        bundle.accounts.upsert_principal(&admin).await.unwrap();
-
-        let state = AppState::with_config(
-            engine.clone(),
-            Arc::new(EventBroadcaster::default()),
-            ApiConfig::default(),
-        )
-        .with_gmail_http_transport(gmail_transport);
-        let router = build_router(state);
-
-        Self {
-            _tmp: tmp,
-            engine,
-            router,
-            admin_token,
-        }
-    }
-
-    async fn add_principal(
-        &self,
-        name: &str,
-        actor_kind: ActorKind,
-        policy: PolicyLayer,
-        scope: ResourceScope,
-        token: &str,
-    ) -> Principal {
-        let p = make_principal(name, actor_kind, policy, scope, token);
-        self.engine
-            .storage()
-            .accounts
-            .upsert_principal(&p)
-            .await
-            .unwrap();
-        p
-    }
-
-    async fn call(
-        &self,
-        method: Method,
-        uri: &str,
-        token: Option<&str>,
-        body: Option<Value>,
-        extra_headers: &[(&str, &str)],
-    ) -> (StatusCode, String, Value) {
-        let mut builder = Request::builder().method(method).uri(uri);
-        if let Some(tok) = token {
-            builder = builder.header("authorization", format!("Bearer {tok}"));
-        }
-        for (k, v) in extra_headers {
-            builder = builder.header(*k, *v);
-        }
-        let req_body = match body {
-            Some(val) => {
-                builder = builder.header("content-type", "application/json");
-                Body::from(serde_json::to_vec(&val).unwrap())
-            }
-            None => Body::empty(),
-        };
-        let resp = self
-            .router
-            .clone()
-            .oneshot(builder.body(req_body).unwrap())
-            .await
-            .unwrap();
-        let status = resp.status();
-        let content_type = resp
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or_default()
-            .to_owned();
-        let bytes = axum::body::to_bytes(resp.into_body(), 16 * 1024 * 1024)
-            .await
-            .unwrap();
-        let parsed = serde_json::from_slice(&bytes)
-            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
-        (status, content_type, parsed)
-    }
-}
-
-fn make_principal(
-    name: &str,
-    actor_kind: ActorKind,
-    policy: PolicyLayer,
-    scope: ResourceScope,
-    raw_token: &str,
-) -> Principal {
-    let now = Utc::now();
-    Principal {
-        id: PrincipalId::new_v7(),
-        name: name.to_owned(),
-        actor_kind,
-        policy,
-        scope,
-        send_mode: SendMode::Autonomous,
-        e2ee_policy: E2eePolicy::default(),
-        content_framing: ContentFraming::UntrustedSpotlighting,
-        guardrails: GuardrailConfig::default(),
-        token_hash: hash_bearer_token(raw_token),
-        revoked: false,
-        expires_at: None,
-        created_at: now,
-        updated_at: now,
-    }
-}
+use common::{InProcessHarness, insert_mailbox};
 
 #[tokio::test]
-async fn p0_1_human_blob_exfil_blocked_cumulative_budget_and_auth_before_blob_write() {
-    let h = Harness::new(HttpTransport::RuntimeSsrf).await;
+async fn a2a_blocks_human_blob_exfil_enforces_inline_budget_and_authorizes_before_blob_write() {
+    let h = InProcessHarness::new(HttpTransport::RuntimeSsrf, false).await;
 
-    let agent_tok = "cvk_p0_1_agent";
+    let agent_tok = "cvk_blob_isolation_agent";
     let agent_p = h
         .add_principal(
             "agent-1",
@@ -204,7 +41,7 @@ async fn p0_1_human_blob_exfil_blocked_cumulative_budget_and_auth_before_blob_wr
             agent_tok,
         )
         .await;
-    let other_tok = "cvk_p0_1_other";
+    let other_tok = "cvk_blob_isolation_other";
     let _other_p = h
         .add_principal(
             "agent-2",
@@ -240,7 +77,7 @@ async fn p0_1_human_blob_exfil_blocked_cumulative_budget_and_auth_before_blob_wr
     assert_eq!(st, StatusCode::CREATED);
     let target_id: AgentMailboxId = target_mbx["id"].as_str().unwrap().parse().unwrap();
 
-    // 1. Seed a confidential human email attachment directly into shared CAS (NOT in agent_blobs!).
+    // 1. Seed a confidential human email attachment directly into shared CAS (not in agent_blobs).
     let human_secret = b"TOP SECRET HUMAN TAX RETURN 2026";
     let human_meta = h
         .engine
@@ -250,7 +87,7 @@ async fn p0_1_human_blob_exfil_blocked_cumulative_budget_and_auth_before_blob_wr
         .await
         .unwrap();
 
-    // Attempting to send a message referencing the human blob digest is rejected with 403!
+    // Referencing the human blob digest via agent mail must be rejected with 403.
     let (st, _, err) = h
         .call(
             Method::POST,
@@ -273,8 +110,8 @@ async fn p0_1_human_blob_exfil_blocked_cumulative_budget_and_auth_before_blob_wr
     assert_eq!(st, StatusCode::FORBIDDEN);
     assert_eq!(err["error_code"], "policy.agent_blob_not_owned");
 
-    // Even if a persisted message somehow holds a non-agent_blobs digest with forged size_bytes=0,
-    // A2A task projection MUST NOT read shared CAS or inline `raw`!
+    // Even if a persisted message holds a non-agent_blobs digest with forged size_bytes=0,
+    // A2A task projection must never read shared CAS or inline `raw`.
     let task_id = AgentTaskId::new_v7();
     let thread_id = AgentThreadId::new_v7();
     let msg_id = AgentMessageId::new_v7();
@@ -353,7 +190,7 @@ async fn p0_1_human_blob_exfil_blocked_cumulative_budget_and_auth_before_blob_wr
     );
     assert_eq!(part0["data"]["blob_sha256"], human_meta.sha256);
 
-    // 2. Cumulative 4 MiB inline budget: upload a 900 KiB agent blob and reference it 6 times (5.4 MiB).
+    // 2. Cumulative 4 MiB inline budget: 6 references to a 900 KiB agent blob -> 4 inlined, 2 metadata-only.
     let chunk_900k = vec![0x5Au8; 900 * 1024];
     let agent_blob = h
         .engine
@@ -411,7 +248,6 @@ async fn p0_1_human_blob_exfil_blocked_cumulative_budget_and_auth_before_blob_wr
         .iter()
         .filter(|p| p.get("raw").is_none() && p.get("data").is_some())
         .count();
-    // 4 * 900 KiB = 3.6 MiB <= 4 MiB; 5th would be 4.5 MiB > 4 MiB -> exactly 4 inlined, 2 metadata-only.
     assert_eq!(inlined_count, 4);
     assert_eq!(metadata_only_count, 2);
     assert_eq!(
@@ -419,7 +255,7 @@ async fn p0_1_human_blob_exfil_blocked_cumulative_budget_and_auth_before_blob_wr
         Some(chunk_900k.len() as u64)
     );
 
-    // 3. Authorization-before-blob-write: unowned sender_mailbox_id MUST NOT write A2A raw bytes to CAS!
+    // 3. Authorization-before-blob-write: unowned sender_mailbox_id must not write A2A raw bytes to CAS.
     let unique_orphan = "MUST_NOT_PERSIST_BEFORE_AUTH_CHECK_987654321";
     let orphan_sha = hash_bearer_token(unique_orphan)
         .strip_prefix("sha256:")
@@ -471,10 +307,10 @@ async fn p0_1_human_blob_exfil_blocked_cumulative_budget_and_auth_before_blob_wr
 }
 
 #[tokio::test]
-async fn p0_3_send_only_and_cancel_only_a2a_callers_receive_no_history_or_artifacts() {
-    let h = Harness::new(HttpTransport::RuntimeSsrf).await;
+async fn send_only_and_cancel_only_a2a_callers_receive_no_history_or_artifacts() {
+    let h = InProcessHarness::new(HttpTransport::RuntimeSsrf, false).await;
 
-    let send_only_tok = "cvk_p0_3_send_only";
+    let send_only_tok = "cvk_send_only_caller";
     let send_only_p = h
         .add_principal(
             "send-only-agent",
@@ -489,7 +325,6 @@ async fn p0_3_send_only_and_cancel_only_a2a_callers_receive_no_history_or_artifa
         )
         .await;
 
-    // Admin enables sender (owned by send_only_p) and target mailboxes.
     let (st, _, target_mbx) = h
         .call(
             Method::POST,
@@ -501,43 +336,9 @@ async fn p0_3_send_only_and_cancel_only_a2a_callers_receive_no_history_or_artifa
         .await;
     assert_eq!(st, StatusCode::CREATED);
     let target_id: AgentMailboxId = target_mbx["id"].as_str().unwrap().parse().unwrap();
+    let sender_id = insert_mailbox(&h.engine, send_only_p.id, "send-only-mbx").await;
 
-    // Create a mailbox owned by send_only_p directly in storage.
-    let now = Utc::now();
-    let sender_id = AgentMailboxId::new_v7();
-    h.engine
-        .storage()
-        .agent_mail
-        .upsert_mailbox(&core_model::AgentMailbox {
-            id: sender_id,
-            handle: "send-only-mbx".to_owned(),
-            display_name: "Send Only".to_owned(),
-            owner_principal_id: send_only_p.id,
-            runtime: core_model::AgentRuntimeKind::Custom,
-            session_id: "s-send-only".to_owned(),
-            machine_id: None,
-            workspace_root: None,
-            git_repo: None,
-            git_branch: None,
-            swarm_id: None,
-            parent_mailbox_id: None,
-            role: None,
-            capabilities: Vec::new(),
-            tags: Vec::new(),
-            status: core_model::AgentMailboxStatus::Active,
-            lease_generation: 1,
-            last_heartbeat_at: now,
-            heartbeat_ttl_secs: 300,
-            transcript_path: None,
-            metadata: json!({}),
-            created_at: now,
-            updated_at: now,
-            archived_at: None,
-        })
-        .await
-        .unwrap();
-
-    // Send-only caller submits A2A task -> 200 OK, but history & artifacts MUST be empty!
+    // Send-only caller submits A2A task -> 200 OK with empty history and no artifacts.
     let (st, _, sent_task) = h
         .call(
             Method::POST,
@@ -561,7 +362,7 @@ async fn p0_3_send_only_and_cancel_only_a2a_callers_receive_no_history_or_artifa
     assert!(sent_task["history"].as_array().unwrap().is_empty());
     assert!(sent_task.get("artifacts").is_none());
 
-    // Worker replies with a secret Response artifact on that task.
+    // Worker replies with a Response artifact on that task.
     let (st, _, _) = h
         .call(
             Method::POST,
@@ -579,7 +380,7 @@ async fn p0_3_send_only_and_cancel_only_a2a_callers_receive_no_history_or_artifa
         .await;
     assert_eq!(st, StatusCode::CREATED);
 
-    // Send-only caller cancels the task -> 200 OK TASK_STATE_CANCELED, still ZERO history/artifacts!
+    // Send-only caller cancels the task -> 200 OK TASK_STATE_CANCELED, still zero history/artifacts.
     let (st, _, canceled) = h
         .call(
             Method::POST,
@@ -610,10 +411,10 @@ async fn p0_3_send_only_and_cancel_only_a2a_callers_receive_no_history_or_artifa
 }
 
 #[tokio::test]
-async fn p0_4_webhooks_enforce_agent_mail_admin_and_human_plane_isolation() {
-    let h = Harness::new(HttpTransport::RuntimeSsrf).await;
+async fn webhooks_enforce_agent_mail_admin_and_human_plane_isolation() {
+    let h = InProcessHarness::new(HttpTransport::RuntimeSsrf, false).await;
 
-    let std_tok = "cvk_p0_4_standard";
+    let std_tok = "cvk_webhook_standard_human";
     let _std_p = h
         .add_principal(
             "human-standard",
@@ -624,7 +425,7 @@ async fn p0_4_webhooks_enforce_agent_mail_admin_and_human_plane_isolation() {
         )
         .await;
 
-    let agent_admin_tok = "cvk_p0_4_agent_admin";
+    let agent_admin_tok = "cvk_webhook_agent_admin";
     let _agent_admin_p = h
         .add_principal(
             "agent-webhook-admin",
@@ -642,7 +443,7 @@ async fn p0_4_webhooks_enforce_agent_mail_admin_and_human_plane_isolation() {
         )
         .await;
 
-    // 1. Standard human principal (has webhooks:manage, NO agent_mail:admin) CANNOT create agent_mail.* webhook!
+    // 1. Standard human principal (lacks agent_mail:admin) cannot create agent_mail.* webhook.
     let (st, _, _) = h
         .call(
             Method::POST,
@@ -658,7 +459,7 @@ async fn p0_4_webhooks_enforce_agent_mail_admin_and_human_plane_isolation() {
         .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
 
-    // Standard human principal CAN create human-plane webhook, but CANNOT patch it to agent_mail.*!
+    // Standard human principal can create human-plane webhook, but cannot patch it to agent_mail.*.
     let (st, _, human_wh) = h
         .call(
             Method::POST,
@@ -686,7 +487,7 @@ async fn p0_4_webhooks_enforce_agent_mail_admin_and_human_plane_isolation() {
         .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
 
-    // 2. Agent-mail-admin principal CAN create pure agent_mail.* webhook, CANNOT subscribe to human events!
+    // 2. Agent-mail-admin principal can create pure agent_mail.* webhook, cannot subscribe to human events.
     for bad_events in [json!([]), json!(["*"]), json!(["message.*"])] {
         let (st, _, _) = h
             .call(
@@ -720,7 +521,7 @@ async fn p0_4_webhooks_enforce_agent_mail_admin_and_human_plane_isolation() {
     assert_eq!(st, StatusCode::CREATED);
     let agent_wh_id = agent_wh["webhook"]["id"].as_str().unwrap().to_owned();
 
-    // 3. Cross-plane visibility isolation: standard human cannot see agent_wh; agent_admin cannot see human_wh!
+    // 3. Cross-plane visibility isolation: standard human cannot see agent_wh; agent_admin cannot see human_wh.
     let (st, _, std_list) = h
         .call(Method::GET, "/v1/webhooks", Some(std_tok), None, &[])
         .await;

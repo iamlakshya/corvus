@@ -16,10 +16,11 @@ use std::sync::Arc;
 
 use api_http::{ApiConfig, AppState, EventBroadcaster, build_router};
 use api_mcp::{McpHttpConfig, mcp_http_router_with_config, run_stdio_server};
+use axum::Router;
 use chrono::Utc;
 use core_model::Principal;
 use drivers_cloud_mail::{HttpTransport, restore_gmail_drivers_from_storage};
-use engine::{CorvusEngine, DriverRegistry, hash_bearer_token};
+use engine::{CorvusEngine, DriverRegistry, hash_bearer_token, is_valid_bearer_token};
 use runtime_net::{EndpointRuntime, EndpointRuntimeConfig};
 use thiserror::Error;
 use tokio::net::TcpListener;
@@ -149,30 +150,13 @@ impl CorvusDaemon {
                     api_cfg,
                 )
                 .with_gmail_http_transport(self.gmail_http_transport.clone());
-                let router = build_router(state).merge(mcp_http_router_with_config(
-                    self.engine.clone(),
-                    McpHttpConfig {
-                        mount_path: "/mcp".to_owned(),
-                        cancellation_token: cancel.clone(),
-                        max_body_bytes: api_http::DEFAULT_MAX_BODY_BYTES,
-                        cors_allowed_origins: self.config.cors_allowed_origins.clone(),
-                        ..McpHttpConfig::default()
-                    },
-                ));
-                let listener = TcpListener::bind(self.config.bind_addr).await?;
-                let local_addr = listener.local_addr()?;
-                info!(
-                    %local_addr,
-                    role = ?self.config.role,
-                    backend = ?self.opened.kind,
-                    "corvusd HTTP API listening (Scalar docs at /docs, MCP at /mcp)"
-                );
-                let server_cancel = cancel.clone();
-                axum::serve(listener, router)
-                    .with_graceful_shutdown(async move {
-                        server_cancel.cancelled().await;
-                    })
-                    .await?;
+                let router = build_router(state).merge(self.build_mcp_router(cancel.clone()));
+                self.serve_router(
+                    router,
+                    cancel.clone(),
+                    "corvusd HTTP API listening (Scalar docs at /docs, MCP at /mcp)",
+                )
+                .await?;
             }
             CorvusRole::Worker => {
                 info!(
@@ -184,29 +168,13 @@ impl CorvusDaemon {
             }
             CorvusRole::Mcp => match self.config.mcp_transport {
                 McpTransport::Http => {
-                    let router = mcp_http_router_with_config(
-                        self.engine.clone(),
-                        McpHttpConfig {
-                            mount_path: "/mcp".to_owned(),
-                            cancellation_token: cancel.clone(),
-                            max_body_bytes: api_http::DEFAULT_MAX_BODY_BYTES,
-                            cors_allowed_origins: self.config.cors_allowed_origins.clone(),
-                            ..McpHttpConfig::default()
-                        },
-                    );
-                    let listener = TcpListener::bind(self.config.bind_addr).await?;
-                    let local_addr = listener.local_addr()?;
-                    info!(
-                        %local_addr,
-                        backend = ?self.opened.kind,
-                        "corvusd Streamable HTTP MCP server listening at /mcp"
-                    );
-                    let server_cancel = cancel.clone();
-                    axum::serve(listener, router)
-                        .with_graceful_shutdown(async move {
-                            server_cancel.cancelled().await;
-                        })
-                        .await?;
+                    let router = self.build_mcp_router(cancel.clone());
+                    self.serve_router(
+                        router,
+                        cancel.clone(),
+                        "corvusd Streamable HTTP MCP server listening at /mcp",
+                    )
+                    .await?;
                 }
                 McpTransport::Stdio => {
                     let principal = self.resolve_mcp_stdio_principal().await?;
@@ -233,6 +201,41 @@ impl CorvusDaemon {
             let _ = handle.await;
         }
         info!("corvusd shutdown complete");
+        Ok(())
+    }
+
+    fn build_mcp_router(&self, cancel: CancellationToken) -> Router {
+        mcp_http_router_with_config(
+            self.engine.clone(),
+            McpHttpConfig {
+                mount_path: "/mcp".to_owned(),
+                cancellation_token: cancel,
+                max_body_bytes: api_http::DEFAULT_MAX_BODY_BYTES,
+                cors_allowed_origins: self.config.cors_allowed_origins.clone(),
+                ..McpHttpConfig::default()
+            },
+        )
+    }
+
+    async fn serve_router(
+        &self,
+        router: Router,
+        cancel: CancellationToken,
+        startup_message: &str,
+    ) -> Result<(), CorvusdError> {
+        let listener = TcpListener::bind(self.config.bind_addr).await?;
+        let local_addr = listener.local_addr()?;
+        info!(
+            %local_addr,
+            role = ?self.config.role,
+            backend = ?self.opened.kind,
+            "{startup_message}"
+        );
+        axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                cancel.cancelled().await;
+            })
+            .await?;
         Ok(())
     }
 
@@ -268,6 +271,12 @@ impl CorvusDaemon {
                     .to_owned(),
             ));
         };
+
+        if !is_valid_bearer_token(&raw_token) {
+            return Err(CorvusdError::McpAuth(
+                "MCP bearer token contains invalid characters or exceeds maximum length".to_owned(),
+            ));
+        }
 
         let token_hash = hash_bearer_token(&raw_token);
         let principal = self

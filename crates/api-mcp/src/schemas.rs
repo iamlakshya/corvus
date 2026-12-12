@@ -165,6 +165,27 @@ pub(crate) fn build_tool(
     read_only: bool,
     destructive: bool,
 ) -> Tool {
+    build_tool_with_hints(name, description, schema, read_only, destructive, false)
+}
+
+pub(crate) fn build_open_world_tool(
+    name: &'static str,
+    description: &'static str,
+    schema: Value,
+    read_only: bool,
+    destructive: bool,
+) -> Tool {
+    build_tool_with_hints(name, description, schema, read_only, destructive, true)
+}
+
+fn build_tool_with_hints(
+    name: &'static str,
+    description: &'static str,
+    schema: Value,
+    read_only: bool,
+    destructive: bool,
+    open_world: bool,
+) -> Tool {
     let schema_obj = match schema {
         Value::Object(map) => map,
         _ => Map::new(),
@@ -175,7 +196,7 @@ pub(crate) fn build_tool(
         Some(read_only),
         Some(destructive),
         Some(read_only),
-        Some(false),
+        Some(open_world),
     ));
     tool
 }

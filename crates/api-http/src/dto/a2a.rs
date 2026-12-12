@@ -8,7 +8,7 @@ use serde_json::Value;
 use utoipa::ToSchema;
 
 /// Corvus Agent Mail extension URI advertised in A2A v1.0 Agent Cards and task metadata.
-pub const A2A_MAILBOX_EXTENSION_URI: &str = "https://corvus.dev/a2a/extensions/agent-mailbox/v1";
+pub use engine::A2A_MAILBOX_EXTENSION_URI;
 
 /// Protocol binding entry advertised inside an A2A v1.0 Agent Card.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]

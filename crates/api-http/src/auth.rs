@@ -6,7 +6,7 @@ use axum::http::header::AUTHORIZATION;
 use axum::http::request::Parts;
 use chrono::Utc;
 use core_model::{PermissionSet, PolicyLayerKind, Principal};
-use engine::ScopedWorkspace;
+use engine::{ScopedWorkspace, is_valid_bearer_token, parse_bearer_header_value};
 use rand::RngCore;
 
 use crate::problem::ApiError;
@@ -56,39 +56,7 @@ impl AuthContext {
 
     /// Verifies that both L1 (instance policy) and L4 (principal policy) permit `required`.
     pub fn require_workspace_capability(&self, required: PermissionSet) -> Result<(), ApiError> {
-        let cap_name = required
-            .single_capability_name()
-            .map(ToOwned::to_owned)
-            .or_else(|| required.capability_names().first().map(|s| (*s).to_owned()));
-
-        let l1 = self.workspace.engine().instance_policy().resolve();
-        if !l1.contains(required) {
-            return Err(ApiError::forbidden(
-                "policy.instance_capability_disabled",
-                format!(
-                    "capability '{}' is disabled at the instance policy layer",
-                    cap_name.as_deref().unwrap_or("unknown")
-                ),
-                Some(PolicyLayerKind::Instance),
-                cap_name,
-            ));
-        }
-
-        let l4 = self.principal.policy.resolve();
-        if !l4.contains(required) {
-            return Err(ApiError::forbidden(
-                "policy.principal_capability_denied",
-                format!(
-                    "principal '{}' lacks required capability '{}'",
-                    self.principal.id,
-                    cap_name.as_deref().unwrap_or("unknown")
-                ),
-                Some(PolicyLayerKind::Principal),
-                cap_name,
-            ));
-        }
-
-        Ok(())
+        self.require_workspace_cap_mask(required, required, true)
     }
 
     /// Verifies that both L1 (instance policy) and `L1 ∩ L4` permit at least one capability
@@ -98,13 +66,29 @@ impl AuthContext {
         any_of: PermissionSet,
         primary: PermissionSet,
     ) -> Result<(), ApiError> {
+        self.require_workspace_cap_mask(any_of, primary, false)
+    }
+
+    fn require_workspace_cap_mask(
+        &self,
+        mask: PermissionSet,
+        primary: PermissionSet,
+        require_all: bool,
+    ) -> Result<(), ApiError> {
+        let satisfied = |perms: PermissionSet| {
+            if require_all {
+                perms.contains(mask)
+            } else {
+                perms.intersects(mask)
+            }
+        };
         let cap_name = primary
             .single_capability_name()
             .map(ToOwned::to_owned)
-            .or_else(|| any_of.capability_names().first().map(|s| (*s).to_owned()));
+            .or_else(|| mask.capability_names().first().map(|s| (*s).to_owned()));
 
         let l1 = self.workspace.engine().instance_policy().resolve();
-        if !l1.intersects(any_of) {
+        if !satisfied(l1) {
             return Err(ApiError::forbidden(
                 "policy.instance_capability_disabled",
                 format!(
@@ -117,7 +101,7 @@ impl AuthContext {
         }
 
         let eff = l1 & self.principal.policy.resolve();
-        if !eff.intersects(any_of) {
+        if !satisfied(eff) {
             return Err(ApiError::forbidden(
                 "policy.principal_capability_denied",
                 format!(
@@ -199,15 +183,6 @@ impl FromRequestParts<AppState> for AuthContext {
     }
 }
 
-/// Maximum accepted length in bytes for a raw Bearer token.
-const MAX_BEARER_TOKEN_LEN: usize = 512;
-
-fn is_valid_bearer_token(candidate: &str) -> bool {
-    !candidate.is_empty()
-        && candidate.len() <= MAX_BEARER_TOKEN_LEN
-        && candidate.bytes().all(|b| b.is_ascii_graphic())
-}
-
 fn extract_bearer_token(parts: &Parts) -> Option<String> {
     let mut auth_headers = parts.headers.get_all(AUTHORIZATION).iter();
     if let Some(header_val) = auth_headers.next() {
@@ -215,13 +190,7 @@ fn extract_bearer_token(parts: &Parts) -> Option<String> {
             return None;
         }
         let text = header_val.to_str().ok()?;
-        let mut split = text.splitn(2, char::is_whitespace);
-        let scheme = split.next()?;
-        let creds = split.next()?.trim();
-        if scheme.eq_ignore_ascii_case("bearer") && is_valid_bearer_token(creds) {
-            return Some(creds.to_owned());
-        }
-        return None;
+        return parse_bearer_header_value(text).map(ToOwned::to_owned);
     }
 
     // Browser SSE (`EventSource`) and WebSocket clients cannot attach custom Authorization

@@ -150,6 +150,28 @@ pub struct SyncOutcomeDto {
     pub pending_wakeup_seq: u64,
 }
 
+impl SyncOutcomeDto {
+    /// Converts an optional [`SyncPassOutcome`] into a wire DTO, producing a `synced: false`
+    /// placeholder when another worker currently holds the account sync lease.
+    #[must_use]
+    pub fn from_option(
+        account_id: core_model::AccountId,
+        outcome: Option<SyncPassOutcome>,
+    ) -> Self {
+        match outcome {
+            Some(o) => Self::from(o),
+            None => Self {
+                account_id: account_id.to_string(),
+                synced: false,
+                passes_executed: 0,
+                final_checkpoint: None,
+                processed_wakeup_seq: 0,
+                pending_wakeup_seq: 0,
+            },
+        }
+    }
+}
+
 impl From<SyncPassOutcome> for SyncOutcomeDto {
     fn from(o: SyncPassOutcome) -> Self {
         Self {

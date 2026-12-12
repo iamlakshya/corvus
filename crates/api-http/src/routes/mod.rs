@@ -1,9 +1,6 @@
 //! Route composition wiring all v1 REST, SSE, and WebSocket endpoints onto an Axum [`Router`].
 
 pub mod a2a;
-pub mod a2a_outbound;
-mod a2a_projection;
-pub mod a2a_stream;
 pub mod accounts;
 pub mod agent_mail;
 pub mod agent_mail_stream;
@@ -12,6 +9,7 @@ pub mod drafts_send;
 pub mod gmail;
 pub mod mail;
 pub mod system;
+mod url_policy;
 pub mod webhooks_routes;
 pub mod workflows;
 
@@ -265,11 +263,11 @@ pub fn api_routes() -> Router<AppState> {
         )
         .route(
             "/v1/agent-mail/a2a/discover",
-            post(a2a_outbound::discover_a2a_agent),
+            post(a2a::outbound::discover_a2a_agent),
         )
         .route(
             "/v1/agent-mail/a2a/send",
-            post(a2a_outbound::send_outbound_a2a),
+            post(a2a::outbound::send_outbound_a2a),
         )
         // Google A2A v1.0 Interoperability Gateway
         .route("/.well-known/agent-card.json", get(a2a::hub_agent_card))
@@ -283,11 +281,11 @@ pub fn api_routes() -> Router<AppState> {
         )
         .route(
             "/a2a/agents/{handle}/message:stream",
-            post(a2a_stream::stream_a2a_message),
+            post(a2a::stream::stream_a2a_message),
         )
         .route("/a2a/agents/{handle}/tasks", get(a2a::list_a2a_tasks))
         .route(
             "/a2a/agents/{handle}/tasks/{task_id}",
-            get(a2a::get_a2a_task).post(a2a_stream::dispatch_a2a_task_action),
+            get(a2a::get_a2a_task).post(a2a::stream::dispatch_a2a_task_action),
         )
 }
