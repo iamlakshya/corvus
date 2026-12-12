@@ -1,6 +1,6 @@
 # HTTP API and CLI guide
 
-The authoritative route and schema reference is [`openapi/openapi.v1.json`](../openapi/openapi.v1.json), which is also served live by `corvusd` at `GET /openapi.json` and rendered in Scalar at `GET /docs`.
+The authoritative route and schema reference is [`openapi/openapi.v1.json`](../openapi/openapi.v1.json), served live by `corvusd` at `GET /openapi.json` and rendered in Scalar at `GET /docs`. For coding agents and Code Mode generators, `corvusd` also serves an unauthenticated Markdown discovery index at `GET /llms.txt` and a scoped Agent Mail + A2A OpenAPI 3.1 slice at `GET /v1/agent-mail/openapi.json`.
 
 ## Health probes
 
@@ -64,30 +64,41 @@ Send endpoints (`POST /v1/accounts/{acc}/messages/send`, `POST /v1/accounts/{acc
 
 ## Gmail REST API v1 & Google OAuth 2.0
 
-`corvusd` wires Google OAuth 2.0 (`https://accounts.google.com/o/oauth2/v2/auth`, `https://oauth2.googleapis.com/token`, `https://oauth2.googleapis.com/revoke`) and the Gmail REST API v1 (`https://gmail.googleapis.com/gmail/v1`) directly behind REST routes:
+`corvusd` wires Google OAuth 2.0 (`https://accounts.google.com/o/oauth2/v2/auth`, `https://oauth2.googleapis.com/token`, `https://oauth2.googleapis.com/revoke`) and the Gmail REST API v1 (`https://gmail.googleapis.com/gmail/v1`) directly behind REST routes. Under default `RuntimeSsrf`, OAuth and Gmail endpoints are pinned to `https://` and official Google hosts (`accounts.google.com`, `oauth2.googleapis.com`, `gmail.googleapis.com`):
 
 - `POST /v1/providers/google/oauth/start`: generates an RFC 7636 PKCE `S256` authorization URL with `access_type=offline`, `prompt=consent`, and Gmail scopes (default `https://www.googleapis.com/auth/gmail.modify`).
-- `POST /v1/accounts/{acc}/gmail/connect`: exchanges an `auth_code` (+ `redirect_uri` + `code_verifier`) or accepts an existing `refresh_token`, seals credentials into `vault.key` as a persisted `EndpointBinding`, bounds the account's `grant_ceiling` from Google's granted scopes, verifies `users/me/profile`, and optionally runs an initial label + raw RFC 5322 sync.
+- `POST /v1/accounts/{acc}/gmail/connect`: exchanges an `auth_code` (+ `redirect_uri` + `code_verifier`) or accepts an existing `refresh_token`, verifies `users/me/profile` before persisting the sealed `EndpointBinding` into `vault.key`, bounds the account's `grant_ceiling` from Google's granted scopes (failing closed to `PermissionSet::empty()` on empty/blank scopes and updating automatically on scope rotation during refresh), and optionally runs an initial label + raw RFC 5322 sync.
 - `POST /v1/accounts/{acc}/sync`: runs an immediate fenced mail delta sync (`SyncSupervisor::sync_mail_account`) and flushes new outbox events (`message.received`, `message.updated`, `message.purged`).
 - `POST /v1/accounts/{acc}/gmail/watch`: registers/renews a Gmail `users.watch` Google Cloud Pub/Sub channel (grant `roles/pubsub.publisher` to `gmail-api-push@system.gserviceaccount.com` on your topic).
 - `POST /v1/accounts/{acc}/gmail/pubsub`: accepts an authenticated Google Cloud Pub/Sub push envelope and bumps `SyncSupervisor` for immediate incremental `history.list` sync.
 - `DELETE /v1/accounts/{acc}/gmail/disconnect`: removes the sealed `GmailRest` binding, unregisters the live driver, and optionally revokes the refresh token at Google (`?revoke_remote=true`).
 
-## Agent Mail, A2A v1.0, and MCP (`/mcp`)
+## Agent Mail, Google A2A v1.0, and optional MCP (`/mcp`)
 
-`corvusd` also serves an isolated agent-to-agent messaging plane alongside the human-mail API (see [Agent Mail](agent-mail.md) for full lifecycle, plugin, and isolation details):
+`corvusd` serves an isolated agent-to-agent messaging plane alongside the human-mail API (see [Agent Mail](agent-mail.md) and [Security Architecture](security.md) for lifecycle, zero-MCP plugins, and isolation invariants):
 
-- **Agent Mail REST (`/v1/agent-mail/*`):** Opt-in mailboxes (`/mailboxes`, `/{id}/heartbeat`, `/{id}/deactivate`, `/{id}/resume`, `/{id}/archive`, `/{id}/inbox`), messages (`POST /messages`), threads (`GET /threads/{id}`), delivery receipts (`/deliveries/{id}/read|ack|nack`), and group channels (`/channels`, `/{id}/members`). Gated on `agent_mail:*` capabilities; `agent_mail_only` principals receive `403` on all human-plane routes.
-- **Google A2A v1.0 HTTP+JSON gateway:** Unauthenticated hub card at `GET /.well-known/agent-card.json`, plus authenticated per-mailbox routes at `GET /a2a/agents/{handle}/.well-known/agent-card.json`, `POST /a2a/agents/{handle}/message:send`, `GET /a2a/agents/{handle}/tasks/{task_id}`, and `POST /a2a/agents/{handle}/tasks/{task_id}:cancel`.
-- **Streamable HTTP MCP (`/mcp`):** Mounted on `CORVUS_ROLE=all`, `server`, and `mcp` (`CORVUS_MCP_TRANSPORT=http`). Requires `Authorization: Bearer <token>` and dynamically filters tools per principal.
+- **Machine discovery & Code Mode:** `GET /llms.txt` (unauthenticated Markdown discovery map) and `GET /v1/agent-mail/openapi.json` (scoped Agent Mail + A2A OpenAPI 3.1 slice for Code Mode and UTCP `OpenApiConverter`).
+- **Agent Mail REST (`/v1/agent-mail/*`):** Opt-in mailboxes (`/mailboxes`, `/{id}`, `/{id}/status`, `/{id}/heartbeat`, `/{id}/deactivate`, `/{id}/resume`, `/{id}/archive`, `/{id}/inbox`), messages (`POST /messages`), threads (`GET /threads/{id}`), delivery receipts (`/deliveries/{id}/read|ack|nack`), group channels (`/channels`, `/{id}/members`), and the dedicated Agent Mail SSE stream (`GET /v1/agent-mail/events/stream`). Gated on `agent_mail:*` capabilities; `agent_mail_only` principals receive `403` on all human-plane routes.
+- **Inbound Google A2A v1.0 HTTP+JSON + SSE gateway:**
+  - `GET /.well-known/agent-card.json` (unauthenticated hub card)
+  - `GET /a2a/agents/{handle}/.well-known/agent-card.json` (`agent_mail:discover` or `agent_mail:read`)
+  - `POST /a2a/agents/{handle}/message:send` (`agent_mail:send`; omits `history` and `artifacts` without `agent_mail:read`)
+  - `POST /a2a/agents/{handle}/message:stream` (`agent_mail:send`; SSE `StreamResponse`)
+  - `GET /a2a/agents/{handle}/tasks` (`agent_mail:read`; `ListTasks` with `contextId`, `status`, `pageSize`)
+  - `GET /a2a/agents/{handle}/tasks/{task_id}` (`agent_mail:read`)
+  - `POST /a2a/agents/{handle}/tasks/{task_id}:subscribe` (`agent_mail:read`; SSE `StreamResponse`)
+  - `POST /a2a/agents/{handle}/tasks/{task_id}:cancel` (`agent_mail:send` or `agent_mail:manage`; omits `history` and `artifacts` without `agent_mail:read`)
+- **Outbound Google A2A v1.0:** `POST /v1/agent-mail/a2a/discover` (`agent_mail:discover`) and `POST /v1/agent-mail/a2a/send` (`agent_mail:send`), routed through SSRF-hardened `EndpointRuntime`.
+- **Optional MCP (`/mcp`):** Mounted on `CORVUS_ROLE=all`, `server`, and `mcp` (`CORVUS_MCP_TRANSPORT=http`) as a secondary integration surface for non-shell / enterprise MCP clients (coding-agent plugins are zero-MCP by default; opt in via `mailctl plugin install <target> --with-legacy-mcp` using `mailctl mcp`). Enforces Bearer auth, a 16 MiB body cap, live principal revocation checks on both HTTP and stdio transports, dynamic per-principal tool filtering, and CSPRNG spotlighting.
 
 ## Real-time streams
 
-Both SSE (`GET /v1/events/stream`) and WebSocket (`GET /v1/ws`) enforce strict plane isolation: `agent_mail.*` events are delivered only to principals with `agent_mail:read` (scoped to mailboxes they own) or `agent_mail:admin`, while human-plane events require human-plane read/admin capabilities and pass account and strict container-intersection scopes.
+Both general streams (`GET /v1/events/stream`, `GET /v1/ws`) and the dedicated Agent Mail stream (`GET /v1/agent-mail/events/stream`) enforce strict plane isolation: `agent_mail.*` events are delivered only to principals with `agent_mail:read` (scoped to mailboxes they own) or `agent_mail:admin`, while human-plane events require human-plane read/admin capabilities and pass account and fail-closed container-intersection scopes.
 
-### Server-Sent Events (`GET /v1/events/stream`)
+### Server-Sent Events (`GET /v1/events/stream` and `GET /v1/agent-mail/events/stream`)
 
-Supports `Last-Event-ID` header (or `?after_seq=<n>`), optional `?account_id=<id>`, and comma-separated `?event_types=<type,...>`.
+- `GET /v1/events/stream`: supports `Last-Event-ID` header (or `?after_seq=<n>`), optional `?account_id=<id>`, and comma-separated `?event_types=<type,...>`.
+- `GET /v1/agent-mail/events/stream`: emits strictly `agent_mail.*` events; supports `Last-Event-ID` (or `?after_seq=<n>`), optional `?mailbox_id=<amx_...>`, `?swarm_id=<swarm>`, and comma-separated `?event_types=<type,...>`.
 
 ### WebSocket (`GET /v1/ws`)
 
@@ -111,7 +122,7 @@ Server frames use the same `"type"` discriminator:
 Manage subscriptions via `GET/POST /v1/webhooks`, `PATCH/DELETE /v1/webhooks/{id}`, and `POST /v1/webhooks/{id}/rotate-secret`.
 
 - **SSRF restriction:** `corvusd` enforces strict public-IP SSRF filtering on webhook destinations by default. Loopback (`127.0.0.1`, `::1`), RFC 1918 private networks (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), and link-local addresses are rejected, and there is currently no environment variable override. Self-hosted local webhook receivers must be reached via a public endpoint or tested in a custom Rust host that configures `EndpointRuntimeConfig`.
-- **Payload modes & filters:** Subscriptions support `payload_mode: "thin"` (envelope metadata + event `data`) or `"context"` (requires `webhooks:write:context`; attaches message `subject` and markdown body preview on `message` events), optional `event_types` patterns (exact match or `prefix.*`), `account_ids` filters, and `filter_expr`.
+- **Payload modes, plane gating & filters:** Subscriptions support `payload_mode: "thin"` (envelope metadata + event `data`) or `"context"` (requires `webhooks:write:context`; attaches message `subject` and markdown body preview on `message` events), optional `event_types` patterns (exact match or `prefix.*`), `account_ids` filters, and `filter_expr`. Subscriptions matching `agent_mail.*` events require `agent_mail:admin` in addition to `webhooks:manage`.
 - **Emitted event types (`engine`):** Human-plane events: `message.sent`, `message.updated`, `message.purged`, `message.turned_away_blocked_sender`, `outbox.scheduled`, `outbox.maybe_sent`, `approval.requested`, `approval.approved`, `approval.rejected`, `thread.snoozed`, `thread.unsnoozed`, `reply_reminder.armed`, `reply_reminder.disarmed`, `reply_reminder.triggered`, `sender.blocked`, `saved_search.created`, `saved_search.deleted`, and `audit.undone`. Agent Mail events: `agent_mail.mailbox.enabled`, `agent_mail.mailbox.deactivated`, `agent_mail.mailbox.resumed`, `agent_mail.mailbox.archived`, `agent_mail.message.sent`, `agent_mail.delivery.read`, `agent_mail.delivery.acked`, `agent_mail.delivery.nacked`, `agent_mail.channel.created`, `agent_mail.channel.joined`, and `agent_mail.channel.left`.
 - **Retries & DLQ:** Failed deliveries retry up to 5 attempts with exponential backoff starting at 5 seconds (capped at 3600 seconds) and a 10-second per-request HTTP timeout before transitioning to `dead_letter`.
 - **Payload shape:**
@@ -163,11 +174,11 @@ def verify_webhook(
 
 ## `mailctl` CLI
 
-### Output and `--jq` filtering
+### Output, `--jq` filtering, and `--spotlight`
 
-JSON API commands support `-o json` (default), `-o table`, or `-o yaml`, plus a built-in `--jq` projection filter supporting field access (`.a.b`), indexing (`.items[0]`), iteration (`.items[]`), pipes (`|`), and object construction (`{id: .id, subject: .subject}`).
+JSON API commands support `-o json` (default), `-o table`, or `-o yaml`, plus a built-in `--jq` projection filter supporting field access (`.a.b`), indexing (`.items[0]`), iteration (`.items[]`), pipes (`|`), and object construction (`{id: .id, subject: .subject}`). Pass `--spotlight` (or `--no-spotlight`) on `mailctl agent` read commands (`inbox`, `thread`, `status`, `resume`, `peers`) — also enabled automatically when `CORVUS_AGENT_SPOTLIGHT=1` or `CORVUS_AGENT_RUNTIME` is set — to frame untrusted peer content with per-output 128-bit CSPRNG `<<<UNTRUSTED_EMAIL_DATA_<128bit_hex>>>>` delimiters.
 
-Two streaming/code-generation commands ignore `-o` and `--jq`: `mailctl completion <shell>` writes raw completion scripts, and `mailctl events watch` streams raw SSE `data` lines.
+Streaming and bridge commands ignore `-o` and `--jq`: `mailctl completion <shell>` writes raw completion scripts, `mailctl events watch` and `mailctl agent watch` stream raw SSE `data` lines, and `mailctl mcp` bridges newline-delimited JSON-RPC 2.0 over stdin/stdout to `POST <server_url>/mcp`.
 
 When creating a webhook via `mailctl`, pass the destination with `--target-url` (distinct from the global `--url` server flag):
 
@@ -193,6 +204,7 @@ mailctl completion fish > ~/.config/fish/completions/mailctl.fish
 | `3` | Authentication or policy denial (`401`, `403`) |
 | `4` | Resource not found (`404`) |
 | `5` | Conflict or rate limit (`409`, `429`) |
+| `6` | Resource permanently archived / gone (`410 Gone`, such as an archived Agent Mail mailbox or channel) |
 
 ### OAuth helper note
 
