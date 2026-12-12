@@ -1,88 +1,98 @@
-# Corvus Operator Runbook
+# Operations and deployment
 
-This runbook covers production deployment, runtime backend selection (`SQLite` vs `PostgreSQL 17 + pgvector`), secret vault management, foreign mail imports, SHA-256 manifest-verified snapshots, and AI/MCP security operations for **Corvus** (`corvusd` & `mailctl`).
+## Data directory layout
 
----
+When running with local SQLite and local blob CAS (`CORVUS_DATA_DIR=/data`):
 
-## 1. Deployment Topologies
-
-Corvus ships a single multi-stage non-root container image (`deploy/Dockerfile`, UID/GID `65532`) containing both `/usr/local/bin/corvusd` and `/usr/local/bin/mailctl`.
-
-### 1.1 Zero-Daemon Local / Homelab (SQLite WAL + Local POSIX CAS)
-
-```bash
-cp deploy/.env.example deploy/.env
-# Edit deploy/.env if needed, then start:
-docker compose -f deploy/compose.yaml up -d
+```text
+/data/
+├── corvus.db              # SQLite database (WAL mode)
+├── corvus.db-wal / -shm   # SQLite WAL sidecar files
+├── blobs/                 # Content-addressed SHA-256 blobs (ab/cd/<sha256>)
+├── vault.key              # 0600 hex master key for HKDF + AES-256-GCM credential sealing
+└── bootstrap-admin.token  # Optional 0600 file created when CORVUS_BOOTSTRAP_TOKEN_FILE is set
 ```
 
-- Uses `DATABASE_URL=sqlite:///data/corvus.db` (WAL mode, contentless FTS5, chunked `f16` vector search).
-- Stores content-addressed attachments & raw MIME blobs under `/data/blobs/<ab>/<cd>/<sha256>`.
-- Runs `CORVUS_ROLE=all` (HTTP/SSE/WS API + background sync/snooze/reminder/webhook worker in one process).
-- Verify health: `curl -fsS http://127.0.0.1:8080/readyz` and interactive OpenAPI docs at `http://127.0.0.1:8080/docs`.
+Delete `bootstrap-admin.token` after copying the token into your secret manager; the token itself stays active until revoked via `POST /v1/principals/{id}/revoke`.
 
-### 1.2 Horizontally Scalable Cloud / Multi-Worker (PostgreSQL 17 + `pgvector`)
+## Reverse proxy and network exposure
 
-```bash
-# Set POSTGRES_PASSWORD (and optional S3 CAS credentials) in deploy/.env
-docker compose -f deploy/compose.yaml --profile postgres up -d
+`corvusd` serves plain HTTP on `127.0.0.1:8080` by default and should sit behind a TLS-terminating reverse proxy if accessed over a network:
+
+- Set `CORVUS_CORS_ORIGINS` to your explicit origin list (leaving it unset permits `*`).
+- For SSE (`GET /v1/events/stream`) and WebSockets (`GET /v1/ws`), disable response buffering and configure long read timeouts on the proxy.
+
+Example Caddyfile snippet:
+
+```caddyfile
+mail-api.example.com {
+    reverse_proxy 127.0.0.1:8080 {
+        flush_interval -1
+    }
+}
 ```
 
-- **`corvus-server`** (`CORVUS_ROLE=server`): stateless HTTP/SSE/WS + MCP server behind PostgreSQL 17 (`pgvector/pgvector:pg17`), horizontally scalable with `LISTEN/NOTIFY` event fanout.
-- **`corvus-worker`** (`CORVUS_ROLE=worker`): dedicated background worker using PostgreSQL `FOR UPDATE SKIP LOCKED` job claims and fenced `lease_epoch` sync coordination.
-- **Shared CAS**: mount shared storage at `/data/blobs` or switch to S3-compatible object storage (`CORVUS_CAS_BACKEND=s3`) for AWS S3, Cloudflare R2, MinIO, or Garage.
+## Logging and monitoring
 
----
+`corvusd` writes structured logs via `tracing_subscriber` controlled by `RUST_LOG` (default `info`). Query strings (such as `?access_token=` on streaming routes) are excluded from HTTP request spans, and secret fields are redacted in debug formatting.
 
-## 2. Permission Presets & Outbound Guardrails
+Use `GET /healthz` for liveness probes and `GET /readyz` for readiness probes. There is currently no Prometheus `/metrics` endpoint.
 
-Corvus defaults to **`CORVUS_PERMISSION_PRESET=standard`** (no hardcoded read-only lock). Operators can live-reconfigure L1 instance policies or per-account/per-principal policies at any time:
+## Backups and restore
 
-| Preset | Recommended Role | Outbound Send Behavior |
-| --- | --- | --- |
-| `standard` *(default)* | Everyday API, `mailctl`, web/desktop clients | `Autonomous` (respects `undo_send_secs` & rate caps) |
-| `triage_and_draft` | Autonomous AI inbox agents | `ApprovalQueue` (requires human/admin approval) |
-| `triage_only` | Sorting & labeling bots | No draft/send capabilities |
-| `read_only` | RAG / analytics / search indexers | Zero writes; write/send tools hidden from MCP |
-| `full` | Self-hosted operator with `mail:purge`, `sieve:raw`, `admin` | `Autonomous` |
+A complete backup requires three pieces: the database, the blob store (`blobs/` or your S3 bucket), and the vault master key (`vault.key` or your injected `CORVUS_VAULT_KEY_HEX` / `CORVUS_VAULT_KEY_BASE64` secret). Store the vault key separately from database backups.
 
-### Key Security Controls
-- **Non-Root Hardened Containers:** `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, UID/GID `65532`.
-- **Vault Master Key (`CORVUS_VAULT_KEY_FILE` / `CORVUS_VAULT_KEY_HEX`):** 32-byte master key deriving per-account HKDF-SHA256 + AES-256-GCM AAD subkeys. Back up this key separately from DB snapshots—without it, sealed OAuth tokens and passwords cannot be unsealed.
-- **Bootstrap Admin Token:** Set `CORVUS_BOOTSTRAP_TOKEN_FILE=/data/bootstrap-admin.token` (`0600`) and `CORVUS_PRINT_BOOTSTRAP_TOKEN=false` in production so tokens never enter log aggregators.
+> **Restore order matters:** Always restore `vault.key` (with `0600` permissions) or inject the original `CORVUS_VAULT_KEY_HEX` **before** starting `corvusd`. If `vault.key` is missing when `corvusd` boots, it generates a new key automatically, which makes previously sealed credentials and webhook secrets unreadable.
 
----
+### SQLite backup (host or Docker volume)
 
-## 3. Privacy-First Translation & AI Assistant Controls
+Use SQLite's online backup command rather than copying `corvus.db` directly while `corvusd` is writing:
 
-1. **Explicit Opt-In Gate:** `TranslationPrivacyPolicy` denies all translation providers by default until explicitly listed in `approved_providers`.
-2. **Local-Only Mode:** Set `CORVUS_TRANSLATE_LOCAL_ONLY=true` to guarantee email text can only be dispatched to self-hosted translators (e.g., local LibreTranslate or Ollama), blocking DeepL and cloud OpenAI endpoints at the policy layer.
-3. **PII Redaction & 15-Day Cache:** Built-in PII redaction masks SSNs, Luhn-valid payment cards, and API keys (`sk-`, `cvk_`, `ghp_`, `AKIA`) before external calls and caches DOM-safe translations for 15 days keyed by `sha256(source_text + target_lang + provider_id)`.
-4. **Hallucination Verification:** Every AI summary and draft reply is diffed against source-thread URLs, email addresses, and phone numbers; unverified fabricated entities are flagged and optionally redacted (`[REDACTED_UNVERIFIED_URL]`, `[REDACTED_UNVERIFIED_PHONE]`, `[REDACTED_UNVERIFIED_EMAIL]`).
+```bash
+sqlite3 /data/corvus.db "VACUUM INTO '/backups/corvus-$(date +%Y%m%d).db';"
+rsync -a /data/blobs/ /backups/blobs/
+```
 
----
+For Docker Compose SQLite volumes (`corvus_corvus_sqlite_data`), stop the container or snapshot the volume cleanly:
 
-## 4. MCP Server Operations (`stdio` & Streamable HTTP `/mcp`)
+```bash
+docker compose -f deploy/compose.yaml --profile sqlite stop corvus-sqlite
+docker run --rm -v corvus_corvus_sqlite_data:/data:ro -v "$(pwd)/backups:/backups" \
+  alpine tar -czf "/backups/corvus-data-$(date +%Y%m%d).tar.gz" -C /data .
+docker compose -f deploy/compose.yaml --profile sqlite start corvus-sqlite
+```
 
-- **Dynamic Tool Filtering:** MCP `tools/list` dynamically inspects the authenticated principal's `EffectivePermissions` and `SendMode`. Read-only agents never see `mail_triage`, `mail_draft_create`, `mail_send`, or `approvals_*`; `SendMode::Disabled` principals never see `mail_send`.
-- **CSPRNG Spotlighting:** Every untrusted email body, subject, snippet, and attachment filename returned over MCP is wrapped in fresh per-response 128-bit random-nonce delimiters (`<<<UNTRUSTED_EMAIL_DATA_<hex>>>> ... <<<END_UNTRUSTED_EMAIL_DATA_<hex>>>>`) with spoofed inner delimiters neutralized.
-- **Approval Queue Workflow:** AI agents configured with `SendMode::ApprovalQueue` invoke `mail_send` -> Corvus persists a tamper-evident payload in CAS and returns `approval_required` (`apr_...`) -> human/admin reviewers call `approvals_list` and `approvals_decide(approve)` to mint a `VerifiedOutbound` witness and dispatch.
+To restore, stop `corvusd`, replace `/data/corvus.db`, remove stale `-wal`/`-shm` files, restore `/data/blobs/` and `vault.key` (`0600`), and then start `corvusd`.
 
----
+### PostgreSQL backup
 
-## 5. Foreign Mail Imports & Manifest-Verified Snapshots
+```bash
+pg_dump --format=custom --file="/backups/corvus-$(date +%Y%m%d).dump" "$DATABASE_URL"
+```
 
-### Supported Foreign Mail Imports (`crates/migration-snapshots`)
-- **RFC 4155 `mboxrd`:** Streaming message reader with reversible `>From ` / `>>From ` unescaping.
-- **Maildir:** Scans `cur/` and `new/` (ignoring `tmp/`), mapping `:2,DFPRST` filename flags to canonical keywords.
-- **Thunderbird Profiles:** Walks `ImapMail/` and `Mail/` (including `.sbd` subdirectories) while automatically ignoring `.msf` Mork indexes and metadata files.
-- **K-9 Mail (`.k9s`):** Parses XML account, incoming/outgoing server, and sender identity exports.
-- **Apple Mail (`.emlx`):** Reads exact byte-count header + raw RFC 5322 slice + trailing `<plist>` flag bitmask.
-- **Raw `.eml` & Hardened `.zip`:** Rejects zip-slip path traversal (`..`, absolute paths, Windows drive letters) and zip-bomb compression-ratio/size bombs prior to touching storage.
-- **Idempotency:** Every imported message is indexed by `import:sha256:<raw_mime_sha256>` locator—re-running an import skips already-ingested messages cleanly.
+With Docker Compose (`--profile postgres`), dump via the `postgres` service:
 
-### Backup & Restore (`export_snapshot` / `verify_snapshot` / `restore_snapshot`)
-1. `export_snapshot` writes deterministic logical JSONL (`db_export.jsonl`), copies all referenced CAS blobs (`blobs/<ab>/<cd>/<sha256>`), and seals `manifest.json` with SHA-256 digests and format/schema versions.
-2. `verify_snapshot` validates every relative path against traversal and recomputes SHA-256 for `db_export.jsonl` and every blob.
-3. `restore_snapshot` fails closed before mutating storage if ANY file is missing, truncated, or corrupted.
-4. Snapshots are backend-portable: export from `SQLite` and restore directly into `PostgreSQL 17` (or vice versa) with zero schema translation.
+```bash
+docker compose -f deploy/compose.yaml exec -T postgres \
+  pg_dump -U "${POSTGRES_USER:-corvus}" --format=custom "${POSTGRES_DB:-corvus}" \
+  > "corvus-$(date +%Y%m%d).dump"
+```
+
+Restore `vault.key` and your blob store first, run `pg_restore --clean --if-exists --dbname="$DATABASE_URL" corvus-YYYYMMDD.dump`, and then start `corvus-server` and `corvus-worker`.
+
+> Note: `crates/migration-snapshots` provides a Rust library API for portable account/mail JSONL+CAS snapshots, but it covers only selected account and mail records (not workflows, approvals, audit logs, webhooks, or search indexes) and is not wired into `corvusd` or `mailctl`. Use `sqlite3 VACUUM INTO` or `pg_dump` for full backups.
+
+## Upgrades
+
+Both `storage-sqlite` and `storage-postgres` run embedded forward schema migrations automatically on startup. Back up the database before upgrading; automatic downgrade migrations are not provided.
+
+## Multi-process and scaling caveats
+
+When running `corvus-server` (`CORVUS_ROLE=server`) and `corvus-worker` (`CORVUS_ROLE=worker`) against PostgreSQL 17:
+
+- **Pre-provision the vault key and bootstrap token:** Although `corvusd` creates `vault.key` atomically without overwriting existing files and `deploy/compose.yaml` waits for `corvus-server` to become healthy before starting `corvus-worker`, production multi-node deployments should still inject `CORVUS_VAULT_KEY_HEX` (or mount a pre-generated `CORVUS_VAULT_KEY_FILE`) and `CORVUS_BOOTSTRAP_TOKEN` explicitly across all nodes.
+- **Shared blob storage:** Use `CORVUS_CAS_BACKEND=s3` (or a shared volume) so `corvus-server` and `corvus-worker` read the same blobs.
+- **In-memory instance policy:** `PUT /v1/policy` updates only the process that handles the request and resets to `CORVUS_INITIAL_PRESET` on restart. Set `CORVUS_INITIAL_PRESET` consistently across processes.
+- **Webhook delivery cursor:** `WorkerLoop` starts its webhook delivery cursor at `0` on process boot, so restarting a worker or running multiple workers can re-enqueue and re-deliver past outbox events with a new delivery UUID (`webhook-id`). Consumers must deduplicate on the JSON payload's stable event `id` (or `seq`), not on the `webhook-id` header.
+- **Scheduled sends:** `WorkerLoop` does not currently invoke `dispatch_scheduled_send`, so delayed/scheduled sends stored via the send API remain queued until dispatched by a custom host.
+- **`CORVUS_ROLE=mcp`:** Currently runs in standby mode awaiting shutdown; `corvusd` does not host an MCP server yet.
