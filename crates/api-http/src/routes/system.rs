@@ -80,16 +80,24 @@ pub async fn get_capabilities(
     auth: AuthContext,
     State(state): State<AppState>,
 ) -> Result<Json<CapabilitiesResponse>, ApiError> {
-    let visible_accounts = auth.workspace.accounts().list_accounts(None).await?;
-    let mut account_caps = Vec::with_capacity(visible_accounts.len());
-    for acc in visible_accounts {
-        let summary = auth.workspace.effective_capabilities(acc.id).await?;
-        account_caps.push(AccountCapabilityDto::from(summary));
-    }
-
     let instance_policy = state.engine.instance_policy();
-    let principal_caps =
-        capability_names_vec(instance_policy.resolve() & auth.principal.policy.resolve());
+    let effective_workspace_caps = instance_policy.resolve() & auth.principal.policy.resolve();
+
+    let account_caps = if effective_workspace_caps
+        .intersects(PermissionSet::HUMAN_PLANE_READ | PermissionSet::ADMIN)
+    {
+        let visible_accounts = auth.workspace.accounts().list_accounts(None).await?;
+        let mut caps = Vec::with_capacity(visible_accounts.len());
+        for acc in visible_accounts {
+            let summary = auth.workspace.effective_capabilities(acc.id).await?;
+            caps.push(AccountCapabilityDto::from(summary));
+        }
+        caps
+    } else {
+        Vec::new()
+    };
+
+    let principal_caps = capability_names_vec(effective_workspace_caps);
 
     Ok(Json(CapabilitiesResponse {
         principal_id: auth.principal.id.to_string(),

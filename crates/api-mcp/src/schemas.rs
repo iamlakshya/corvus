@@ -5,6 +5,7 @@ use std::sync::Arc;
 use rmcp::model::{Tool, ToolAnnotations};
 use serde_json::{Map, Value, json};
 
+use crate::agent_schemas::agent_tool_definitions;
 use crate::tools::{
     TOOL_APPROVALS_DECIDE, TOOL_APPROVALS_LIST, TOOL_MAIL_DRAFT_CREATE, TOOL_MAIL_LIST_THREADS,
     TOOL_MAIL_READ_THREAD_CONTEXT, TOOL_MAIL_SEARCH, TOOL_MAIL_SEND, TOOL_MAIL_TRIAGE,
@@ -15,7 +16,7 @@ use crate::tools::{
 /// dynamic `EffectivePermissions` filtering.
 #[must_use]
 pub(crate) fn all_tool_definitions() -> Vec<Tool> {
-    vec![
+    let mut tools = vec![
         build_tool(
             TOOL_WORKSPACE_CAPABILITIES,
             "Inspect caller principal identity, send mode, permitted MCP tools, and per-account EffectivePermissions.",
@@ -152,10 +153,12 @@ pub(crate) fn all_tool_definitions() -> Vec<Tool> {
             false,
             true,
         ),
-    ]
+    ];
+    tools.extend(agent_tool_definitions());
+    tools
 }
 
-fn build_tool(
+pub(crate) fn build_tool(
     name: &'static str,
     description: &'static str,
     schema: Value,

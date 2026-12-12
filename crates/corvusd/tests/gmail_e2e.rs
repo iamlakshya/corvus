@@ -26,7 +26,7 @@ use axum::{Form, Json, Router};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD};
 use core_model::{PermissionPreset, PolicyLayer};
-use corvusd::{CasBackendConfig, CorvusConfig, CorvusDaemon, CorvusRole};
+use corvusd::{CasBackendConfig, CorvusConfig, CorvusDaemon, CorvusRole, McpTransport};
 use drivers_cloud_mail::HttpTransport;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -343,6 +343,9 @@ fn make_config(dir: &std::path::Path) -> CorvusConfig {
         worker_interval: Duration::from_secs(60),
         worker_id: "test-worker".to_owned(),
         cors_allowed_origins: Vec::new(),
+        mcp_transport: McpTransport::Http,
+        mcp_token: None,
+        mcp_token_file: None,
     }
 }
 

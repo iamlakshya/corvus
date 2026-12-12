@@ -841,6 +841,7 @@ name = "corvusd"
 version = "0.1.0"
 dependencies = [
  "api-http",
+ "api-mcp",
  "async-trait",
  "axum",
  "base64 0.22.1",

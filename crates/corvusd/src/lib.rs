@@ -15,8 +15,11 @@ use std::future::Future;
 use std::sync::Arc;
 
 use api_http::{ApiConfig, AppState, EventBroadcaster, build_router};
+use api_mcp::{McpHttpConfig, mcp_http_router_with_config, run_stdio_server};
+use chrono::Utc;
+use core_model::Principal;
 use drivers_cloud_mail::{HttpTransport, restore_gmail_drivers_from_storage};
-use engine::{CorvusEngine, DriverRegistry};
+use engine::{CorvusEngine, DriverRegistry, hash_bearer_token};
 use runtime_net::{EndpointRuntime, EndpointRuntimeConfig};
 use thiserror::Error;
 use tokio::net::TcpListener;
@@ -24,7 +27,9 @@ use tokio_util::sync::CancellationToken;
 use tracing::info;
 
 pub use bootstrap::{BootstrapAdmin, ensure_bootstrap_admin, write_bootstrap_token_file};
-pub use config::{CasBackendConfig, ConfigError, CorvusConfig, CorvusRole, DatabaseKind};
+pub use config::{
+    CasBackendConfig, ConfigError, CorvusConfig, CorvusRole, DatabaseKind, McpTransport,
+};
 pub use storage::{OpenedStorage, StorageInitError, open_storage};
 pub use worker::{WorkerLoop, WorkerTickReport};
 
@@ -41,6 +46,10 @@ pub enum CorvusdError {
     RuntimeNet(#[from] runtime_net::NetError),
     #[error("HTTP server I/O error: {0}")]
     Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Mcp(#[from] api_mcp::McpServerError),
+    #[error("MCP authentication error: {0}")]
+    McpAuth(String),
 }
 
 /// Fully wired daemon runtime ready to serve HTTP and/or drive background workers.
@@ -140,14 +149,21 @@ impl CorvusDaemon {
                     api_cfg,
                 )
                 .with_gmail_http_transport(self.gmail_http_transport.clone());
-                let router = build_router(state);
+                let router = build_router(state).merge(mcp_http_router_with_config(
+                    self.engine.clone(),
+                    McpHttpConfig {
+                        mount_path: "/mcp".to_owned(),
+                        cancellation_token: cancel.clone(),
+                        ..McpHttpConfig::default()
+                    },
+                ));
                 let listener = TcpListener::bind(self.config.bind_addr).await?;
                 let local_addr = listener.local_addr()?;
                 info!(
                     %local_addr,
                     role = ?self.config.role,
                     backend = ?self.opened.kind,
-                    "corvusd HTTP API listening (Scalar docs at /docs)"
+                    "corvusd HTTP API listening (Scalar docs at /docs, MCP at /mcp)"
                 );
                 let server_cancel = cancel.clone();
                 axum::serve(listener, router)
@@ -164,13 +180,48 @@ impl CorvusDaemon {
                 );
                 cancel.cancelled().await;
             }
-            CorvusRole::Mcp => {
-                info!(
-                    backend = ?self.opened.kind,
-                    "corvusd running in MCP role standby mode (awaiting shutdown signal)"
-                );
-                cancel.cancelled().await;
-            }
+            CorvusRole::Mcp => match self.config.mcp_transport {
+                McpTransport::Http => {
+                    let router = mcp_http_router_with_config(
+                        self.engine.clone(),
+                        McpHttpConfig {
+                            mount_path: "/mcp".to_owned(),
+                            cancellation_token: cancel.clone(),
+                            ..McpHttpConfig::default()
+                        },
+                    );
+                    let listener = TcpListener::bind(self.config.bind_addr).await?;
+                    let local_addr = listener.local_addr()?;
+                    info!(
+                        %local_addr,
+                        backend = ?self.opened.kind,
+                        "corvusd Streamable HTTP MCP server listening at /mcp"
+                    );
+                    let server_cancel = cancel.clone();
+                    axum::serve(listener, router)
+                        .with_graceful_shutdown(async move {
+                            server_cancel.cancelled().await;
+                        })
+                        .await?;
+                }
+                McpTransport::Stdio => {
+                    let principal = self.resolve_mcp_stdio_principal().await?;
+                    info!(
+                        principal_id = %principal.id,
+                        backend = ?self.opened.kind,
+                        "corvusd stdio MCP server started"
+                    );
+                    let stdio_cancel = cancel.clone();
+                    tokio::select! {
+                        res = run_stdio_server(self.engine, principal) => {
+                            res?;
+                        }
+                        _ = stdio_cancel.cancelled() => {
+                            info!("corvusd stdio MCP server cancelled by shutdown signal");
+                        }
+                    }
+                }
+            },
         }
 
         cancel.cancel();
@@ -179,5 +230,58 @@ impl CorvusDaemon {
         }
         info!("corvusd shutdown complete");
         Ok(())
+    }
+
+    /// Resolves and validates the active [`Principal`] for `CORVUS_ROLE=mcp` over `stdio`
+    /// from `CORVUS_MCP_TOKEN` or `CORVUS_MCP_TOKEN_FILE`.
+    pub async fn resolve_mcp_stdio_principal(&self) -> Result<Principal, CorvusdError> {
+        let raw_token = if let Some(tok) = self
+            .config
+            .mcp_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            tok.to_owned()
+        } else if let Some(path) = self.config.mcp_token_file.as_ref() {
+            let contents = tokio::fs::read_to_string(path).await.map_err(|err| {
+                CorvusdError::McpAuth(format!(
+                    "failed to read CORVUS_MCP_TOKEN_FILE '{}': {err}",
+                    path.display()
+                ))
+            })?;
+            let trimmed = contents.trim();
+            if trimmed.is_empty() {
+                return Err(CorvusdError::McpAuth(format!(
+                    "CORVUS_MCP_TOKEN_FILE '{}' is empty",
+                    path.display()
+                )));
+            }
+            trimmed.to_owned()
+        } else {
+            return Err(CorvusdError::McpAuth(
+                "CORVUS_MCP_TOKEN or CORVUS_MCP_TOKEN_FILE is required for stdio MCP transport"
+                    .to_owned(),
+            ));
+        };
+
+        let token_hash = hash_bearer_token(&raw_token);
+        let principal = self
+            .engine
+            .storage()
+            .accounts
+            .get_principal_by_token_hash(&token_hash)
+            .await?
+            .ok_or_else(|| {
+                CorvusdError::McpAuth("MCP bearer token is not recognized".to_owned())
+            })?;
+
+        if !principal.is_active(Utc::now()) {
+            return Err(CorvusdError::McpAuth(
+                "MCP bearer token belongs to a revoked or expired principal".to_owned(),
+            ));
+        }
+
+        Ok(principal)
     }
 }

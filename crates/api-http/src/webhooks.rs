@@ -235,11 +235,14 @@ pub fn subscription_matches_event(sub: &WebhookSubscription, event: &OutboxEvent
         return false;
     }
 
-    if !sub.event_types.is_empty()
-        && !sub
-            .event_types
-            .iter()
-            .any(|pat| event_type_matches(pat, &event.event_type))
+    if sub.event_types.is_empty() {
+        if event.event_type.starts_with("agent_mail.") {
+            return false;
+        }
+    } else if !sub
+        .event_types
+        .iter()
+        .any(|pat| event_type_matches(pat, &event.event_type))
     {
         return false;
     }
@@ -264,7 +267,7 @@ pub fn subscription_matches_event(sub: &WebhookSubscription, event: &OutboxEvent
 fn event_type_matches(pattern: &str, event_type: &str) -> bool {
     let pat = pattern.trim();
     if pat == "*" {
-        return true;
+        return !event_type.starts_with("agent_mail.");
     }
     if let Some(prefix) = pat.strip_suffix(".*") {
         return event_type.starts_with(prefix)

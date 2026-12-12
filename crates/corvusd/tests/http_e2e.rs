@@ -19,7 +19,9 @@ use core_model::{
     MessageId, MessageSignals, PermissionPreset, PolicyLayer, StandardContainerRole, Thread,
     ThreadId,
 };
-use corvusd::{CasBackendConfig, CorvusConfig, CorvusRole, ensure_bootstrap_admin, open_storage};
+use corvusd::{
+    CasBackendConfig, CorvusConfig, CorvusRole, McpTransport, ensure_bootstrap_admin, open_storage,
+};
 use engine::{
     AccountDrivers, BoxAsyncRead, ContainerCreateInput, ContainerUpdateInput, CorvusEngine,
     DraftUploadResult, DriverCtx, DriverError, DriverRegistry, DriverResult, MailDriver,
@@ -208,6 +210,9 @@ impl TestHarness {
             worker_interval: std::time::Duration::from_secs(60),
             worker_id: "test-worker".to_owned(),
             cors_allowed_origins: Vec::new(),
+            mcp_transport: McpTransport::Http,
+            mcp_token: None,
+            mcp_token_file: None,
         };
 
         let opened = open_storage(&cfg).await.unwrap();

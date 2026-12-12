@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use storage_core::ThreadListFilter;
 
+use crate::agent_tools::{allows_agent_tool, invoke_agent_tool};
 use crate::schemas::all_tool_definitions;
 use crate::spotlighting::{ResponseSpotlighter, SpotlightingMetadata};
 
@@ -31,22 +32,41 @@ pub const TOOL_MAIL_SEND: &str = "mail_send";
 pub const TOOL_APPROVALS_LIST: &str = "approvals_list";
 pub const TOOL_APPROVALS_DECIDE: &str = "approvals_decide";
 
-/// Aggregated effective capability summary across the caller's visible accounts.
+/// Aggregated effective capability summary split strictly between workspace-plane
+/// permissions (`L1 Instance ∩ L4 Principal`, used for Agent Mail) and human-plane
+/// permissions (four-layer union across visible connected accounts).
 #[derive(Debug, Clone, Copy)]
 pub struct CallerEffectiveSummary {
-    pub union_permissions: PermissionSet,
+    pub workspace_permissions: PermissionSet,
+    pub account_union_permissions: PermissionSet,
     pub actor_kind: ActorKind,
     pub send_mode: SendMode,
 }
 
 impl CallerEffectiveSummary {
-    /// Resolves the caller's effective permission union across all visible accounts
-    /// (falling back to `L1 ∩ L4` when no accounts have been enrolled yet).
+    /// Resolves the caller's workspace permissions (`L1 ∩ L4`) and, only when permitted
+    /// on the human plane (`HUMAN_PLANE_READ | ADMIN`), its effective permission union
+    /// across all visible connected accounts.
     pub async fn resolve(workspace: &ScopedWorkspace) -> Result<Self, CorvusError> {
         let principal = workspace.principal();
-        let accounts = workspace.accounts().list_accounts(None).await?;
+        let workspace_permissions = workspace
+            .engine()
+            .instance_policy()
+            .resolve()
+            .intersection(principal.policy.resolve());
 
-        let union_permissions = if accounts.is_empty() {
+        let has_human_plane_access = workspace_permissions
+            .intersects(PermissionSet::HUMAN_PLANE_READ | PermissionSet::ADMIN);
+
+        let accounts = if has_human_plane_access {
+            workspace.accounts().list_accounts(None).await?
+        } else {
+            Vec::new()
+        };
+
+        let account_union_permissions = if !has_human_plane_access {
+            PermissionSet::empty()
+        } else if accounts.is_empty() {
             // Only fall back to `L1 ∩ L4` when the instance genuinely has zero accounts
             // enrolled AND the principal is not restricted to a disallowed/empty scope.
             let any_account_exists = !workspace
@@ -62,11 +82,7 @@ impl CallerEffectiveSummary {
             if any_account_exists || principal.scope.allowed_accounts.is_some() {
                 PermissionSet::empty()
             } else {
-                workspace
-                    .engine()
-                    .instance_policy()
-                    .resolve()
-                    .intersection(principal.policy.resolve())
+                workspace_permissions
             }
         } else {
             let mut acc_union = PermissionSet::empty();
@@ -79,7 +95,8 @@ impl CallerEffectiveSummary {
         };
 
         Ok(Self {
-            union_permissions,
+            workspace_permissions,
+            account_union_permissions,
             actor_kind: principal.actor_kind,
             send_mode: principal.send_mode,
         })
@@ -88,34 +105,36 @@ impl CallerEffectiveSummary {
     /// Returns `true` iff `tool_name` is permitted to be advertised and invoked by this caller.
     #[must_use]
     pub fn allows_tool(&self, tool_name: &str) -> bool {
-        let p = self.union_permissions;
+        let acct = self.account_union_permissions;
         match tool_name {
             TOOL_WORKSPACE_CAPABILITIES => true,
             TOOL_MAIL_LIST_THREADS | TOOL_MAIL_READ_THREAD_CONTEXT | TOOL_MAIL_SEARCH => {
-                p.contains(PermissionSet::MAIL_READ)
+                acct.contains(PermissionSet::MAIL_READ)
             }
             TOOL_MAIL_DRAFT_CREATE => {
-                p.contains(PermissionSet::MAIL_DRAFT_OWN)
-                    || p.contains(PermissionSet::MAIL_DRAFT_ANY)
+                acct.contains(PermissionSet::MAIL_DRAFT_OWN)
+                    || acct.contains(PermissionSet::MAIL_DRAFT_ANY)
             }
-            TOOL_MAIL_TRIAGE => p.intersects(PermissionSet::MAIL_TRIAGE),
+            TOOL_MAIL_TRIAGE => acct.intersects(PermissionSet::MAIL_TRIAGE),
             TOOL_MAIL_SEND => {
-                p.contains(PermissionSet::MAIL_SEND) && self.send_mode != SendMode::Disabled
+                acct.contains(PermissionSet::MAIL_SEND) && self.send_mode != SendMode::Disabled
             }
             TOOL_APPROVALS_LIST => {
-                self.actor_kind == ActorKind::Human
-                    || p.contains(PermissionSet::ADMIN)
+                let has_human_cap =
+                    acct.intersects(PermissionSet::HUMAN_PLANE_READ | PermissionSet::ADMIN);
+                (self.actor_kind == ActorKind::Human && has_human_cap)
+                    || acct.contains(PermissionSet::ADMIN)
                     || (self.send_mode == SendMode::ApprovalQueue
-                        && p.contains(PermissionSet::MAIL_SEND))
+                        && acct.contains(PermissionSet::MAIL_SEND))
             }
             TOOL_APPROVALS_DECIDE => {
                 let is_reviewer =
-                    self.actor_kind == ActorKind::Human || p.contains(PermissionSet::ADMIN);
+                    self.actor_kind == ActorKind::Human || acct.contains(PermissionSet::ADMIN);
                 let has_cap =
-                    p.contains(PermissionSet::MAIL_SEND) || p.contains(PermissionSet::ADMIN);
+                    acct.contains(PermissionSet::MAIL_SEND) || acct.contains(PermissionSet::ADMIN);
                 is_reviewer && has_cap
             }
-            _ => false,
+            other => allows_agent_tool(self.workspace_permissions, other),
         }
     }
 }
@@ -144,9 +163,12 @@ pub async fn invoke_tool(
         .await
         .map_err(corvus_err_to_mcp)?;
     if !summary.allows_tool(tool_name) {
-        return Err(McpError::invalid_params(
+        return Err(McpError::invalid_request(
             format!("tool '{tool_name}' is not permitted for this principal"),
-            None,
+            Some(json!({
+                "code": "policy.tool_not_permitted",
+                "status": 403,
+            })),
         ));
     }
 
@@ -164,6 +186,9 @@ pub async fn invoke_tool(
         TOOL_MAIL_SEND => handle_mail_send(workspace, args_value).await,
         TOOL_APPROVALS_LIST => handle_approvals_list(workspace, args_value).await,
         TOOL_APPROVALS_DECIDE => handle_approvals_decide(workspace, args_value).await,
+        other if allows_agent_tool(summary.workspace_permissions, other) => {
+            invoke_agent_tool(workspace, other, args_value).await
+        }
         other => Err(McpError::invalid_params(
             format!("unknown MCP tool '{other}'"),
             None,
@@ -176,25 +201,33 @@ async fn handle_workspace_capabilities(
     summary: &CallerEffectiveSummary,
 ) -> Result<CallToolResult, McpError> {
     let principal = workspace.principal();
-    let accounts = workspace
-        .accounts()
-        .list_accounts(None)
-        .await
-        .map_err(corvus_err_to_mcp)?;
+    let has_human_plane_access = summary
+        .workspace_permissions
+        .intersects(PermissionSet::HUMAN_PLANE_READ | PermissionSet::ADMIN);
 
-    let mut account_caps = Vec::with_capacity(accounts.len());
-    for acc in accounts {
-        let cap = workspace
-            .effective_capabilities(acc.id)
+    let mut account_caps = Vec::new();
+    if has_human_plane_access {
+        let accounts = workspace
+            .accounts()
+            .list_accounts(None)
             .await
             .map_err(corvus_err_to_mcp)?;
-        account_caps.push(cap);
+        account_caps.reserve(accounts.len());
+        for acc in accounts {
+            let cap = workspace
+                .effective_capabilities(acc.id)
+                .await
+                .map_err(corvus_err_to_mcp)?;
+            account_caps.push(cap);
+        }
     }
 
     let permitted_tools: Vec<String> = permitted_tool_definitions(summary)
         .into_iter()
         .map(|t| t.name.into_owned())
         .collect();
+    let workspace_capabilities: Vec<&'static str> =
+        summary.workspace_permissions.capability_names();
 
     json_tool_result(&json!({
         "principal_id": principal.id,
@@ -202,6 +235,7 @@ async fn handle_workspace_capabilities(
         "actor_kind": principal.actor_kind,
         "send_mode": principal.send_mode,
         "content_framing": principal.content_framing,
+        "workspace_capabilities": workspace_capabilities,
         "permitted_tools": permitted_tools,
         "accounts": account_caps,
     }))
@@ -638,12 +672,12 @@ async fn handle_approvals_decide(
     }
 }
 
-fn parse_args<T: for<'de> Deserialize<'de>>(value: Value) -> Result<T, McpError> {
+pub(crate) fn parse_args<T: for<'de> Deserialize<'de>>(value: Value) -> Result<T, McpError> {
     serde_json::from_value(value)
         .map_err(|err| McpError::invalid_params(format!("invalid tool arguments: {err}"), None))
 }
 
-fn parse_prefixed_id<T>(field: &str, raw: &str) -> Result<T, McpError>
+pub(crate) fn parse_prefixed_id<T>(field: &str, raw: &str) -> Result<T, McpError>
 where
     T: std::str::FromStr,
     T::Err: std::fmt::Display,
@@ -665,18 +699,18 @@ fn spotlight_addresses(spotlight: &mut ResponseSpotlighter, addrs: &[EmailAddres
         .collect()
 }
 
-fn corvus_err_to_mcp(err: CorvusError) -> McpError {
+pub(crate) fn corvus_err_to_mcp(err: CorvusError) -> McpError {
     let problem = err.to_problem_detail();
     let message = format!("{}: {}", problem.code, problem.detail);
     let data = Some(json!({ "code": problem.code, "status": problem.status }));
     match problem.status {
         400 | 404 | 422 => McpError::invalid_params(message, data),
-        401 | 403 => McpError::invalid_request(message, data),
+        401 | 403 | 409 | 410 => McpError::invalid_request(message, data),
         _ => McpError::internal_error(message, data),
     }
 }
 
-fn json_tool_result<T: Serialize>(payload: &T) -> Result<CallToolResult, McpError> {
+pub(crate) fn json_tool_result<T: Serialize>(payload: &T) -> Result<CallToolResult, McpError> {
     let val = serde_json::to_value(payload)
         .map_err(|err| McpError::internal_error(format!("JSON encode failed: {err}"), None))?;
     let text = serde_json::to_string_pretty(&val)
@@ -686,7 +720,7 @@ fn json_tool_result<T: Serialize>(payload: &T) -> Result<CallToolResult, McpErro
     Ok(res)
 }
 
-fn spotlighted_tool_result(
+pub(crate) fn spotlighted_tool_result(
     data: Value,
     spotlighting: SpotlightingMetadata,
 ) -> Result<CallToolResult, McpError> {

@@ -391,7 +391,13 @@ async fn scope_isolation_and_per_account_tool_call_enforcement() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, vec![TOOL_WORKSPACE_CAPABILITIES]);
+    assert!(names.contains(&TOOL_WORKSPACE_CAPABILITIES));
+    assert!(
+        !names
+            .iter()
+            .any(|name| name.starts_with("mail_") || name.starts_with("approvals_")),
+        "isolated account scope must expose zero human mail/approvals tools, got: {names:?}"
+    );
 
     // Direct `tools/call` on hidden `mail_list_threads` is rejected!
     let (st, _, body) = send_http(

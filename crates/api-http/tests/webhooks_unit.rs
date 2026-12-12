@@ -157,6 +157,69 @@ fn webhook_subscription_filter_matching_handles_wildcards_accounts_and_expr() {
 }
 
 #[test]
+fn webhook_wildcard_does_not_match_agent_mail_events_without_explicit_opt_in() {
+    let now = Utc::now();
+    let agent_event = OutboxEvent {
+        seq: 10,
+        id: EventSeqId::new_v7(),
+        event_type: "agent_mail.message.sent".to_owned(),
+        schema_version: "v1".to_owned(),
+        account_id: None,
+        resource_kind: "agent_message".to_owned(),
+        resource_id: "ams_1".to_owned(),
+        payload_json: serde_json::json!({}),
+        occurred_at: now,
+    };
+    let human_event = OutboxEvent {
+        seq: 11,
+        id: EventSeqId::new_v7(),
+        event_type: "message.sent".to_owned(),
+        schema_version: "v1".to_owned(),
+        account_id: Some(AccountId::new_v7()),
+        resource_kind: "message".to_owned(),
+        resource_id: "msg_1".to_owned(),
+        payload_json: serde_json::json!({}),
+        occurred_at: now,
+    };
+
+    let make_sub = |event_types: Vec<&str>| WebhookSubscription {
+        id: WebhookId::new_v7(),
+        url: "https://example.com/hook".to_owned(),
+        secret_ref: "k1:sealed".to_owned(),
+        previous_secret_ref: None,
+        event_types: event_types.into_iter().map(ToOwned::to_owned).collect(),
+        account_ids: Vec::new(),
+        payload_mode: WebhookPayloadMode::Thin,
+        filter_expr: None,
+        enabled: true,
+        consecutive_failures: 0,
+        created_at: now,
+        updated_at: now,
+    };
+
+    let bare_wildcard = make_sub(vec!["*"]);
+    assert!(!subscription_matches_event(&bare_wildcard, &agent_event));
+    assert!(subscription_matches_event(&bare_wildcard, &human_event));
+
+    let empty_types = make_sub(vec![]);
+    assert!(!subscription_matches_event(&empty_types, &agent_event));
+    assert!(subscription_matches_event(&empty_types, &human_event));
+
+    let agent_wildcard = make_sub(vec!["agent_mail.*"]);
+    assert!(subscription_matches_event(&agent_wildcard, &agent_event));
+    assert!(!subscription_matches_event(&agent_wildcard, &human_event));
+
+    let agent_sub_wildcard = make_sub(vec!["agent_mail.message.*"]);
+    assert!(subscription_matches_event(
+        &agent_sub_wildcard,
+        &agent_event
+    ));
+
+    let agent_exact = make_sub(vec!["agent_mail.message.sent"]);
+    assert!(subscription_matches_event(&agent_exact, &agent_event));
+}
+
+#[test]
 fn bearer_token_hashing_and_rfc9457_problem_mapping() {
     let (raw, hash) = generate_bearer_token();
     assert!(raw.starts_with("cvk_"));

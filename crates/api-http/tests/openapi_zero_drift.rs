@@ -104,6 +104,26 @@ fn openapi_spec_covers_all_required_v1_paths_and_security_scheme() {
         "/v1/webhooks/{id}/rotate-secret",
         "/v1/events/stream",
         "/v1/ws",
+        "/v1/agent-mail/mailboxes",
+        "/v1/agent-mail/mailboxes/{id}",
+        "/v1/agent-mail/mailboxes/{id}/resume",
+        "/v1/agent-mail/mailboxes/{id}/deactivate",
+        "/v1/agent-mail/mailboxes/{id}/archive",
+        "/v1/agent-mail/mailboxes/{id}/heartbeat",
+        "/v1/agent-mail/mailboxes/{id}/inbox",
+        "/v1/agent-mail/channels",
+        "/v1/agent-mail/channels/{id}/members",
+        "/v1/agent-mail/channels/{id}/members/{mailbox_id}",
+        "/v1/agent-mail/messages",
+        "/v1/agent-mail/threads/{id}",
+        "/v1/agent-mail/deliveries/{id}/read",
+        "/v1/agent-mail/deliveries/{id}/ack",
+        "/v1/agent-mail/deliveries/{id}/nack",
+        "/.well-known/agent-card.json",
+        "/a2a/agents/{handle}/.well-known/agent-card.json",
+        "/a2a/agents/{handle}/message:send",
+        "/a2a/agents/{handle}/tasks/{task_id}",
+        "/a2a/agents/{handle}/tasks/{task_id}:cancel",
     ];
 
     for p in required_paths {
@@ -112,4 +132,9 @@ fn openapi_spec_covers_all_required_v1_paths_and_security_scheme() {
             "expected OpenAPI path '{p}' to be registered"
         );
     }
+}
+
+#[test]
+fn axum_router_registers_all_v1_and_a2a_routes_without_conflict() {
+    let _router = api_http::routes::api_routes();
 }

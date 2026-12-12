@@ -24,8 +24,8 @@ use core_model::{
     ResourceScope, SendMode,
 };
 use corvusd::{
-    CasBackendConfig, CorvusConfig, CorvusRole, DatabaseKind, WorkerLoop, ensure_bootstrap_admin,
-    open_storage,
+    CasBackendConfig, CorvusConfig, CorvusRole, DatabaseKind, McpTransport, WorkerLoop,
+    ensure_bootstrap_admin, open_storage,
 };
 use engine::{CorvusEngine, DriverRegistry};
 use futures::{SinkExt, StreamExt};
@@ -72,6 +72,9 @@ async fn spawn_test_server() -> (
         worker_interval: Duration::from_secs(60),
         worker_id: "rt-worker".to_owned(),
         cors_allowed_origins: Vec::new(),
+        mcp_transport: McpTransport::Http,
+        mcp_token: None,
+        mcp_token_file: None,
     };
 
     let opened = open_storage(&cfg).await.unwrap();

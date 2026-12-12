@@ -13,6 +13,7 @@ pub mod openapi;
 pub mod problem;
 pub mod routes;
 pub mod sse_ws;
+mod sse_ws_scope;
 pub mod state;
 pub mod webhooks;
 

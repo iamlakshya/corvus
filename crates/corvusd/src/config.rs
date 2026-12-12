@@ -21,8 +21,32 @@ pub enum CorvusRole {
     Server,
     /// Run only the background sync, snooze, reminder, and webhook delivery worker loop.
     Worker,
-    /// Run MCP bridge mode (delegating stdio/HTTP MCP transport; reserves role slot for `api-mcp`).
+    /// Run dedicated MCP server mode (`CORVUS_MCP_TRANSPORT=http|stdio`).
     Mcp,
+}
+
+/// Transport selected via `CORVUS_MCP_TRANSPORT=http|stdio` when `CORVUS_ROLE=mcp`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum McpTransport {
+    /// Serve Streamable HTTP MCP at `/mcp` on `CORVUS_BIND_ADDR` (default).
+    #[default]
+    Http,
+    /// Serve MCP over process `stdin` / `stdout` bound to the configured Bearer token principal.
+    Stdio,
+}
+
+impl McpTransport {
+    /// Parses `CORVUS_MCP_TRANSPORT` case-insensitively.
+    pub fn parse(raw: &str) -> Result<Self, ConfigError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "http" | "" => Ok(Self::Http),
+            "stdio" => Ok(Self::Stdio),
+            other => Err(ConfigError::InvalidValue {
+                key: "CORVUS_MCP_TRANSPORT",
+                detail: format!("unknown MCP transport '{other}'; expected http or stdio"),
+            }),
+        }
+    }
 }
 
 impl CorvusRole {
@@ -103,6 +127,12 @@ pub struct CorvusConfig {
     pub worker_id: String,
     /// Allowed CORS origins (`*` when empty).
     pub cors_allowed_origins: Vec<String>,
+    /// MCP transport mode used when `role == CorvusRole::Mcp` (`CORVUS_MCP_TRANSPORT`).
+    pub mcp_transport: McpTransport,
+    /// Optional Bearer token authenticating `CORVUS_ROLE=mcp` over `stdio` (`CORVUS_MCP_TOKEN`).
+    pub mcp_token: Option<String>,
+    /// Optional file path containing a Bearer token for `stdio` MCP (`CORVUS_MCP_TOKEN_FILE`).
+    pub mcp_token_file: Option<PathBuf>,
 }
 
 impl fmt::Debug for CorvusConfig {
@@ -132,6 +162,9 @@ impl fmt::Debug for CorvusConfig {
             .field("worker_interval", &self.worker_interval)
             .field("worker_id", &self.worker_id)
             .field("cors_allowed_origins", &self.cors_allowed_origins)
+            .field("mcp_transport", &self.mcp_transport)
+            .field("mcp_token", &self.mcp_token.as_ref().map(|_| "[REDACTED]"))
+            .field("mcp_token_file", &self.mcp_token_file)
             .finish()
     }
 }
@@ -245,6 +278,18 @@ impl CorvusConfig {
         let default_print = bootstrap_token.is_none() && bootstrap_token_file.is_none();
         let print_bootstrap_token = parse_env_bool("CORVUS_PRINT_BOOTSTRAP_TOKEN", default_print);
 
+        let mcp_transport = match env::var("CORVUS_MCP_TRANSPORT") {
+            Ok(raw) => McpTransport::parse(&raw)?,
+            Err(_) => McpTransport::Http,
+        };
+        let mcp_token = env::var("CORVUS_MCP_TOKEN")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let mcp_token_file = env::var("CORVUS_MCP_TOKEN_FILE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from);
+
         Ok(Self {
             bind_addr,
             database_url,
@@ -262,6 +307,9 @@ impl CorvusConfig {
             worker_interval: Duration::from_millis(worker_interval_ms),
             worker_id,
             cors_allowed_origins,
+            mcp_transport,
+            mcp_token,
+            mcp_token_file,
         })
     }
 
@@ -286,6 +334,7 @@ fn parse_initial_preset(raw: &str) -> Result<PermissionPreset, ConfigError> {
         "triage_and_draft" => Ok(PermissionPreset::TriageAndDraft),
         "triage_only" => Ok(PermissionPreset::TriageOnly),
         "read_only" => Ok(PermissionPreset::ReadOnly),
+        "agent_mail_only" => Ok(PermissionPreset::AgentMailOnly),
         "custom" => Ok(PermissionPreset::Custom),
         other => Err(ConfigError::InvalidValue {
             key: "CORVUS_INITIAL_PRESET",

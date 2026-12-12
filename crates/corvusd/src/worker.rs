@@ -1,5 +1,6 @@
 //! Background worker loop driving `SyncSupervisor`, `wake_due_snoozes`,
-//! `check_due_reminders`, and `WebhookDispatcher` with graceful cancellation.
+//! `check_due_reminders`, `sweep_agent_mail_maintenance`, and `WebhookDispatcher`
+//! with graceful cancellation.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -8,7 +9,10 @@ use std::time::Duration;
 use api_http::{EventBroadcaster, WebhookDispatcher, WebhookDispatcherConfig};
 use chrono::Utc;
 use core_model::AccountStatus;
-use engine::{CorvusEngine, SyncSupervisor, check_due_reminders, wake_due_snoozes};
+use engine::{
+    CorvusEngine, SyncSupervisor, check_due_reminders, sweep_agent_mail_maintenance,
+    wake_due_snoozes,
+};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
@@ -18,6 +22,8 @@ pub struct WorkerTickReport {
     pub snoozes_woken: usize,
     pub reminders_triggered: usize,
     pub accounts_synced: usize,
+    pub agent_heartbeats_expired: u64,
+    pub agent_deliveries_expired: u64,
     pub webhook_deliveries_enqueued: usize,
     pub webhook_deliveries_succeeded: usize,
     pub webhook_deliveries_retried: usize,
@@ -70,7 +76,8 @@ impl WorkerLoop {
         self
     }
 
-    /// Executes one full deterministic worker tick (snoozes -> reminders -> sync -> webhooks).
+    /// Executes one full deterministic worker tick (snoozes -> reminders -> sync -> agent-mail
+    /// maintenance -> webhooks).
     pub async fn tick_once(&self) -> WorkerTickReport {
         let now = Utc::now();
         let mut report = WorkerTickReport::default();
@@ -103,6 +110,14 @@ impl WorkerLoop {
                 }
             }
             Err(err) => warn!(%err, "worker list_accounts failed"),
+        }
+
+        match sweep_agent_mail_maintenance(self.engine.storage(), now).await {
+            Ok((heartbeats_expired, deliveries_expired)) => {
+                report.agent_heartbeats_expired = heartbeats_expired;
+                report.agent_deliveries_expired = deliveries_expired;
+            }
+            Err(err) => warn!(%err, "worker sweep_agent_mail_maintenance failed"),
         }
 
         let after_seq = self.last_webhook_event_seq.load(Ordering::SeqCst);

@@ -9,6 +9,373 @@
     "version": "0.1.0"
   },
   "paths": {
+    "/.well-known/agent-card.json": {
+      "get": {
+        "tags": [
+          "A2A"
+        ],
+        "summary": "Unauthenticated A2A v1.0 discovery card for the Corvus Agent Mail Hub (`GET /.well-known/agent-card.json`).",
+        "operationId": "hub_agent_card",
+        "responses": {
+          "200": {
+            "description": "Corvus Agent Mail Hub A2A v1.0 discovery card",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/A2aAgentCardDto"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/a2a/agents/{handle}/.well-known/agent-card.json": {
+      "get": {
+        "tags": [
+          "A2A"
+        ],
+        "summary": "Authenticated per-mailbox A2A v1.0 Agent Card (`GET /a2a/agents/{handle}/.well-known/agent-card.json`).",
+        "operationId": "agent_card",
+        "parameters": [
+          {
+            "name": "handle",
+            "in": "path",
+            "description": "Target agent mailbox handle",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Per-agent A2A v1.0 Agent Card",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/A2aAgentCardDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing agent_mail:discover or agent_mail:read capability",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Agent mailbox handle not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/a2a/agents/{handle}/message:send": {
+      "post": {
+        "tags": [
+          "A2A"
+        ],
+        "summary": "Submits an A2A v1.0 HTTP+JSON message to a target agent mailbox (`POST /a2a/agents/{handle}/message:send`).",
+        "operationId": "send_a2a_message",
+        "parameters": [
+          {
+            "name": "handle",
+            "in": "path",
+            "description": "Target agent mailbox handle",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/A2aSendMessageRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "A2A task created or updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/A2aTaskDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid A2A message, part, or missing sender mailbox",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing agent_mail:send capability or sender mailbox not owned",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Target agent mailbox not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "Target agent mailbox is permanently archived",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/a2a/agents/{handle}/tasks/{task_id}": {
+      "get": {
+        "tags": [
+          "A2A"
+        ],
+        "summary": "Retrieves the current status, history, and artifacts of an A2A v1.0 task (`GET /a2a/agents/{handle}/tasks/{task_id}`).",
+        "operationId": "get_a2a_task",
+        "parameters": [
+          {
+            "name": "handle",
+            "in": "path",
+            "description": "Target agent mailbox handle",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "task_id",
+            "in": "path",
+            "description": "A2A task ID (atk_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A2A v1.0 task state and history",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/A2aTaskDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid task ID",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing agent_mail:read capability or not a task participant",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Agent mailbox or task not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/a2a/agents/{handle}/tasks/{task_id}:cancel": {
+      "post": {
+        "tags": [
+          "A2A"
+        ],
+        "summary": "Cancels an active A2A v1.0 task by recording a system cancel message (`POST /a2a/agents/{handle}/tasks/{task_id}:cancel`).",
+        "operationId": "cancel_a2a_task",
+        "parameters": [
+          {
+            "name": "handle",
+            "in": "path",
+            "description": "Target agent mailbox handle",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "task_id",
+            "in": "path",
+            "description": "A2A task ID (atk_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A2A task canceled",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/A2aTaskDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid task ID",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing agent_mail:send/manage capability or not a task participant",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Agent mailbox or task not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "Target agent mailbox is archived",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
     "/healthz": {
       "get": {
         "tags": [
@@ -2846,6 +3213,1299 @@
         ]
       }
     },
+    "/v1/agent-mail/channels": {
+      "get": {
+        "tags": [
+          "Agent Mail"
+        ],
+        "summary": "Lists agent channels optionally filtered by `swarm_id` (`GET /v1/agent-mail/channels`).",
+        "operationId": "list_channels",
+        "parameters": [
+          {
+            "name": "swarm_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Registered agent channels",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/AgentChannelDto"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing agent_mail:discover or agent_mail:read capability",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "Agent Mail"
+        ],
+        "summary": "Creates a named agent fan-out channel (`POST /v1/agent-mail/channels`).",
+        "operationId": "create_channel",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateAgentChannelRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Agent channel created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentChannelDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid channel slug or member ID",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing agent_mail:manage capability",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Channel slug already exists",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/agent-mail/channels/{id}/members": {
+      "post": {
+        "tags": [
+          "Agent Mail"
+        ],
+        "summary": "Adds an owned agent mailbox to a channel (`POST /v1/agent-mail/channels/{id}/members`).",
+        "operationId": "add_channel_member",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Agent channel ID (ach_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AddChannelMemberRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated channel membership",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentChannelDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing agent_mail:manage capability or mailbox not owned",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Channel or mailbox not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "Channel or mailbox is archived",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/agent-mail/channels/{id}/members/{mailbox_id}": {
+      "delete": {
+        "tags": [
+          "Agent Mail"
+        ],
+        "summary": "Removes an owned agent mailbox from a channel (`DELETE /v1/agent-mail/channels/{id}/members/{mailbox_id}`).",
+        "operationId": "remove_channel_member",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Agent channel ID (ach_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "mailbox_id",
+            "in": "path",
+            "description": "Agent mailbox ID (amx_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Updated channel membership",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentChannelDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing agent_mail:manage capability or mailbox not owned",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Channel or mailbox not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/agent-mail/deliveries/{id}/ack": {
+      "post": {
+        "tags": [
+          "Agent Mail"
+        ],
+        "summary": "Acknowledges an owned delivery receipt (`POST /v1/agent-mail/deliveries/{id}/ack`).",
+        "operationId": "ack_delivery",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Agent delivery ID (adl_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Delivery acknowledged",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentDeliveryDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing agent_mail:read capability or delivery not owned",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Delivery not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Delivery already nacked or expired",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/agent-mail/deliveries/{id}/nack": {
+      "post": {
+        "tags": [
+          "Agent Mail"
+        ],
+        "summary": "Negatively acknowledges an owned delivery receipt (`POST /v1/agent-mail/deliveries/{id}/nack`).",
+        "operationId": "nack_delivery",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Agent delivery ID (adl_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NackDeliveryRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Delivery negatively acknowledged",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentDeliveryDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing agent_mail:read capability or delivery not owned",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Delivery not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Delivery already acknowledged or expired",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/agent-mail/deliveries/{id}/read": {
+      "post": {
+        "tags": [
+          "Agent Mail"
+        ],
+        "summary": "Marks an owned delivery receipt as read (`POST /v1/agent-mail/deliveries/{id}/read`).",
+        "operationId": "mark_delivery_read",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Agent delivery ID (adl_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Delivery marked read",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentDeliveryDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing agent_mail:read capability or delivery not owned",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Delivery not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Delivery has expired",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/agent-mail/mailboxes": {
+      "get": {
+        "tags": [
+          "Agent Mail"
+        ],
+        "summary": "Discovers registered agent mailboxes matching optional filters (`GET /v1/agent-mail/mailboxes`).",
+        "operationId": "list_mailboxes",
+        "parameters": [
+          {
+            "name": "swarm_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "runtime",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "role",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "capability",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "include_archived",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Matching agent mailboxes",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/AgentMailboxDto"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid filter value",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing agent_mail:discover or agent_mail:read capability",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "Agent Mail"
+        ],
+        "summary": "Enables a new agent mailbox or reactivates an existing non-archived session mailbox (`POST /v1/agent-mail/mailboxes`).",
+        "operationId": "enable_mailbox",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EnableMailboxRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Existing session mailbox reactivated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentMailboxDto"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "New agent mailbox enabled",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentMailboxDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid mailbox parameters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing agent_mail:manage capability or mailbox not owned",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Handle conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "Session mailbox is permanently archived",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/agent-mail/mailboxes/{id}": {
+      "get": {
+        "tags": [
+          "Agent Mail"
+        ],
+        "summary": "Retrieves a single agent mailbox by ID (`GET /v1/agent-mail/mailboxes/{id}`).",
+        "operationId": "get_mailbox",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Agent mailbox ID (amx_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Agent mailbox details",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentMailboxDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing agent_mail:discover or agent_mail:read capability",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Mailbox not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/agent-mail/mailboxes/{id}/archive": {
+      "post": {
+        "tags": [
+          "Agent Mail"
+        ],
+        "summary": "Permanently archives an agent mailbox (`POST /v1/agent-mail/mailboxes/{id}/archive`).",
+        "operationId": "archive_mailbox",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Agent mailbox ID (amx_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Mailbox permanently archived",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentMailboxDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing agent_mail:manage capability or mailbox not owned",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Mailbox not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/agent-mail/mailboxes/{id}/deactivate": {
+      "post": {
+        "tags": [
+          "Agent Mail"
+        ],
+        "summary": "Transitions an active mailbox to `dormant` (`POST /v1/agent-mail/mailboxes/{id}/deactivate`).",
+        "operationId": "deactivate_mailbox",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Agent mailbox ID (amx_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Mailbox deactivated to dormant",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentMailboxDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing agent_mail:manage capability or mailbox not owned",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Mailbox not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "Mailbox is permanently archived",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/agent-mail/mailboxes/{id}/heartbeat": {
+      "post": {
+        "tags": [
+          "Agent Mail"
+        ],
+        "summary": "Refreshes a mailbox heartbeat, reactivates dormant mailboxes, and returns inbox counts (`POST /v1/agent-mail/mailboxes/{id}/heartbeat`).",
+        "operationId": "heartbeat_mailbox",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Agent mailbox ID (amx_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HeartbeatMailboxRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Heartbeat recorded with inbox summary counters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HeartbeatResultDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing agent_mail:manage capability or mailbox not owned",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Mailbox not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "Mailbox is permanently archived",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/agent-mail/mailboxes/{id}/inbox": {
+      "get": {
+        "tags": [
+          "Agent Mail"
+        ],
+        "summary": "Polls an owned agent mailbox inbox (`GET /v1/agent-mail/mailboxes/{id}/inbox`).",
+        "operationId": "poll_inbox",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Agent mailbox ID (amx_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "unread_only",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "requires_ack_only",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "min_priority",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "mark_delivered",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Inbox deliveries paired with messages",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/AgentInboxItemDto"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid priority filter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing agent_mail:read capability or mailbox not owned",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Mailbox not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/agent-mail/mailboxes/{id}/resume": {
+      "post": {
+        "tags": [
+          "Agent Mail"
+        ],
+        "summary": "Resumes a dormant or active mailbox and returns its unread digest (`POST /v1/agent-mail/mailboxes/{id}/resume`).",
+        "operationId": "resume_mailbox",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Agent mailbox ID (amx_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Mailbox resumed with unread digest",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentResumeDigestDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing agent_mail:manage capability or mailbox not owned",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Mailbox not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "Mailbox is permanently archived",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/agent-mail/messages": {
+      "post": {
+        "tags": [
+          "Agent Mail"
+        ],
+        "summary": "Sends an agent message with recipient resolution and idempotent replay (`POST /v1/agent-mail/messages`).",
+        "operationId": "send_message",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SendAgentMessageRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Agent message queued for recipients",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SendAgentMessageResponseDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid message payload or recipient selector",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing agent_mail:send capability or sender mailbox not owned",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Sender, recipient, channel, or parent message not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "Sender, direct recipient, or channel is archived",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/agent-mail/threads/{id}": {
+      "get": {
+        "tags": [
+          "Agent Mail"
+        ],
+        "summary": "Reads an agent mail thread after verifying caller participation (`GET /v1/agent-mail/threads/{id}`).",
+        "operationId": "read_thread",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Agent thread ID (ath_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "mailbox_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Ordered messages and delivery receipts in thread",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentThreadDetailDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing agent_mail:read capability or caller is not a thread participant",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Thread not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
     "/v1/approvals": {
       "get": {
         "tags": [
@@ -4018,6 +5678,413 @@
   },
   "components": {
     "schemas": {
+      "A2aAgentCapabilitiesDto": {
+        "type": "object",
+        "description": "Capability flags advertised in an A2A v1.0 Agent Card.",
+        "required": [
+          "streaming",
+          "pushNotifications",
+          "stateTransitionHistory"
+        ],
+        "properties": {
+          "extensions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/A2aAgentExtensionDto"
+            }
+          },
+          "pushNotifications": {
+            "type": "boolean"
+          },
+          "stateTransitionHistory": {
+            "type": "boolean"
+          },
+          "streaming": {
+            "type": "boolean"
+          }
+        }
+      },
+      "A2aAgentCardDto": {
+        "type": "object",
+        "description": "A2A v1.0 Agent Card returned by `/.well-known/agent-card.json` and\n`/a2a/agents/{handle}/.well-known/agent-card.json`.",
+        "required": [
+          "name",
+          "description",
+          "version",
+          "capabilities"
+        ],
+        "properties": {
+          "capabilities": {
+            "$ref": "#/components/schemas/A2aAgentCapabilitiesDto"
+          },
+          "defaultInputModes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "defaultOutputModes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "description": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "securitySchemes": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/A2aSecuritySchemeDto"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "skills": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/A2aAgentSkillDto"
+            }
+          },
+          "supportedInterfaces": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/A2aAgentInterfaceDto"
+            }
+          },
+          "version": {
+            "type": "string"
+          }
+        }
+      },
+      "A2aAgentExtensionDto": {
+        "type": "object",
+        "description": "Extension descriptor advertised inside an A2A v1.0 Agent Card's capabilities.",
+        "required": [
+          "uri"
+        ],
+        "properties": {
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "params": {},
+          "required": {
+            "type": "boolean"
+          },
+          "uri": {
+            "type": "string"
+          }
+        }
+      },
+      "A2aAgentInterfaceDto": {
+        "type": "object",
+        "description": "Protocol binding entry advertised inside an A2A v1.0 Agent Card.",
+        "required": [
+          "url",
+          "protocolBinding",
+          "protocolVersion"
+        ],
+        "properties": {
+          "protocolBinding": {
+            "type": "string"
+          },
+          "protocolVersion": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        }
+      },
+      "A2aAgentSkillDto": {
+        "type": "object",
+        "description": "Skill entry advertised in an A2A v1.0 Agent Card.",
+        "required": [
+          "id",
+          "name",
+          "description"
+        ],
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "inputModes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "name": {
+            "type": "string"
+          },
+          "outputModes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "A2aArtifactDto": {
+        "type": "object",
+        "description": "Structured output artifact attached to an A2A v1.0 task.",
+        "required": [
+          "artifactId"
+        ],
+        "properties": {
+          "artifactId": {
+            "type": "string"
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "metadata": {},
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "parts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/A2aPartDto"
+            }
+          }
+        }
+      },
+      "A2aMessageDto": {
+        "type": "object",
+        "description": "A2A v1.0 message envelope inside send requests and task history.",
+        "properties": {
+          "contextId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "messageId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "metadata": {},
+          "parts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/A2aPartDto"
+            }
+          },
+          "role": {
+            "type": "string"
+          },
+          "taskId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "A2aPartDto": {
+        "type": "object",
+        "description": "A2A v1.0 message content part carrying exactly one of `text`, `data`, `raw` (base64), or `url`.",
+        "properties": {
+          "data": {},
+          "filename": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mediaType": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "metadata": {},
+          "raw": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "A2aSecuritySchemeDto": {
+        "type": "object",
+        "description": "Security scheme entry advertised in an A2A v1.0 Agent Card.",
+        "required": [
+          "type"
+        ],
+        "properties": {
+          "bearerFormat": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scheme": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "type": {
+            "type": "string"
+          }
+        }
+      },
+      "A2aSendMessageConfigurationDto": {
+        "type": "object",
+        "description": "Optional execution configuration inside an A2A v1.0 `message:send` request.",
+        "properties": {
+          "acceptedOutputModes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "historyLength": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "returnImmediately": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        }
+      },
+      "A2aSendMessageRequest": {
+        "type": "object",
+        "description": "A2A v1.0 HTTP+JSON request payload for `POST /a2a/agents/{handle}/message:send`.",
+        "required": [
+          "message"
+        ],
+        "properties": {
+          "configuration": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/A2aSendMessageConfigurationDto"
+              }
+            ]
+          },
+          "message": {
+            "$ref": "#/components/schemas/A2aMessageDto"
+          },
+          "metadata": {}
+        }
+      },
+      "A2aTaskDto": {
+        "type": "object",
+        "description": "A2A v1.0 Task resource returned by `message:send`, `tasks/{task_id}`, and `tasks/{task_id}:cancel`.",
+        "required": [
+          "id",
+          "contextId",
+          "status"
+        ],
+        "properties": {
+          "artifacts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/A2aArtifactDto"
+            }
+          },
+          "contextId": {
+            "type": "string"
+          },
+          "history": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/A2aMessageDto"
+            }
+          },
+          "id": {
+            "type": "string"
+          },
+          "metadata": {},
+          "status": {
+            "$ref": "#/components/schemas/A2aTaskStatusDto"
+          }
+        }
+      },
+      "A2aTaskStatusDto": {
+        "type": "object",
+        "description": "Lifecycle status of an A2A v1.0 task.",
+        "required": [
+          "state"
+        ],
+        "properties": {
+          "message": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/A2aMessageDto"
+              }
+            ]
+          },
+          "state": {
+            "type": "string"
+          },
+          "timestamp": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          }
+        }
+      },
       "AccountCapabilityDto": {
         "type": "object",
         "description": "Per-account effective capability summary returned inside `GET /v1/capabilities`.",
@@ -4116,6 +6183,647 @@
           "updated_at": {
             "type": "string",
             "format": "date-time"
+          }
+        }
+      },
+      "AddChannelMemberRequest": {
+        "type": "object",
+        "description": "Request payload for `POST /v1/agent-mail/channels/{id}/members`.",
+        "required": [
+          "mailbox_id"
+        ],
+        "properties": {
+          "mailbox_id": {
+            "type": "string"
+          }
+        }
+      },
+      "AgentChannelDto": {
+        "type": "object",
+        "description": "Wire representation of an [`AgentChannel`].",
+        "required": [
+          "id",
+          "slug",
+          "name",
+          "archived",
+          "created_by",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "archived": {
+            "type": "boolean"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "created_by": {
+            "type": "string"
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "member_mailbox_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "name": {
+            "type": "string"
+          },
+          "slug": {
+            "type": "string"
+          },
+          "swarm_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "AgentDeliveryDto": {
+        "type": "object",
+        "description": "Wire representation of an [`AgentDelivery`].",
+        "required": [
+          "id",
+          "message_id",
+          "thread_id",
+          "recipient_mailbox_id",
+          "state",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "acked_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "delivered_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "id": {
+            "type": "string"
+          },
+          "message_id": {
+            "type": "string"
+          },
+          "nack_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "read_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "recipient_mailbox_id": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          },
+          "thread_id": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "AgentInboxItemDto": {
+        "type": "object",
+        "description": "Joined inbox item pairing a recipient delivery receipt with its message.",
+        "required": [
+          "delivery",
+          "message"
+        ],
+        "properties": {
+          "delivery": {
+            "$ref": "#/components/schemas/AgentDeliveryDto"
+          },
+          "message": {
+            "$ref": "#/components/schemas/AgentMessageDto"
+          }
+        }
+      },
+      "AgentMailboxDto": {
+        "type": "object",
+        "description": "Wire representation of an [`AgentMailbox`].",
+        "required": [
+          "id",
+          "handle",
+          "display_name",
+          "owner_principal_id",
+          "runtime",
+          "session_id",
+          "status",
+          "liveness",
+          "lease_generation",
+          "last_heartbeat_at",
+          "heartbeat_ttl_secs",
+          "metadata",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "archived_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "capabilities": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "display_name": {
+            "type": "string"
+          },
+          "git_branch": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "git_repo": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "handle": {
+            "type": "string"
+          },
+          "heartbeat_ttl_secs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "id": {
+            "type": "string"
+          },
+          "last_heartbeat_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "lease_generation": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "liveness": {
+            "type": "string"
+          },
+          "machine_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "metadata": {},
+          "owner_principal_id": {
+            "type": "string"
+          },
+          "parent_mailbox_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "role": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "runtime": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "swarm_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "transcript_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "workspace_root": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "AgentMessageDto": {
+        "type": "object",
+        "description": "Wire representation of an [`AgentMessage`].",
+        "required": [
+          "id",
+          "thread_id",
+          "sender_mailbox_id",
+          "sender_handle",
+          "sender_context",
+          "kind",
+          "priority",
+          "requires_ack",
+          "metadata",
+          "created_at"
+        ],
+        "properties": {
+          "ack_deadline_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "cc_mailbox_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "channel_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "correlation_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "id": {
+            "type": "string"
+          },
+          "idempotency_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "in_reply_to": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "type": "string"
+          },
+          "metadata": {},
+          "parts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AgentMessagePartDto"
+            }
+          },
+          "priority": {
+            "type": "string"
+          },
+          "requires_ack": {
+            "type": "boolean"
+          },
+          "sender_context": {
+            "$ref": "#/components/schemas/SenderContextSnapshotDto"
+          },
+          "sender_handle": {
+            "type": "string"
+          },
+          "sender_mailbox_id": {
+            "type": "string"
+          },
+          "subject": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "task_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "thread_id": {
+            "type": "string"
+          },
+          "to_mailbox_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "AgentMessagePartDto": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "text",
+              "type"
+            ],
+            "properties": {
+              "media_type": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "text": {
+                "type": "string"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "text"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "data",
+              "type"
+            ],
+            "properties": {
+              "data": {},
+              "media_type": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "data"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "blob_sha256",
+              "media_type",
+              "size_bytes",
+              "type"
+            ],
+            "properties": {
+              "blob_sha256": {
+                "type": "string"
+              },
+              "filename": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "media_type": {
+                "type": "string"
+              },
+              "size_bytes": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "blob_ref"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "url",
+              "type"
+            ],
+            "properties": {
+              "filename": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "media_type": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "url"
+                ]
+              },
+              "url": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "path",
+              "type"
+            ],
+            "properties": {
+              "branch": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "commit": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "end_line": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int32",
+                "minimum": 0
+              },
+              "path": {
+                "type": "string"
+              },
+              "repo": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "start_line": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int32",
+                "minimum": 0
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "code_ref"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "Structured content part carried inside an agent message."
+      },
+      "AgentResumeDigestDto": {
+        "type": "object",
+        "description": "Compact session-resumption digest returned by `POST /v1/agent-mail/mailboxes/{id}/resume`.",
+        "required": [
+          "mailbox",
+          "unread_count",
+          "pending_ack_count",
+          "overdue_ack_count",
+          "interrupt_count"
+        ],
+        "properties": {
+          "interrupt_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "mailbox": {
+            "$ref": "#/components/schemas/AgentMailboxDto"
+          },
+          "overdue_ack_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "pending_ack_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "recent_unread": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AgentInboxItemDto"
+            }
+          },
+          "unread_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "AgentThreadDetailDto": {
+        "type": "object",
+        "description": "Ordered conversation view returned by `GET /v1/agent-mail/threads/{id}`.",
+        "required": [
+          "thread_id",
+          "messages"
+        ],
+        "properties": {
+          "deliveries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AgentDeliveryDto"
+            }
+          },
+          "messages": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AgentMessageDto"
+            }
+          },
+          "thread_id": {
+            "type": "string"
           }
         }
       },
@@ -4603,6 +7311,42 @@
           }
         }
       },
+      "CreateAgentChannelRequest": {
+        "type": "object",
+        "description": "Request payload for `POST /v1/agent-mail/channels`.",
+        "required": [
+          "slug"
+        ],
+        "properties": {
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "member_mailbox_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "slug": {
+            "type": "string"
+          },
+          "swarm_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "CreateContainerRequest": {
         "type": "object",
         "description": "Request payload for `POST /v1/accounts/{acc}/containers`.",
@@ -4966,6 +7710,104 @@
             "type": "string"
           },
           "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "EnableMailboxRequest": {
+        "type": "object",
+        "description": "Request payload for `POST /v1/agent-mail/mailboxes`.",
+        "required": [
+          "handle",
+          "session_id"
+        ],
+        "properties": {
+          "capabilities": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "display_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "git_branch": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "git_repo": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "handle": {
+            "type": "string"
+          },
+          "heartbeat_ttl_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "machine_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "metadata": {},
+          "parent_mailbox_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "role": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "runtime": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Agent runtime harness (`codex`, `claude`, `agy`, `a2a_remote`, `custom`)."
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "swarm_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "transcript_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "workspace_root": {
             "type": [
               "string",
               "null"
@@ -5422,6 +8264,54 @@
           }
         }
       },
+      "HeartbeatMailboxRequest": {
+        "type": "object",
+        "description": "Optional request body for `POST /v1/agent-mail/mailboxes/{id}/heartbeat`.",
+        "properties": {
+          "git_branch": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "HeartbeatResultDto": {
+        "type": "object",
+        "description": "Liveness and inbox counter snapshot returned by `POST /v1/agent-mail/mailboxes/{id}/heartbeat`.",
+        "required": [
+          "mailbox",
+          "unread_count",
+          "pending_ack_count",
+          "overdue_ack_count",
+          "interrupt_count"
+        ],
+        "properties": {
+          "interrupt_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "mailbox": {
+            "$ref": "#/components/schemas/AgentMailboxDto"
+          },
+          "overdue_ack_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "pending_ack_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "unread_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
       "LabelDto": {
         "type": "object",
         "description": "User label wire representation.",
@@ -5682,6 +8572,18 @@
           }
         }
       },
+      "NackDeliveryRequest": {
+        "type": "object",
+        "description": "Request body for `POST /v1/agent-mail/deliveries/{id}/nack`.",
+        "properties": {
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "OutboxEventDto": {
         "type": "object",
         "description": "Real-time outbox event envelope delivered over SSE (`GET /v1/events/stream`) and WebSocket (`GET /v1/ws`).",
@@ -5861,7 +8763,7 @@
           },
           "preset": {
             "type": "string",
-            "description": "Named preset (`full`, `standard`, `triage_and_draft`, `triage_only`, `read_only`, `custom`)."
+            "description": "Named preset (`full`, `standard`, `triage_and_draft`, `triage_only`, `read_only`, `agent_mail_only`, `custom`)."
           },
           "resolved_capabilities": {
             "type": "array",
@@ -6311,6 +9213,139 @@
           }
         }
       },
+      "SendAgentMessageRequest": {
+        "type": "object",
+        "description": "Request payload for `POST /v1/agent-mail/messages`.",
+        "required": [
+          "sender_mailbox_id"
+        ],
+        "properties": {
+          "ack_deadline_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "cc": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "channel_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "channel_slug": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "correlation_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "idempotency_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "in_reply_to": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Semantic intent (`chat`, `request`, `response`, `handoff`, `status`, `question`, `decision`, `artifact`, `a2a_task`, `system`)."
+          },
+          "metadata": {},
+          "parts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AgentMessagePartDto"
+            }
+          },
+          "priority": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Delivery urgency (`low`, `normal`, `high`, `interrupt`)."
+          },
+          "requires_ack": {
+            "type": "boolean"
+          },
+          "sender_mailbox_id": {
+            "type": "string"
+          },
+          "subject": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "task_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "thread_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "to": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "SendAgentMessageResponseDto": {
+        "type": "object",
+        "description": "Response returned by `POST /v1/agent-mail/messages`.",
+        "required": [
+          "message",
+          "deliveries",
+          "idempotent_replay"
+        ],
+        "properties": {
+          "deliveries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AgentDeliveryDto"
+            }
+          },
+          "idempotent_replay": {
+            "type": "boolean"
+          },
+          "message": {
+            "$ref": "#/components/schemas/AgentMessageDto"
+          }
+        }
+      },
       "SendDraftRequest": {
         "type": "object",
         "description": "Optional options for `POST /v1/accounts/{acc}/drafts/{id}/send`.",
@@ -6481,6 +9516,42 @@
           },
           "status": {
             "type": "string"
+          }
+        }
+      },
+      "SenderContextSnapshotDto": {
+        "type": "object",
+        "description": "Immutable snapshot of sender runtime and repo context captured at send time.",
+        "required": [
+          "runtime"
+        ],
+        "properties": {
+          "git_branch": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "machine_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "role": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "runtime": {
+            "type": "string"
+          },
+          "swarm_id": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },
@@ -6991,6 +10062,14 @@
     {
       "name": "Events",
       "description": "Real-time SSE (`Last-Event-ID`) and authenticated WebSocket event streams"
+    },
+    {
+      "name": "Agent Mail",
+      "description": "Isolated agent-to-agent mailboxes, channels, threads, and delivery receipts"
+    },
+    {
+      "name": "A2A",
+      "description": "Google Agent2Agent (A2A) v1.0 HTTP+JSON interoperability gateway"
     }
   ]
 }

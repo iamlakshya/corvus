@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 api-http.workspace = true
+api-mcp.workspace = true
 axum = { version = "0.8", features = ["ws"] }
 blob-cas.workspace = true
 chrono.workspace = true

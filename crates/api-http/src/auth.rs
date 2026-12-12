@@ -73,6 +73,48 @@ impl AuthContext {
         Ok(())
     }
 
+    /// Verifies that both L1 (instance policy) and `L1 ∩ L4` permit at least one capability
+    /// bit in `any_of`, reporting `primary` as the required capability on denial.
+    pub fn require_any_workspace_capability(
+        &self,
+        any_of: PermissionSet,
+        primary: PermissionSet,
+    ) -> Result<(), ApiError> {
+        let cap_name = primary
+            .single_capability_name()
+            .map(ToOwned::to_owned)
+            .or_else(|| any_of.capability_names().first().map(|s| (*s).to_owned()));
+
+        let l1 = self.workspace.engine().instance_policy().resolve();
+        if !l1.intersects(any_of) {
+            return Err(ApiError::forbidden(
+                "policy.instance_capability_disabled",
+                format!(
+                    "capability '{}' is disabled at the instance policy layer",
+                    cap_name.as_deref().unwrap_or("unknown")
+                ),
+                Some(PolicyLayerKind::Instance),
+                cap_name,
+            ));
+        }
+
+        let eff = l1 & self.principal.policy.resolve();
+        if !eff.intersects(any_of) {
+            return Err(ApiError::forbidden(
+                "policy.principal_capability_denied",
+                format!(
+                    "principal '{}' lacks required capability '{}'",
+                    self.principal.id,
+                    cap_name.as_deref().unwrap_or("unknown")
+                ),
+                Some(PolicyLayerKind::Principal),
+                cap_name,
+            ));
+        }
+
+        Ok(())
+    }
+
     /// Verifies that the caller holds effective `admin` capability across L1 and L4.
     pub fn require_admin(&self) -> Result<(), ApiError> {
         self.require_workspace_capability(PermissionSet::ADMIN)

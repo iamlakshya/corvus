@@ -315,7 +315,7 @@ mod tests {
     use core_model::{PermissionPreset, PolicyLayer};
 
     use super::*;
-    use crate::config::CorvusRole;
+    use crate::config::{CorvusRole, McpTransport};
 
     #[tokio::test]
     async fn vault_key_file_persists_and_reloads_master_key()
@@ -341,6 +341,9 @@ mod tests {
             worker_interval: Duration::from_secs(60),
             worker_id: "test-worker".to_string(),
             cors_allowed_origins: Vec::new(),
+            mcp_transport: McpTransport::Http,
+            mcp_token: None,
+            mcp_token_file: None,
         };
 
         let first = load_or_init_vault(&cfg).await?;

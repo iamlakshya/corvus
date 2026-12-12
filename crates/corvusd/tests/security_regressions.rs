@@ -26,7 +26,7 @@ use core_model::{
     ThreadId,
 };
 use corvusd::{
-    CasBackendConfig, CorvusConfig, CorvusRole, ensure_bootstrap_admin, open_storage,
+    CasBackendConfig, CorvusConfig, CorvusRole, McpTransport, ensure_bootstrap_admin, open_storage,
     write_bootstrap_token_file,
 };
 use engine::{CorvusEngine, DriverRegistry};
@@ -68,10 +68,15 @@ impl SecHarness {
             worker_interval: Duration::from_secs(60),
             worker_id: "sec-worker".to_owned(),
             cors_allowed_origins: Vec::new(),
+            mcp_transport: McpTransport::Http,
+            mcp_token: Some("cvk_sec_mcp_secret".to_owned()),
+            mcp_token_file: None,
         };
 
         // Verify Debug redaction on CorvusConfig and BootstrapAdmin.
-        assert!(!format!("{cfg:?}").contains("cvk_sec_admin_secret"));
+        let cfg_debug = format!("{cfg:?}");
+        assert!(!cfg_debug.contains("cvk_sec_admin_secret"));
+        assert!(!cfg_debug.contains("cvk_sec_mcp_secret"));
 
         let opened = open_storage(&cfg).await.unwrap();
         let admin = ensure_bootstrap_admin(&opened.bundle, cfg.bootstrap_token.as_deref())

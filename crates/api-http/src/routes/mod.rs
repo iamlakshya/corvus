@@ -1,6 +1,9 @@
 //! Route composition wiring all v1 REST, SSE, and WebSocket endpoints onto an Axum [`Router`].
 
+pub mod a2a;
+mod a2a_projection;
 pub mod accounts;
+pub mod agent_mail;
 pub mod containers;
 pub mod drafts_send;
 pub mod gmail;
@@ -189,4 +192,73 @@ pub fn api_routes() -> Router<AppState> {
         // Real-time streams (SSE + WebSocket)
         .route("/v1/events/stream", get(events_sse))
         .route("/v1/ws", get(events_ws))
+        // Native Corvus Agent Mail REST API
+        .route(
+            "/v1/agent-mail/mailboxes",
+            get(agent_mail::list_mailboxes).post(agent_mail::enable_mailbox),
+        )
+        .route(
+            "/v1/agent-mail/mailboxes/{id}",
+            get(agent_mail::get_mailbox),
+        )
+        .route(
+            "/v1/agent-mail/mailboxes/{id}/resume",
+            post(agent_mail::resume_mailbox),
+        )
+        .route(
+            "/v1/agent-mail/mailboxes/{id}/deactivate",
+            post(agent_mail::deactivate_mailbox),
+        )
+        .route(
+            "/v1/agent-mail/mailboxes/{id}/archive",
+            post(agent_mail::archive_mailbox),
+        )
+        .route(
+            "/v1/agent-mail/mailboxes/{id}/heartbeat",
+            post(agent_mail::heartbeat_mailbox),
+        )
+        .route(
+            "/v1/agent-mail/mailboxes/{id}/inbox",
+            get(agent_mail::poll_inbox),
+        )
+        .route(
+            "/v1/agent-mail/channels",
+            get(agent_mail::list_channels).post(agent_mail::create_channel),
+        )
+        .route(
+            "/v1/agent-mail/channels/{id}/members",
+            post(agent_mail::add_channel_member),
+        )
+        .route(
+            "/v1/agent-mail/channels/{id}/members/{mailbox_id}",
+            delete(agent_mail::remove_channel_member),
+        )
+        .route("/v1/agent-mail/messages", post(agent_mail::send_message))
+        .route("/v1/agent-mail/threads/{id}", get(agent_mail::read_thread))
+        .route(
+            "/v1/agent-mail/deliveries/{id}/read",
+            post(agent_mail::mark_delivery_read),
+        )
+        .route(
+            "/v1/agent-mail/deliveries/{id}/ack",
+            post(agent_mail::ack_delivery),
+        )
+        .route(
+            "/v1/agent-mail/deliveries/{id}/nack",
+            post(agent_mail::nack_delivery),
+        )
+        // Google A2A v1.0 Interoperability Gateway
+        .route("/.well-known/agent-card.json", get(a2a::hub_agent_card))
+        .route(
+            "/a2a/agents/{handle}/.well-known/agent-card.json",
+            get(a2a::agent_card),
+        )
+        .route(
+            "/a2a/agents/{handle}/message:send",
+            post(a2a::send_a2a_message),
+        )
+        .route(
+            "/a2a/agents/{handle}/tasks/{task_id}",
+            get(a2a::get_a2a_task).post(a2a::cancel_a2a_task),
+        )
 }
