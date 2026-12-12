@@ -92,7 +92,7 @@ pub async fn run_cli(cli: Cli, out: &mut dyn Write) -> Result<u8, CliError> {
         } => {
             handle_offline_auth(
                 action,
-                &url,
+                url.as_deref(),
                 token.as_deref(),
                 token_file.as_deref(),
                 &creds_path,
@@ -100,8 +100,12 @@ pub async fn run_cli(cli: Cli, out: &mut dyn Write) -> Result<u8, CliError> {
             .await?
         }
         command => {
-            let (resolved_url, resolved_token) =
-                resolve_connection(&url, token.as_deref(), token_file.as_deref(), &creds_path)?;
+            let (resolved_url, resolved_token) = resolve_connection(
+                url.as_deref(),
+                token.as_deref(),
+                token_file.as_deref(),
+                &creds_path,
+            )?;
             let client = CorvusClient::new(resolved_url, resolved_token)?;
 
             if let Command::Events {
@@ -190,7 +194,7 @@ async fn dispatch_command(command: Command, client: &CorvusClient) -> Result<Val
 
 async fn handle_offline_auth(
     action: AuthCommand,
-    cli_url: &str,
+    cli_url: Option<&str>,
     cli_token: Option<&str>,
     cli_token_file: Option<&Path>,
     creds_path: &Path,
@@ -198,6 +202,7 @@ async fn handle_offline_auth(
     match action {
         AuthCommand::Whoami => Ok(Value::Null),
         AuthCommand::SetToken { bearer_token } => {
+            let env_token = non_empty_env("CORVUS_TOKEN");
             let raw = if let Some(tok) = bearer_token {
                 Some(tok)
             } else if let Some(tok) = cli_token {
@@ -205,7 +210,7 @@ async fn handle_offline_auth(
             } else if let Some(path) = cli_token_file {
                 Some(std::fs::read_to_string(path)?.trim().to_owned())
             } else {
-                None
+                env_token
             }
             .filter(|s| !s.is_empty())
             .ok_or_else(|| {
@@ -222,11 +227,11 @@ async fn handle_offline_auth(
                 .flatten()
                 .and_then(|c| c.server_url)
                 .filter(|u| !u.is_empty());
-            let candidate_url = if cli_url != "http://127.0.0.1:8080" {
-                cli_url.to_owned()
-            } else {
-                stored_url.unwrap_or_else(|| cli_url.to_owned())
-            };
+            let candidate_url = resolve_server_url(
+                cli_url,
+                non_empty_env("CORVUS_URL").as_deref(),
+                stored_url.as_deref(),
+            );
             let parsed_url = runtime_net::http_util::parse_http_base_url(candidate_url.trim())
                 .map_err(|err| CliError::Usage(err.to_string()))?;
             let resolved_url = parsed_url.as_str().trim_end_matches('/').to_owned();
@@ -603,14 +608,14 @@ async fn handle_webhooks(
                 .await
         }
         WebhooksCommand::Create {
-            url,
+            target_url,
             events,
             accounts,
             mode,
             filter,
         } => {
             let payload = json!({
-                "url": url,
+                "url": target_url,
                 "event_types": events,
                 "account_ids": accounts,
                 "payload_mode": mode,
@@ -648,31 +653,131 @@ fn build_path_with_query(path: &str, params: &[(&str, Option<&str>)]) -> String 
     }
 }
 
+const DEFAULT_SERVER_URL: &str = "http://127.0.0.1:8080";
+
+fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+}
+
+fn resolve_server_url(
+    cli_url: Option<&str>,
+    env_url: Option<&str>,
+    saved_url: Option<&str>,
+) -> String {
+    cli_url
+        .or(env_url)
+        .or(saved_url)
+        .unwrap_or(DEFAULT_SERVER_URL)
+        .to_owned()
+}
+
+fn resolve_token(
+    cli_token: Option<&str>,
+    cli_token_file: Option<&Path>,
+    env_token: Option<&str>,
+    saved_token: Option<&str>,
+) -> Result<Option<String>, CliError> {
+    if let Some(tok) = cli_token {
+        return Ok(Some(tok.to_owned()));
+    }
+    if let Some(path) = cli_token_file {
+        let content = std::fs::read_to_string(path)?;
+        let trimmed = content.trim().to_owned();
+        return Ok((!trimmed.is_empty()).then_some(trimmed));
+    }
+    if let Some(tok) = env_token {
+        return Ok(Some(tok.to_owned()));
+    }
+    Ok(saved_token.map(str::to_owned))
+}
+
 fn resolve_connection(
-    cli_url: &str,
+    cli_url: Option<&str>,
     cli_token: Option<&str>,
     cli_token_file: Option<&Path>,
     creds_path: &Path,
 ) -> Result<(String, Option<String>), CliError> {
     let saved = load_credentials(creds_path)?;
-    let url = if cli_url != "http://127.0.0.1:8080" {
-        cli_url.to_owned()
-    } else {
-        saved
-            .as_ref()
-            .and_then(|c| c.server_url.clone())
-            .unwrap_or_else(|| cli_url.to_owned())
-    };
-
-    let token = if let Some(tok) = cli_token {
-        Some(tok.to_owned())
-    } else if let Some(path) = cli_token_file {
-        let content = std::fs::read_to_string(path)?;
-        let trimmed = content.trim().to_owned();
-        (!trimmed.is_empty()).then_some(trimmed)
-    } else {
-        saved.and_then(|c| c.bearer_token)
-    };
-
+    let url = resolve_server_url(
+        cli_url,
+        non_empty_env("CORVUS_URL").as_deref(),
+        saved.as_ref().and_then(|c| c.server_url.as_deref()),
+    );
+    let token = resolve_token(
+        cli_token,
+        cli_token_file,
+        non_empty_env("CORVUS_TOKEN").as_deref(),
+        saved.as_ref().and_then(|c| c.bearer_token.as_deref()),
+    )?;
     Ok((url, token))
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::*;
+
+    #[test]
+    fn webhook_create_target_url_does_not_shadow_global_server_url()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let parsed = Cli::try_parse_from([
+            "mailctl",
+            "--url",
+            "http://127.0.0.1:8080",
+            "webhooks",
+            "create",
+            "--target-url",
+            "https://hooks.example.com/corvus",
+            "--event",
+            "message.sent",
+        ])?;
+
+        assert_eq!(parsed.url.as_deref(), Some("http://127.0.0.1:8080"));
+        match parsed.command {
+            Command::Webhooks {
+                action: WebhooksCommand::Create { target_url, .. },
+            } => assert_eq!(target_url, "https://hooks.example.com/corvus"),
+            other => return Err(format!("unexpected command: {other:?}").into()),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn precedence_gives_explicit_flags_priority_over_env_and_saved_creds()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Explicit --url http://127.0.0.1:8080 overrides saved URL.
+        assert_eq!(
+            resolve_server_url(
+                Some("http://127.0.0.1:8080"),
+                Some("https://env.example.com"),
+                Some("https://saved.example.com"),
+            ),
+            "http://127.0.0.1:8080"
+        );
+        // Env overrides saved URL when CLI flag is absent.
+        assert_eq!(
+            resolve_server_url(
+                None,
+                Some("https://env.example.com"),
+                Some("https://saved.example.com"),
+            ),
+            "https://env.example.com"
+        );
+        // Explicit --token-file overrides CORVUS_TOKEN env var.
+        let dir = tempfile::tempdir()?;
+        let token_path = dir.path().join("tok.txt");
+        std::fs::write(&token_path, "cvk_from_file\n")?;
+        let tok = resolve_token(
+            None,
+            Some(&token_path),
+            Some("cvk_from_env"),
+            Some("cvk_from_saved"),
+        )?;
+        assert_eq!(tok.as_deref(), Some("cvk_from_file"));
+        Ok(())
+    }
 }

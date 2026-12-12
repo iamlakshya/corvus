@@ -200,6 +200,7 @@ impl TestHarness {
             vault_key_id: "k1".to_owned(),
             vault_key_hex: None,
             vault_key_base64: None,
+            vault_key_file: None,
             initial_policy: PolicyLayer::default(), // PermissionPreset::Standard!
             bootstrap_token: Some("cvk_bootstrap_admin_test".to_owned()),
             bootstrap_token_file: None,

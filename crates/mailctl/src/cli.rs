@@ -15,17 +15,12 @@ use crate::format::OutputFormat;
     about = "Corvus operator & automation CLI for headless mail, policy, approvals, webhooks, and events."
 )]
 pub struct Cli {
-    /// Base URL of the `corvusd` HTTP API.
-    #[arg(
-        long,
-        global = true,
-        env = "CORVUS_URL",
-        default_value = "http://127.0.0.1:8080"
-    )]
-    pub url: String,
+    /// Base URL of the `corvusd` HTTP API (falls back to `CORVUS_URL`, saved credentials, then `http://127.0.0.1:8080`).
+    #[arg(long, global = true)]
+    pub url: Option<String>,
 
     /// Bearer token (`cvk_...`). Prefer `--token-file` or `CORVUS_TOKEN` env var in shared hosts.
-    #[arg(long, global = true, env = "CORVUS_TOKEN")]
+    #[arg(long, global = true)]
     pub token: Option<String>,
 
     /// Path to a file containing the Bearer token (prevents leaking secrets in `ps` output).
@@ -373,8 +368,9 @@ pub enum ApprovalsCommand {
 pub enum WebhooksCommand {
     List,
     Create {
-        #[arg(long)]
-        url: String,
+        /// Destination HTTPS URL that receives webhook POST deliveries.
+        #[arg(long = "target-url", visible_alias = "endpoint")]
+        target_url: String,
         #[arg(long = "event")]
         events: Vec<String>,
         #[arg(long = "account")]

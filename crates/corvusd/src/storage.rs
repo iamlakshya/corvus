@@ -189,8 +189,11 @@ async fn load_or_init_vault(config: &CorvusConfig) -> Result<KeyringVault, Stora
         )?);
     }
 
-    // For ephemeral in-memory runs, use a fresh ephemeral CSPRNG master key.
-    if is_in_memory_sqlite(&config.database_url) {
+    // Explicit `CORVUS_VAULT_KEY_FILE` takes precedence over ephemeral/default paths.
+    let key_path = if let Some(explicit_path) = config.vault_key_file.clone() {
+        explicit_path
+    } else if is_in_memory_sqlite(&config.database_url) {
+        // For ephemeral in-memory runs without an explicit key file, use an ephemeral CSPRNG key.
         let mut raw = [0u8; MASTER_KEY_LEN];
         rand::rng().fill_bytes(&mut raw);
         return Ok(KeyringVault::from_raw_keys(
@@ -198,10 +201,14 @@ async fn load_or_init_vault(config: &CorvusConfig) -> Result<KeyringVault, Stora
             raw,
             HashMap::new(),
         )?);
+    } else {
+        config.data_dir.join("vault.key")
+    };
+    if let Some(parent) = key_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        tokio::fs::create_dir_all(parent).await?;
     }
-
-    // Persist a local auto-generated key file in `<data_dir>/vault.key` for zero-ops local dev.
-    let key_path = config.data_dir.join("vault.key");
     if tokio::fs::try_exists(&key_path).await? {
         let contents = tokio::fs::read_to_string(&key_path).await?;
         let secret = parse_master_key_hex(contents.trim())?;
@@ -215,13 +222,50 @@ async fn load_or_init_vault(config: &CorvusConfig) -> Result<KeyringVault, Stora
     let mut raw = [0u8; MASTER_KEY_LEN];
     rand::rng().fill_bytes(&mut raw);
     let hex_str = core_model::hex_encode(&raw);
-    write_restricted_file(&key_path, &hex_str).await?;
-    info!(path = %key_path.display(), "generated local vault master key");
-    Ok(KeyringVault::from_raw_keys(
+    if write_restricted_file_if_absent(&key_path, &hex_str).await? {
+        info!(path = %key_path.display(), "generated local vault master key");
+        return Ok(KeyringVault::from_raw_keys(
+            config.vault_key_id.clone(),
+            raw,
+            HashMap::new(),
+        )?);
+    }
+
+    // Another process published `key_path` concurrently; load the winning key instead of overwriting it.
+    let contents = tokio::fs::read_to_string(&key_path).await?;
+    let secret = parse_master_key_hex(contents.trim())?;
+    Ok(KeyringVault::new(
         config.vault_key_id.clone(),
-        raw,
+        secret,
         HashMap::new(),
     )?)
+}
+
+/// Atomically writes `contents` to `path` with `0600` Unix permissions only if `path` does not
+/// already exist. Returns `Ok(true)` if this call created `path`, or `Ok(false)` if another
+/// process created `path` first.
+async fn write_restricted_file_if_absent(path: &Path, contents: &str) -> std::io::Result<bool> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let tmp_name = format!(
+        ".{}.{}.tmp",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("vault.key"),
+        uuid::Uuid::new_v4()
+    );
+    let tmp_path = parent.join(tmp_name);
+    write_restricted_file(&tmp_path, contents).await?;
+
+    let link_res = tokio::fs::hard_link(&tmp_path, path).await;
+    let _ = tokio::fs::remove_file(&tmp_path).await;
+    match link_res {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(err) => Err(err),
+    }
 }
 
 /// Creates or truncates `path` with strict `0600` Unix permissions atomically at open time
@@ -261,4 +305,51 @@ fn sqlite_file_parent(url: &str) -> Option<&Path> {
     let path_only = path_str.split('?').next().unwrap_or(path_str);
     let p = Path::new(path_only);
     p.parent().filter(|parent| !parent.as_os_str().is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::time::Duration;
+
+    use core_model::{PermissionPreset, PolicyLayer};
+
+    use super::*;
+    use crate::config::CorvusRole;
+
+    #[tokio::test]
+    async fn vault_key_file_persists_and_reloads_master_key()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let key_path = dir.path().join("secrets/custom-vault.key");
+        let cfg = CorvusConfig {
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            database_url: "sqlite::memory:".to_string(),
+            data_dir: dir.path().to_path_buf(),
+            role: CorvusRole::All,
+            cas: CasBackendConfig::Local {
+                root: dir.path().join("blobs"),
+            },
+            vault_key_id: "k1".to_string(),
+            vault_key_hex: None,
+            vault_key_base64: None,
+            vault_key_file: Some(key_path.clone()),
+            initial_policy: PolicyLayer::from_preset(PermissionPreset::Standard),
+            bootstrap_token: None,
+            bootstrap_token_file: None,
+            print_bootstrap_token: false,
+            worker_interval: Duration::from_secs(60),
+            worker_id: "test-worker".to_string(),
+            cors_allowed_origins: Vec::new(),
+        };
+
+        let first = load_or_init_vault(&cfg).await?;
+        assert!(key_path.exists());
+        let sealed = first.seal(b"secret-token", "acct_1", "oauth")?;
+
+        let reloaded = load_or_init_vault(&cfg).await?;
+        let opened = reloaded.open(&sealed, "acct_1", "oauth")?;
+        assert_eq!(opened.as_slice(), b"secret-token");
+        Ok(())
+    }
 }

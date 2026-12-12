@@ -18,41 +18,14 @@ env:
   RUST_BACKTRACE: "1"
 
 jobs:
-  governance:
-    name: Governance & File-Length Gate
+  checks:
+    name: Format, Clippy, Docs & Cargo Deny
     runs-on: ubuntu-latest
-    outputs:
-      workspace_exists: ${{ steps.workspace.outputs.exists }}
     steps:
       - uses: actions/checkout@v4
 
       - name: Enforce <1,000 LOC Rust file ceiling
         run: ./scripts/check_file_lengths.sh --max-lines 999
-
-      - name: Verify required governance artifacts
-        run: |
-          test -f SPEC.md
-          test -f GLOSSARY.md
-          test -f LICENSE-APACHE
-          test -f LICENSE-MIT
-          test -f deny.toml
-
-      - name: Check if Rust workspace is initialized
-        id: workspace
-        run: |
-          if [ -f Cargo.toml ]; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
-          fi
-
-  rust-checks:
-    name: Format, Clippy & Cargo Deny
-    needs: governance
-    if: needs.governance.outputs.workspace_exists == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -71,13 +44,16 @@ jobs:
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
+      - name: cargo doc
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --workspace --no-deps
+
       - name: cargo deny
         run: cargo deny check
 
   test-suite:
     name: Test Suite (SQLite + PostgreSQL 17 pgvector)
-    needs: governance
-    if: needs.governance.outputs.workspace_exists == 'true'
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -106,6 +82,9 @@ jobs:
         uses: taiki-e/install-action@nextest
 
       - name: Run workspace test suite
+        run: cargo nextest run --workspace --all-features --no-tests=pass
+
+      - name: Run live PostgreSQL 17 conformance suite
         env:
           TEST_POSTGRES_URL: postgres://corvus:corvus_ci_password@127.0.0.1:5432/corvus_test
-        run: cargo nextest run --workspace --all-features --no-tests=pass
+        run: cargo nextest run -p storage-postgres --run-ignored ignored-only

@@ -86,6 +86,9 @@ pub struct CorvusConfig {
     pub vault_key_id: String,
     pub vault_key_hex: Option<String>,
     pub vault_key_base64: Option<String>,
+    /// Optional path to a `0600` file containing a 64-char hex master key (`CORVUS_VAULT_KEY_FILE`).
+    /// Defaults to `<data_dir>/vault.key` when omitted.
+    pub vault_key_file: Option<PathBuf>,
     /// Initial L1 instance policy (defaults to [`PermissionPreset::Standard`]).
     pub initial_policy: PolicyLayer,
     /// Optional deterministic bootstrap admin token (`CORVUS_BOOTSTRAP_TOKEN`).
@@ -118,6 +121,7 @@ impl fmt::Debug for CorvusConfig {
                 "vault_key_base64",
                 &self.vault_key_base64.as_ref().map(|_| "[REDACTED]"),
             )
+            .field("vault_key_file", &self.vault_key_file)
             .field("initial_policy", &self.initial_policy)
             .field(
                 "bootstrap_token",
@@ -203,6 +207,10 @@ impl CorvusConfig {
         let vault_key_id = env::var("CORVUS_VAULT_KEY_ID").unwrap_or_else(|_| "k1".to_owned());
         let vault_key_hex = env::var("CORVUS_VAULT_KEY_HEX").ok();
         let vault_key_base64 = env::var("CORVUS_VAULT_KEY_BASE64").ok();
+        let vault_key_file = env::var("CORVUS_VAULT_KEY_FILE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from);
 
         let initial_preset = match env::var("CORVUS_INITIAL_PRESET") {
             Ok(raw) => parse_initial_preset(&raw)?,
@@ -246,6 +254,7 @@ impl CorvusConfig {
             vault_key_id,
             vault_key_hex,
             vault_key_base64,
+            vault_key_file,
             initial_policy: PolicyLayer::from_preset(initial_preset),
             bootstrap_token,
             bootstrap_token_file,

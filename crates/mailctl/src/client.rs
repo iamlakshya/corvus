@@ -19,7 +19,7 @@ const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 /// Maximum buffered SSE line length accepted without a newline delimiter (4 MiB).
 const MAX_SSE_LINE_BYTES: usize = 4 * 1024 * 1024;
 
-/// Deterministic CLI exit codes per SPEC.md §6.2.
+/// Deterministic CLI exit codes.
 pub const EXIT_OK: u8 = 0;
 pub const EXIT_SERVER_OR_TRANSPORT: u8 = 1;
 pub const EXIT_USAGE_OR_VALIDATION: u8 = 2;

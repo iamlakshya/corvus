@@ -45,9 +45,9 @@ impl Modify for BearerSecurityAddon {
 #[derive(OpenApi)]
 #[openapi(
     info(
-        title = "Corvus Unified Communications & Context Engine API",
-        version = "1.0.0",
-        description = "Provider-agnostic, database-agnostic headless mail, workflows, real-time SSE/WebSocket, and Standard Webhooks v1 API with configurable 4-layer permissions and RFC 9457 Problem Details.",
+        title = "Corvus HTTP API",
+        version = "0.1.0",
+        description = "Self-hosted headless mail, workflow, SSE/WebSocket, and Standard Webhooks v1 API.",
         license(name = "MIT OR Apache-2.0")
     ),
     modifiers(&BearerSecurityAddon),

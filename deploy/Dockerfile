@@ -28,7 +28,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 RUN mkdir -p /data/blobs && chown -R 65532:65532 /data
 
 # ---------------------------------------------------------------------------
-# Stage 2a: Ultra-minimal Distroless non-root image (`--target distroless`)
+# Stage 2a: Distroless non-root image (`--target distroless`)
 # ---------------------------------------------------------------------------
 FROM gcr.io/distroless/cc-debian12:nonroot AS distroless
 
@@ -50,7 +50,7 @@ USER 65532:65532
 ENTRYPOINT ["/usr/local/bin/corvusd"]
 
 # ---------------------------------------------------------------------------
-# Stage 2b: Hardened Debian-slim non-root runtime with built-in HTTP healthcheck
+# Stage 2b: Debian-slim non-root runtime with built-in HTTP healthcheck
 # ---------------------------------------------------------------------------
 FROM debian:bookworm-slim AS runtime
 

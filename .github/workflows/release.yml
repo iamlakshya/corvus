@@ -35,12 +35,13 @@ jobs:
       - name: Install cargo-deny & cargo-nextest
         uses: taiki-e/install-action@cargo-deny,nextest
 
-      - name: Format, Clippy, Deny & Test
+      - name: Format, Clippy, Docs, Deny & Test
         run: |
           cargo fmt --all -- --check
-          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy --workspace --all-targets --all-features -- -D warnings
+          RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
           cargo deny check
-          cargo nextest run --workspace
+          cargo nextest run --workspace --all-features
 
   build-binaries:
     name: Build Release Binaries (${{ matrix.target }})
@@ -58,10 +59,10 @@ jobs:
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             archive: tar.gz
-          - os: macos-14
+          - os: macos-15
             target: aarch64-apple-darwin
             archive: tar.gz
-          - os: macos-13
+          - os: macos-15-intel
             target: x86_64-apple-darwin
             archive: tar.gz
     steps:
@@ -119,8 +120,10 @@ jobs:
       - name: Generate CycloneDX SBOM
         run: |
           mkdir -p release-assets
-          cargo cyclonedx --format json --override-filename corvus-sbom
-          cp corvus-sbom.cdx.json release-assets/corvus-sbom.cdx.json
+          cargo cyclonedx --format json --override-filename corvus-sbom --manifest-path crates/corvusd/Cargo.toml
+          cargo cyclonedx --format json --override-filename mailctl-sbom --manifest-path crates/mailctl/Cargo.toml
+          cp crates/corvusd/corvus-sbom.json release-assets/corvus-sbom.cdx.json
+          cp crates/mailctl/mailctl-sbom.json release-assets/mailctl-sbom.cdx.json
 
       - name: Download all binary artifacts
         uses: actions/download-artifact@v4
@@ -132,7 +135,7 @@ jobs:
       - name: Generate aggregate SHA256SUMS
         run: |
           cd release-assets
-          sha256sum *.tar.gz corvus-sbom.cdx.json > SHA256SUMS.txt
+          sha256sum *.tar.gz *.cdx.json > SHA256SUMS.txt
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -142,7 +145,7 @@ jobs:
           files: |
             release-assets/*.tar.gz
             release-assets/*.sha256
-            release-assets/corvus-sbom.cdx.json
+            release-assets/*.cdx.json
             release-assets/SHA256SUMS.txt
 
   docker-image:
@@ -152,7 +155,6 @@ jobs:
     permissions:
       contents: read
       packages: write
-      id-token: write
     steps:
       - uses: actions/checkout@v4
 
@@ -175,10 +177,11 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ghcr.io/${{ github.repository }}
+          flavor: |
+            latest=auto
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest,enable={{is_default_branch}}
 
       - name: Build and push multi-arch runtime image
         uses: docker/build-push-action@v6
