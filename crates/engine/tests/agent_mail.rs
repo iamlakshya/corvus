@@ -224,7 +224,7 @@ async fn mailbox_lifecycle_resume_digest_and_terminal_archive_gone() {
                 ..EnableMailboxInput::default()
             })
             .await,
-        Err(CorvusError::Validation { ref code, .. }) if code == "agent_mailbox.empty_session_id"
+        Err(CorvusError::Validation { ref code, .. }) if code == "agent_mailbox.invalid_session_id"
     ));
 
     // Enable mailbox normalizes uppercase handle and assigns defaults.
@@ -293,13 +293,14 @@ async fn mailbox_lifecycle_resume_digest_and_terminal_archive_gone() {
     assert_eq!(sent.deliveries.len(), 1);
     assert_eq!(sent.deliveries[0].state, AgentDeliveryState::Queued);
 
-    // Heartbeat reactivates Dormant -> Active, updates branch, reports counts.
+    // Heartbeat reactivates Dormant -> Active, bumps lease_generation, updates branch, reports counts.
     let hb = ws1
         .agent_mail()
         .heartbeat_mailbox(mbx1.id, Some("feat/next".to_owned()))
         .await
         .unwrap();
     assert_eq!(hb.mailbox.status, AgentMailboxStatus::Active);
+    assert_eq!(hb.mailbox.lease_generation, 2);
     assert_eq!(hb.mailbox.git_branch.as_deref(), Some("feat/next"));
     assert_eq!(hb.unread_count, 1);
     assert_eq!(hb.pending_ack_count, 1);
@@ -319,7 +320,7 @@ async fn mailbox_lifecycle_resume_digest_and_terminal_archive_gone() {
         .await
         .unwrap();
     assert_eq!(resumed_via_enable.id, mbx1.id);
-    assert_eq!(resumed_via_enable.lease_generation, 2);
+    assert_eq!(resumed_via_enable.lease_generation, 3);
     assert_eq!(
         resumed_via_enable.git_branch.as_deref(),
         Some("feat/resumed")
@@ -327,7 +328,7 @@ async fn mailbox_lifecycle_resume_digest_and_terminal_archive_gone() {
 
     // resume_mailbox bumps lease_generation again and returns AgentResumeDigest.
     let digest = ws1.agent_mail().resume_mailbox(mbx1.id).await.unwrap();
-    assert_eq!(digest.mailbox.lease_generation, 3);
+    assert_eq!(digest.mailbox.lease_generation, 4);
     assert_eq!(digest.unread_count, 1);
     assert_eq!(digest.pending_ack_count, 1);
     assert_eq!(digest.overdue_ack_count, 1);
@@ -468,16 +469,26 @@ async fn messaging_selectors_atomic_archived_rejection_channels_idempotency_and_
         .await
         .unwrap();
 
-    // Create channel with alice, bob, carol; then archive carol.
+    // Create channel with alice, then bob & carol join their own mailboxes (P0-8 ownership); then archive carol.
     let chan = ws_alice
         .agent_mail()
         .create_channel(CreateChannelInput {
             slug: "#Swarm-Sync".to_owned(),
             name: Some("Swarm Sync".to_owned()),
             swarm_id: Some("swarm-1".to_owned()),
-            member_mailbox_ids: vec![alice.id, bob.id, carol.id],
+            member_mailbox_ids: vec![alice.id],
             ..CreateChannelInput::default()
         })
+        .await
+        .unwrap();
+    ws_bob
+        .agent_mail()
+        .join_channel(chan.id, bob.id)
+        .await
+        .unwrap();
+    ws_carol
+        .agent_mail()
+        .join_channel(chan.id, carol.id)
         .await
         .unwrap();
     assert_eq!(chan.slug, "swarm-sync");

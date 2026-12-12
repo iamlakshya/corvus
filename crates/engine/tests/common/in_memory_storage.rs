@@ -381,18 +381,31 @@ impl AccountAndPrincipalStore for InMemoryStorage {
         _cursor: Option<&PageCursor>,
     ) -> StorageResult<Page<AuditEntry>> {
         let st = self.state.lock().unwrap();
-        let items: Vec<AuditEntry> = st
+        let all: Vec<AuditEntry> = st
             .audits
             .iter()
             .rev()
             .map(|(e, _)| e)
             .filter(|e| principal_id.is_none_or(|pid| e.principal_id == pid))
             .filter(|e| account_id.is_none_or(|aid| e.account_id == Some(aid)))
-            .take(limit as usize)
             .cloned()
             .collect();
-        let len = items.len() as u64;
-        Ok(Page::new(items, None, Some(len)))
+        let take = limit as usize;
+        let has_more = all.len() > take;
+        let items: Vec<AuditEntry> = all.into_iter().take(take).collect();
+        let next_cursor = if has_more {
+            items.last().map(|last| {
+                PageCursor::new(format!(
+                    "{{\"k\":\"{}\",\"id\":\"{}\"}}",
+                    last.occurred_at.to_rfc3339(),
+                    last.id
+                ))
+            })
+        } else {
+            None
+        };
+        let total = next_cursor.is_none().then_some(items.len() as u64);
+        Ok(Page::new(items, next_cursor, total))
     }
 
     async fn mark_audit_undone(
@@ -431,16 +444,30 @@ impl AccountAndPrincipalStore for InMemoryStorage {
         _cursor: Option<&PageCursor>,
     ) -> StorageResult<Page<ApprovalRequest>> {
         let st = self.state.lock().unwrap();
-        let items: Vec<ApprovalRequest> = st
+        let mut all: Vec<ApprovalRequest> = st
             .approvals
             .values()
             .filter(|r| status.is_none_or(|s| r.status == s))
             .filter(|r| account_id.is_none_or(|aid| r.account_id == aid))
-            .take(limit as usize)
             .cloned()
             .collect();
-        let len = items.len() as u64;
-        Ok(Page::new(items, None, Some(len)))
+        all.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(b.id.cmp(&a.id)));
+        let take = limit as usize;
+        let has_more = all.len() > take;
+        let items: Vec<ApprovalRequest> = all.into_iter().take(take).collect();
+        let next_cursor = if has_more {
+            items.last().map(|last| {
+                PageCursor::new(format!(
+                    "{{\"k\":\"{}\",\"id\":\"{}\"}}",
+                    last.created_at.to_rfc3339(),
+                    last.id
+                ))
+            })
+        } else {
+            None
+        };
+        let total = next_cursor.is_none().then_some(items.len() as u64);
+        Ok(Page::new(items, next_cursor, total))
     }
 
     async fn update_approval_status(

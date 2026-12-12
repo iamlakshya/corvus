@@ -335,13 +335,14 @@ async fn post_google_token_form(
 
 /// Maps Google OAuth 2.0 granted scopes onto Corvus's L3 `grant_ceiling` (`PermissionSet`).
 ///
-/// Non-mail Corvus workflow/event/webhook/admin capabilities are preserved so local features
-/// remain available, while mail/calendar/contacts/rules capabilities are strictly bounded by
-/// the scopes actually granted by Google.
+/// Fails closed (`PermissionSet::empty()`) when no scopes are provided. Otherwise, non-mail
+/// Corvus workflow/event/webhook/admin capabilities are preserved so local features remain
+/// available, while mail/calendar/contacts/rules capabilities are strictly bounded by the
+/// scopes actually granted by Google.
 #[must_use]
 pub fn gmail_scopes_to_grant_ceiling(scopes: &[String]) -> PermissionSet {
-    if scopes.is_empty() {
-        return PermissionSet::all();
+    if !scopes.iter().any(|s| !s.trim().is_empty()) {
+        return PermissionSet::empty();
     }
 
     let mut ceiling = PermissionSet::WORKFLOWS_WRITE
@@ -557,8 +558,30 @@ impl TokenRefreshBackend for VaultBackedGoogleTokenBackend {
         if !grant.granted_scopes.is_empty() {
             let new_scopes: Vec<String> = grant.granted_scopes.iter().cloned().collect();
             if new_scopes != creds.granted_scopes {
-                creds.granted_scopes = new_scopes;
+                creds.granted_scopes.clone_from(&new_scopes);
                 changed = true;
+            }
+            let new_ceiling = gmail_scopes_to_grant_ceiling(&new_scopes);
+            match self.storage.accounts.get_account(self.account_id).await {
+                Ok(Some(mut account)) if account.grant_ceiling != new_ceiling => {
+                    account.grant_ceiling = new_ceiling;
+                    account.updated_at = Utc::now();
+                    if let Err(err) = self.storage.accounts.upsert_account(&account).await {
+                        warn!(
+                            account_id = %self.account_id,
+                            %err,
+                            "failed to update account grant_ceiling after Gmail OAuth scope refresh"
+                        );
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    warn!(
+                        account_id = %self.account_id,
+                        %err,
+                        "failed to load account while syncing Gmail OAuth grant_ceiling"
+                    );
+                }
             }
         }
         if changed {

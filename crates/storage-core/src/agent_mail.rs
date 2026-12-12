@@ -6,8 +6,19 @@ use core_model::{
     AgentMessageKind, AgentMessagePriority, AgentRuntimeKind, AgentTaskId, AgentThreadId,
     PrincipalId,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::{DEFAULT_PAGE_LIMIT, StorageError, StorageResult};
+
+/// Ownership and authoritative size metadata for an agent-plane blob stored in CAS.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentBlobRecord {
+    pub blob_sha256: String,
+    pub owner_principal_id: PrincipalId,
+    pub size_bytes: u64,
+    pub media_type: String,
+    pub created_at: DateTime<Utc>,
+}
 
 /// Filter parameters for discovering [`AgentMailbox`] registrations.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,6 +69,7 @@ pub struct AgentInboxFilter {
     pub min_priority: Option<AgentMessagePriority>,
     pub kind: Option<AgentMessageKind>,
     pub include_expired: bool,
+    pub now: Option<DateTime<Utc>>,
     pub limit: u32,
 }
 
@@ -76,6 +88,7 @@ impl AgentInboxFilter {
             min_priority: None,
             kind: None,
             include_expired: false,
+            now: None,
             limit: DEFAULT_PAGE_LIMIT,
         }
     }
@@ -143,6 +156,12 @@ pub trait AgentMailboxStore: Send + Sync {
         task_id: AgentTaskId,
         limit: u32,
     ) -> StorageResult<Vec<AgentMessage>>;
+    /// Returns up to `limit` most recent messages for `task_id`, ordered chronologically (`ASC`).
+    async fn list_latest_task_messages(
+        &self,
+        task_id: AgentTaskId,
+        limit: u32,
+    ) -> StorageResult<Vec<AgentMessage>>;
     async fn get_delivery(&self, id: AgentDeliveryId) -> StorageResult<Option<AgentDelivery>>;
     async fn list_deliveries_for_message(
         &self,
@@ -150,6 +169,13 @@ pub trait AgentMailboxStore: Send + Sync {
     ) -> StorageResult<Vec<AgentDelivery>>;
     async fn list_inbox(&self, filter: &AgentInboxFilter) -> StorageResult<Vec<AgentInboxItem>>;
     async fn update_delivery_state(&self, delivery: &AgentDelivery) -> StorageResult<()>;
+    /// Atomically updates `delivery` iff its current persisted state is in `expected_states`.
+    /// Returns `Ok(true)` if the row transitioned, `Ok(false)` if missing or state diverged.
+    async fn transition_delivery_state(
+        &self,
+        delivery: &AgentDelivery,
+        expected_states: &[AgentDeliveryState],
+    ) -> StorageResult<bool>;
     async fn expire_stale_deliveries(&self, now: DateTime<Utc>) -> StorageResult<u64>;
     /// Returns `(unread_count, pending_ack_count, overdue_ack_count, interrupt_count, recent_unread)`.
     async fn summarize_inbox(
@@ -158,6 +184,14 @@ pub trait AgentMailboxStore: Send + Sync {
         now: DateTime<Utc>,
         recent_limit: u32,
     ) -> StorageResult<(u64, u64, u64, u64, Vec<AgentInboxItem>)>;
+
+    // Isolated Agent-Plane Blob Ownership Registry
+    async fn register_agent_blob(&self, record: &AgentBlobRecord) -> StorageResult<()>;
+    async fn get_agent_blob(
+        &self,
+        blob_sha256: &str,
+        owner_principal_id: Option<PrincipalId>,
+    ) -> StorageResult<Option<AgentBlobRecord>>;
 }
 
 /// Placeholder [`AgentMailboxStore`] implementation that returns [`StorageError::Unavailable`]
@@ -285,6 +319,14 @@ impl AgentMailboxStore for UnavailableAgentMailboxStore {
         Err(Self::unavailable())
     }
 
+    async fn list_latest_task_messages(
+        &self,
+        _task_id: AgentTaskId,
+        _limit: u32,
+    ) -> StorageResult<Vec<AgentMessage>> {
+        Err(Self::unavailable())
+    }
+
     async fn get_delivery(&self, _id: AgentDeliveryId) -> StorageResult<Option<AgentDelivery>> {
         Err(Self::unavailable())
     }
@@ -304,6 +346,14 @@ impl AgentMailboxStore for UnavailableAgentMailboxStore {
         Err(Self::unavailable())
     }
 
+    async fn transition_delivery_state(
+        &self,
+        _delivery: &AgentDelivery,
+        _expected_states: &[AgentDeliveryState],
+    ) -> StorageResult<bool> {
+        Err(Self::unavailable())
+    }
+
     async fn expire_stale_deliveries(&self, _now: DateTime<Utc>) -> StorageResult<u64> {
         Err(Self::unavailable())
     }
@@ -314,6 +364,18 @@ impl AgentMailboxStore for UnavailableAgentMailboxStore {
         _now: DateTime<Utc>,
         _recent_limit: u32,
     ) -> StorageResult<(u64, u64, u64, u64, Vec<AgentInboxItem>)> {
+        Err(Self::unavailable())
+    }
+
+    async fn register_agent_blob(&self, _record: &AgentBlobRecord) -> StorageResult<()> {
+        Err(Self::unavailable())
+    }
+
+    async fn get_agent_blob(
+        &self,
+        _blob_sha256: &str,
+        _owner_principal_id: Option<PrincipalId>,
+    ) -> StorageResult<Option<AgentBlobRecord>> {
         Err(Self::unavailable())
     }
 }

@@ -122,10 +122,38 @@ pub struct AuthorizationUrlParams<'a> {
     pub access_type: Option<&'a str>,
 }
 
-/// Build an RFC 6749 + RFC 7636 PKCE `S256` authorization URL.
+/// Build an RFC 6749 + RFC 7636 PKCE `S256` authorization URL, strictly requiring `https://`.
 pub fn build_authorization_url(params: &AuthorizationUrlParams<'_>) -> Result<Url, NetError> {
+    build_authorization_url_with_policy(params, false)
+}
+
+/// Build an RFC 6749 + RFC 7636 PKCE `S256` authorization URL with explicit HTTP scheme policy.
+///
+/// Production callers MUST use [`build_authorization_url`] (`allow_http = false`), which rejects
+/// plaintext `http://` and all non-HTTPS schemes (`javascript:`, `file:`, etc.). Setting
+/// `allow_http = true` permits `http://` exclusively for local test or loopback mocks while
+/// still rejecting non-HTTP(S) schemes.
+pub fn build_authorization_url_with_policy(
+    params: &AuthorizationUrlParams<'_>,
+    allow_http: bool,
+) -> Result<Url, NetError> {
     let mut url = Url::parse(params.authorization_endpoint)
         .map_err(|e| NetError::InvalidUrl(format!("invalid authorization endpoint: {e}")))?;
+
+    match url.scheme() {
+        "https" => {}
+        "http" if allow_http => {}
+        other => {
+            return Err(NetError::InvalidUrl(format!(
+                "authorization endpoint must use https scheme, got '{other}'"
+            )));
+        }
+    }
+    if url.host_str().is_none() {
+        return Err(NetError::InvalidUrl(
+            "authorization endpoint must specify a host".to_owned(),
+        ));
+    }
 
     {
         let mut pairs = url.query_pairs_mut();

@@ -5,13 +5,17 @@
 use std::collections::HashMap;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use core_model::{
     AgentChannel, AgentChannelId, AgentDelivery, AgentDeliveryId, AgentDeliveryState,
-    AgentInboxItem, AgentMailbox, AgentMailboxId, AgentMailboxStatus, AgentMessage, AgentMessageId,
-    AgentMessagePriority, AgentRuntimeKind, AgentTaskId, AgentThreadId,
+    AgentInboxItem, AgentLivenessState, AgentMailbox, AgentMailboxId, AgentMailboxStatus,
+    AgentMessage, AgentMessageId, AgentMessagePriority, AgentRuntimeKind, AgentTaskId,
+    AgentThreadId, PrincipalId,
 };
-use storage_core::{AgentInboxFilter, AgentMailboxFilter, AgentMailboxStore, StorageResult};
+use storage_core::{
+    AgentBlobRecord, AgentInboxFilter, AgentMailboxFilter, AgentMailboxStore, StorageError,
+    StorageResult,
+};
 
 use super::in_memory_storage::InMemoryStorage;
 
@@ -21,17 +25,21 @@ pub(super) struct AgentMailState {
     pub channels: HashMap<AgentChannelId, AgentChannel>,
     pub messages: HashMap<AgentMessageId, AgentMessage>,
     pub deliveries: HashMap<AgentDeliveryId, AgentDelivery>,
+    pub blobs: HashMap<(String, PrincipalId), AgentBlobRecord>,
 }
 
 #[async_trait]
 impl AgentMailboxStore for InMemoryStorage {
     async fn upsert_mailbox(&self, mailbox: &AgentMailbox) -> StorageResult<()> {
-        self.state
-            .lock()
-            .unwrap()
-            .agent_mail
-            .mailboxes
-            .insert(mailbox.id, mailbox.clone());
+        let mut st = self.state.lock().unwrap();
+        if let Some(existing) = st.agent_mail.mailboxes.get(&mailbox.id)
+            && existing.status == AgentMailboxStatus::Archived
+        {
+            return Err(StorageError::PreconditionFailed {
+                detail: format!("cannot modify archived agent mailbox '{}'", mailbox.id),
+            });
+        }
+        st.agent_mail.mailboxes.insert(mailbox.id, mailbox.clone());
         Ok(())
     }
 
@@ -84,7 +92,10 @@ impl AgentMailboxStore for InMemoryStorage {
             .mailboxes
             .values()
             .filter(|m| {
-                if !filter.include_archived && m.status == AgentMailboxStatus::Archived {
+                if !filter.include_archived
+                    && filter.status != Some(AgentMailboxStatus::Archived)
+                    && m.status == AgentMailboxStatus::Archived
+                {
                     return false;
                 }
                 if let Some(ref swarm) = filter.swarm_id
@@ -161,7 +172,7 @@ impl AgentMailboxStore for InMemoryStorage {
         }
         mbx.status = status;
         if status == AgentMailboxStatus::Archived {
-            mbx.archived_at = Some(now);
+            mbx.archived_at = Some(mbx.archived_at.unwrap_or(now));
         }
         mbx.updated_at = now;
         Ok(true)
@@ -171,14 +182,12 @@ impl AgentMailboxStore for InMemoryStorage {
         let mut st = self.state.lock().unwrap();
         let mut count = 0u64;
         for mbx in st.agent_mail.mailboxes.values_mut() {
-            if mbx.status == AgentMailboxStatus::Active {
-                let cutoff =
-                    mbx.last_heartbeat_at + Duration::seconds((mbx.heartbeat_ttl_secs * 2) as i64);
-                if now > cutoff {
-                    mbx.status = AgentMailboxStatus::Dormant;
-                    mbx.updated_at = now;
-                    count += 1;
-                }
+            if mbx.status == AgentMailboxStatus::Active
+                && mbx.liveness_at(now) == AgentLivenessState::Offline
+            {
+                mbx.status = AgentMailboxStatus::Dormant;
+                mbx.updated_at = now;
+                count += 1;
             }
         }
         Ok(count)
@@ -273,6 +282,19 @@ impl AgentMailboxStore for InMemoryStorage {
         deliveries: &[AgentDelivery],
     ) -> StorageResult<()> {
         let mut st = self.state.lock().unwrap();
+        if let Some(ref key) = message.idempotency_key
+            && st.agent_mail.messages.values().any(|m| {
+                m.sender_mailbox_id == message.sender_mailbox_id
+                    && m.idempotency_key.as_deref() == Some(key.as_str())
+            })
+        {
+            return Err(StorageError::Conflict {
+                detail: format!(
+                    "duplicate idempotency_key '{key}' for sender '{}'",
+                    message.sender_mailbox_id
+                ),
+            });
+        }
         st.agent_mail.messages.insert(message.id, message.clone());
         for d in deliveries {
             st.agent_mail.deliveries.insert(d.id, d.clone());
@@ -346,6 +368,25 @@ impl AgentMailboxStore for InMemoryStorage {
         Ok(out)
     }
 
+    async fn list_latest_task_messages(
+        &self,
+        task_id: AgentTaskId,
+        limit: u32,
+    ) -> StorageResult<Vec<AgentMessage>> {
+        let st = self.state.lock().unwrap();
+        let mut out: Vec<AgentMessage> = st
+            .agent_mail
+            .messages
+            .values()
+            .filter(|m| m.task_id == Some(task_id))
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(b.id.cmp(&a.id)));
+        out.truncate(limit as usize);
+        out.reverse();
+        Ok(out)
+    }
+
     async fn get_delivery(&self, id: AgentDeliveryId) -> StorageResult<Option<AgentDelivery>> {
         Ok(self
             .state
@@ -375,12 +416,26 @@ impl AgentMailboxStore for InMemoryStorage {
 
     async fn list_inbox(&self, filter: &AgentInboxFilter) -> StorageResult<Vec<AgentInboxItem>> {
         let st = self.state.lock().unwrap();
+        let eval_now = filter.now.unwrap_or_else(Utc::now);
+        let exclude_expired =
+            !filter.include_expired && !filter.states.contains(&AgentDeliveryState::Expired);
         let mut out: Vec<AgentInboxItem> = st
             .agent_mail
             .deliveries
             .values()
             .filter(|d| d.recipient_mailbox_id == filter.recipient_mailbox_id)
-            .filter(|d| filter.include_expired || d.state != AgentDeliveryState::Expired)
+            .filter(|d| {
+                if !exclude_expired {
+                    return true;
+                }
+                if d.state == AgentDeliveryState::Expired {
+                    return false;
+                }
+                matches!(
+                    d.state,
+                    AgentDeliveryState::Acked | AgentDeliveryState::Nacked
+                ) || d.expires_at.is_none_or(|exp| exp > eval_now)
+            })
             .filter(|d| filter.states.is_empty() || filter.states.contains(&d.state))
             .filter(|d| {
                 !filter.unread_only
@@ -454,6 +509,25 @@ impl AgentMailboxStore for InMemoryStorage {
         Ok(())
     }
 
+    async fn transition_delivery_state(
+        &self,
+        delivery: &AgentDelivery,
+        expected_states: &[AgentDeliveryState],
+    ) -> StorageResult<bool> {
+        if expected_states.is_empty() {
+            return Ok(false);
+        }
+        let mut st = self.state.lock().unwrap();
+        let Some(existing) = st.agent_mail.deliveries.get_mut(&delivery.id) else {
+            return Ok(false);
+        };
+        if !expected_states.contains(&existing.state) {
+            return Ok(false);
+        }
+        *existing = delivery.clone();
+        Ok(true)
+    }
+
     async fn expire_stale_deliveries(&self, now: DateTime<Utc>) -> StorageResult<u64> {
         let mut st = self.state.lock().unwrap();
         let mut count = 0u64;
@@ -492,6 +566,7 @@ impl AgentMailboxStore for InMemoryStorage {
             .deliveries
             .values()
             .filter(|d| d.recipient_mailbox_id == mailbox_id)
+            .filter(|d| d.expires_at.is_none_or(|exp| exp > now))
         {
             let Some(msg) = st.agent_mail.messages.get(&d.message_id) else {
                 continue;
@@ -520,7 +595,7 @@ impl AgentMailboxStore for InMemoryStorage {
             {
                 pending_ack_count += 1;
                 if let Some(deadline) = msg.ack_deadline_at
-                    && deadline < now
+                    && deadline <= now
                 {
                     overdue_ack_count += 1;
                 }
@@ -542,5 +617,41 @@ impl AgentMailboxStore for InMemoryStorage {
             interrupt_count,
             recent_unread,
         ))
+    }
+
+    async fn register_agent_blob(&self, record: &AgentBlobRecord) -> StorageResult<()> {
+        let mut st = self.state.lock().unwrap();
+        st.agent_mail
+            .blobs
+            .entry((record.blob_sha256.clone(), record.owner_principal_id))
+            .or_insert_with(|| record.clone());
+        Ok(())
+    }
+
+    async fn get_agent_blob(
+        &self,
+        blob_sha256: &str,
+        owner_principal_id: Option<PrincipalId>,
+    ) -> StorageResult<Option<AgentBlobRecord>> {
+        let st = self.state.lock().unwrap();
+        if let Some(owner) = owner_principal_id {
+            return Ok(st
+                .agent_mail
+                .blobs
+                .get(&(blob_sha256.to_owned(), owner))
+                .cloned());
+        }
+        let mut matches: Vec<&AgentBlobRecord> = st
+            .agent_mail
+            .blobs
+            .values()
+            .filter(|r| r.blob_sha256 == blob_sha256)
+            .collect();
+        matches.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then(a.owner_principal_id.cmp(&b.owner_principal_id))
+        });
+        Ok(matches.first().copied().cloned())
     }
 }

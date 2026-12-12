@@ -38,7 +38,8 @@ impl ScopedApprovals {
         Self { engine, principal }
     }
 
-    /// Lists approval requests filtered by the caller's [`core_model::ResourceScope`].
+    /// Lists approval requests filtered by the caller's effective human-plane capability
+    /// and [`core_model::ResourceScope`].
     pub async fn list_approvals(
         &self,
         status: Option<ApprovalStatus>,
@@ -47,6 +48,9 @@ impl ScopedApprovals {
         cursor: Option<&PageCursor>,
     ) -> Result<Page<ApprovalRequest>, CorvusError> {
         ensure_active_principal(&self.principal)?;
+        if !self.has_human_plane_approval_access() {
+            return Ok(Page::new(Vec::new(), None, Some(0)));
+        }
         if let Some(acc_id) = account_id
             && !self.principal.scope.is_account_visible(acc_id)
         {
@@ -63,18 +67,36 @@ impl ScopedApprovals {
             .list_approvals(status, account_id, limit, cursor)
             .await?;
 
+        let tail_visible = page
+            .items
+            .last()
+            .is_some_and(|last| self.is_approval_visible(last));
         let visible: Vec<ApprovalRequest> = page
             .items
             .into_iter()
             .filter(|req| self.is_approval_visible(req))
             .collect();
-        let total = page.next_cursor.is_none().then_some(visible.len() as u64);
-        Ok(Page::new(visible, page.next_cursor, total))
+        // Never leak an unfiltered next_cursor pointing to an invisible human approval row.
+        let storage_had_more = page.next_cursor.is_some();
+        let next_cursor = if !visible.is_empty() && tail_visible {
+            page.next_cursor
+        } else {
+            None
+        };
+        let total = (!storage_had_more && next_cursor.is_none()).then_some(visible.len() as u64);
+        Ok(Page::new(visible, next_cursor, total))
     }
 
-    /// Retrieves a single approval request if its account and requester are within caller scope.
+    /// Retrieves a single approval request if caller holds human-plane capability and
+    /// the approval's account and requester are within caller scope.
     pub async fn get_approval(&self, id: ApprovalId) -> Result<ApprovalRequest, CorvusError> {
         ensure_active_principal(&self.principal)?;
+        if !self.has_human_plane_approval_access() {
+            return Err(CorvusError::NotFound {
+                resource: "approval",
+                id: id.to_string(),
+            });
+        }
         let req = self
             .engine
             .storage()
@@ -386,7 +408,18 @@ impl ScopedApprovals {
         })
     }
 
+    fn has_human_plane_approval_access(&self) -> bool {
+        let l1 = self.engine.instance_policy().resolve();
+        let l4 = self.principal.policy.resolve();
+        (l1 & l4).intersects(
+            PermissionSet::HUMAN_PLANE_READ | PermissionSet::MAIL_SEND | PermissionSet::ADMIN,
+        )
+    }
+
     fn is_approval_visible(&self, req: &ApprovalRequest) -> bool {
+        if !self.has_human_plane_approval_access() {
+            return false;
+        }
         if !self.principal.scope.is_account_visible(req.account_id) {
             return false;
         }

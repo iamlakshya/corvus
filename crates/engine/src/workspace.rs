@@ -211,14 +211,47 @@ impl ScopedWorkspace {
         &self.engine
     }
 
-    /// Validates that the caller principal is active, checks account visibility
-    /// (returning [`CorvusError::NotFound`] if out of scope), loads the account,
-    /// and computes the four-layer [`EffectivePermissions`] intersection.
+    /// Validates that the caller principal is active and holds at least one human-plane
+    /// capability (`HUMAN_PLANE_ALL | ADMIN`), checks account visibility (returning
+    /// [`CorvusError::NotFound`] if out of scope), loads the account, and computes the
+    /// four-layer [`EffectivePermissions`] intersection.
     pub async fn resolve_account_permissions(
         &self,
         account_id: AccountId,
     ) -> Result<(ConnectedAccount, EffectivePermissions), CorvusError> {
         ensure_active_principal(&self.principal)?;
+
+        // P0-7: Gate on human-plane capability BEFORE scope checks or storage lookup
+        // so agent_mail_only principals cannot probe human AccountIds or driver capabilities.
+        let human_gate = PermissionSet::HUMAN_PLANE_ALL | PermissionSet::ADMIN;
+        let instance_policy = self.engine.instance_policy();
+        let l1 = instance_policy.resolve();
+        if !l1.intersects(human_gate) {
+            return Err(CorvusError::PolicyDenied {
+                layer: PolicyLayerKind::Instance,
+                code: "policy.human_plane_denied".to_owned(),
+                required_capability: Some("mail:read".to_owned()),
+                detail: "human-plane account access is not enabled at the instance layer"
+                    .to_owned(),
+                remediation: Some(
+                    "Enable a human-plane capability or admin on the instance policy.".to_owned(),
+                ),
+            });
+        }
+        let l4 = self.principal.policy.resolve();
+        if !(l1 & l4).intersects(human_gate) {
+            return Err(CorvusError::PolicyDenied {
+                layer: PolicyLayerKind::Principal,
+                code: "policy.human_plane_denied".to_owned(),
+                required_capability: Some("mail:read".to_owned()),
+                detail: "caller principal lacks human-plane capability to access human accounts"
+                    .to_owned(),
+                remediation: Some(
+                    "Grant a human-plane capability (such as mail:read) or admin on the caller principal."
+                        .to_owned(),
+                ),
+            });
+        }
 
         if !self.principal.scope.is_account_visible(account_id) {
             return Err(CorvusError::NotFound {
@@ -238,7 +271,6 @@ impl ScopedWorkspace {
                 id: account_id.to_string(),
             })?;
 
-        let instance_policy = self.engine.instance_policy();
         let effective = EffectivePermissions::intersect(
             &instance_policy,
             &account.policy,
@@ -530,29 +562,80 @@ impl ScopedAudit {
         cursor: Option<&PageCursor>,
     ) -> Result<Page<AuditEntry>, CorvusError> {
         ensure_active_principal(&self.principal)?;
-        if let Some(acc_id) = account_id
-            && !self.principal.scope.is_account_visible(acc_id)
-        {
-            return Err(CorvusError::NotFound {
-                resource: "account",
-                id: acc_id.to_string(),
-            });
+
+        let l1 = self.engine.instance_policy().resolve();
+        let eff = l1 & self.principal.policy.resolve();
+        let human_gate = PermissionSet::HUMAN_PLANE_READ | PermissionSet::ADMIN;
+        let has_human_read = eff.intersects(human_gate);
+
+        if let Some(acc_id) = account_id {
+            if !has_human_read {
+                let layer = if !l1.intersects(human_gate) {
+                    PolicyLayerKind::Instance
+                } else {
+                    PolicyLayerKind::Principal
+                };
+                return Err(CorvusError::PolicyDenied {
+                    layer,
+                    code: "policy.human_plane_denied".to_owned(),
+                    required_capability: Some("mail:read".to_owned()),
+                    detail:
+                        "caller principal lacks human-plane read capability to query account audit logs"
+                            .to_owned(),
+                    remediation: Some(
+                        "Grant a human-plane read capability (such as mail:read) or admin."
+                            .to_owned(),
+                    ),
+                });
+            }
+            if !self.principal.scope.is_account_visible(acc_id) {
+                return Err(CorvusError::NotFound {
+                    resource: "account",
+                    id: acc_id.to_string(),
+                });
+            }
         }
+
+        // If caller lacks both human-plane read and AGENT_MAIL_ADMIN, they can strictly only
+        // view their own entries; push that constraint into storage to avoid scanning/leaking
+        // human-plane audit cursors.
+        let effective_principal_id =
+            if !has_human_read && !eff.contains(PermissionSet::AGENT_MAIL_ADMIN) {
+                if let Some(requested) = principal_id
+                    && requested != self.principal.id
+                {
+                    return Ok(Page::new(Vec::new(), None, Some(0)));
+                }
+                Some(self.principal.id)
+            } else {
+                principal_id
+            };
 
         let page = self
             .engine
             .storage()
             .accounts
-            .list_audit(principal_id, account_id, limit, cursor)
+            .list_audit(effective_principal_id, account_id, limit, cursor)
             .await?;
 
+        let tail_visible = page
+            .items
+            .last()
+            .is_some_and(|last| self.is_audit_visible(last));
         let visible: Vec<AuditEntry> = page
             .items
             .into_iter()
             .filter(|e| self.is_audit_visible(e))
             .collect();
-        let total = page.next_cursor.is_none().then_some(visible.len() as u64);
-        Ok(Page::new(visible, page.next_cursor, total))
+        // Never leak an unfiltered next_cursor pointing to an invisible audit entry.
+        let storage_had_more = page.next_cursor.is_some();
+        let next_cursor = if !visible.is_empty() && tail_visible {
+            page.next_cursor
+        } else {
+            None
+        };
+        let total = (!storage_had_more && next_cursor.is_none()).then_some(visible.len() as u64);
+        Ok(Page::new(visible, next_cursor, total))
     }
 
     pub async fn get_audit(&self, id: AuditId) -> Result<AuditEntry, CorvusError> {

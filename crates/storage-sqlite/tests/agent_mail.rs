@@ -136,11 +136,11 @@ fn make_delivery(
 }
 
 #[tokio::test]
-async fn schema_version_is_2_and_mailbox_crud_and_filters_work() {
+async fn schema_version_is_3_and_mailbox_crud_and_filters_work() {
     let (_handle, bundle) = open_test_bundle().await;
     let health = bundle.accounts.health_check().await.expect("health check");
-    assert_eq!(SCHEMA_VERSION, 2);
-    assert_eq!(health.schema_version, 2);
+    assert_eq!(SCHEMA_VERSION, 3);
+    assert_eq!(health.schema_version, 3);
 
     let store = &bundle.agent_mail;
     let now = base_time();
@@ -300,9 +300,9 @@ async fn mailbox_status_transitions_and_stale_heartbeat_expiry_keep_payload_cons
             .unwrap()
     );
 
-    // Expire stale heartbeats should expire both `stale` (> ttl) and `offline` (> 2*ttl)
+    // P1-1: Expire stale heartbeats should expire ONLY `offline` (> 2*ttl), preserving `stale` (1.5x TTL).
     let expired = store.expire_stale_heartbeats(now).await.unwrap();
-    assert_eq!(expired, 2);
+    assert_eq!(expired, 1);
 
     let offline_after = store.get_mailbox(offline.id).await.unwrap().unwrap();
     assert_eq!(offline_after.status, AgentMailboxStatus::Dormant);
@@ -316,17 +316,19 @@ async fn mailbox_status_transitions_and_stale_heartbeat_expiry_keep_payload_cons
         .unwrap();
     assert_eq!(db_status, "dormant");
 
-    // Stale transitions to Dormant; fresh stays Active
+    // Stale (1.5x TTL) remains Active in grace window; fresh stays Active.
+    let stale_after = store.get_mailbox(stale.id).await.unwrap().unwrap();
+    assert_eq!(stale_after.status, AgentMailboxStatus::Active);
     assert_eq!(
-        store.get_mailbox(stale.id).await.unwrap().unwrap().status,
-        AgentMailboxStatus::Dormant
+        stale_after.liveness_at(now),
+        core_model::AgentLivenessState::Stale
     );
     assert_eq!(
         store.get_mailbox(fresh.id).await.unwrap().unwrap().status,
         AgentMailboxStatus::Active
     );
 
-    // Explicit transition to Archived sets archived_at, and back to Active clears it
+    // P1-2: Explicit transition to Archived sets archived_at, and Archived is strictly terminal!
     let t2 = now + Duration::minutes(5);
     assert!(
         store
@@ -341,15 +343,29 @@ async fn mailbox_status_transitions_and_stale_heartbeat_expiry_keep_payload_cons
 
     let t3 = now + Duration::minutes(10);
     assert!(
-        store
+        !store
             .transition_mailbox_status(fresh.id, AgentMailboxStatus::Active, t3)
             .await
             .unwrap()
     );
-    let fresh_react = store.get_mailbox(fresh.id).await.unwrap().unwrap();
-    assert_eq!(fresh_react.status, AgentMailboxStatus::Active);
-    assert_eq!(fresh_react.archived_at, None);
-    assert_eq!(fresh_react.updated_at, t3);
+    let fresh_still_arch = store.get_mailbox(fresh.id).await.unwrap().unwrap();
+    assert_eq!(fresh_still_arch.status, AgentMailboxStatus::Archived);
+    assert_eq!(fresh_still_arch.archived_at, Some(t2));
+    assert_eq!(fresh_still_arch.updated_at, t2);
+
+    // Attempting to resurrect via upsert_mailbox fails with PreconditionFailed.
+    let mut attempted = fresh_still_arch.clone();
+    attempted.status = AgentMailboxStatus::Active;
+    attempted.archived_at = None;
+    attempted.updated_at = t3;
+    assert!(matches!(
+        store.upsert_mailbox(&attempted).await,
+        Err(StorageError::PreconditionFailed { .. })
+    ));
+    assert_eq!(
+        store.get_mailbox(fresh.id).await.unwrap().unwrap(),
+        fresh_still_arch
+    );
 }
 
 #[tokio::test]
@@ -407,12 +423,12 @@ async fn channels_synchronize_agent_channel_members_across_upserts_and_mutations
             .await
             .unwrap()
     );
-    // Adding an unknown mailbox fails with Conflict (FK violation)
+    // P1-12: Adding an unknown mailbox fails with InvalidInput (FK violation, matching Postgres 23503)
     assert!(matches!(
         store
             .add_channel_member(ch.id, AgentMailboxId::new_v7(), t_join)
             .await,
-        Err(StorageError::Conflict { .. })
+        Err(StorageError::InvalidInput { .. })
     ));
     // Adding to an unknown channel returns false
     assert!(
@@ -547,7 +563,7 @@ async fn messages_deliveries_inbox_filtering_expiry_and_summary_work_end_to_end(
         None
     );
 
-    // Atomicity check: invalid recipient FK rolls back message insert too
+    // Atomicity check: invalid recipient FK fails with InvalidInput and rolls back message insert too
     let bad_msg = make_message(&sender, thread_1, vec![AgentMailboxId::new_v7()], now);
     let bad_del = make_delivery(
         &bad_msg,
@@ -559,7 +575,7 @@ async fn messages_deliveries_inbox_filtering_expiry_and_summary_work_end_to_end(
         store
             .insert_message_with_deliveries(&bad_msg, &[bad_del])
             .await,
-        Err(StorageError::Conflict { .. })
+        Err(StorageError::InvalidInput { .. })
     ));
     assert_eq!(store.get_message(bad_msg.id).await.unwrap(), None);
 
@@ -626,21 +642,29 @@ async fn messages_deliveries_inbox_filtering_expiry_and_summary_work_end_to_end(
         Some(d1_r1.clone())
     );
 
-    // Summary at now + 10m (before running expiry):
-    // r1 has:
-    // - d1_r1: Queued, Interrupt, requires_ack=true, ack_deadline=now+5m (overdue!)
+    // Summary at now + 1m (before msg2/msg4 expire at now + 2m):
+    // - d1_r1: Queued, Interrupt, requires_ack=true, ack_deadline=now+5m (not yet overdue)
     // - d2_r1: Read, High, requires_ack=true, ack_deadline=now+30m (pending, not overdue)
-    // - d3_r1: Read, Low, requires_ack=false
+    // - d3_r1: Acked, Low, requires_ack=false
     // - d4_r1: Queued, Normal, requires_ack=false
+    let before_exp = now + Duration::minutes(1);
+    let (unread_b, pending_b, overdue_b, interrupts_b, recent_b) =
+        store.summarize_inbox(r1.id, before_exp, 1).await.unwrap();
+    assert_eq!((unread_b, pending_b, overdue_b, interrupts_b), (2, 2, 0, 1));
+    assert_eq!(recent_b.len(), 1);
+    assert_eq!(recent_b[0].delivery.id, d4_r1.id);
+
+    // P1-4: Summary at now + 10m (BEFORE running expiry sweeper):
+    // d2_r1 and d4_r1 have expires_at = now + 2m <= eval_now, so they MUST already be excluded!
     let eval_now = now + Duration::minutes(10);
     let (unread, pending_ack, overdue_ack, interrupts, recent_unread) =
-        store.summarize_inbox(r1.id, eval_now, 1).await.unwrap();
-    assert_eq!(unread, 2); // d1_r1 + d4_r1
-    assert_eq!(pending_ack, 2); // d1_r1 + d2_r1
+        store.summarize_inbox(r1.id, eval_now, 5).await.unwrap();
+    assert_eq!(unread, 1); // only d1_r1 (d4_r1 already expired)
+    assert_eq!(pending_ack, 1); // only d1_r1 (d2_r1 already expired)
     assert_eq!(overdue_ack, 1); // d1_r1
     assert_eq!(interrupts, 1); // d1_r1
     assert_eq!(recent_unread.len(), 1);
-    assert_eq!(recent_unread[0].delivery.id, d4_r1.id);
+    assert_eq!(recent_unread[0].delivery.id, d1_r1.id);
 
     // Expire stale deliveries at now + 10m: d2_r1 (Read) and d4_r1 (Queued) expire;
     // d3_r1 (Acked) and d1_r1 (no expires_at) do not expire.
@@ -665,6 +689,7 @@ async fn messages_deliveries_inbox_filtering_expiry_and_summary_work_end_to_end(
     // Inbox filtering tests
     let mut filter = AgentInboxFilter::for_mailbox(r1.id);
     filter.include_expired = false;
+    filter.now = Some(eval_now);
     let non_expired = store.list_inbox(&filter).await.unwrap();
     assert_eq!(non_expired.len(), 2); // d1_r1 and d3_r1
 
@@ -672,6 +697,7 @@ async fn messages_deliveries_inbox_filtering_expiry_and_summary_work_end_to_end(
     assert_eq!(store.list_inbox(&filter).await.unwrap().len(), 4);
 
     let mut targeted = AgentInboxFilter::for_mailbox(r1.id);
+    targeted.now = Some(eval_now);
     targeted.unread_only = true;
     targeted.requires_ack_only = true;
     targeted.channel_id = Some(ch.id);
@@ -707,4 +733,76 @@ async fn messages_deliveries_inbox_filtering_expiry_and_summary_work_end_to_end(
         store.summarize_inbox(r1.id, eval_now, 5).await.unwrap();
     assert_eq!((unread, pending_ack, overdue_ack, interrupts), (0, 0, 0, 0));
     assert!(recent_unread.is_empty());
+}
+
+#[tokio::test]
+async fn sqlite_channels_handle_over_1000_members_and_channels_without_bind_limit_errors() {
+    let (_handle, bundle) = open_test_bundle().await;
+    let store = &bundle.agent_mail;
+    let now = base_time();
+    let owner = PrincipalId::new_v7();
+
+    // Seed 1,050 mailboxes (> SQLite's historical 999 bind-parameter limit) and enroll all in one channel.
+    let mut member_ids = Vec::with_capacity(1_050);
+    for i in 0..1_050 {
+        let m = make_mailbox(
+            &format!("bulk-mbx-{i}"),
+            AgentRuntimeKind::Codex,
+            &format!("bulk-sess-{i}"),
+            owner,
+            now,
+        );
+        store.upsert_mailbox(&m).await.unwrap();
+        member_ids.push(m.id);
+    }
+
+    let mut ch = AgentChannel {
+        id: AgentChannelId::new_v7(),
+        slug: "bulk-channel".to_owned(),
+        name: "Bulk Channel".to_owned(),
+        description: None,
+        swarm_id: Some("bulk-swarm".to_owned()),
+        member_mailbox_ids: member_ids.clone(),
+        archived: false,
+        created_by: owner,
+        created_at: now,
+        updated_at: now,
+    };
+    store.upsert_channel(&ch).await.unwrap();
+    let loaded = store.get_channel(ch.id).await.unwrap().unwrap();
+    assert_eq!(loaded.member_mailbox_ids.len(), 1_050);
+
+    // Narrow to 1,010 members (still > 999) so NOT IN json_each path handles > 999 items cleanly.
+    ch.member_mailbox_ids = member_ids[..1_010].to_vec();
+    store.upsert_channel(&ch).await.unwrap();
+    assert_eq!(
+        store
+            .get_channel(ch.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .member_mailbox_ids
+            .len(),
+        1_010
+    );
+
+    // Also create 1,010 channels so list_channels IN json_each path handles > 999 channels cleanly.
+    for i in 0..1_010 {
+        let extra = AgentChannel {
+            id: AgentChannelId::new_v7(),
+            slug: format!("bulk-ch-{i}"),
+            name: format!("Bulk Ch {i}"),
+            description: None,
+            swarm_id: Some("many-channels".to_owned()),
+            member_mailbox_ids: vec![member_ids[0]],
+            archived: false,
+            created_by: owner,
+            created_at: now,
+            updated_at: now,
+        };
+        store.upsert_channel(&extra).await.unwrap();
+    }
+    let all_many = store.list_channels(Some("many-channels")).await.unwrap();
+    assert_eq!(all_many.len(), 1_010);
+    assert!(all_many.iter().all(|c| c.member_mailbox_ids.len() == 1));
 }

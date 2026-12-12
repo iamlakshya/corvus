@@ -33,9 +33,10 @@ pub use http_util::{
 pub use oauth_broker::{
     AuthorizationUrlParams, OAuthCallbackResult, OAuthFlowPath, OAuthTokenGrant,
     OAuthTokenProvider, OAuthTokenResponsePayload, PkcePair, TokenBroker, TokenCacheKey,
-    TokenRefreshBackend, build_authorization_url, build_xoauth2_initial_response,
-    build_xoauth2_raw_bytes, compute_pkce_s256_challenge, generate_oauth_state,
-    generate_oidc_nonce, generate_pkce_s256, parse_callback_url, parse_granted_scopes,
+    TokenRefreshBackend, build_authorization_url, build_authorization_url_with_policy,
+    build_xoauth2_initial_response, build_xoauth2_raw_bytes, compute_pkce_s256_challenge,
+    generate_oauth_state, generate_oidc_nonce, generate_pkce_s256, parse_callback_url,
+    parse_granted_scopes,
 };
 pub use pacing::{
     CircuitBreaker, CircuitBreakerConfig, CircuitBreakerRegistry, CircuitState, QuotaBucket,

@@ -14,7 +14,7 @@ use chrono::{DateTime, TimeZone, Utc};
 use core_model::{
     AccountId, AttachmentAvailability, AttachmentId, AttachmentLocation, AttachmentMeta, Container,
     ContentSegment, ContentSegmentKind, EmailAddress, EventSeqId, Keyword, Message, MessageBody,
-    MessageId, MessageSignals, ThreadId,
+    MessageId, ThreadId,
 };
 use engine::{
     DriverCtx, DriverError, DriverResult, ThreadResolutionInput, ThreadResolver,
@@ -313,7 +313,10 @@ pub(crate) async fn ingest_gmail_message<B: TokenRefreshBackend>(
         size_bytes,
         snippet: envelope.snippet.clone(),
         has_attachments,
-        signals: MessageSignals::default(),
+        signals: existing_msg
+            .as_ref()
+            .map(|m| m.signals.clone())
+            .unwrap_or_default(),
     };
 
     storage
@@ -506,27 +509,40 @@ pub(crate) async fn delete_gmail_message(
     Ok(())
 }
 
+const THREAD_REBUILD_PAGE_LIMIT: u32 = 500;
+const THREAD_REBUILD_MAX_PAGES: usize = 200;
+
 async fn rebuild_and_upsert_thread(
     storage: &StorageBundle,
     account_id: AccountId,
     thread_id: ThreadId,
 ) -> DriverResult<()> {
-    let page = storage
-        .mail
-        .list_messages(&MessageListFilter {
-            account_ids: vec![account_id],
-            thread_id: Some(thread_id),
-            include_virtual: true,
-            limit: 500,
-            ..MessageListFilter::default()
-        })
-        .await
-        .map_err(|err| DriverError::Transient {
-            detail: format!("failed to list thread messages: {err}"),
-        })?;
+    let mut all_messages = Vec::new();
+    let mut cursor = None;
+    for _ in 0..THREAD_REBUILD_MAX_PAGES {
+        let page = storage
+            .mail
+            .list_messages(&MessageListFilter {
+                account_ids: vec![account_id],
+                thread_id: Some(thread_id),
+                include_virtual: true,
+                limit: THREAD_REBUILD_PAGE_LIMIT,
+                cursor: cursor.clone(),
+                ..MessageListFilter::default()
+            })
+            .await
+            .map_err(|err| DriverError::Transient {
+                detail: format!("failed to list thread messages: {err}"),
+            })?;
+        all_messages.extend(page.items);
+        match page.next_cursor {
+            Some(next) if cursor.as_ref() != Some(&next) => cursor = Some(next),
+            _ => break,
+        }
+    }
 
     if let Some(thread) =
-        ThreadResolver::build_thread_summary(thread_id, account_id, &page.items, &[])
+        ThreadResolver::build_thread_summary(thread_id, account_id, &all_messages, &[])
     {
         storage
             .mail
@@ -534,6 +550,14 @@ async fn rebuild_and_upsert_thread(
             .await
             .map_err(|err| DriverError::Transient {
                 detail: format!("failed to upsert thread summary: {err}"),
+            })?;
+    } else {
+        storage
+            .mail
+            .delete_thread(thread_id)
+            .await
+            .map_err(|err| DriverError::Transient {
+                detail: format!("failed to delete empty thread summary: {err}"),
             })?;
     }
     Ok(())

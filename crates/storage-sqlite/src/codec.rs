@@ -76,8 +76,12 @@ pub(crate) fn map_sqlx(err: sqlx::Error) -> StorageError {
             detail: err.to_string(),
         },
         sqlx::Error::Database(db_err) => {
-            if db_err.is_unique_violation() || db_err.is_foreign_key_violation() {
+            if db_err.is_unique_violation() {
                 StorageError::Conflict {
+                    detail: db_err.to_string(),
+                }
+            } else if db_err.is_foreign_key_violation() {
+                StorageError::InvalidInput {
                     detail: db_err.to_string(),
                 }
             } else {

@@ -8,13 +8,13 @@ use core_model::{
     AgentResumeDigest, AgentRuntimeKind, CorvusError, PermissionSet,
 };
 use serde_json::json;
-use storage_core::AgentMailboxFilter;
+use storage_core::{AgentMailboxFilter, StorageError};
 
 use super::{
     CreateChannelInput, DEFAULT_HEARTBEAT_TTL_SECS, DEFAULT_RESUME_RECENT_LIMIT,
-    EnableMailboxInput, HeartbeatResult, ScopedAgentMail, mailbox_archived_error,
-    mailbox_event_payload, normalize_channel_slug, normalize_handle, normalize_string_list,
-    trim_non_empty,
+    EnableMailboxInput, HeartbeatResult, MAX_HEARTBEAT_TTL_SECS, MAX_SESSION_ID_CHARS,
+    ScopedAgentMail, mailbox_archived_error, mailbox_event_payload, normalize_channel_slug,
+    normalize_handle, normalize_string_list, trim_non_empty,
 };
 
 impl ScopedAgentMail<'_> {
@@ -33,18 +33,14 @@ impl ScopedAgentMail<'_> {
         .await?;
 
         let handle = normalize_handle(&input.handle)?;
-        let session_id = input.session_id.trim().to_owned();
-        if session_id.is_empty() {
-            return Err(CorvusError::Validation {
-                code: "agent_mailbox.empty_session_id".to_owned(),
-                detail: "session_id must not be empty".to_owned(),
-            });
-        }
+        let session_id = validate_session_id(&input.session_id)?;
         let heartbeat_ttl_secs = match input.heartbeat_ttl_secs {
-            Some(0) => {
+            Some(ttl) if ttl == 0 || ttl > MAX_HEARTBEAT_TTL_SECS => {
                 return Err(CorvusError::Validation {
                     code: "agent_mailbox.invalid_heartbeat_ttl".to_owned(),
-                    detail: "heartbeat_ttl_secs must be greater than zero".to_owned(),
+                    detail: format!(
+                        "heartbeat_ttl_secs must be between 1 and {MAX_HEARTBEAT_TTL_SECS}"
+                    ),
                 });
             }
             Some(ttl) => ttl,
@@ -79,7 +75,7 @@ impl ScopedAgentMail<'_> {
             existing.last_heartbeat_at = now;
             existing.updated_at = now;
 
-            self.store().upsert_mailbox(&existing).await?;
+            self.upsert_non_archived_mailbox(&existing).await?;
             let id_str = existing.id.to_string();
             self.emit_audit_and_event(
                 "agent_mail.mailbox.resumed",
@@ -108,20 +104,20 @@ impl ScopedAgentMail<'_> {
             owner_principal_id: self.workspace.principal().id,
             runtime: input.runtime,
             session_id,
-            machine_id: input.machine_id,
-            workspace_root: input.workspace_root,
-            git_repo: input.git_repo,
-            git_branch: input.git_branch,
-            swarm_id: input.swarm_id,
+            machine_id: trim_non_empty(input.machine_id),
+            workspace_root: trim_non_empty(input.workspace_root),
+            git_repo: trim_non_empty(input.git_repo),
+            git_branch: trim_non_empty(input.git_branch),
+            swarm_id: trim_non_empty(input.swarm_id),
             parent_mailbox_id: input.parent_mailbox_id,
-            role: input.role,
+            role: trim_non_empty(input.role),
             capabilities: normalize_string_list(input.capabilities),
             tags: normalize_string_list(input.tags),
             status: AgentMailboxStatus::Active,
             lease_generation: 1,
             last_heartbeat_at: now,
             heartbeat_ttl_secs,
-            transcript_path: input.transcript_path,
+            transcript_path: trim_non_empty(input.transcript_path),
             metadata: if input.metadata.is_null() {
                 json!({})
             } else {
@@ -170,7 +166,7 @@ impl ScopedAgentMail<'_> {
                 let now = Utc::now();
                 mailbox.status = AgentMailboxStatus::Dormant;
                 mailbox.updated_at = now;
-                self.store().upsert_mailbox(&mailbox).await?;
+                self.upsert_non_archived_mailbox(&mailbox).await?;
                 self.emit_audit_and_event(
                     "agent_mail.mailbox.deactivated",
                     "agent_mailbox",
@@ -213,7 +209,7 @@ impl ScopedAgentMail<'_> {
         mailbox.lease_generation = mailbox.lease_generation.saturating_add(1);
         mailbox.last_heartbeat_at = now;
         mailbox.updated_at = now;
-        self.store().upsert_mailbox(&mailbox).await?;
+        self.upsert_non_archived_mailbox(&mailbox).await?;
 
         self.emit_audit_and_event(
             "agent_mail.mailbox.resumed",
@@ -261,7 +257,15 @@ impl ScopedAgentMail<'_> {
         mailbox.status = AgentMailboxStatus::Archived;
         mailbox.archived_at = Some(now);
         mailbox.updated_at = now;
-        self.store().upsert_mailbox(&mailbox).await?;
+        match self.store().upsert_mailbox(&mailbox).await {
+            Ok(()) => {}
+            Err(StorageError::PreconditionFailed { .. }) => {
+                // Concurrently archived — idempotently return the persisted archived record.
+                let reloaded = self.load_mailbox(id).await?;
+                return Ok(reloaded);
+            }
+            Err(err) => return Err(CorvusError::from(err)),
+        }
         self.emit_audit_and_event(
             "agent_mail.mailbox.archived",
             "agent_mailbox",
@@ -297,16 +301,30 @@ impl ScopedAgentMail<'_> {
             return Err(mailbox_archived_error(&mailbox));
         }
 
+        let was_dormant = mailbox.status == AgentMailboxStatus::Dormant;
         let now = Utc::now();
         mailbox.last_heartbeat_at = now;
         mailbox.updated_at = now;
-        if mailbox.status == AgentMailboxStatus::Dormant {
+        if was_dormant {
             mailbox.status = AgentMailboxStatus::Active;
+            mailbox.lease_generation = mailbox.lease_generation.saturating_add(1);
         }
-        if let Some(branch) = git_branch {
+        if let Some(branch) = trim_non_empty(git_branch) {
             mailbox.git_branch = Some(branch);
         }
-        self.store().upsert_mailbox(&mailbox).await?;
+        self.upsert_non_archived_mailbox(&mailbox).await?;
+
+        if was_dormant {
+            self.emit_audit_and_event(
+                "agent_mail.mailbox.resumed",
+                "agent_mailbox",
+                &id_str,
+                Some("agent_mail:manage"),
+                mailbox_event_payload(&mailbox),
+                now,
+            )
+            .await?;
+        }
 
         let (unread_count, pending_ack_count, overdue_ack_count, interrupt_count, _) =
             self.store().summarize_inbox(id, now, 0).await?;
@@ -316,6 +334,39 @@ impl ScopedAgentMail<'_> {
             pending_ack_count,
             overdue_ack_count,
             interrupt_count,
+        })
+    }
+
+    /// Returns a read-only [`AgentResumeDigest`] status snapshot for an owned mailbox
+    /// without mutating delivery states or heartbeat timestamps.
+    pub async fn mailbox_status(
+        &self,
+        mailbox_id: AgentMailboxId,
+        recent_limit: u32,
+    ) -> Result<AgentResumeDigest, CorvusError> {
+        let id_str = mailbox_id.to_string();
+        self.require_workspace_cap(
+            PermissionSet::AGENT_MAIL_READ,
+            "agent_mail.mailbox.status",
+            "agent_mailbox",
+            Some(&id_str),
+        )
+        .await?;
+        let mailbox = self
+            .load_owned_mailbox(mailbox_id, "agent_mail.mailbox.status")
+            .await?;
+        let now = Utc::now();
+        let (unread_count, pending_ack_count, overdue_ack_count, interrupt_count, recent_unread) =
+            self.store()
+                .summarize_inbox(mailbox_id, now, recent_limit)
+                .await?;
+        Ok(AgentResumeDigest {
+            mailbox,
+            unread_count,
+            pending_ack_count,
+            overdue_ack_count,
+            interrupt_count,
+            recent_unread,
         })
     }
 
@@ -337,7 +388,7 @@ impl ScopedAgentMail<'_> {
             Some(handle),
         )
         .await?;
-        let normalized = normalize_handle(handle.trim().strip_prefix('@').unwrap_or(handle))?;
+        let normalized = normalize_handle(handle)?;
         self.store()
             .get_mailbox_by_handle(&normalized)
             .await?
@@ -407,7 +458,9 @@ impl ScopedAgentMail<'_> {
             if !seen.insert(member_id) {
                 continue;
             }
-            let mbx = self.load_mailbox(member_id).await?;
+            let mbx = self
+                .load_owned_mailbox(member_id, "agent_mail.channel.create")
+                .await?;
             if mbx.status == AgentMailboxStatus::Archived {
                 return Err(mailbox_archived_error(&mbx));
             }
@@ -558,26 +611,26 @@ fn apply_mailbox_updates(existing: &mut AgentMailbox, input: EnableMailboxInput)
     if let Some(display_name) = trim_non_empty(input.display_name) {
         existing.display_name = display_name;
     }
-    if input.machine_id.is_some() {
-        existing.machine_id = input.machine_id;
+    if let Some(machine_id) = trim_non_empty(input.machine_id) {
+        existing.machine_id = Some(machine_id);
     }
-    if input.workspace_root.is_some() {
-        existing.workspace_root = input.workspace_root;
+    if let Some(workspace_root) = trim_non_empty(input.workspace_root) {
+        existing.workspace_root = Some(workspace_root);
     }
-    if input.git_repo.is_some() {
-        existing.git_repo = input.git_repo;
+    if let Some(git_repo) = trim_non_empty(input.git_repo) {
+        existing.git_repo = Some(git_repo);
     }
-    if input.git_branch.is_some() {
-        existing.git_branch = input.git_branch;
+    if let Some(git_branch) = trim_non_empty(input.git_branch) {
+        existing.git_branch = Some(git_branch);
     }
-    if input.swarm_id.is_some() {
-        existing.swarm_id = input.swarm_id;
+    if let Some(swarm_id) = trim_non_empty(input.swarm_id) {
+        existing.swarm_id = Some(swarm_id);
     }
     if input.parent_mailbox_id.is_some() {
         existing.parent_mailbox_id = input.parent_mailbox_id;
     }
-    if input.role.is_some() {
-        existing.role = input.role;
+    if let Some(role) = trim_non_empty(input.role) {
+        existing.role = Some(role);
     }
     if !input.capabilities.is_empty() {
         existing.capabilities = normalize_string_list(input.capabilities);
@@ -588,10 +641,31 @@ fn apply_mailbox_updates(existing: &mut AgentMailbox, input: EnableMailboxInput)
     if let Some(ttl) = input.heartbeat_ttl_secs {
         existing.heartbeat_ttl_secs = ttl;
     }
-    if input.transcript_path.is_some() {
-        existing.transcript_path = input.transcript_path;
+    if let Some(transcript_path) = trim_non_empty(input.transcript_path) {
+        existing.transcript_path = Some(transcript_path);
     }
     if !input.metadata.is_null() {
         existing.metadata = input.metadata;
     }
+}
+
+fn validate_session_id(raw: &str) -> Result<String, CorvusError> {
+    if raw
+        .chars()
+        .any(|ch| ch.is_control() || core_model::spotlighting::is_invisible_or_control(ch))
+    {
+        return Err(CorvusError::Validation {
+            code: "agent_mailbox.invalid_session_id".to_owned(),
+            detail: "session_id must not contain control or invisible characters".to_owned(),
+        });
+    }
+    let trimmed = raw.trim();
+    let char_len = trimmed.chars().count();
+    if !(1..=MAX_SESSION_ID_CHARS).contains(&char_len) {
+        return Err(CorvusError::Validation {
+            code: "agent_mailbox.invalid_session_id".to_owned(),
+            detail: format!("session_id must be 1..={MAX_SESSION_ID_CHARS} characters"),
+        });
+    }
+    Ok(trimmed.to_owned())
 }

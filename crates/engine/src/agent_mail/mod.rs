@@ -9,6 +9,8 @@
 
 mod lifecycle;
 mod messaging;
+mod recipients;
+mod tasks;
 
 use std::collections::HashSet;
 
@@ -20,7 +22,7 @@ use core_model::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use storage_core::{AgentMailboxStore, StorageBundle};
+use storage_core::{AgentMailboxStore, StorageBundle, StorageError};
 
 use crate::audit::{AuditRecord, append_audit, emit_outbox_event, ensure_active_principal};
 use crate::guardrails::policy_denied_error;
@@ -29,8 +31,32 @@ use crate::workspace::ScopedWorkspace;
 /// Default heartbeat TTL applied to newly enabled agent mailboxes (5 minutes).
 pub const DEFAULT_HEARTBEAT_TTL_SECS: u64 = 300;
 
+/// Maximum permitted heartbeat TTL (30 days) for cross-backend SQLite/PostgreSQL parity.
+pub const MAX_HEARTBEAT_TTL_SECS: u64 = 30 * 24 * 60 * 60;
+
 /// Default number of recent unread items included in a [`core_model::AgentResumeDigest`].
 pub const DEFAULT_RESUME_RECENT_LIMIT: u32 = 10;
+
+/// Maximum single agent-plane blob size accepted by [`ScopedAgentMail::put_agent_blob`] (16 MiB).
+pub const MAX_AGENT_BLOB_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum combined `to` + `cc` recipient selectors allowed in a single agent message.
+pub const MAX_RECIPIENT_SELECTORS: usize = 64;
+
+/// Maximum content parts allowed in a single agent message.
+pub const MAX_MESSAGE_PARTS: usize = 32;
+
+/// Maximum deduplicated recipient mailboxes resolved for a single agent message.
+pub const MAX_RESOLVED_RECIPIENTS: usize = 256;
+
+/// Maximum Unicode scalar character count allowed for an agent message `subject`.
+pub const MAX_SUBJECT_CHARS: usize = 512;
+
+/// Maximum Unicode scalar character count allowed for an agent mailbox `session_id`.
+pub const MAX_SESSION_ID_CHARS: usize = 256;
+
+/// Maximum serialized JSON byte size allowed for an agent message `metadata` object (64 KiB).
+pub const MAX_METADATA_BYTES: usize = 65_536;
 
 pub(super) const MAX_IDENTIFIER_LEN: usize = 128;
 pub(super) const DYNAMIC_SELECTOR_LIMIT: u32 = 1_000;
@@ -187,7 +213,7 @@ impl<'a> ScopedAgentMail<'a> {
     }
 
     /// Checks active principal and `L1 Instance ∩ L4 Principal` capability mask.
-    async fn require_cap_mask(
+    pub(super) async fn require_cap_mask(
         &self,
         mask: PermissionSet,
         primary: PermissionSet,
@@ -400,6 +426,17 @@ impl<'a> ScopedAgentMail<'a> {
         Ok(mailbox)
     }
 
+    pub(super) async fn upsert_non_archived_mailbox(
+        &self,
+        mailbox: &AgentMailbox,
+    ) -> Result<(), CorvusError> {
+        match self.store().upsert_mailbox(mailbox).await {
+            Ok(()) => Ok(()),
+            Err(StorageError::PreconditionFailed { .. }) => Err(mailbox_archived_error(mailbox)),
+            Err(err) => Err(CorvusError::from(err)),
+        }
+    }
+
     pub(super) async fn load_channel(
         &self,
         id: AgentChannelId,
@@ -515,12 +552,19 @@ pub(super) fn delivery_event_payload(delivery: &AgentDelivery) -> Value {
     })
 }
 
-pub(super) fn normalize_handle(raw: &str) -> Result<String, CorvusError> {
-    normalize_identifier(raw, "agent_mailbox.invalid_handle", "handle")
+/// Validates and normalizes an agent mailbox handle (trimming whitespace, stripping a single
+/// optional leading `@`, lowercasing, and enforcing `[a-z0-9._-]` up to 128 bytes).
+pub fn normalize_handle(raw: &str) -> Result<String, CorvusError> {
+    let trimmed = raw.trim();
+    let stripped = trimmed.strip_prefix('@').unwrap_or(trimmed);
+    normalize_identifier(stripped, "agent_mailbox.invalid_handle", "handle")
 }
 
-pub(super) fn normalize_channel_slug(raw: &str) -> Result<String, CorvusError> {
-    let stripped = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
+/// Validates and normalizes an agent channel slug (trimming whitespace, stripping a single
+/// optional leading `#`, lowercasing, and enforcing `[a-z0-9._-]` up to 128 bytes).
+pub fn normalize_channel_slug(raw: &str) -> Result<String, CorvusError> {
+    let trimmed = raw.trim();
+    let stripped = trimmed.strip_prefix('#').unwrap_or(trimmed);
     normalize_identifier(stripped, "agent_channel.invalid_slug", "channel slug")
 }
 

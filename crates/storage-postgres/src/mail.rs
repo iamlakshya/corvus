@@ -420,6 +420,17 @@ impl MailStore for PostgresStorage {
         })
     }
 
+    async fn delete_thread(&self, id: ThreadId) -> StorageResult<bool> {
+        crate::delete_by_uuid(
+            &self.pool,
+            "DELETE FROM threads WHERE id = $1",
+            id.as_uuid(),
+            "thread",
+            id,
+        )
+        .await
+    }
+
     async fn upsert_message(&self, message: &Message) -> StorageResult<()> {
         mail_messages::upsert_message(&self.pool, message).await
     }

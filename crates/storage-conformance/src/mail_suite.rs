@@ -457,6 +457,45 @@ async fn test_threads_messages_and_bodies(
         None
     );
 
+    // P1-7: delete_thread removes empty/orphaned thread summaries cleanly.
+    let ephemeral_ts = ts(1_735_003_500);
+    let ephemeral_thread = Thread {
+        id: ThreadId::new_v7(),
+        account_id,
+        subject: Some("Ephemeral".to_owned()),
+        normalized_subject: "ephemeral".to_owned(),
+        message_ids: Vec::new(),
+        draft_ids: Vec::new(),
+        participants: Vec::new(),
+        container_ids: vec![inbox_id],
+        keywords: Vec::new(),
+        snippet: None,
+        message_count: 0,
+        unread_count: 0,
+        has_attachments: false,
+        first_message_at: ephemeral_ts,
+        last_message_at: ephemeral_ts,
+    };
+    must(
+        bundle.mail.upsert_thread(&ephemeral_thread).await,
+        "upsert ephemeral thread",
+    );
+    assert!(must(
+        bundle.mail.delete_thread(ephemeral_thread.id).await,
+        "delete_thread"
+    ));
+    assert!(!must(
+        bundle.mail.delete_thread(ephemeral_thread.id).await,
+        "delete_thread idempotent"
+    ));
+    assert_eq!(
+        must(
+            bundle.mail.get_thread(ephemeral_thread.id).await,
+            "get deleted thread"
+        ),
+        None
+    );
+
     msg1_id
 }
 

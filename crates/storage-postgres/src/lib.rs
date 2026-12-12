@@ -59,8 +59,11 @@ pub const INITIAL_MIGRATION_SQL: &str = include_str!("../migrations/0001_initial
 /// Raw SQL text of the agent mailbox schema migration (useful for inspection and unit validation).
 pub const AGENT_MAILBOX_MIGRATION_SQL: &str = include_str!("../migrations/0002_agent_mailbox.sql");
 
+/// Raw SQL text of the isolated agent-plane blob ownership migration.
+pub const AGENT_BLOBS_MIGRATION_SQL: &str = include_str!("../migrations/0003_agent_blobs.sql");
+
 /// Current schema version applied by [`MIGRATOR`].
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// Connection pool tuning parameters for [`PostgresStorage`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -369,8 +372,8 @@ mod tests {
     }
 
     #[test]
-    fn migrator_includes_agent_mailbox_version_2_schema() {
-        assert_eq!(SCHEMA_VERSION, 2);
+    fn migrator_includes_agent_mailbox_and_agent_blobs_migrations() {
+        assert_eq!(SCHEMA_VERSION, 3);
         let migration_v2 = MIGRATOR
             .migrations
             .iter()
@@ -388,6 +391,17 @@ mod tests {
         assert!(AGENT_MAILBOX_MIGRATION_SQL.contains("WHERE idempotency_key IS NOT NULL"));
         assert!(
             AGENT_MAILBOX_MIGRATION_SQL.contains("CREATE TABLE IF NOT EXISTS agent_deliveries")
+        );
+
+        let migration_v3 = MIGRATOR
+            .migrations
+            .iter()
+            .find(|m| m.version == 3)
+            .expect("migration version 3 must be embedded");
+        assert_eq!(migration_v3.description, "agent blobs");
+        assert!(AGENT_BLOBS_MIGRATION_SQL.contains("CREATE TABLE IF NOT EXISTS agent_blobs"));
+        assert!(
+            AGENT_BLOBS_MIGRATION_SQL.contains("PRIMARY KEY (blob_sha256, owner_principal_id)")
         );
     }
 

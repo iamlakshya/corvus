@@ -26,7 +26,8 @@ pub mod workflows;
 
 pub use accounts::AccountAndPrincipalStore;
 pub use agent_mail::{
-    AgentInboxFilter, AgentMailboxFilter, AgentMailboxStore, UnavailableAgentMailboxStore,
+    AgentBlobRecord, AgentInboxFilter, AgentMailboxFilter, AgentMailboxStore,
+    UnavailableAgentMailboxStore,
 };
 pub use calendar::CalendarStore;
 pub use cas_vault::{

@@ -19,8 +19,10 @@ pub mod workspace;
 
 pub use agent_mail::{
     AgentThreadDetail, CreateChannelInput, DEFAULT_HEARTBEAT_TTL_SECS, DEFAULT_RESUME_RECENT_LIMIT,
-    EnableMailboxInput, HeartbeatResult, ScopedAgentMail, SendAgentMessageInput,
-    SendAgentMessageResult, sweep_agent_mail_maintenance,
+    EnableMailboxInput, HeartbeatResult, MAX_AGENT_BLOB_BYTES, MAX_HEARTBEAT_TTL_SECS,
+    MAX_MESSAGE_PARTS, MAX_METADATA_BYTES, MAX_RECIPIENT_SELECTORS, MAX_RESOLVED_RECIPIENTS,
+    MAX_SESSION_ID_CHARS, MAX_SUBJECT_CHARS, ScopedAgentMail, SendAgentMessageInput,
+    SendAgentMessageResult, normalize_channel_slug, normalize_handle, sweep_agent_mail_maintenance,
 };
 pub use drivers::{
     AccountDrivers, BoxAsyncRead, CalendarCapabilities, CalendarDriver, ContactsCapabilities,

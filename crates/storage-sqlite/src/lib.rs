@@ -37,7 +37,7 @@ mod workflows;
 pub use cas_vault::{DEFAULT_MAX_BLOB_BYTES, SqliteBlobCasStore, VaultAdapter};
 
 /// Current forward-only schema version embedded in `migrations/`.
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 

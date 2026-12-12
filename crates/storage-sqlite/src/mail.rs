@@ -186,6 +186,15 @@ impl MailStore for SqliteStorage {
         )
     }
 
+    async fn delete_thread(&self, id: ThreadId) -> StorageResult<bool> {
+        delete_by_key(
+            &self.pool,
+            "DELETE FROM threads WHERE id = ?1",
+            &id.to_string(),
+        )
+        .await
+    }
+
     async fn upsert_message(&self, message: &Message) -> StorageResult<()> {
         let mut tx = begin_immediate(&self.pool).await?;
         let msg_id = message.id.to_string();

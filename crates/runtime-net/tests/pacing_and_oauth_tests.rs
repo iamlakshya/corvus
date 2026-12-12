@@ -15,9 +15,10 @@ use tokio::time::Instant as TokioInstant;
 use runtime_net::{
     AuthorizationUrlParams, CircuitBreaker, CircuitBreakerConfig, CircuitState, NetError,
     OAuthTokenGrant, QuotaBucket, QuotaBucketConfig, RetryWaitSource, TokenBroker,
-    TokenRefreshBackend, build_authorization_url, build_xoauth2_initial_response,
-    compute_pkce_s256_challenge, compute_rate_limit_backoff_with_jitter_unit, generate_oauth_state,
-    generate_oidc_nonce, generate_pkce_s256, parse_callback_url, parse_granted_scopes,
+    TokenRefreshBackend, build_authorization_url, build_authorization_url_with_policy,
+    build_xoauth2_initial_response, compute_pkce_s256_challenge,
+    compute_rate_limit_backoff_with_jitter_unit, generate_oauth_state, generate_oidc_nonce,
+    generate_pkce_s256, parse_callback_url, parse_granted_scopes,
     parse_retry_after_with_jitter_unit,
 };
 
@@ -216,6 +217,72 @@ fn pkce_s256_and_authorization_url_builder() {
         pairs.get("include_granted_scopes").map(String::as_str),
         Some("true")
     );
+
+    // P0-5: Non-HTTPS authorization endpoints MUST be rejected by default.
+    for bad_endpoint in [
+        "http://accounts.google.com/o/oauth2/v2/auth",
+        "http://127.0.0.1:8080/oauth/authorize",
+        "javascript:alert(1)",
+        "file:///etc/passwd",
+        "ftp://example.com/auth",
+    ] {
+        let err = build_authorization_url(&AuthorizationUrlParams {
+            authorization_endpoint: bad_endpoint,
+            client_id: "client-123",
+            redirect_uri: "http://127.0.0.1:8765/callback",
+            scopes: &["openid"],
+            state: &state,
+            nonce: None,
+            pkce_challenge: &pkce.challenge,
+            login_hint: None,
+            prompt: None,
+            include_granted_scopes: None,
+            access_type: None,
+        })
+        .expect_err("non-HTTPS authorization endpoint must be rejected");
+        assert!(matches!(err, NetError::InvalidUrl(_)));
+    }
+
+    // Explicit allow_http policy allows http:// for loopback mocks, but still rejects non-HTTP schemes.
+    let loopback = build_authorization_url_with_policy(
+        &AuthorizationUrlParams {
+            authorization_endpoint: "http://127.0.0.1:8080/oauth/authorize",
+            client_id: "client-123",
+            redirect_uri: "http://127.0.0.1:8765/callback",
+            scopes: &["openid"],
+            state: &state,
+            nonce: None,
+            pkce_challenge: &pkce.challenge,
+            login_hint: None,
+            prompt: None,
+            include_granted_scopes: None,
+            access_type: None,
+        },
+        true,
+    )
+    .expect("http allowed when explicitly opted in");
+    assert_eq!(loopback.scheme(), "http");
+
+    for non_http in ["javascript:alert(1)", "file:///etc/passwd"] {
+        let err = build_authorization_url_with_policy(
+            &AuthorizationUrlParams {
+                authorization_endpoint: non_http,
+                client_id: "client-123",
+                redirect_uri: "http://127.0.0.1:8765/callback",
+                scopes: &["openid"],
+                state: &state,
+                nonce: None,
+                pkce_challenge: &pkce.challenge,
+                login_hint: None,
+                prompt: None,
+                include_granted_scopes: None,
+                access_type: None,
+            },
+            true,
+        )
+        .expect_err("non-HTTP scheme must always be rejected");
+        assert!(matches!(err, NetError::InvalidUrl(_)));
+    }
 }
 
 #[test]

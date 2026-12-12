@@ -219,6 +219,10 @@ impl MailStore for InMemoryStorage {
         Ok(Page::new(items, None, Some(len)))
     }
 
+    async fn delete_thread(&self, id: ThreadId) -> StorageResult<bool> {
+        Ok(self.state.lock().unwrap().threads.remove(&id).is_some())
+    }
+
     async fn upsert_message(&self, message: &Message) -> StorageResult<()> {
         self.state
             .lock()
