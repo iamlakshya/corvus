@@ -26,6 +26,7 @@ use storage_core::{
     WebhookDeliveryOutcome, WebhookSubscription, WorkflowAndLeaseStore,
 };
 
+use super::in_memory_agent_mail::AgentMailState;
 use super::in_memory_search::{EmbeddingDoc, LexicalDoc};
 use super::in_memory_stubs::StubAuxiliaryStores;
 
@@ -72,6 +73,8 @@ pub(super) struct State {
     pub lexical_index: HashMap<MessageId, LexicalDoc>,
     pub embeddings: HashMap<(MessageId, String), EmbeddingDoc>,
     pub saved_searches: HashMap<String, core_model::SavedSearch>,
+
+    pub agent_mail: AgentMailState,
 }
 
 #[derive(Clone, Default)]
@@ -98,7 +101,8 @@ impl InMemoryStorage {
             workflows: Arc::clone(&shared) as Arc<dyn WorkflowAndLeaseStore>,
             outbox: Arc::clone(&shared) as Arc<dyn EventOutboxStore>,
             vault: stubs as Arc<dyn storage_core::SecretVaultStore>,
-            blobs: shared as Arc<dyn BlobCasStore>,
+            blobs: Arc::clone(&shared) as Arc<dyn BlobCasStore>,
+            agent_mail: shared as Arc<dyn storage_core::AgentMailboxStore>,
         }
     }
 }

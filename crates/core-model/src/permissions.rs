@@ -9,7 +9,7 @@ use crate::guardrails::GuardrailConfig;
 use crate::ids::{AccountId, ApprovalId, AuditId, ContainerId, DraftId, PrincipalId};
 
 bitflags! {
-    /// 26-capability `u128` permission bitmask evaluated across all four policy layers.
+    /// 31-capability `u128` permission bitmask evaluated across all four policy layers.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
     #[serde(transparent)]
     pub struct PermissionSet: u128 {
@@ -50,11 +50,18 @@ bitflags! {
         const WEBHOOKS_MANAGE       = 1 << 23;
         const WEBHOOKS_CONTEXT      = 1 << 24;
         const ADMIN                 = 1 << 25;
+
+        // Agent Mail (5)
+        const AGENT_MAIL_READ       = 1 << 26;
+        const AGENT_MAIL_SEND       = 1 << 27;
+        const AGENT_MAIL_MANAGE     = 1 << 28;
+        const AGENT_MAIL_DISCOVER   = 1 << 29;
+        const AGENT_MAIL_ADMIN      = 1 << 30;
     }
 }
 
 impl PermissionSet {
-    /// All read-only capabilities across every domain.
+    /// All read-only capabilities across every human-plane domain.
     pub const ALL_READ: Self = Self::MAIL_READ
         .union(Self::CALENDAR_READ)
         .union(Self::CONTACTS_READ)
@@ -62,13 +69,30 @@ impl PermissionSet {
         .union(Self::RULES_READ)
         .union(Self::EVENTS_READ);
 
+    /// Alias for [`Self::ALL_READ`] explicitly naming human-plane read access.
+    pub const HUMAN_PLANE_READ: Self = Self::ALL_READ;
+
     /// Standard non-destructive mail triage capabilities.
     pub const MAIL_TRIAGE: Self = Self::MAIL_MARK
         .union(Self::MAIL_MOVE)
         .union(Self::MAIL_LABEL)
         .union(Self::MAIL_TRASH);
 
-    /// Canonical registry of all 26 capabilities and their scope names.
+    /// Standard agent-to-agent mail capabilities (excluding [`Self::AGENT_MAIL_ADMIN`]).
+    pub const AGENT_MAIL_STANDARD: Self = Self::AGENT_MAIL_READ
+        .union(Self::AGENT_MAIL_SEND)
+        .union(Self::AGENT_MAIL_MANAGE)
+        .union(Self::AGENT_MAIL_DISCOVER);
+
+    /// All agent-to-agent mail capabilities including [`Self::AGENT_MAIL_ADMIN`].
+    pub const AGENT_MAIL_ALL: Self = Self::AGENT_MAIL_STANDARD.union(Self::AGENT_MAIL_ADMIN);
+
+    /// All non-admin human-plane capabilities (excluding agent mail and [`Self::ADMIN`]).
+    pub const HUMAN_PLANE_ALL: Self = Self::all()
+        .difference(Self::AGENT_MAIL_ALL)
+        .difference(Self::ADMIN);
+
+    /// Canonical registry of all 31 capabilities and their scope names.
     pub const CAPABILITY_NAMES: &[(Self, &'static str)] = &[
         (Self::MAIL_READ, "mail:read"),
         (Self::MAIL_MARK, "mail:mark"),
@@ -96,6 +120,11 @@ impl PermissionSet {
         (Self::WEBHOOKS_MANAGE, "webhooks:manage"),
         (Self::WEBHOOKS_CONTEXT, "webhooks:write:context"),
         (Self::ADMIN, "admin"),
+        (Self::AGENT_MAIL_READ, "agent_mail:read"),
+        (Self::AGENT_MAIL_SEND, "agent_mail:send"),
+        (Self::AGENT_MAIL_MANAGE, "agent_mail:manage"),
+        (Self::AGENT_MAIL_DISCOVER, "agent_mail:discover"),
+        (Self::AGENT_MAIL_ADMIN, "agent_mail:admin"),
     ];
 
     /// Returns the canonical human-readable scope name for a single capability bit.
@@ -142,6 +171,7 @@ pub enum PermissionPreset {
     TriageAndDraft,
     TriageOnly,
     ReadOnly,
+    AgentMailOnly,
     Custom,
 }
 
@@ -154,7 +184,8 @@ impl PermissionPreset {
             Self::Standard => PermissionSet::all()
                 .difference(PermissionSet::MAIL_PURGE)
                 .difference(PermissionSet::SIEVE_RAW)
-                .difference(PermissionSet::ADMIN),
+                .difference(PermissionSet::ADMIN)
+                .difference(PermissionSet::AGENT_MAIL_ADMIN),
             Self::TriageAndDraft => PermissionSet::ALL_READ
                 .union(PermissionSet::MAIL_TRIAGE)
                 .union(PermissionSet::MAIL_DRAFT_OWN)
@@ -164,6 +195,7 @@ impl PermissionPreset {
                 .union(PermissionSet::MAIL_MOVE)
                 .union(PermissionSet::MAIL_LABEL),
             Self::ReadOnly => PermissionSet::ALL_READ,
+            Self::AgentMailOnly => PermissionSet::AGENT_MAIL_STANDARD,
             Self::Custom => PermissionSet::empty(),
         }
     }
@@ -495,18 +527,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn permission_set_has_26_distinct_capabilities() {
+    fn permission_set_has_31_distinct_capabilities() {
         let all = PermissionSet::all();
-        assert_eq!(all.bits().count_ones(), 26);
+        assert_eq!(all.bits().count_ones(), 31);
 
         let mut names = BTreeSet::new();
-        for bit in 0..26u32 {
+        for bit in 0..31u32 {
             let flag = PermissionSet::from_bits(1u128 << bit).unwrap();
             let name = flag.single_capability_name().unwrap();
             assert_eq!(PermissionSet::from_capability_name(name), Some(flag));
             assert!(names.insert(name), "duplicate capability name {name}");
         }
-        assert_eq!(names.len(), 26);
+        assert_eq!(names.len(), 31);
         assert_eq!(PermissionSet::from_capability_name("unknown:cap"), None);
         assert_eq!(
             (PermissionSet::MAIL_READ | PermissionSet::MAIL_SEND).capability_names(),
@@ -522,19 +554,41 @@ mod tests {
         assert!(std.contains(PermissionSet::MAIL_SEND));
         assert!(std.contains(PermissionSet::CALENDAR_WRITE));
         assert!(std.contains(PermissionSet::AI_USE));
+        assert!(std.contains(PermissionSet::AGENT_MAIL_STANDARD));
         assert!(!std.contains(PermissionSet::MAIL_PURGE));
         assert!(!std.contains(PermissionSet::SIEVE_RAW));
         assert!(!std.contains(PermissionSet::ADMIN));
+        assert!(!std.contains(PermissionSet::AGENT_MAIL_ADMIN));
 
         let full = PermissionPreset::Full.permissions();
         assert!(full.contains(PermissionSet::MAIL_PURGE));
         assert!(full.contains(PermissionSet::SIEVE_RAW));
         assert!(full.contains(PermissionSet::ADMIN));
+        assert!(full.contains(PermissionSet::AGENT_MAIL_ADMIN));
 
         let ro = PermissionPreset::ReadOnly.permissions();
         assert!(ro.contains(PermissionSet::MAIL_READ));
         assert!(!ro.contains(PermissionSet::MAIL_MARK));
         assert!(!ro.contains(PermissionSet::MAIL_SEND));
+    }
+
+    #[test]
+    fn agent_mail_only_preset_has_zero_human_plane_bits() {
+        let agent_only = PermissionPreset::AgentMailOnly.permissions();
+        assert_eq!(agent_only, PermissionSet::AGENT_MAIL_STANDARD);
+        assert!(agent_only.intersection(PermissionSet::ALL_READ).is_empty());
+        assert!(
+            agent_only
+                .intersection(PermissionSet::HUMAN_PLANE_READ)
+                .is_empty()
+        );
+        assert!(
+            agent_only
+                .intersection(PermissionSet::HUMAN_PLANE_ALL)
+                .is_empty()
+        );
+        assert!(!agent_only.contains(PermissionSet::ADMIN));
+        assert!(!agent_only.contains(PermissionSet::AGENT_MAIL_ADMIN));
     }
 
     #[test]

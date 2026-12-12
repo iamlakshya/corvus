@@ -6,6 +6,7 @@
 //! `mime_context`, and the five coarse domain-slice driver traits behind
 //! [`ScopedWorkspace`] and the unforgeable [`VerifiedOutbound<T>`] witness.
 
+pub mod agent_mail;
 mod audit;
 pub mod drivers;
 pub mod guardrails;
@@ -16,6 +17,11 @@ pub mod threading;
 pub mod workflows;
 pub mod workspace;
 
+pub use agent_mail::{
+    AgentThreadDetail, CreateChannelInput, DEFAULT_HEARTBEAT_TTL_SECS, DEFAULT_RESUME_RECENT_LIMIT,
+    EnableMailboxInput, HeartbeatResult, ScopedAgentMail, SendAgentMessageInput,
+    SendAgentMessageResult, sweep_agent_mail_maintenance,
+};
 pub use drivers::{
     AccountDrivers, BoxAsyncRead, CalendarCapabilities, CalendarDriver, ContactsCapabilities,
     ContactsDriver, ContainerCreateInput, ContainerUpdateInput, DraftUploadResult, DriverCtx,

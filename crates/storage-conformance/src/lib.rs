@@ -5,7 +5,8 @@
 //!
 //! Every storage adapter MUST pass [`run_full_conformance_suite`] cleanly to prove
 //! identical behavioral semantics across accounts, mail, hybrid RRF search, PIM/files,
-//! fenced leases/automations, monotonic event outbox/webhooks, secret vault, and CAS.
+//! fenced leases/automations, monotonic event outbox/webhooks, secret vault, CAS,
+//! and Corvus Agent Mail.
 
 use std::fmt::Debug;
 
@@ -16,6 +17,7 @@ use core_model::{
 use storage_core::StorageBundle;
 
 pub mod accounts_suite;
+pub mod agent_mail_suite;
 pub mod cas_vault_suite;
 pub mod mail_suite;
 pub mod pim_files_suite;
@@ -30,6 +32,7 @@ pub async fn run_full_conformance_suite(bundle: &StorageBundle) {
     pim_files_suite::run_pim_files_suite(bundle).await;
     workflows_outbox_suite::run_workflows_outbox_suite(bundle).await;
     cas_vault_suite::run_cas_vault_suite(bundle).await;
+    agent_mail_suite::run_agent_mail_suite(bundle).await;
 }
 
 pub(crate) fn must<T, E: Debug>(res: Result<T, E>, ctx: &str) -> T {

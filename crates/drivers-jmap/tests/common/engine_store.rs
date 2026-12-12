@@ -55,6 +55,7 @@ impl TestMemStore {
             outbox: Arc::clone(&arc) as Arc<dyn EventOutboxStore>,
             vault: Arc::clone(&arc) as Arc<dyn SecretVaultStore>,
             blobs: arc as Arc<dyn BlobCasStore>,
+            agent_mail: Arc::new(storage_core::UnavailableAgentMailboxStore),
         }
     }
 }

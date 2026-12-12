@@ -2,7 +2,7 @@
 
 //! Zero-daemon embedded SQLite storage adapter for Corvus.
 //!
-//! Implements all 10 [`storage_core`] storage traits over a single unified WAL-mode
+//! Implements all 11 [`storage_core`] storage traits over a single unified WAL-mode
 //! SQLite database (`FTS5`, cosine vector RRF `K = 60`, atomic fenced leases & jobs,
 //! monotonic outbox, and `blob-cas` vault/CAS integration).
 
@@ -19,6 +19,7 @@ use tokio::sync::broadcast;
 
 mod accounts;
 mod accounts_audit;
+mod agent_mail;
 mod calendar;
 mod cas_vault;
 mod codec;
@@ -36,7 +37,7 @@ mod workflows;
 pub use cas_vault::{DEFAULT_MAX_BLOB_BYTES, SqliteBlobCasStore, VaultAdapter};
 
 /// Current forward-only schema version embedded in `migrations/`.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
@@ -132,7 +133,7 @@ impl SqliteStorage {
         self.outbox_seq_tx.subscribe()
     }
 
-    /// Wires all 10 `storage-core` storage traits into a [`StorageBundle`].
+    /// Wires all 11 `storage-core` storage traits into a [`StorageBundle`].
     #[must_use]
     pub fn into_bundle(
         &self,
@@ -149,13 +150,14 @@ impl SqliteStorage {
             contacts: shared.clone(),
             files: shared.clone(),
             workflows: shared.clone(),
-            outbox: shared,
+            outbox: shared.clone(),
             vault: Arc::new(VaultAdapter::new(vault)),
             blobs: Arc::new(SqliteBlobCasStore::new(
                 self.pool.clone(),
                 cas_backend,
                 DEFAULT_MAX_BLOB_BYTES,
             )),
+            agent_mail: shared,
         }
     }
 }

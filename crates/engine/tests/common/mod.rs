@@ -2,6 +2,7 @@
 #![allow(dead_code)]
 
 pub mod fake_driver;
+pub mod in_memory_agent_mail;
 pub mod in_memory_mail;
 pub mod in_memory_search;
 pub mod in_memory_storage;

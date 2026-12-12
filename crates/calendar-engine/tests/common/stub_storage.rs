@@ -65,6 +65,7 @@ impl InMemoryCalendarTestStorage {
             outbox: Arc::clone(self) as Arc<dyn EventOutboxStore>,
             vault: Arc::clone(&self.aux) as Arc<dyn storage_core::SecretVaultStore>,
             blobs: Arc::clone(self) as Arc<dyn BlobCasStore>,
+            agent_mail: Arc::new(storage_core::UnavailableAgentMailboxStore),
         }
     }
 

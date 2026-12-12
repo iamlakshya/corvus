@@ -52,6 +52,9 @@ pub enum CorvusError {
     #[error("conflict ({code}): {detail}")]
     Conflict { code: String, detail: String },
 
+    #[error("resource gone ({code}): {detail}")]
+    Gone { code: String, detail: String },
+
     #[error("validation error ({code}): {detail}")]
     Validation { code: String, detail: String },
 
@@ -111,6 +114,18 @@ impl CorvusError {
                 violated_layer: None,
                 required_capability: None,
                 remediation: Some("Reload the latest state and retry the operation.".to_owned()),
+            },
+            Self::Gone { code, detail } => ProblemDetailSpec {
+                status: 410,
+                code: code.clone(),
+                title: "Resource Gone".to_owned(),
+                detail: detail.clone(),
+                violated_layer: None,
+                required_capability: None,
+                remediation: Some(
+                    "The target resource is permanently archived and no longer accepts operations."
+                        .to_owned(),
+                ),
             },
             Self::Validation { code, detail } => ProblemDetailSpec {
                 status: 422,
@@ -210,5 +225,14 @@ mod tests {
             limited.remediation.as_deref(),
             Some("Retry after 30 seconds.")
         );
+
+        let gone = CorvusError::Gone {
+            code: "agent_mailbox.archived".to_owned(),
+            detail: "mailbox 'worker-1' is permanently archived".to_owned(),
+        }
+        .to_problem_detail();
+        assert_eq!(gone.status, 410);
+        assert_eq!(gone.code, "agent_mailbox.archived");
+        assert_eq!(gone.title, "Resource Gone");
     }
 }

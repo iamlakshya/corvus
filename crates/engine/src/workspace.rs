@@ -16,6 +16,7 @@ use runtime_net::EndpointRuntime;
 use serde::{Deserialize, Serialize};
 use storage_core::StorageBundle;
 
+use crate::agent_mail::ScopedAgentMail;
 use crate::audit::{emit_outbox_event, ensure_active_principal};
 use crate::drivers::{
     CalendarCapabilities, ContactsCapabilities, DriverRegistry, FilesCapabilities,
@@ -336,6 +337,12 @@ impl ScopedWorkspace {
     pub fn search(&self) -> ScopedSearch<'_> {
         ScopedSearch::new(self)
     }
+
+    /// Opens the Corvus Agent Mail coordination handle bound to this workspace.
+    #[must_use]
+    pub fn agent_mail(&self) -> ScopedAgentMail<'_> {
+        ScopedAgentMail::new(self)
+    }
 }
 
 /// Workspace-scoped handle for listing and administering accounts and profiles.
@@ -350,7 +357,7 @@ impl ScopedAccounts {
         &self,
         profile_id: Option<ProfileId>,
     ) -> Result<Vec<ConnectedAccount>, CorvusError> {
-        ensure_active_principal(&self.principal)?;
+        self.require_human_plane_read()?;
         let all = self
             .engine
             .storage()
@@ -367,7 +374,7 @@ impl ScopedAccounts {
         &self,
         account_id: AccountId,
     ) -> Result<ConnectedAccount, CorvusError> {
-        ensure_active_principal(&self.principal)?;
+        self.require_human_plane_read()?;
         if !self.principal.scope.is_account_visible(account_id) {
             return Err(CorvusError::NotFound {
                 resource: "account",
@@ -419,7 +426,7 @@ impl ScopedAccounts {
     }
 
     pub async fn list_profiles(&self) -> Result<Vec<Profile>, CorvusError> {
-        ensure_active_principal(&self.principal)?;
+        self.require_human_plane_read()?;
         let all_profiles = self.engine.storage().accounts.list_profiles().await?;
         let is_account_restricted = self.principal.scope.allowed_accounts.is_some()
             || !self.principal.scope.denied_accounts.is_empty();
@@ -448,6 +455,40 @@ impl ScopedAccounts {
             .accounts
             .upsert_profile(profile)
             .await?;
+        Ok(())
+    }
+
+    fn require_human_plane_read(&self) -> Result<(), CorvusError> {
+        ensure_active_principal(&self.principal)?;
+        let human_gate = PermissionSet::HUMAN_PLANE_READ | PermissionSet::ADMIN;
+        let l1 = self.engine.instance_policy().resolve();
+        if l1.intersection(human_gate).is_empty() {
+            return Err(CorvusError::PolicyDenied {
+                layer: PolicyLayerKind::Instance,
+                code: "policy.human_plane_denied".to_owned(),
+                required_capability: Some("mail:read".to_owned()),
+                detail: "human-plane account access is not enabled at the instance layer"
+                    .to_owned(),
+                remediation: Some(
+                    "Enable a human-plane read capability (such as mail:read) or admin on the instance policy."
+                        .to_owned(),
+                ),
+            });
+        }
+        let l4 = self.principal.policy.resolve();
+        if (l1 & l4).intersection(human_gate).is_empty() {
+            return Err(CorvusError::PolicyDenied {
+                layer: PolicyLayerKind::Principal,
+                code: "policy.human_plane_denied".to_owned(),
+                required_capability: Some("mail:read".to_owned()),
+                detail: "caller principal lacks human-plane read capability to access human accounts or profiles"
+                    .to_owned(),
+                remediation: Some(
+                    "Grant a human-plane read capability (such as mail:read) or admin on the caller principal."
+                        .to_owned(),
+                ),
+            });
+        }
         Ok(())
     }
 
@@ -632,14 +673,18 @@ impl ScopedAudit {
     }
 
     fn is_audit_visible(&self, entry: &AuditEntry) -> bool {
+        let eff = self.engine.instance_policy().resolve() & self.principal.policy.resolve();
+        if entry.operation.starts_with("agent_mail.") {
+            return entry.principal_id == self.principal.id
+                || eff.contains(PermissionSet::AGENT_MAIL_ADMIN);
+        }
         match entry.account_id {
-            Some(acc_id) => self.principal.scope.is_account_visible(acc_id),
-            None => {
-                entry.principal_id == self.principal.id
-                    || self.engine.is_effective_admin(&self.principal)
-                    || (self.principal.scope.allowed_accounts.is_none()
-                        && self.principal.scope.denied_accounts.is_empty())
+            Some(acc_id) => {
+                !eff.intersection(PermissionSet::HUMAN_PLANE_READ | PermissionSet::ADMIN)
+                    .is_empty()
+                    && self.principal.scope.is_account_visible(acc_id)
             }
+            None => entry.principal_id == self.principal.id || eff.contains(PermissionSet::ADMIN),
         }
     }
 
