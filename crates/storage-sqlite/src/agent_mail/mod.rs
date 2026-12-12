@@ -148,12 +148,15 @@ impl AgentMailboxStore for SqliteStorage {
         messages::list_deliveries_for_message(&self.pool, message_id).await
     }
 
-    async fn list_inbox(&self, filter: &AgentInboxFilter) -> StorageResult<Vec<AgentInboxItem>> {
-        messages::list_inbox(&self.pool, filter).await
+    async fn list_deliveries_for_messages(
+        &self,
+        message_ids: &[AgentMessageId],
+    ) -> StorageResult<Vec<AgentDelivery>> {
+        messages::list_deliveries_for_messages(&self.pool, message_ids).await
     }
 
-    async fn update_delivery_state(&self, delivery: &AgentDelivery) -> StorageResult<()> {
-        messages::update_delivery_state(&self.pool, delivery).await
+    async fn list_inbox(&self, filter: &AgentInboxFilter) -> StorageResult<Vec<AgentInboxItem>> {
+        messages::list_inbox(&self.pool, filter).await
     }
 
     async fn transition_delivery_state(

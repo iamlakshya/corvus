@@ -7,7 +7,9 @@ use std::collections::{HashMap, HashSet};
 use base64::Engine;
 use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
 use bytes::Bytes;
-use core_model::{AccountId, Container, ContainerId, ContainerKind, StandardContainerRole};
+use core_model::{
+    AccountId, Container, ContainerId, ContainerKind, StandardContainerRole, ThreadId,
+};
 use engine::{
     BoxAsyncRead, ContainerCreateInput, ContainerUpdateInput, DriverCtx, DriverError, DriverResult,
     SyncBatch,
@@ -20,6 +22,7 @@ use tracing::{debug, warn};
 use crate::common::{
     bytes_to_async_read, deterministic_container_id, encode_path_segment, require_non_empty_segment,
 };
+use crate::gmail::ingest::MessageFetchOutcome;
 use crate::gmail::{GmailClient, GmailQuotaCost, GmailRequest};
 
 pub use super::history::{
@@ -451,6 +454,7 @@ async fn run_full_reconcile<B: TokenRefreshBackend>(
         .await?;
 
     let mut seen_ids = HashSet::with_capacity(list_resp.messages.len());
+    let mut dirty_threads = HashSet::new();
     let mut upserted_count = 0usize;
     let mut deleted_count = 0usize;
 
@@ -459,18 +463,14 @@ async fn run_full_reconcile<B: TokenRefreshBackend>(
         if id.is_empty() || !seen_ids.insert(id.to_owned()) {
             continue;
         }
-        let outcome = if let Some(store) = storage {
-            match super::ingest::ingest_gmail_message(client, ctx, store, id).await? {
-                super::ingest::IngestOutcome::Upserted => FetchOutcome::Present,
-                super::ingest::IngestOutcome::Vanished404 => FetchOutcome::Vanished404,
-            }
-        } else {
-            fetch_message_metadata_tolerant(client, ctx, id).await?
-        };
-        match outcome {
-            FetchOutcome::Present => upserted_count = upserted_count.saturating_add(1),
-            FetchOutcome::Vanished404 => deleted_count = deleted_count.saturating_add(1),
+        match fetch_or_ingest_message(client, ctx, storage, id, &mut dirty_threads).await? {
+            MessageFetchOutcome::Present(_) => upserted_count = upserted_count.saturating_add(1),
+            MessageFetchOutcome::Vanished404(_) => deleted_count = deleted_count.saturating_add(1),
         }
+    }
+
+    if let Some(store) = storage {
+        super::ingest::rebuild_dirty_threads(store, ctx.account_id, &dirty_threads).await?;
     }
 
     let next_token = list_resp.next_page_token.filter(|t| !t.trim().is_empty());
@@ -581,31 +581,32 @@ async fn run_incremental_history<B: TokenRefreshBackend>(
         "coalesced Gmail history delta"
     );
 
+    let mut dirty_threads = HashSet::new();
     let mut upserted_count = 0usize;
     let mut deleted_count = delta.delete_ids.len();
 
     if let Some(store) = storage {
         for deleted_id in &delta.delete_ids {
-            super::ingest::delete_gmail_message(store, ctx.account_id, deleted_id).await?;
+            if let Some(tid) =
+                super::ingest::delete_gmail_message(store, ctx.account_id, deleted_id).await?
+            {
+                dirty_threads.insert(tid);
+            }
         }
     }
 
     for msg_id in &delta.fetch_ids {
-        let outcome = if let Some(store) = storage {
-            match super::ingest::ingest_gmail_message(client, ctx, store, msg_id).await? {
-                super::ingest::IngestOutcome::Upserted => FetchOutcome::Present,
-                super::ingest::IngestOutcome::Vanished404 => FetchOutcome::Vanished404,
-            }
-        } else {
-            fetch_message_metadata_tolerant(client, ctx, msg_id).await?
-        };
-        match outcome {
-            FetchOutcome::Present => upserted_count = upserted_count.saturating_add(1),
-            FetchOutcome::Vanished404 => {
+        match fetch_or_ingest_message(client, ctx, storage, msg_id, &mut dirty_threads).await? {
+            MessageFetchOutcome::Present(_) => upserted_count = upserted_count.saturating_add(1),
+            MessageFetchOutcome::Vanished404(_) => {
                 debug!(message_id = %msg_id, "message vanished (404) between history.list and messages.get");
                 deleted_count = deleted_count.saturating_add(1);
             }
         }
+    }
+
+    if let Some(store) = storage {
+        super::ingest::rebuild_dirty_threads(store, ctx.account_id, &dirty_threads).await?;
     }
 
     let next_cursor = GmailSyncCursor {
@@ -623,16 +624,29 @@ async fn run_incremental_history<B: TokenRefreshBackend>(
     })
 }
 
-enum FetchOutcome {
-    Present,
-    Vanished404,
+async fn fetch_or_ingest_message<B: TokenRefreshBackend>(
+    client: &GmailClient<B>,
+    ctx: &DriverCtx,
+    storage: Option<&storage_core::StorageBundle>,
+    remote_id: &str,
+    dirty_threads: &mut HashSet<ThreadId>,
+) -> DriverResult<MessageFetchOutcome> {
+    let outcome = if let Some(store) = storage {
+        super::ingest::ingest_gmail_message(client, ctx, store, remote_id).await?
+    } else {
+        fetch_message_metadata_tolerant(client, ctx, remote_id).await?
+    };
+    if let Some(tid) = outcome.affected_thread_id() {
+        dirty_threads.insert(tid);
+    }
+    Ok(outcome)
 }
 
 async fn fetch_message_metadata_tolerant<B: TokenRefreshBackend>(
     client: &GmailClient<B>,
     ctx: &DriverCtx,
     remote_id: &str,
-) -> DriverResult<FetchOutcome> {
+) -> DriverResult<MessageFetchOutcome> {
     let msg_id = require_non_empty_segment("Gmail message", remote_id)?;
     let path = format!("messages/{}", encode_path_segment(msg_id));
     let url = client.user_url(&path, &[("format", "metadata")])?;
@@ -650,8 +664,8 @@ async fn fetch_message_metadata_tolerant<B: TokenRefreshBackend>(
         )
         .await
     {
-        Ok(_) => Ok(FetchOutcome::Present),
-        Err(DriverError::NotFound { .. }) => Ok(FetchOutcome::Vanished404),
+        Ok(_) => Ok(MessageFetchOutcome::Present(None)),
+        Err(DriverError::NotFound { .. }) => Ok(MessageFetchOutcome::Vanished404(None)),
         Err(err) => Err(err),
     }
 }

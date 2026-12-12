@@ -89,6 +89,9 @@ impl MailStore for InMemoryStore {
     async fn list_threads(&self, _: &ThreadListFilter) -> StorageResult<Page<Thread>> {
         Ok(Page::empty())
     }
+    async fn delete_thread(&self, _: ThreadId) -> StorageResult<bool> {
+        Ok(false)
+    }
     async fn upsert_message(&self, _: &Message) -> StorageResult<()> {
         Ok(())
     }

@@ -7,7 +7,7 @@ use core_model::{
     AgentChannel, AgentChannelId, AgentLivenessState, AgentMailbox, AgentMailboxId,
     AgentMailboxStatus, AgentRuntimeKind,
 };
-use sqlx::{QueryBuilder, Sqlite, SqlitePool, Transaction};
+use sqlx::{Executor, QueryBuilder, Sqlite, SqlitePool};
 use storage_core::{AgentMailboxFilter, StorageError, StorageResult};
 
 use crate::codec::{fmt_ts, from_json, map_sqlx, parse_id, to_json, u64_to_i64};
@@ -186,9 +186,6 @@ pub(super) async fn transition_mailbox_status(
     };
 
     let mut mailbox: AgentMailbox = from_json(&raw)?;
-    if mailbox.status == AgentMailboxStatus::Archived {
-        return Ok(false);
-    }
     mailbox.status = status;
     mailbox.updated_at = now;
     if status == AgentMailboxStatus::Archived {
@@ -302,22 +299,20 @@ pub(super) async fn upsert_channel(pool: &SqlitePool, channel: &AgentChannel) ->
         .await
         .map_err(map_sqlx)?;
 
-        for member_id in &member_id_strings {
-            sqlx::query(
-                "INSERT INTO agent_channel_members (channel_id, mailbox_id, joined_at)
-                 VALUES (?1, ?2, ?3)
-                 ON CONFLICT(channel_id, mailbox_id) DO NOTHING",
-            )
-            .bind(&channel_id_str)
-            .bind(member_id)
-            .bind(&updated_at_s)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sqlx)?;
-        }
+        sqlx::query(
+            "INSERT INTO agent_channel_members (channel_id, mailbox_id, joined_at)
+             SELECT ?1, value, ?3 FROM json_each(?2) WHERE true
+             ON CONFLICT(channel_id, mailbox_id) DO NOTHING",
+        )
+        .bind(&channel_id_str)
+        .bind(&member_ids_json)
+        .bind(&updated_at_s)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
     }
 
-    let synced_members = fetch_channel_members_tx(&mut tx, &channel_id_str).await?;
+    let synced_members = fetch_channel_members(&mut *tx, &channel_id_str).await?;
     if synced_members != normalized.member_mailbox_ids {
         normalized.member_mailbox_ids = synced_members;
         sqlx::query("UPDATE agent_channels SET payload_json = ?2 WHERE id = ?1")
@@ -434,6 +429,25 @@ pub(super) async fn add_channel_member(
     mailbox_id: AgentMailboxId,
     now: DateTime<Utc>,
 ) -> StorageResult<bool> {
+    mutate_channel_member(pool, channel_id, mailbox_id, now, true).await
+}
+
+pub(super) async fn remove_channel_member(
+    pool: &SqlitePool,
+    channel_id: AgentChannelId,
+    mailbox_id: AgentMailboxId,
+    now: DateTime<Utc>,
+) -> StorageResult<bool> {
+    mutate_channel_member(pool, channel_id, mailbox_id, now, false).await
+}
+
+async fn mutate_channel_member(
+    pool: &SqlitePool,
+    channel_id: AgentChannelId,
+    mailbox_id: AgentMailboxId,
+    now: DateTime<Utc>,
+    add: bool,
+) -> StorageResult<bool> {
     let mut tx = begin_immediate(pool).await?;
     let cid = channel_id.to_string();
     let existing: Option<String> =
@@ -448,25 +462,36 @@ pub(super) async fn add_channel_member(
     };
 
     let now_s = fmt_ts(now);
-    let inserted = sqlx::query(
-        "INSERT INTO agent_channel_members (channel_id, mailbox_id, joined_at)
-         VALUES (?1, ?2, ?3)
-         ON CONFLICT(channel_id, mailbox_id) DO NOTHING",
-    )
-    .bind(&cid)
-    .bind(mailbox_id.to_string())
-    .bind(&now_s)
-    .execute(&mut *tx)
-    .await
-    .map_err(map_sqlx)?;
+    let rows_affected = if add {
+        sqlx::query(
+            "INSERT INTO agent_channel_members (channel_id, mailbox_id, joined_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(channel_id, mailbox_id) DO NOTHING",
+        )
+        .bind(&cid)
+        .bind(mailbox_id.to_string())
+        .bind(&now_s)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?
+        .rows_affected()
+    } else {
+        sqlx::query("DELETE FROM agent_channel_members WHERE channel_id = ?1 AND mailbox_id = ?2")
+            .bind(&cid)
+            .bind(mailbox_id.to_string())
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx)?
+            .rows_affected()
+    };
 
-    if inserted.rows_affected() == 0 {
+    if rows_affected == 0 {
         tx.commit().await.map_err(map_sqlx)?;
         return Ok(false);
     }
 
     let mut channel: AgentChannel = from_json(&raw)?;
-    channel.member_mailbox_ids = fetch_channel_members_tx(&mut tx, &cid).await?;
+    channel.member_mailbox_ids = fetch_channel_members(&mut *tx, &cid).await?;
     channel.updated_at = now;
     sqlx::query("UPDATE agent_channels SET payload_json = ?2, updated_at = ?3 WHERE id = ?1")
         .bind(&cid)
@@ -480,55 +505,13 @@ pub(super) async fn add_channel_member(
     Ok(true)
 }
 
-pub(super) async fn remove_channel_member(
-    pool: &SqlitePool,
-    channel_id: AgentChannelId,
-    mailbox_id: AgentMailboxId,
-    now: DateTime<Utc>,
-) -> StorageResult<bool> {
-    let mut tx = begin_immediate(pool).await?;
-    let cid = channel_id.to_string();
-    let removed =
-        sqlx::query("DELETE FROM agent_channel_members WHERE channel_id = ?1 AND mailbox_id = ?2")
-            .bind(&cid)
-            .bind(mailbox_id.to_string())
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sqlx)?;
-
-    if removed.rows_affected() == 0 {
-        tx.commit().await.map_err(map_sqlx)?;
-        return Ok(false);
-    }
-
-    let existing: Option<String> =
-        sqlx::query_scalar("SELECT payload_json FROM agent_channels WHERE id = ?1")
-            .bind(&cid)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(map_sqlx)?;
-
-    if let Some(raw) = existing {
-        let mut channel: AgentChannel = from_json(&raw)?;
-        channel.member_mailbox_ids = fetch_channel_members_tx(&mut tx, &cid).await?;
-        channel.updated_at = now;
-        sqlx::query("UPDATE agent_channels SET payload_json = ?2, updated_at = ?3 WHERE id = ?1")
-            .bind(&cid)
-            .bind(to_json(&channel)?)
-            .bind(fmt_ts(now))
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sqlx)?;
-    }
-
-    tx.commit().await.map_err(map_sqlx)?;
-    Ok(true)
-}
-
-async fn fetch_channel_members(
-    pool: &SqlitePool,
+async fn fetch_channel_members<'e, E>(
+    exec: E,
     channel_id: &str,
-) -> StorageResult<Vec<AgentMailboxId>> {
+) -> StorageResult<Vec<AgentMailboxId>>
+where
+    E: Executor<'e, Database = Sqlite>,
+{
     let rows: Vec<String> = sqlx::query_scalar(
         "SELECT mailbox_id
          FROM agent_channel_members
@@ -536,24 +519,7 @@ async fn fetch_channel_members(
          ORDER BY joined_at ASC, mailbox_id ASC",
     )
     .bind(channel_id)
-    .fetch_all(pool)
-    .await
-    .map_err(map_sqlx)?;
-    rows.iter().map(|raw| parse_id(raw)).collect()
-}
-
-async fn fetch_channel_members_tx(
-    tx: &mut Transaction<'_, Sqlite>,
-    channel_id: &str,
-) -> StorageResult<Vec<AgentMailboxId>> {
-    let rows: Vec<String> = sqlx::query_scalar(
-        "SELECT mailbox_id
-         FROM agent_channel_members
-         WHERE channel_id = ?1
-         ORDER BY joined_at ASC, mailbox_id ASC",
-    )
-    .bind(channel_id)
-    .fetch_all(&mut **tx)
+    .fetch_all(exec)
     .await
     .map_err(map_sqlx)?;
     rows.iter().map(|raw| parse_id(raw)).collect()

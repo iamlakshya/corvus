@@ -4,12 +4,12 @@ use std::collections::HashSet;
 
 use chrono::{DateTime, Duration, Utc};
 use core_model::{
-    AgentChannelId, AgentDeliveryId, AgentDeliveryState as Ds, AgentMailbox, AgentMessageId,
-    AgentMessageKind as Mk, AgentMessagePart, AgentMessagePriority as Mp, AgentRuntimeKind as Rk,
-    AgentTaskId, AgentThreadId, PrincipalId,
+    AgentChannelId, AgentDeliveryId, AgentDeliveryState as Ds, AgentMailbox, AgentMailboxId,
+    AgentMessageId, AgentMessageKind as Mk, AgentMessagePart, AgentMessagePriority as Mp,
+    AgentRuntimeKind as Rk, AgentTaskId, AgentThreadId, PrincipalId,
 };
 use serde_json::json;
-use storage_core::{AgentBlobRecord, AgentInboxFilter};
+use storage_core::{AgentBlobRecord, AgentInboxFilter, StorageError};
 
 use crate::{must, must_some};
 
@@ -82,7 +82,7 @@ pub(super) async fn test_messages_and_idempotency(
     m1.requires_ack = true;
     m1.ack_deadline_at = Some(base + Duration::days(7));
     m1.expires_at = Some(base + Duration::days(30));
-    m1.metadata = json!({"phase": "wave1"});
+    m1.metadata = json!({"phase": "build"});
 
     let (d1_a, d1_b) = (mk_del(&m1, rec_a.id, t1), mk_del(&m1, rec_b.id, t1));
     must(
@@ -106,6 +106,41 @@ pub(super) async fn test_messages_and_idempotency(
     assert_eq!(dels.len(), 2);
     assert!(dels.contains(&d1_a) && dels.contains(&d1_b));
 
+    // Duplicate idempotency_key for the same sender fails with Conflict.
+    let mut dup_idem = mk_msg(
+        sender,
+        th_main,
+        vec![rec_a.id],
+        Mk::Chat,
+        Mp::Normal,
+        "Dup",
+        t1 + sec(1),
+    );
+    dup_idem.idempotency_key = Some(idem.clone());
+    assert!(matches!(
+        h.0.insert_message_with_deliveries(&dup_idem, &[]).await,
+        Err(StorageError::Conflict { .. })
+    ));
+
+    // Atomicity check: invalid recipient FK fails with InvalidInput and rolls back the message row.
+    let missing_mbx = AgentMailboxId::new_v7();
+    let bad_msg = mk_msg(
+        sender,
+        th_main,
+        vec![missing_mbx],
+        Mk::Chat,
+        Mp::Normal,
+        "BadFK",
+        t1 + sec(2),
+    );
+    let bad_del = mk_del(&bad_msg, missing_mbx, t1 + sec(2));
+    assert!(matches!(
+        h.0.insert_message_with_deliveries(&bad_msg, &[bad_del])
+            .await,
+        Err(StorageError::InvalidInput { .. })
+    ));
+    assert_eq!(h.get_msg(bad_msg.id).await, None);
+
     let mut m2 = mk_msg(
         rec_a,
         th_main,
@@ -117,7 +152,8 @@ pub(super) async fn test_messages_and_idempotency(
     );
     m2.in_reply_to = Some(m1.id);
     m2.task_id = Some(tk_main);
-    h.insert_one(&m2, &mk_del(&m2, sender.id, t2)).await;
+    let d2 = mk_del(&m2, sender.id, t2);
+    h.insert_one(&m2, &d2).await;
 
     let mut m3 = mk_msg(
         sender,
@@ -129,7 +165,8 @@ pub(super) async fn test_messages_and_idempotency(
         t3,
     );
     m3.task_id = Some(tk_other);
-    h.insert_one(&m3, &mk_del(&m3, rec_b.id, t3)).await;
+    let d3 = mk_del(&m3, rec_b.id, t3);
+    h.insert_one(&m3, &d3).await;
 
     let mut m4 = mk_msg(
         rec_a,
@@ -141,7 +178,26 @@ pub(super) async fn test_messages_and_idempotency(
         t4,
     );
     m4.task_id = Some(tk_main);
-    h.insert_one(&m4, &mk_del(&m4, sender.id, t4)).await;
+    let d4 = mk_del(&m4, sender.id, t4);
+    h.insert_one(&m4, &d4).await;
+
+    // Batch list_deliveries_for_messages: empty slice, multi-message union ordered ASC, unknown ignored.
+    assert!(must(h.0.list_deliveries_for_messages(&[]).await, "batch empty").is_empty());
+    let batch = must(
+        h.0.list_deliveries_for_messages(&[m4.id, m1.id, AgentMessageId::new_v7(), m2.id])
+            .await,
+        "batch deliveries",
+    );
+    assert_eq!(batch.len(), 4);
+    assert_eq!(batch[2], d2);
+    assert_eq!(batch[3], d4);
+    let first_two: HashSet<_> = batch[..2].iter().map(|d| d.id).collect();
+    assert_eq!(first_two, HashSet::from([d1_a.id, d1_b.id]));
+    assert!(
+        batch
+            .windows(2)
+            .all(|w| { (w[0].created_at, w[0].id) <= (w[1].created_at, w[1].id) })
+    );
 
     let th = must(h.0.list_thread_messages(th_main, 10).await, "list thread");
     assert_eq!(th.len(), 3);
@@ -158,7 +214,7 @@ pub(super) async fn test_messages_and_idempotency(
         vec![m1]
     );
 
-    // P1-8: list_latest_task_messages returns the newest `limit` messages in chronological ASC order.
+    // list_latest_task_messages returns the newest `limit` messages in chronological ASC order.
     let latest_two = must(
         h.0.list_latest_task_messages(tk_main, 2).await,
         "latest task 2",
@@ -244,7 +300,7 @@ pub(super) async fn test_inbox_and_delivery_states(
         base + sec(20),
         base + sec(25),
     );
-    // P1-3: Exercise atomic CAS transition_delivery_state on d_norm & d_high.
+    // Exercise atomic CAS transition_delivery_state on d_norm & d_high.
     d_norm.state = Ds::Delivered;
     d_norm.delivered_at = Some(td);
     d_norm.updated_at = td;
@@ -358,7 +414,7 @@ pub(super) async fn test_summarize_inbox(
         (Mp::Interrupt, true, past, None, Ds::Acked, 5, "sum-5"),
         (Mp::High, true, past, None, Ds::Nacked, 6, "sum-6"),
         (Mp::High, true, past, None, Ds::Expired, 7, "sum-7"),
-        // P1-4: Unswept delivery with expires_at <= now MUST be excluded from all counters & recent_unread!
+        // Unswept delivery with expires_at <= now MUST be excluded from all counters & recent_unread.
         (
             Mp::Interrupt,
             true,
@@ -432,7 +488,7 @@ pub(super) async fn test_expire_stale_deliveries(
     let non_exp = [seeded[3].0, seeded[4].0, seeded[5].0, seeded[6].0];
     let all_ids: Vec<_> = seeded.iter().map(|(id, _)| *id).collect();
 
-    // P1-4: Even BEFORE expire_stale_deliveries runs, list_inbox with now=check_now excludes unswept expired rows.
+    // Even BEFORE expire_stale_deliveries runs, list_inbox with now=check_now excludes unswept expired rows.
     h.inbox_eq(
         rec.id,
         |f| {

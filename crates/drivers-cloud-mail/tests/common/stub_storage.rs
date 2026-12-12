@@ -23,11 +23,12 @@ use storage_core::{
     WebhookSubscription, WorkflowAndLeaseStore,
 };
 
-use super::stub_aux::StubAux;
+use super::stub_aux::{InMemoryMailStore, StubAux};
 
 #[derive(Default)]
 struct State {
     accounts: HashMap<AccountId, ConnectedAccount>,
+    bindings: HashMap<BindingId, EndpointBinding>,
     audits: HashMap<AuditId, (AuditEntry, Option<AuditUndoOp>)>,
     automations: HashMap<String, ScheduledAutomation>,
     wakeups: HashMap<(AccountId, ResourceDomain), u64>,
@@ -39,16 +40,28 @@ struct State {
 
 pub struct MinimalInMemoryStorage {
     state: Mutex<State>,
+    mail: Arc<InMemoryMailStore>,
     aux: Arc<StubAux>,
 }
 
 impl MinimalInMemoryStorage {
     #[must_use]
     pub fn new() -> Arc<Self> {
+        Self::new_with_page_size(None)
+    }
+
+    #[must_use]
+    pub fn new_with_page_size(force_page_size: Option<usize>) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(State::default()),
+            mail: Arc::new(InMemoryMailStore::new(force_page_size)),
             aux: Arc::new(StubAux),
         })
+    }
+
+    #[must_use]
+    pub fn mail_store(&self) -> &InMemoryMailStore {
+        &self.mail
     }
 
     #[must_use]
@@ -56,7 +69,7 @@ impl MinimalInMemoryStorage {
         StorageBundle {
             capabilities: BackendCapabilities::default(),
             accounts: Arc::clone(self) as Arc<dyn AccountAndPrincipalStore>,
-            mail: Arc::clone(&self.aux) as Arc<dyn storage_core::MailStore>,
+            mail: Arc::clone(&self.mail) as Arc<dyn storage_core::MailStore>,
             search: Arc::clone(&self.aux) as Arc<dyn storage_core::SearchAndVectorStore>,
             calendar: Arc::clone(&self.aux) as Arc<dyn storage_core::CalendarStore>,
             contacts: Arc::clone(&self.aux) as Arc<dyn storage_core::ContactsStore>,
@@ -142,17 +155,30 @@ impl AccountAndPrincipalStore for MinimalInMemoryStorage {
     async fn delete_account(&self, id: AccountId) -> StorageResult<bool> {
         Ok(self.state.lock().unwrap().accounts.remove(&id).is_some())
     }
-    async fn upsert_binding(&self, _b: &EndpointBinding) -> StorageResult<()> {
+    async fn upsert_binding(&self, binding: &EndpointBinding) -> StorageResult<()> {
+        self.state
+            .lock()
+            .unwrap()
+            .bindings
+            .insert(binding.id, binding.clone());
         Ok(())
     }
     async fn list_bindings_for_account(
         &self,
-        _account_id: AccountId,
+        account_id: AccountId,
     ) -> StorageResult<Vec<EndpointBinding>> {
-        Ok(Vec::new())
+        Ok(self
+            .state
+            .lock()
+            .unwrap()
+            .bindings
+            .values()
+            .filter(|b| b.account_id == account_id)
+            .cloned()
+            .collect())
     }
-    async fn delete_binding(&self, _id: BindingId) -> StorageResult<bool> {
-        Ok(false)
+    async fn delete_binding(&self, id: BindingId) -> StorageResult<bool> {
+        Ok(self.state.lock().unwrap().bindings.remove(&id).is_some())
     }
     async fn upsert_mta_relay(&self, _r: &MtaRelay) -> StorageResult<()> {
         Ok(())

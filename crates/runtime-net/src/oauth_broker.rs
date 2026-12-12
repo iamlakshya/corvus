@@ -13,7 +13,7 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex as AsyncMutex;
-use url::Url;
+use url::{Host, Url};
 
 use crate::error::NetError;
 
@@ -122,37 +122,56 @@ pub struct AuthorizationUrlParams<'a> {
     pub access_type: Option<&'a str>,
 }
 
-/// Build an RFC 6749 + RFC 7636 PKCE `S256` authorization URL, strictly requiring `https://`.
-pub fn build_authorization_url(params: &AuthorizationUrlParams<'_>) -> Result<Url, NetError> {
-    build_authorization_url_with_policy(params, false)
+/// Transport security policy for OAuth 2.0 / OIDC authorization endpoints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OAuthEndpointPolicy {
+    /// Strictly require `https://` (required for all production flows).
+    #[default]
+    HttpsOnly,
+    /// Permit `https://` or loopback `http://` (`localhost`, `127.0.0.0/8`, `::1`)
+    /// exclusively for local mocks or loopback test harnesses.
+    AllowLoopbackHttp,
 }
 
-/// Build an RFC 6749 + RFC 7636 PKCE `S256` authorization URL with explicit HTTP scheme policy.
+/// Build an RFC 6749 + RFC 7636 PKCE `S256` authorization URL, strictly requiring `https://`.
+pub fn build_authorization_url(params: &AuthorizationUrlParams<'_>) -> Result<Url, NetError> {
+    build_authorization_url_with_policy(params, OAuthEndpointPolicy::HttpsOnly)
+}
+
+/// Build an RFC 6749 + RFC 7636 PKCE `S256` authorization URL with an explicit [`OAuthEndpointPolicy`].
 ///
-/// Production callers MUST use [`build_authorization_url`] (`allow_http = false`), which rejects
-/// plaintext `http://` and all non-HTTPS schemes (`javascript:`, `file:`, etc.). Setting
-/// `allow_http = true` permits `http://` exclusively for local test or loopback mocks while
-/// still rejecting non-HTTP(S) schemes.
+/// Production callers MUST use [`build_authorization_url`] ([`OAuthEndpointPolicy::HttpsOnly`]),
+/// which rejects plaintext `http://` and all non-HTTPS schemes (`javascript:`, `file:`, etc.).
+/// [`OAuthEndpointPolicy::AllowLoopbackHttp`] permits `http://` **only** when the endpoint host
+/// is a loopback address (`localhost`, `127.0.0.0/8`, or `::1`), rejecting remote plaintext
+/// endpoints and all non-HTTP(S) schemes.
 pub fn build_authorization_url_with_policy(
     params: &AuthorizationUrlParams<'_>,
-    allow_http: bool,
+    policy: OAuthEndpointPolicy,
 ) -> Result<Url, NetError> {
     let mut url = Url::parse(params.authorization_endpoint)
         .map_err(|e| NetError::InvalidUrl(format!("invalid authorization endpoint: {e}")))?;
 
+    let Some(host) = url.host() else {
+        return Err(NetError::InvalidUrl(
+            "authorization endpoint must specify a host".to_owned(),
+        ));
+    };
+
     match url.scheme() {
         "https" => {}
-        "http" if allow_http => {}
+        "http" if policy == OAuthEndpointPolicy::AllowLoopbackHttp => {
+            if !is_loopback_host(&host) {
+                return Err(NetError::InvalidUrl(format!(
+                    "plaintext http authorization endpoint is only permitted for loopback hosts, got '{host}'"
+                )));
+            }
+        }
         other => {
             return Err(NetError::InvalidUrl(format!(
                 "authorization endpoint must use https scheme, got '{other}'"
             )));
         }
-    }
-    if url.host_str().is_none() {
-        return Err(NetError::InvalidUrl(
-            "authorization endpoint must specify a host".to_owned(),
-        ));
     }
 
     {
@@ -188,6 +207,18 @@ pub fn build_authorization_url_with_policy(
     }
 
     Ok(url)
+}
+
+fn is_loopback_host(host: &Host<&str>) -> bool {
+    match host {
+        Host::Ipv4(v4) => v4.is_loopback(),
+        Host::Ipv6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+        Host::Domain(domain) => domain
+            .trim_end_matches('.')
+            .eq_ignore_ascii_case("localhost"),
+    }
 }
 
 /// Parsed OAuth authorization redirect callback.

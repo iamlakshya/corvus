@@ -14,8 +14,8 @@ use tokio::time::Instant as TokioInstant;
 
 use runtime_net::{
     AuthorizationUrlParams, CircuitBreaker, CircuitBreakerConfig, CircuitState, NetError,
-    OAuthTokenGrant, QuotaBucket, QuotaBucketConfig, RetryWaitSource, TokenBroker,
-    TokenRefreshBackend, build_authorization_url, build_authorization_url_with_policy,
+    OAuthEndpointPolicy, OAuthTokenGrant, QuotaBucket, QuotaBucketConfig, RetryWaitSource,
+    TokenBroker, TokenRefreshBackend, build_authorization_url, build_authorization_url_with_policy,
     build_xoauth2_initial_response, compute_pkce_s256_challenge,
     compute_rate_limit_backoff_with_jitter_unit, generate_oauth_state, generate_oidc_nonce,
     generate_pkce_s256, parse_callback_url, parse_granted_scopes,
@@ -218,7 +218,7 @@ fn pkce_s256_and_authorization_url_builder() {
         Some("true")
     );
 
-    // P0-5: Non-HTTPS authorization endpoints MUST be rejected by default.
+    // Non-HTTPS authorization endpoints MUST be rejected by default.
     for bad_endpoint in [
         "http://accounts.google.com/o/oauth2/v2/auth",
         "http://127.0.0.1:8080/oauth/authorize",
@@ -243,30 +243,17 @@ fn pkce_s256_and_authorization_url_builder() {
         assert!(matches!(err, NetError::InvalidUrl(_)));
     }
 
-    // Explicit allow_http policy allows http:// for loopback mocks, but still rejects non-HTTP schemes.
-    let loopback = build_authorization_url_with_policy(
-        &AuthorizationUrlParams {
-            authorization_endpoint: "http://127.0.0.1:8080/oauth/authorize",
-            client_id: "client-123",
-            redirect_uri: "http://127.0.0.1:8765/callback",
-            scopes: &["openid"],
-            state: &state,
-            nonce: None,
-            pkce_challenge: &pkce.challenge,
-            login_hint: None,
-            prompt: None,
-            include_granted_scopes: None,
-            access_type: None,
-        },
-        true,
-    )
-    .expect("http allowed when explicitly opted in");
-    assert_eq!(loopback.scheme(), "http");
-
-    for non_http in ["javascript:alert(1)", "file:///etc/passwd"] {
-        let err = build_authorization_url_with_policy(
+    // AllowLoopbackHttp permits http:// strictly for loopback hosts (127.0.0.0/8, ::1, localhost).
+    for ok_loopback in [
+        "http://127.0.0.1:8080/oauth/authorize",
+        "http://127.2.3.4:9000/auth",
+        "http://[::1]:8080/oauth/authorize",
+        "http://localhost:8080/oauth/authorize",
+        "http://LOCALHOST.:8080/oauth/authorize",
+    ] {
+        let loopback = build_authorization_url_with_policy(
             &AuthorizationUrlParams {
-                authorization_endpoint: non_http,
+                authorization_endpoint: ok_loopback,
                 client_id: "client-123",
                 redirect_uri: "http://127.0.0.1:8765/callback",
                 scopes: &["openid"],
@@ -278,9 +265,37 @@ fn pkce_s256_and_authorization_url_builder() {
                 include_granted_scopes: None,
                 access_type: None,
             },
-            true,
+            OAuthEndpointPolicy::AllowLoopbackHttp,
         )
-        .expect_err("non-HTTP scheme must always be rejected");
+        .expect("loopback http allowed when explicitly opted in");
+        assert_eq!(loopback.scheme(), "http");
+    }
+
+    // AllowLoopbackHttp MUST still reject non-loopback plaintext http:// and non-HTTP schemes.
+    for rejected in [
+        "http://accounts.google.com/o/oauth2/v2/auth",
+        "http://192.168.1.10/oauth/authorize",
+        "http://169.254.169.254/latest/meta-data",
+        "javascript:alert(1)",
+        "file:///etc/passwd",
+    ] {
+        let err = build_authorization_url_with_policy(
+            &AuthorizationUrlParams {
+                authorization_endpoint: rejected,
+                client_id: "client-123",
+                redirect_uri: "http://127.0.0.1:8765/callback",
+                scopes: &["openid"],
+                state: &state,
+                nonce: None,
+                pkce_challenge: &pkce.challenge,
+                login_hint: None,
+                prompt: None,
+                include_granted_scopes: None,
+                access_type: None,
+            },
+            OAuthEndpointPolicy::AllowLoopbackHttp,
+        )
+        .expect_err("non-loopback http or non-HTTP scheme must be rejected");
         assert!(matches!(err, NetError::InvalidUrl(_)));
     }
 }

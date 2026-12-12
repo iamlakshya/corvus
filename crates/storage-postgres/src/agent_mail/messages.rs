@@ -7,7 +7,7 @@ use core_model::{
 };
 use sqlx::postgres::PgRow;
 use sqlx::{PgPool, Postgres, QueryBuilder};
-use storage_core::{AgentBlobRecord, AgentInboxFilter, StorageError, StorageResult};
+use storage_core::{AgentBlobRecord, AgentInboxFilter, StorageResult};
 use uuid::Uuid;
 
 use crate::{RowReader, i64_to_u64, map_sqlx_error, to_json_value, u64_to_i64};
@@ -155,6 +155,28 @@ pub(super) async fn list_deliveries_for_message(
         .collect()
 }
 
+pub(super) async fn list_deliveries_for_messages(
+    pool: &PgPool,
+    message_ids: &[AgentMessageId],
+) -> StorageResult<Vec<AgentDelivery>> {
+    if message_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let uuids: Vec<Uuid> = message_ids.iter().map(AgentMessageId::as_uuid).collect();
+    let rows = sqlx::query(
+        "SELECT payload_json FROM agent_deliveries \
+         WHERE message_id = ANY($1::uuid[]) \
+         ORDER BY created_at ASC, id ASC",
+    )
+    .bind(&uuids)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| map_sqlx_error(e, "agent_delivery", "batch"))?;
+    rows.iter()
+        .map(|r| row_to_payload(r, "agent_delivery"))
+        .collect()
+}
+
 pub(super) async fn list_inbox(
     pool: &PgPool,
     filter: &AgentInboxFilter,
@@ -223,41 +245,6 @@ pub(super) async fn list_inbox(
         .await
         .map_err(|e| map_sqlx_error(e, "agent_delivery", "list_inbox"))?;
     rows.iter().map(row_to_inbox_item).collect()
-}
-
-pub(super) async fn update_delivery_state(
-    pool: &PgPool,
-    delivery: &AgentDelivery,
-) -> StorageResult<()> {
-    let payload_json = to_json_value(delivery, "agent_delivery.payload")?;
-
-    let res = sqlx::query(
-        "UPDATE agent_deliveries \
-         SET state = $2, \
-             expires_at = COALESCE( \
-                 $3, \
-                 (SELECT m.expires_at FROM agent_messages m WHERE m.id = agent_deliveries.message_id) \
-             ), \
-             payload_json = $4, \
-             updated_at = $5 \
-         WHERE id = $1",
-    )
-    .bind(delivery.id.as_uuid())
-    .bind(delivery.state.as_str())
-    .bind(delivery.expires_at)
-    .bind(&payload_json)
-    .bind(delivery.updated_at)
-    .execute(pool)
-    .await
-    .map_err(|e| map_sqlx_error(e, "agent_delivery", delivery.id.to_string()))?;
-
-    if res.rows_affected() == 0 {
-        return Err(StorageError::NotFound {
-            entity: "agent_delivery",
-            id: delivery.id.to_string(),
-        });
-    }
-    Ok(())
 }
 
 pub(super) async fn transition_delivery_state(
@@ -433,7 +420,7 @@ pub(super) async fn register_agent_blob(
          ON CONFLICT (blob_sha256, owner_principal_id) DO NOTHING",
     )
     .bind(&record.blob_sha256)
-    .bind(record.owner_principal_id.to_string())
+    .bind(record.owner_principal_id.as_uuid())
     .bind(size_bytes)
     .bind(&record.media_type)
     .bind(record.created_at)
@@ -455,7 +442,7 @@ pub(super) async fn get_agent_blob(
              WHERE blob_sha256 = $1 AND owner_principal_id = $2",
         )
         .bind(blob_sha256)
-        .bind(owner.to_string())
+        .bind(owner.as_uuid())
         .fetch_optional(pool)
         .await
         .map_err(|e| map_sqlx_error(e, "agent_blob", blob_sha256))?
@@ -505,16 +492,9 @@ fn row_to_inbox_item(row: &PgRow) -> StorageResult<AgentInboxItem> {
 
 fn row_to_agent_blob(row: &PgRow) -> StorageResult<AgentBlobRecord> {
     let r = RowReader::new(row, "agent_blob");
-    let owner_raw: String = r.get("owner_principal_id")?;
-    let owner_principal_id =
-        owner_raw
-            .parse::<PrincipalId>()
-            .map_err(|err| StorageError::Serialization {
-                detail: format!("invalid agent_blob.owner_principal_id '{owner_raw}': {err}"),
-            })?;
     Ok(AgentBlobRecord {
         blob_sha256: r.get("blob_sha256")?,
-        owner_principal_id,
+        owner_principal_id: r.id("owner_principal_id", PrincipalId::from_uuid)?,
         size_bytes: r.u64_col("size_bytes")?,
         media_type: r.get("media_type")?,
         created_at: r.get("created_at")?,

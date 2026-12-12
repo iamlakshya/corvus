@@ -20,6 +20,7 @@ pub mod rules;
 pub mod search_ast;
 pub mod signals;
 pub mod spotlighting;
+mod spotlighting_agent_mail;
 
 pub use agent_mail::*;
 pub use calendar::*;

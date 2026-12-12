@@ -1,6 +1,7 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 #![allow(dead_code)]
 
+pub mod agent_mail_fixtures;
 pub mod fake_driver;
 pub mod in_memory_agent_mail;
 pub mod in_memory_mail;

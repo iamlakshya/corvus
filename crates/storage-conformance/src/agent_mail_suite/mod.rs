@@ -79,13 +79,6 @@ impl Harness<'_> {
         )
     }
 
-    pub(super) async fn put_del_state(self, d: &AgentDelivery) {
-        must(
-            self.0.update_delivery_state(d).await,
-            "update_delivery_state",
-        );
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn step_del(
         self,
@@ -97,13 +90,20 @@ impl Harness<'_> {
         nack: Option<&str>,
         at: DateTime<Utc>,
     ) {
+        let prev_state = d.state;
         d.state = state;
         d.delivered_at = del_at;
         d.read_at = rd_at;
         d.acked_at = ack_at;
         d.nack_reason = nack.map(str::to_owned);
         d.updated_at = at;
-        self.put_del_state(d).await;
+        assert!(
+            must(
+                self.0.transition_delivery_state(d, &[prev_state]).await,
+                "transition_delivery_state",
+            ),
+            "expected CAS transition from {prev_state:?} to {state:?} to succeed"
+        );
         assert_eq!(self.get_del(d.id).await, *d);
     }
 

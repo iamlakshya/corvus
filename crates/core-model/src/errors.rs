@@ -70,6 +70,13 @@ pub enum CorvusError {
     #[error(transparent)]
     RuleInvalid(#[from] RuleCanonicalizeError),
 
+    #[error("bad gateway ({code}): {detail}")]
+    BadGateway {
+        code: String,
+        detail: String,
+        retryable: bool,
+    },
+
     #[error("internal error: {detail}")]
     Internal { detail: String },
 }
@@ -168,6 +175,15 @@ impl CorvusError {
                     "Ensure the rule contains at most one terminal move/disposition action."
                         .to_owned(),
                 ),
+            },
+            Self::BadGateway { code, detail, .. } => ProblemDetailSpec {
+                status: 502,
+                code: code.clone(),
+                title: "Bad Gateway".to_owned(),
+                detail: detail.clone(),
+                violated_layer: None,
+                required_capability: None,
+                remediation: None,
             },
             Self::Internal { detail } => ProblemDetailSpec {
                 status: 500,

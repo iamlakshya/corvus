@@ -236,7 +236,7 @@ async fn mailbox_lifecycle_resume_digest_and_terminal_archive_gone() {
             session_id: "sess-1".to_owned(),
             role: Some("implementer".to_owned()),
             capabilities: vec!["rust".to_owned(), "rust".to_owned()],
-            tags: vec!["wave2".to_owned()],
+            tags: vec!["backend".to_owned()],
             git_branch: Some("feat/start".to_owned()),
             ..EnableMailboxInput::default()
         })
@@ -469,7 +469,7 @@ async fn messaging_selectors_atomic_archived_rejection_channels_idempotency_and_
         .await
         .unwrap();
 
-    // Create channel with alice, then bob & carol join their own mailboxes (P0-8 ownership); then archive carol.
+    // Create channel with alice, then bob & carol join their own mailboxes; then archive carol.
     let chan = ws_alice
         .agent_mail()
         .create_channel(CreateChannelInput {
@@ -550,7 +550,7 @@ async fn messaging_selectors_atomic_archived_rejection_channels_idempotency_and_
             in_reply_to: None,
             kind: AgentMessageKind::Status,
             priority: AgentMessagePriority::High,
-            subject: Some("Wave 2".to_owned()),
+            subject: Some("Build check".to_owned()),
             parts: text_part("Engine landed"),
             task_id: None,
             correlation_id: Some("corr-1".to_owned()),
@@ -579,7 +579,7 @@ async fn messaging_selectors_atomic_archived_rejection_channels_idempotency_and_
             in_reply_to: None,
             kind: AgentMessageKind::Status,
             priority: AgentMessagePriority::High,
-            subject: Some("Wave 2".to_owned()),
+            subject: Some("Build check".to_owned()),
             parts: text_part("Engine landed"),
             task_id: None,
             correlation_id: None,

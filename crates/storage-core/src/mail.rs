@@ -138,9 +138,7 @@ pub trait MailStore: Send + Sync {
     async fn get_thread(&self, id: ThreadId) -> StorageResult<Option<Thread>>;
     async fn list_threads(&self, filter: &ThreadListFilter) -> StorageResult<Page<Thread>>;
     /// Deletes a thread summary (for example when its last remaining message is purged).
-    async fn delete_thread(&self, _id: ThreadId) -> StorageResult<bool> {
-        Ok(false)
-    }
+    async fn delete_thread(&self, id: ThreadId) -> StorageResult<bool>;
 
     // Messages & Vertically Partitioned Bodies
     async fn upsert_message(&self, message: &Message) -> StorageResult<()>;

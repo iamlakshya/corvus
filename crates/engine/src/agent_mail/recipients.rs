@@ -42,52 +42,36 @@ impl ScopedAgentMail<'_> {
         let mut primary_channel_id = None;
 
         if let Some(chan) = self
-            .resolve_explicit_channel(channel_id, channel_slug)
+            .resolve_optional_channel(channel_id, channel_slug, true)
             .await?
         {
             primary_channel_id = Some(chan.id);
             channels.push(chan);
         }
 
-        for raw in to {
-            match self.resolve_selector(raw, sender_id).await? {
-                ResolvedSelector::Direct(id) => push_unique(&mut to_ids, &mut to_seen, id),
-                ResolvedSelector::Group(ids) => {
-                    for id in ids {
-                        push_unique(&mut to_ids, &mut to_seen, id);
-                    }
-                }
-                ResolvedSelector::Channel(chan) => {
-                    primary_channel_id.get_or_insert(chan.id);
-                    channels.push(chan);
-                }
-            }
-            if to_ids.len() > MAX_RESOLVED_RECIPIENTS {
-                return Err(too_many_recipients_error());
-            }
-        }
-        for raw in cc {
-            match self.resolve_selector(raw, sender_id).await? {
-                ResolvedSelector::Direct(id) if !to_seen.contains(&id) => {
-                    push_unique(&mut cc_ids, &mut cc_seen, id);
-                }
-                ResolvedSelector::Direct(_) => {}
-                ResolvedSelector::Group(ids) => {
-                    for id in ids {
-                        if !to_seen.contains(&id) {
-                            push_unique(&mut cc_ids, &mut cc_seen, id);
-                        }
-                    }
-                }
-                ResolvedSelector::Channel(chan) => {
-                    primary_channel_id.get_or_insert(chan.id);
-                    channels.push(chan);
-                }
-            }
-            if to_ids.len().saturating_add(cc_ids.len()) > MAX_RESOLVED_RECIPIENTS {
-                return Err(too_many_recipients_error());
-            }
-        }
+        let empty_skip = HashSet::new();
+        self.resolve_selector_list(
+            to,
+            sender_id,
+            &empty_skip,
+            0,
+            &mut to_ids,
+            &mut to_seen,
+            &mut channels,
+            &mut primary_channel_id,
+        )
+        .await?;
+        self.resolve_selector_list(
+            cc,
+            sender_id,
+            &to_seen,
+            to_ids.len(),
+            &mut cc_ids,
+            &mut cc_seen,
+            &mut channels,
+            &mut primary_channel_id,
+        )
+        .await?;
 
         let mut recipients = Vec::new();
         let mut rec_seen = HashSet::new();
@@ -119,31 +103,41 @@ impl ScopedAgentMail<'_> {
         Ok((to_ids, cc_ids, primary_channel_id, recipients))
     }
 
-    async fn resolve_explicit_channel(
+    #[allow(clippy::too_many_arguments)]
+    async fn resolve_selector_list(
         &self,
-        channel_id: Option<AgentChannelId>,
-        channel_slug: Option<&str>,
-    ) -> Result<Option<AgentChannel>, CorvusError> {
-        let by_id = match channel_id {
-            Some(cid) => Some(self.load_channel(cid, true).await?),
-            None => None,
-        };
-        let by_slug = match channel_slug.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(raw) => Some(self.load_channel_by_slug(raw, true).await?),
-            None => None,
-        };
-        match (by_id, by_slug) {
-            (Some(a), Some(b)) if a.id != b.id => Err(CorvusError::Validation {
-                code: "agent_message.channel_conflict".to_owned(),
-                detail: format!(
-                    "channel_id '{}' and channel_slug '#{}' refer to different channels",
-                    a.id, b.slug
-                ),
-            }),
-            (Some(a), _) => Ok(Some(a)),
-            (None, Some(b)) => Ok(Some(b)),
-            (None, None) => Ok(None),
+        selectors: &[String],
+        sender_id: AgentMailboxId,
+        skip: &HashSet<AgentMailboxId>,
+        existing_count: usize,
+        out_ids: &mut Vec<AgentMailboxId>,
+        out_seen: &mut HashSet<AgentMailboxId>,
+        channels: &mut Vec<AgentChannel>,
+        primary_channel_id: &mut Option<AgentChannelId>,
+    ) -> Result<(), CorvusError> {
+        for raw in selectors {
+            match self.resolve_selector(raw, sender_id).await? {
+                ResolvedSelector::Direct(id) if !skip.contains(&id) => {
+                    push_unique(out_ids, out_seen, id);
+                }
+                ResolvedSelector::Direct(_) => {}
+                ResolvedSelector::Group(ids) => {
+                    for id in ids {
+                        if !skip.contains(&id) {
+                            push_unique(out_ids, out_seen, id);
+                        }
+                    }
+                }
+                ResolvedSelector::Channel(chan) => {
+                    primary_channel_id.get_or_insert(chan.id);
+                    channels.push(chan);
+                }
+            }
+            if existing_count.saturating_add(out_ids.len()) > MAX_RESOLVED_RECIPIENTS {
+                return Err(too_many_recipients_error());
+            }
         }
+        Ok(())
     }
 
     async fn resolve_selector(

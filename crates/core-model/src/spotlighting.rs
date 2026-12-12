@@ -4,6 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use uuid::Uuid;
 
 /// Prefix of the opening 128-bit CSPRNG spotlighting delimiter.
 pub const SPOTLIGHT_OPEN_PREFIX: &str = "<<<UNTRUSTED_EMAIL_DATA_";
@@ -46,7 +47,24 @@ pub struct NonceSpotlighter {
     spoofed_markers_neutralized: usize,
 }
 
+impl Default for NonceSpotlighter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl NonceSpotlighter {
+    /// Creates a [`NonceSpotlighter`] seeded with 16 OS CSPRNG bytes, falling back
+    /// to a fresh UUIDv7 payload if the OS entropy source fails unexpectedly.
+    #[must_use]
+    pub fn new() -> Self {
+        let mut bytes = [0u8; 16];
+        if getrandom::fill(&mut bytes).is_err() {
+            bytes = Uuid::now_v7().into_bytes();
+        }
+        Self::from_nonce_bytes(bytes)
+    }
+
     /// Creates a [`NonceSpotlighter`] from 16 CSPRNG nonce bytes (encoded as 32 lowercase hex chars).
     #[must_use]
     pub fn from_nonce_bytes(bytes: [u8; 16]) -> Self {
@@ -150,13 +168,20 @@ pub fn is_invisible_or_control(ch: char) -> bool {
 /// `replacement` until a fixed point is reached so nested re-assembly attacks fail.
 #[must_use]
 pub fn neutralize_spoofed_delimiters(raw: &str, replacement: &str) -> (String, usize) {
-    let mut cleaned: String = raw
+    let cleaned: String = raw
         .chars()
         .filter(|&c| !is_invisible_or_control(c))
         .collect();
-    let mut count = 0usize;
+    neutralize_cleaned_delimiters(cleaned, replacement)
+}
 
-    loop {
+fn neutralize_cleaned_delimiters(mut cleaned: String, replacement: &str) -> (String, usize) {
+    if !cleaned.contains("<<<") {
+        return (cleaned, 0);
+    }
+
+    let mut count = 0usize;
+    while cleaned.contains("<<<") {
         let mut pass_hits = 0usize;
         for marker in [
             SPOTLIGHT_CLOSE_PREFIX,
@@ -189,7 +214,7 @@ pub fn sanitize_single_line_untrusted(raw: &str, max_chars: usize) -> String {
     }
 
     let mut collapsed = String::with_capacity(raw.len());
-    let mut prev_space = false;
+    let mut prev_space = true;
     for ch in raw.chars() {
         if is_invisible_or_control(ch) {
             continue;
@@ -208,9 +233,17 @@ pub fn sanitize_single_line_untrusted(raw: &str, max_chars: usize) -> String {
             prev_space = false;
         }
     }
+    if collapsed.ends_with(' ') {
+        collapsed.pop();
+    }
 
-    let (neutralized, _) =
-        neutralize_spoofed_delimiters(collapsed.trim(), SPOOFED_DELIMITER_REPLACEMENT);
+    let trimmed_pre = collapsed.trim();
+    let pre_clean = if trimmed_pre.len() == collapsed.len() {
+        collapsed
+    } else {
+        trimmed_pre.to_owned()
+    };
+    let (neutralized, _) = neutralize_cleaned_delimiters(pre_clean, SPOOFED_DELIMITER_REPLACEMENT);
     let trimmed = neutralized.trim();
     let total_chars = trimmed.chars().count();
     if total_chars <= max_chars {
@@ -415,5 +448,14 @@ mod tests {
             cur = cur.as_object().unwrap().values().next().unwrap();
         }
         assert!(cur.as_str().unwrap().starts_with(s.open_delimiter()));
+    }
+
+    #[test]
+    fn nonce_spotlighter_new_produces_unique_hex_nonces() {
+        let a = NonceSpotlighter::new();
+        let b = NonceSpotlighter::new();
+        assert_eq!(a.nonce().len(), 32);
+        assert_eq!(b.nonce().len(), 32);
+        assert_ne!(a.nonce(), b.nonce());
     }
 }

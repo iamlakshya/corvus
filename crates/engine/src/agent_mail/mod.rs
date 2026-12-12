@@ -7,6 +7,8 @@
 //! validation (rejecting direct sends to `Archived` mailboxes with `410 Gone`),
 //! idempotent message creation, and outbox event emission.
 
+mod a2a_outbound;
+mod a2a_send;
 mod lifecycle;
 mod messaging;
 mod recipients;
@@ -22,11 +24,18 @@ use core_model::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use storage_core::{AgentMailboxStore, StorageBundle, StorageError};
+use storage_core::{AgentMailboxFilter, AgentMailboxStore, StorageBundle, StorageError};
 
 use crate::audit::{AuditRecord, append_audit, emit_outbox_event, ensure_active_principal};
 use crate::guardrails::policy_denied_error;
 use crate::workspace::ScopedWorkspace;
+
+pub use a2a_outbound::{
+    A2A_MAILBOX_EXTENSION_URI, MAX_A2A_DISCOVER_BYTES, MAX_A2A_SEND_RESPONSE_BYTES,
+    RemoteA2aDiscoverInput, RemoteA2aResponse, RemoteA2aSendInput,
+};
+pub use a2a_send::{A2aMessagePartInput, A2aSenderHint, SendA2aMessageInput, SendA2aMessageResult};
+pub use tasks::{AuthorizedTask, AuthorizedTaskEntry};
 
 /// Default heartbeat TTL applied to newly enabled agent mailboxes (5 minutes).
 pub const DEFAULT_HEARTBEAT_TTL_SECS: u64 = 300;
@@ -62,6 +71,34 @@ pub(super) const MAX_IDENTIFIER_LEN: usize = 128;
 pub(super) const DYNAMIC_SELECTOR_LIMIT: u32 = 1_000;
 const DISCOVER_OR_READ: PermissionSet =
     PermissionSet::AGENT_MAIL_DISCOVER.union(PermissionSet::AGENT_MAIL_READ);
+
+/// Typed capability requirement evaluated against both L1 (instance) and L4 (principal).
+#[derive(Debug, Clone, Copy)]
+pub(super) enum CapRequirement {
+    /// Every bit in the mask must be present.
+    All(PermissionSet),
+    /// At least one bit in `mask` must be present; `primary` names the representative capability in errors.
+    Any {
+        mask: PermissionSet,
+        primary: PermissionSet,
+    },
+}
+
+impl CapRequirement {
+    const fn is_satisfied_by(self, perms: PermissionSet) -> bool {
+        match self {
+            Self::All(mask) => perms.contains(mask),
+            Self::Any { mask, .. } => perms.intersects(mask),
+        }
+    }
+
+    const fn primary(self) -> PermissionSet {
+        match self {
+            Self::All(mask) => mask,
+            Self::Any { primary, .. } => primary,
+        }
+    }
+}
 
 /// Input payload for [`ScopedAgentMail::enable_mailbox`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -179,14 +216,16 @@ pub struct AgentThreadDetail {
     pub deliveries: Vec<AgentDelivery>,
 }
 
-/// Background maintenance helper for `WorkerLoop` to expire stale heartbeats (`-> Dormant`)
-/// and stale deliveries (`-> Expired`). Returns `(dormant_mailboxes, expired_deliveries)`.
+/// Background maintenance helper for `WorkerLoop` to concurrently expire stale heartbeats
+/// (`-> Dormant`) and stale deliveries (`-> Expired`). Returns `(dormant_mailboxes, expired_deliveries)`.
 pub async fn sweep_agent_mail_maintenance(
     storage: &StorageBundle,
     now: DateTime<Utc>,
 ) -> Result<(u64, u64), CorvusError> {
-    let dormant = storage.agent_mail.expire_stale_heartbeats(now).await?;
-    let expired = storage.agent_mail.expire_stale_deliveries(now).await?;
+    let (dormant, expired) = tokio::try_join!(
+        storage.agent_mail.expire_stale_heartbeats(now),
+        storage.agent_mail.expire_stale_deliveries(now),
+    )?;
     Ok((dormant, expired))
 }
 
@@ -207,30 +246,22 @@ impl<'a> ScopedAgentMail<'a> {
     }
 
     pub(super) fn has_workspace_cap(&self, required: PermissionSet) -> bool {
-        let l1 = self.workspace.engine().instance_policy().resolve();
-        let l4 = self.workspace.principal().policy.resolve();
-        (l1 & l4).contains(required)
+        self.workspace.workspace_capabilities().contains(required)
     }
 
-    /// Checks active principal and `L1 Instance ∩ L4 Principal` capability mask.
-    pub(super) async fn require_cap_mask(
+    /// Checks active principal and `L1 Instance ∩ L4 Principal` against `requirement`.
+    pub(super) async fn require_cap(
         &self,
-        mask: PermissionSet,
-        primary: PermissionSet,
-        require_all: bool,
+        requirement: CapRequirement,
         operation: &str,
         resource_kind: &str,
         resource_id: Option<&str>,
     ) -> Result<(), CorvusError> {
         let principal = self.workspace.principal();
         ensure_active_principal(principal)?;
+        let primary = requirement.primary();
         let l1 = self.workspace.engine().instance_policy().resolve();
-        let l1_ok = if require_all {
-            l1.contains(mask)
-        } else {
-            !l1.intersection(mask).is_empty()
-        };
-        if !l1_ok {
+        if !requirement.is_satisfied_by(l1) {
             self.record_denied(
                 operation,
                 resource_kind,
@@ -246,12 +277,7 @@ impl<'a> ScopedAgentMail<'a> {
             ));
         }
         let eff = l1 & principal.policy.resolve();
-        let l4_ok = if require_all {
-            eff.contains(mask)
-        } else {
-            !eff.intersection(mask).is_empty()
-        };
-        if !l4_ok {
+        if !requirement.is_satisfied_by(eff) {
             self.record_denied(
                 operation,
                 resource_kind,
@@ -276,10 +302,8 @@ impl<'a> ScopedAgentMail<'a> {
         resource_kind: &str,
         resource_id: Option<&str>,
     ) -> Result<(), CorvusError> {
-        self.require_cap_mask(
-            required,
-            required,
-            true,
+        self.require_cap(
+            CapRequirement::All(required),
             operation,
             resource_kind,
             resource_id,
@@ -293,10 +317,11 @@ impl<'a> ScopedAgentMail<'a> {
         resource_kind: &str,
         resource_id: Option<&str>,
     ) -> Result<(), CorvusError> {
-        self.require_cap_mask(
-            DISCOVER_OR_READ,
-            PermissionSet::AGENT_MAIL_DISCOVER,
-            false,
+        self.require_cap(
+            CapRequirement::Any {
+                mask: DISCOVER_OR_READ,
+                primary: PermissionSet::AGENT_MAIL_DISCOVER,
+            },
             operation,
             resource_kind,
             resource_id,
@@ -337,6 +362,21 @@ impl<'a> ScopedAgentMail<'a> {
                     .to_owned(),
             ),
         })
+    }
+
+    pub(super) async fn load_owned_mailbox_ids(
+        &self,
+    ) -> Result<HashSet<AgentMailboxId>, CorvusError> {
+        let owned = self
+            .store()
+            .list_mailboxes(&AgentMailboxFilter {
+                owner_principal_id: Some(self.workspace.principal().id),
+                include_archived: true,
+                limit: DYNAMIC_SELECTOR_LIMIT,
+                ..AgentMailboxFilter::default()
+            })
+            .await?;
+        Ok(owned.into_iter().map(|m| m.id).collect())
     }
 
     pub(super) async fn record_denied(
@@ -477,9 +517,38 @@ impl<'a> ScopedAgentMail<'a> {
         Ok(chan)
     }
 
+    pub(super) async fn resolve_optional_channel(
+        &self,
+        channel_id: Option<AgentChannelId>,
+        channel_slug: Option<&str>,
+        require_active: bool,
+    ) -> Result<Option<AgentChannel>, CorvusError> {
+        let by_id = match channel_id {
+            Some(cid) => Some(self.load_channel(cid, require_active).await?),
+            None => None,
+        };
+        let by_slug = match channel_slug.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Some(self.load_channel_by_slug(raw, require_active).await?),
+            None => None,
+        };
+        match (by_id, by_slug) {
+            (Some(a), Some(b)) if a.id != b.id => Err(CorvusError::Validation {
+                code: "agent_message.channel_conflict".to_owned(),
+                detail: format!(
+                    "channel_id '{}' and channel_slug '#{}' refer to different channels",
+                    a.id, b.slug
+                ),
+            }),
+            (Some(a), _) => Ok(Some(a)),
+            (None, Some(b)) => Ok(Some(b)),
+            (None, None) => Ok(None),
+        }
+    }
+
     pub(super) async fn load_owned_delivery(
         &self,
         delivery_id: AgentDeliveryId,
+        expected_mailbox_id: Option<AgentMailboxId>,
         operation: &str,
     ) -> Result<AgentDelivery, CorvusError> {
         let did_str = delivery_id.to_string();
@@ -496,11 +565,35 @@ impl<'a> ScopedAgentMail<'a> {
                 .await?
                 .ok_or(CorvusError::NotFound {
                     resource: "agent_delivery",
-                    id: did_str,
+                    id: did_str.clone(),
                 })?;
         let _ = self
             .load_owned_mailbox(delivery.recipient_mailbox_id, operation)
             .await?;
+        if let Some(expected) = expected_mailbox_id
+            && delivery.recipient_mailbox_id != expected
+        {
+            self.record_denied(
+                operation,
+                "agent_delivery",
+                Some(&did_str),
+                PolicyLayerKind::Principal,
+                Some("agent_mail:read"),
+            )
+            .await?;
+            return Err(CorvusError::PolicyDenied {
+                layer: PolicyLayerKind::Principal,
+                code: "policy.agent_delivery_mailbox_mismatch".to_owned(),
+                required_capability: Some("agent_mail:read".to_owned()),
+                detail: format!(
+                    "delivery '{delivery_id}' belongs to a different recipient mailbox than '{expected}'"
+                ),
+                remediation: Some(
+                    "Use the delivery's recipient mailbox identity when acknowledging or nacking."
+                        .to_owned(),
+                ),
+            });
+        }
         Ok(delivery)
     }
 }

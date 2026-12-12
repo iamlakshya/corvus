@@ -1,15 +1,15 @@
-//! Agent mail sending, recipient resolution, inbox polling, thread access,
-//! and atomic CAS delivery state transitions (`Queued -> Delivered -> Read -> Acked | Nacked`).
+//! Agent mail sending, inbox polling, thread access, and atomic CAS delivery
+//! state transitions (`Queued -> Delivered -> Read -> Acked | Nacked`).
 
 use std::collections::HashMap;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use core_model::{
     AgentDelivery, AgentDeliveryId, AgentDeliveryState, AgentInboxItem, AgentMailboxId,
     AgentMailboxStatus, AgentMessage, AgentMessageId, AgentMessageKind, AgentThreadId, CorvusError,
     PermissionSet, PolicyLayerKind, SenderContextSnapshot,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use storage_core::{AgentInboxFilter, DEFAULT_PAGE_LIMIT, StorageError};
 
 use crate::audit::emit_outbox_event;
@@ -19,6 +19,39 @@ use super::{
     MAX_SUBJECT_CHARS, ScopedAgentMail, SendAgentMessageInput, SendAgentMessageResult,
     delivery_event_payload, delivery_expired_error, mailbox_archived_error, trim_non_empty,
 };
+
+enum DeliveryAction {
+    MarkRead,
+    Ack,
+    Nack(Option<String>),
+}
+
+impl DeliveryAction {
+    const fn operation(&self) -> &'static str {
+        match self {
+            Self::MarkRead => "agent_mail.delivery.read",
+            Self::Ack => "agent_mail.delivery.ack",
+            Self::Nack(_) => "agent_mail.delivery.nack",
+        }
+    }
+
+    const fn expected_states(&self) -> &'static [AgentDeliveryState] {
+        match self {
+            Self::MarkRead => &[AgentDeliveryState::Queued, AgentDeliveryState::Delivered],
+            Self::Ack | Self::Nack(_) => &[
+                AgentDeliveryState::Queued,
+                AgentDeliveryState::Delivered,
+                AgentDeliveryState::Read,
+            ],
+        }
+    }
+}
+
+enum TransitionDecision {
+    AlreadySatisfied,
+    Transition,
+    Conflict(CorvusError),
+}
 
 impl ScopedAgentMail<'_> {
     /// Sends an agent message with atomic recipient resolution, isolated blob ownership checks,
@@ -43,68 +76,8 @@ impl ScopedAgentMail<'_> {
             return Err(mailbox_archived_error(&sender));
         }
 
-        // P0-3: Reserve AgentMessageKind::System and metadata.a2a_action for engine-managed ops.
-        if input.kind == AgentMessageKind::System || input.metadata.get("a2a_action").is_some() {
-            return Err(CorvusError::Validation {
-                code: "agent_message.reserved_system_kind".to_owned(),
-                detail:
-                    "AgentMessageKind::System and metadata.a2a_action are reserved for engine-managed operations"
-                        .to_owned(),
-            });
-        }
-
-        // P0-10: Enforce message part, selector, subject, and metadata caps before DB queries.
-        if input.parts.is_empty() {
-            return Err(CorvusError::Validation {
-                code: "agent_message.empty_parts".to_owned(),
-                detail: "agent message must contain at least one content part".to_owned(),
-            });
-        }
-        if input.parts.len() > MAX_MESSAGE_PARTS {
-            return Err(CorvusError::Validation {
-                code: "agent_message.too_many_parts".to_owned(),
-                detail: format!(
-                    "agent message has {} parts, exceeding maximum of {MAX_MESSAGE_PARTS}",
-                    input.parts.len()
-                ),
-            });
-        }
-        if input.to.len().saturating_add(input.cc.len()) > MAX_RECIPIENT_SELECTORS {
-            return Err(CorvusError::Validation {
-                code: "agent_message.too_many_selectors".to_owned(),
-                detail: format!(
-                    "combined to+cc recipient selectors exceed maximum of {MAX_RECIPIENT_SELECTORS}"
-                ),
-            });
-        }
-        if let Some(ref subject) = input.subject
-            && subject.chars().count() > MAX_SUBJECT_CHARS
-        {
-            return Err(CorvusError::Validation {
-                code: "agent_message.subject_too_long".to_owned(),
-                detail: format!("subject exceeds maximum length of {MAX_SUBJECT_CHARS} characters"),
-            });
-        }
-
-        let metadata = if input.metadata.is_null() {
-            json!({})
-        } else {
-            input.metadata
-        };
-        let metadata_bytes = serde_json::to_vec(&metadata)
-            .map_err(|err| CorvusError::Validation {
-                code: "agent_message.invalid_metadata".to_owned(),
-                detail: format!("failed to serialize message metadata: {err}"),
-            })?
-            .len();
-        if metadata_bytes > MAX_METADATA_BYTES {
-            return Err(CorvusError::Validation {
-                code: "agent_message.metadata_too_large".to_owned(),
-                detail: format!(
-                    "serialized metadata size {metadata_bytes} exceeds maximum of {MAX_METADATA_BYTES} bytes"
-                ),
-            });
-        }
+        let now = Utc::now();
+        let metadata = validate_send_input(&input, now)?;
 
         let idempotency_key = trim_non_empty(input.idempotency_key);
         if let Some(ref key) = idempotency_key
@@ -113,27 +86,12 @@ impl ScopedAgentMail<'_> {
             return Ok(replay);
         }
 
-        // P1-4: Reject already-expired messages.
-        let now = Utc::now();
-        if let Some(exp) = input.expires_at
-            && exp <= now
-        {
-            return Err(CorvusError::Validation {
-                code: "agent_message.expired_in_past".to_owned(),
-                detail: "expires_at must be strictly in the future".to_owned(),
-            });
-        }
-
-        // P0-1: Verify every BlobRef belongs to an isolated agent-plane blob owned by caller
-        // (or any agent-plane blob for AGENT_MAIL_ADMIN) and stamp authoritative size_bytes.
         self.validate_and_stamp_blob_refs(&mut input.parts).await?;
 
-        // P0-2: Verify thread participation whenever targeting an existing thread or reply parent.
         let thread_id = self
             .resolve_thread_id(input.thread_id, input.in_reply_to)
             .await?;
 
-        // P0-3: Verify task participation whenever appending to an existing task_id.
         if let Some(task_id) = input.task_id {
             self.ensure_task_participant_if_exists(task_id, "agent_mail.message.send")
                 .await?;
@@ -192,7 +150,6 @@ impl ScopedAgentMail<'_> {
             })
             .collect();
 
-        // P1-5: Handle concurrent idempotency TOCTOU races by re-fetching on StorageError::Conflict.
         match self
             .store()
             .insert_message_with_deliveries(&message, &deliveries)
@@ -272,27 +229,28 @@ impl ScopedAgentMail<'_> {
         filter.recipient_mailbox_id = mailbox_id;
         filter.now.get_or_insert(now);
         let mut items = self.store().list_inbox(&filter).await?;
-        if mark_delivered {
-            for item in &mut items {
-                if item.delivery.state == AgentDeliveryState::Queued
-                    && !item.delivery.expires_at.is_some_and(|exp| exp <= now)
-                {
-                    let mut candidate = item.delivery.clone();
-                    candidate.state = AgentDeliveryState::Delivered;
-                    candidate.delivered_at = Some(now);
-                    candidate.updated_at = now;
-                    let transitioned = self
-                        .store()
-                        .transition_delivery_state(&candidate, &[AgentDeliveryState::Queued])
-                        .await?;
-                    if transitioned {
-                        item.delivery = candidate;
-                    } else if let Some(current) =
-                        self.store().get_delivery(item.delivery.id).await?
-                    {
-                        item.delivery = current;
-                    }
-                }
+        if !mark_delivered {
+            return Ok(items);
+        }
+
+        for item in &mut items {
+            if item.delivery.state != AgentDeliveryState::Queued
+                || item.delivery.expires_at.is_some_and(|exp| exp <= now)
+            {
+                continue;
+            }
+            let mut candidate = item.delivery.clone();
+            candidate.state = AgentDeliveryState::Delivered;
+            candidate.delivered_at = Some(now);
+            candidate.updated_at = now;
+            let transitioned = self
+                .store()
+                .transition_delivery_state(&candidate, &[AgentDeliveryState::Queued])
+                .await?;
+            if transitioned {
+                item.delivery = candidate;
+            } else if let Some(current) = self.store().get_delivery(item.delivery.id).await? {
+                item.delivery = current;
             }
         }
         Ok(items)
@@ -339,62 +297,53 @@ impl ScopedAgentMail<'_> {
             });
         }
 
-        let (participants, mut deliveries) =
+        let (participants, deliveries) =
             self.collect_participants_and_deliveries(&messages).await?;
-
-        let is_admin = self.has_workspace_cap(PermissionSet::AGENT_MAIL_ADMIN);
-        if !is_admin {
-            let authorized = match mailbox_id {
-                Some(mid) => participants.contains(&mid),
-                None => self.caller_owns_any_mailbox(&participants).await?,
-            };
-            if !authorized {
-                self.record_denied(
-                    "agent_mail.thread.read",
-                    "agent_thread",
-                    Some(&tid_str),
-                    PolicyLayerKind::Principal,
-                    Some("agent_mail:admin"),
-                )
-                .await?;
-                return Err(thread_not_participant_error(Some(thread_id)));
-            }
-
-            // P0-2: Filter deliveries so non-admin callers only see deliveries for messages
-            // they sent or deliveries addressed to their own mailboxes.
-            let sender_by_msg: HashMap<AgentMessageId, AgentMailboxId> = messages
-                .iter()
-                .map(|m| (m.id, m.sender_mailbox_id))
-                .collect();
-            let principal_id = self.workspace.principal().id;
-            let mut owned_cache: HashMap<AgentMailboxId, bool> = HashMap::new();
-            let mut filtered = Vec::with_capacity(deliveries.len());
-            for delivery in deliveries {
-                let recipient_owned = self
-                    .is_mailbox_owned_cached(
-                        delivery.recipient_mailbox_id,
-                        principal_id,
-                        &mut owned_cache,
-                    )
-                    .await?;
-                let sender_owned = match sender_by_msg.get(&delivery.message_id).copied() {
-                    Some(sid) => {
-                        self.is_mailbox_owned_cached(sid, principal_id, &mut owned_cache)
-                            .await?
-                    }
-                    None => false,
-                };
-                if recipient_owned || sender_owned {
-                    filtered.push(delivery);
-                }
-            }
-            deliveries = filtered;
+        if self.has_workspace_cap(PermissionSet::AGENT_MAIL_ADMIN) {
+            return Ok(AgentThreadDetail {
+                thread_id,
+                messages,
+                deliveries,
+            });
         }
+
+        let owned_ids = self.load_owned_mailbox_ids().await?;
+        let authorized = match mailbox_id {
+            Some(mid) => participants.contains(&mid),
+            None => participants.iter().any(|pid| owned_ids.contains(pid)),
+        };
+        if !authorized {
+            self.record_denied(
+                "agent_mail.thread.read",
+                "agent_thread",
+                Some(&tid_str),
+                PolicyLayerKind::Principal,
+                Some("agent_mail:admin"),
+            )
+            .await?;
+            return Err(thread_not_participant_error(Some(thread_id)));
+        }
+
+        // Filter deliveries so non-admin callers only see deliveries for messages
+        // they sent or deliveries addressed to their own mailboxes.
+        let sender_by_msg: HashMap<AgentMessageId, AgentMailboxId> = messages
+            .iter()
+            .map(|m| (m.id, m.sender_mailbox_id))
+            .collect();
+        let filtered = deliveries
+            .into_iter()
+            .filter(|delivery| {
+                owned_ids.contains(&delivery.recipient_mailbox_id)
+                    || sender_by_msg
+                        .get(&delivery.message_id)
+                        .is_some_and(|sid| owned_ids.contains(sid))
+            })
+            .collect();
 
         Ok(AgentThreadDetail {
             thread_id,
             messages,
-            deliveries,
+            deliveries: filtered,
         })
     }
 
@@ -403,57 +352,8 @@ impl ScopedAgentMail<'_> {
         &self,
         delivery_id: AgentDeliveryId,
     ) -> Result<AgentDelivery, CorvusError> {
-        let mut delivery = self
-            .load_owned_delivery(delivery_id, "agent_mail.delivery.read")
-            .await?;
-        let now = Utc::now();
-        match delivery.state {
-            AgentDeliveryState::Expired => return Err(delivery_expired_error(delivery_id)),
-            AgentDeliveryState::Read | AgentDeliveryState::Acked | AgentDeliveryState::Nacked => {
-                return Ok(delivery);
-            }
-            AgentDeliveryState::Queued | AgentDeliveryState::Delivered => {
-                if delivery.expires_at.is_some_and(|exp| exp <= now) {
-                    return Err(delivery_expired_error(delivery_id));
-                }
-            }
-        }
-        delivery.state = AgentDeliveryState::Read;
-        delivery.delivered_at.get_or_insert(now);
-        delivery.read_at = Some(now);
-        delivery.updated_at = now;
-
-        let transitioned = self
-            .store()
-            .transition_delivery_state(
-                &delivery,
-                &[AgentDeliveryState::Queued, AgentDeliveryState::Delivered],
-            )
-            .await?;
-        if !transitioned {
-            let current = self.reload_delivery(delivery_id).await?;
-            return match current.state {
-                AgentDeliveryState::Expired => Err(delivery_expired_error(delivery_id)),
-                AgentDeliveryState::Read
-                | AgentDeliveryState::Acked
-                | AgentDeliveryState::Nacked => Ok(current),
-                AgentDeliveryState::Queued | AgentDeliveryState::Delivered => {
-                    Err(concurrent_delivery_transition_error(delivery_id))
-                }
-            };
-        }
-
-        emit_outbox_event(
-            self.workspace.storage(),
-            None,
-            "agent_mail.delivery.read",
-            "agent_delivery",
-            &delivery_id.to_string(),
-            delivery_event_payload(&delivery),
-            now,
-        )
-        .await?;
-        Ok(delivery)
+        self.apply_delivery_transition(delivery_id, None, DeliveryAction::MarkRead)
+            .await
     }
 
     /// Acknowledges an owned delivery (`Acked`) via atomic CAS and emits `agent_mail.delivery.acked`.
@@ -461,63 +361,18 @@ impl ScopedAgentMail<'_> {
         &self,
         delivery_id: AgentDeliveryId,
     ) -> Result<AgentDelivery, CorvusError> {
-        let mut delivery = self
-            .load_owned_delivery(delivery_id, "agent_mail.delivery.ack")
-            .await?;
-        let now = Utc::now();
-        match delivery.state {
-            AgentDeliveryState::Expired => return Err(delivery_expired_error(delivery_id)),
-            AgentDeliveryState::Nacked => return Err(already_nacked_error(delivery_id)),
-            AgentDeliveryState::Acked => return Ok(delivery),
-            AgentDeliveryState::Queued
-            | AgentDeliveryState::Delivered
-            | AgentDeliveryState::Read => {
-                if delivery.expires_at.is_some_and(|exp| exp <= now) {
-                    return Err(delivery_expired_error(delivery_id));
-                }
-            }
-        }
-        delivery.state = AgentDeliveryState::Acked;
-        delivery.delivered_at.get_or_insert(now);
-        delivery.read_at.get_or_insert(now);
-        delivery.acked_at = Some(now);
-        delivery.updated_at = now;
+        self.ack_delivery_for_mailbox(delivery_id, None).await
+    }
 
-        let transitioned = self
-            .store()
-            .transition_delivery_state(
-                &delivery,
-                &[
-                    AgentDeliveryState::Queued,
-                    AgentDeliveryState::Delivered,
-                    AgentDeliveryState::Read,
-                ],
-            )
-            .await?;
-        if !transitioned {
-            let current = self.reload_delivery(delivery_id).await?;
-            return match current.state {
-                AgentDeliveryState::Expired => Err(delivery_expired_error(delivery_id)),
-                AgentDeliveryState::Nacked => Err(already_nacked_error(delivery_id)),
-                AgentDeliveryState::Acked => Ok(current),
-                AgentDeliveryState::Queued
-                | AgentDeliveryState::Delivered
-                | AgentDeliveryState::Read => {
-                    Err(concurrent_delivery_transition_error(delivery_id))
-                }
-            };
-        }
-
-        self.emit_audit_and_event(
-            "agent_mail.delivery.acked",
-            "agent_delivery",
-            &delivery_id.to_string(),
-            Some("agent_mail:read"),
-            delivery_event_payload(&delivery),
-            now,
-        )
-        .await?;
-        Ok(delivery)
+    /// Acknowledges an owned delivery (`Acked`) via atomic CAS, optionally asserting it belongs
+    /// to `expected_mailbox_id` (returning `policy.agent_delivery_mailbox_mismatch` on mismatch).
+    pub async fn ack_delivery_for_mailbox(
+        &self,
+        delivery_id: AgentDeliveryId,
+        expected_mailbox_id: Option<AgentMailboxId>,
+    ) -> Result<AgentDelivery, CorvusError> {
+        self.apply_delivery_transition(delivery_id, expected_mailbox_id, DeliveryAction::Ack)
+            .await
     }
 
     /// Negatively acknowledges an owned delivery (`Nacked`) via atomic CAS and emits `agent_mail.delivery.nacked`.
@@ -526,62 +381,106 @@ impl ScopedAgentMail<'_> {
         delivery_id: AgentDeliveryId,
         reason: Option<String>,
     ) -> Result<AgentDelivery, CorvusError> {
+        self.nack_delivery_for_mailbox(delivery_id, reason, None)
+            .await
+    }
+
+    /// Negatively acknowledges an owned delivery (`Nacked`) via atomic CAS, optionally asserting
+    /// it belongs to `expected_mailbox_id` (returning `policy.agent_delivery_mailbox_mismatch` on mismatch).
+    pub async fn nack_delivery_for_mailbox(
+        &self,
+        delivery_id: AgentDeliveryId,
+        reason: Option<String>,
+        expected_mailbox_id: Option<AgentMailboxId>,
+    ) -> Result<AgentDelivery, CorvusError> {
+        self.apply_delivery_transition(
+            delivery_id,
+            expected_mailbox_id,
+            DeliveryAction::Nack(reason),
+        )
+        .await
+    }
+
+    async fn apply_delivery_transition(
+        &self,
+        delivery_id: AgentDeliveryId,
+        expected_mailbox_id: Option<AgentMailboxId>,
+        action: DeliveryAction,
+    ) -> Result<AgentDelivery, CorvusError> {
         let mut delivery = self
-            .load_owned_delivery(delivery_id, "agent_mail.delivery.nack")
+            .load_owned_delivery(delivery_id, expected_mailbox_id, action.operation())
             .await?;
         let now = Utc::now();
-        match delivery.state {
-            AgentDeliveryState::Expired => return Err(delivery_expired_error(delivery_id)),
-            AgentDeliveryState::Acked => return Err(already_acked_error(delivery_id)),
-            AgentDeliveryState::Nacked => return Ok(delivery),
-            AgentDeliveryState::Queued
-            | AgentDeliveryState::Delivered
-            | AgentDeliveryState::Read => {
-                if delivery.expires_at.is_some_and(|exp| exp <= now) {
-                    return Err(delivery_expired_error(delivery_id));
-                }
-            }
+
+        match classify_delivery_transition(&action, &delivery, now, true) {
+            TransitionDecision::AlreadySatisfied => return Ok(delivery),
+            TransitionDecision::Conflict(err) => return Err(err),
+            TransitionDecision::Transition => {}
         }
-        delivery.state = AgentDeliveryState::Nacked;
-        delivery.delivered_at.get_or_insert(now);
-        delivery.read_at.get_or_insert(now);
-        delivery.nack_reason = trim_non_empty(reason);
+
+        let expected = action.expected_states();
+        let is_read_only_event = matches!(action, DeliveryAction::MarkRead);
+        let event_type = match &action {
+            DeliveryAction::MarkRead => {
+                delivery.state = AgentDeliveryState::Read;
+                delivery.delivered_at.get_or_insert(now);
+                delivery.read_at = Some(now);
+                "agent_mail.delivery.read"
+            }
+            DeliveryAction::Ack => {
+                delivery.state = AgentDeliveryState::Acked;
+                delivery.delivered_at.get_or_insert(now);
+                delivery.read_at.get_or_insert(now);
+                delivery.acked_at = Some(now);
+                "agent_mail.delivery.acked"
+            }
+            DeliveryAction::Nack(reason) => {
+                delivery.state = AgentDeliveryState::Nacked;
+                delivery.delivered_at.get_or_insert(now);
+                delivery.read_at.get_or_insert(now);
+                delivery.nack_reason = trim_non_empty(reason.clone());
+                "agent_mail.delivery.nacked"
+            }
+        };
         delivery.updated_at = now;
 
         let transitioned = self
             .store()
-            .transition_delivery_state(
-                &delivery,
-                &[
-                    AgentDeliveryState::Queued,
-                    AgentDeliveryState::Delivered,
-                    AgentDeliveryState::Read,
-                ],
-            )
+            .transition_delivery_state(&delivery, expected)
             .await?;
         if !transitioned {
             let current = self.reload_delivery(delivery_id).await?;
-            return match current.state {
-                AgentDeliveryState::Expired => Err(delivery_expired_error(delivery_id)),
-                AgentDeliveryState::Acked => Err(already_acked_error(delivery_id)),
-                AgentDeliveryState::Nacked => Ok(current),
-                AgentDeliveryState::Queued
-                | AgentDeliveryState::Delivered
-                | AgentDeliveryState::Read => {
+            return match classify_delivery_transition(&action, &current, now, false) {
+                TransitionDecision::AlreadySatisfied => Ok(current),
+                TransitionDecision::Conflict(err) => Err(err),
+                TransitionDecision::Transition => {
                     Err(concurrent_delivery_transition_error(delivery_id))
                 }
             };
         }
 
-        self.emit_audit_and_event(
-            "agent_mail.delivery.nacked",
-            "agent_delivery",
-            &delivery_id.to_string(),
-            Some("agent_mail:read"),
-            delivery_event_payload(&delivery),
-            now,
-        )
-        .await?;
+        if is_read_only_event {
+            emit_outbox_event(
+                self.workspace.storage(),
+                None,
+                event_type,
+                "agent_delivery",
+                &delivery_id.to_string(),
+                delivery_event_payload(&delivery),
+                now,
+            )
+            .await?;
+        } else {
+            self.emit_audit_and_event(
+                event_type,
+                "agent_delivery",
+                &delivery_id.to_string(),
+                Some("agent_mail:read"),
+                delivery_event_payload(&delivery),
+                now,
+            )
+            .await?;
+        }
         Ok(delivery)
     }
 
@@ -625,24 +524,6 @@ impl ScopedAgentMail<'_> {
             })
     }
 
-    async fn is_mailbox_owned_cached(
-        &self,
-        mailbox_id: AgentMailboxId,
-        principal_id: core_model::PrincipalId,
-        cache: &mut HashMap<AgentMailboxId, bool>,
-    ) -> Result<bool, CorvusError> {
-        if let Some(&owned) = cache.get(&mailbox_id) {
-            return Ok(owned);
-        }
-        let owned = self
-            .store()
-            .get_mailbox(mailbox_id)
-            .await?
-            .is_some_and(|m| m.owner_principal_id == principal_id);
-        cache.insert(mailbox_id, owned);
-        Ok(owned)
-    }
-
     async fn resolve_thread_id(
         &self,
         explicit: Option<AgentThreadId>,
@@ -677,7 +558,7 @@ impl ScopedAgentMail<'_> {
         Ok(AgentThreadId::new_v7())
     }
 
-    async fn ensure_thread_participant(
+    pub(super) async fn ensure_thread_participant(
         &self,
         thread_id: AgentThreadId,
         known_parent: Option<&AgentMessage>,
@@ -695,7 +576,8 @@ impl ScopedAgentMail<'_> {
             return Ok(());
         }
         let (participants, _) = self.collect_participants_and_deliveries(&existing).await?;
-        if !self.caller_owns_any_mailbox(&participants).await? {
+        let owned_ids = self.load_owned_mailbox_ids().await?;
+        if !participants.iter().any(|pid| owned_ids.contains(pid)) {
             if let Some(parent) = known_parent {
                 let pid_str = parent.id.to_string();
                 self.record_denied(
@@ -720,6 +602,127 @@ impl ScopedAgentMail<'_> {
             return Err(thread_not_participant_error(Some(thread_id)));
         }
         Ok(())
+    }
+}
+
+pub(super) fn validate_message_metadata(raw: &Value) -> Result<Value, CorvusError> {
+    if raw.get("a2a_action").is_some() {
+        return Err(CorvusError::Validation {
+            code: "agent_message.reserved_system_kind".to_owned(),
+            detail:
+                "AgentMessageKind::System and metadata.a2a_action are reserved for engine-managed operations"
+                    .to_owned(),
+        });
+    }
+    let metadata = if raw.is_null() {
+        json!({})
+    } else {
+        raw.clone()
+    };
+    let metadata_bytes = serde_json::to_vec(&metadata)
+        .map_err(|err| CorvusError::Validation {
+            code: "agent_message.invalid_metadata".to_owned(),
+            detail: format!("failed to serialize message metadata: {err}"),
+        })?
+        .len();
+    if metadata_bytes > MAX_METADATA_BYTES {
+        return Err(CorvusError::Validation {
+            code: "agent_message.metadata_too_large".to_owned(),
+            detail: format!(
+                "serialized metadata size {metadata_bytes} exceeds maximum of {MAX_METADATA_BYTES} bytes"
+            ),
+        });
+    }
+    Ok(metadata)
+}
+
+fn validate_send_input(
+    input: &SendAgentMessageInput,
+    now: DateTime<Utc>,
+) -> Result<Value, CorvusError> {
+    if input.kind == AgentMessageKind::System {
+        return Err(CorvusError::Validation {
+            code: "agent_message.reserved_system_kind".to_owned(),
+            detail:
+                "AgentMessageKind::System and metadata.a2a_action are reserved for engine-managed operations"
+                    .to_owned(),
+        });
+    }
+    let metadata = validate_message_metadata(&input.metadata)?;
+    if input.parts.is_empty() {
+        return Err(CorvusError::Validation {
+            code: "agent_message.empty_parts".to_owned(),
+            detail: "agent message must contain at least one content part".to_owned(),
+        });
+    }
+    if input.parts.len() > MAX_MESSAGE_PARTS {
+        return Err(CorvusError::Validation {
+            code: "agent_message.too_many_parts".to_owned(),
+            detail: format!(
+                "agent message has {} parts, exceeding maximum of {MAX_MESSAGE_PARTS}",
+                input.parts.len()
+            ),
+        });
+    }
+    if input.to.len().saturating_add(input.cc.len()) > MAX_RECIPIENT_SELECTORS {
+        return Err(CorvusError::Validation {
+            code: "agent_message.too_many_selectors".to_owned(),
+            detail: format!(
+                "combined to+cc recipient selectors exceed maximum of {MAX_RECIPIENT_SELECTORS}"
+            ),
+        });
+    }
+    if let Some(ref subject) = input.subject
+        && subject.chars().count() > MAX_SUBJECT_CHARS
+    {
+        return Err(CorvusError::Validation {
+            code: "agent_message.subject_too_long".to_owned(),
+            detail: format!("subject exceeds maximum length of {MAX_SUBJECT_CHARS} characters"),
+        });
+    }
+    if let Some(exp) = input.expires_at
+        && exp <= now
+    {
+        return Err(CorvusError::Validation {
+            code: "agent_message.expired_in_past".to_owned(),
+            detail: "expires_at must be strictly in the future".to_owned(),
+        });
+    }
+    Ok(metadata)
+}
+
+fn classify_delivery_transition(
+    action: &DeliveryAction,
+    delivery: &AgentDelivery,
+    now: DateTime<Utc>,
+    check_expiry: bool,
+) -> TransitionDecision {
+    let id = delivery.id;
+    let expired_now = check_expiry && delivery.expires_at.is_some_and(|exp| exp <= now);
+
+    match (action, delivery.state) {
+        (_, AgentDeliveryState::Expired) => {
+            TransitionDecision::Conflict(delivery_expired_error(id))
+        }
+        (
+            DeliveryAction::MarkRead,
+            AgentDeliveryState::Read | AgentDeliveryState::Acked | AgentDeliveryState::Nacked,
+        ) => TransitionDecision::AlreadySatisfied,
+        (DeliveryAction::Ack, AgentDeliveryState::Acked) => TransitionDecision::AlreadySatisfied,
+        (DeliveryAction::Ack, AgentDeliveryState::Nacked) => {
+            TransitionDecision::Conflict(already_nacked_error(id))
+        }
+        (DeliveryAction::Nack(_), AgentDeliveryState::Nacked) => {
+            TransitionDecision::AlreadySatisfied
+        }
+        (DeliveryAction::Nack(_), AgentDeliveryState::Acked) => {
+            TransitionDecision::Conflict(already_acked_error(id))
+        }
+        (
+            _,
+            AgentDeliveryState::Queued | AgentDeliveryState::Delivered | AgentDeliveryState::Read,
+        ) if expired_now => TransitionDecision::Conflict(delivery_expired_error(id)),
+        _ => TransitionDecision::Transition,
     }
 }
 

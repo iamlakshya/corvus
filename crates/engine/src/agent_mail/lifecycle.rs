@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use core_model::{
     AgentChannel, AgentChannelId, AgentMailbox, AgentMailboxId, AgentMailboxStatus,
     AgentResumeDigest, AgentRuntimeKind, CorvusError, PermissionSet,
@@ -11,7 +11,7 @@ use serde_json::json;
 use storage_core::{AgentMailboxFilter, StorageError};
 
 use super::{
-    CreateChannelInput, DEFAULT_HEARTBEAT_TTL_SECS, DEFAULT_RESUME_RECENT_LIMIT,
+    CapRequirement, CreateChannelInput, DEFAULT_HEARTBEAT_TTL_SECS, DEFAULT_RESUME_RECENT_LIMIT,
     EnableMailboxInput, HeartbeatResult, MAX_HEARTBEAT_TTL_SECS, MAX_SESSION_ID_CHARS,
     ScopedAgentMail, mailbox_archived_error, mailbox_event_payload, normalize_channel_slug,
     normalize_handle, normalize_string_list, trim_non_empty,
@@ -221,18 +221,8 @@ impl ScopedAgentMail<'_> {
         )
         .await?;
 
-        let (unread_count, pending_ack_count, overdue_ack_count, interrupt_count, recent_unread) =
-            self.store()
-                .summarize_inbox(id, now, DEFAULT_RESUME_RECENT_LIMIT)
-                .await?;
-        Ok(AgentResumeDigest {
-            mailbox,
-            unread_count,
-            pending_ack_count,
-            overdue_ack_count,
-            interrupt_count,
-            recent_unread,
-        })
+        self.build_resume_digest(mailbox, now, DEFAULT_RESUME_RECENT_LIMIT)
+            .await
     }
 
     /// Permanently archives a mailbox (terminal; idempotent if already `Archived`).
@@ -355,10 +345,19 @@ impl ScopedAgentMail<'_> {
         let mailbox = self
             .load_owned_mailbox(mailbox_id, "agent_mail.mailbox.status")
             .await?;
-        let now = Utc::now();
+        self.build_resume_digest(mailbox, Utc::now(), recent_limit)
+            .await
+    }
+
+    async fn build_resume_digest(
+        &self,
+        mailbox: AgentMailbox,
+        now: DateTime<Utc>,
+        recent_limit: u32,
+    ) -> Result<AgentResumeDigest, CorvusError> {
         let (unread_count, pending_ack_count, overdue_ack_count, interrupt_count, recent_unread) =
             self.store()
-                .summarize_inbox(mailbox_id, now, recent_limit)
+                .summarize_inbox(mailbox.id, now, recent_limit)
                 .await?;
         Ok(AgentResumeDigest {
             mailbox,
@@ -368,6 +367,58 @@ impl ScopedAgentMail<'_> {
             interrupt_count,
             recent_unread,
         })
+    }
+
+    /// Loads a mailbox by ID and verifies caller ownership (or `agent_mail:admin`) under any
+    /// agent-plane capability, logging an audit denial on ownership mismatch.
+    pub async fn get_owned_mailbox(
+        &self,
+        id: AgentMailboxId,
+        operation: &str,
+    ) -> Result<AgentMailbox, CorvusError> {
+        let id_str = id.to_string();
+        self.require_cap(
+            CapRequirement::Any {
+                mask: PermissionSet::AGENT_MAIL_ALL,
+                primary: PermissionSet::AGENT_MAIL_READ,
+            },
+            operation,
+            "agent_mailbox",
+            Some(&id_str),
+        )
+        .await?;
+        self.load_owned_mailbox(id, operation).await
+    }
+
+    /// Resolves a mailbox by `(runtime, session_id)` and verifies caller ownership (or
+    /// `agent_mail:admin`) under any agent-plane capability.
+    pub async fn resolve_owned_mailbox_by_session(
+        &self,
+        runtime: AgentRuntimeKind,
+        session_id: &str,
+        operation: &str,
+    ) -> Result<AgentMailbox, CorvusError> {
+        let trimmed = session_id.trim();
+        self.require_cap(
+            CapRequirement::Any {
+                mask: PermissionSet::AGENT_MAIL_ALL,
+                primary: PermissionSet::AGENT_MAIL_READ,
+            },
+            operation,
+            "agent_mailbox",
+            Some(trimmed),
+        )
+        .await?;
+        let mailbox = self
+            .store()
+            .get_mailbox_by_session(runtime, trimmed)
+            .await?
+            .ok_or_else(|| CorvusError::NotFound {
+                resource: "agent_mailbox",
+                id: format!("{}:{trimmed}", runtime.as_str()),
+            })?;
+        self.ensure_mailbox_owner(&mailbox, operation).await?;
+        Ok(mailbox)
     }
 
     // -------------------------------------------------------------------------
@@ -523,6 +574,24 @@ impl ScopedAgentMail<'_> {
         )
         .await?;
         self.load_channel_by_slug(slug, false).await
+    }
+
+    /// Resolves a channel by explicit `id`, `slug`, or both (rejecting mismatched selectors).
+    pub async fn resolve_channel(
+        &self,
+        id: Option<AgentChannelId>,
+        slug: Option<&str>,
+    ) -> Result<AgentChannel, CorvusError> {
+        let id_str = id.map(|cid| cid.to_string());
+        let res_id = id_str.as_deref().or(slug);
+        self.require_discover_or_read("agent_mail.channel.get", "agent_channel", res_id)
+            .await?;
+        self.resolve_optional_channel(id, slug, false)
+            .await?
+            .ok_or_else(|| CorvusError::Validation {
+                code: "agent_channel.missing_selector".to_owned(),
+                detail: "either channel_id or channel_slug must be provided".to_owned(),
+            })
     }
 
     pub async fn join_channel(

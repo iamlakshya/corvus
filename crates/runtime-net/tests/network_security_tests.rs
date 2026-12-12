@@ -643,3 +643,55 @@ async fn http_connect_tunnel_enforces_header_size_cap_and_rejects_authority_smug
         assert!(matches!(err, NetError::ProxyTunnelFailed(_)));
     }
 }
+
+#[test]
+fn ip_policy_verify_https_or_allowlisted_normalizes_trailing_dots_and_blocks_http() {
+    use runtime_net::OutboundUrlError;
+    use url::Url;
+
+    let mut policy = IpPolicy::strict();
+    policy.allowed_hosts.push("Peer.Internal.Lan.".to_owned());
+
+    assert!(policy.is_host_allowlisted("peer.internal.lan"));
+    assert!(policy.is_host_allowlisted("PEER.INTERNAL.LAN."));
+    assert!(policy.is_host_allowlisted("peer.internal.lan:8080"));
+    assert!(!policy.is_host_allowlisted("other.internal.lan"));
+
+    // HTTPS allowed for normal hosts, still SSRF-checked for loopback.
+    assert!(
+        policy
+            .verify_https_or_allowlisted(&Url::parse("https://api.example.com/a2a").unwrap())
+            .is_ok()
+    );
+    assert!(matches!(
+        policy.verify_https_or_allowlisted(&Url::parse("https://127.0.0.1/a2a").unwrap()),
+        Err(OutboundUrlError::SsrfBlocked(NetError::SsrfBlocked { .. }))
+    ));
+
+    // HTTP allowed ONLY when allow_http_scheme == true AND host is allowlisted.
+    assert!(
+        policy
+            .verify_https_or_allowlisted(&Url::parse("http://peer.internal.lan./a2a").unwrap())
+            .is_ok()
+    );
+    assert!(matches!(
+        policy.verify_https_or_allowlisted(&Url::parse("http://public.example.com/a2a").unwrap()),
+        Err(OutboundUrlError::HttpsRequired { .. })
+    ));
+    assert!(matches!(
+        policy.verify_https_or_allowlisted(&Url::parse("http://127.0.0.1/a2a").unwrap()),
+        Err(OutboundUrlError::SsrfBlocked(NetError::SsrfBlocked { .. }))
+    ));
+    assert!(matches!(
+        policy.verify_https_or_allowlisted(&Url::parse("ftp://peer.internal.lan/a2a").unwrap()),
+        Err(OutboundUrlError::UnsupportedScheme { .. })
+    ));
+
+    // When allow_http_scheme is false, even allowlisted hosts reject http:// with HttpsRequired.
+    let https_only = policy.https_only();
+    assert!(matches!(
+        https_only
+            .verify_https_or_allowlisted(&Url::parse("http://peer.internal.lan/a2a").unwrap()),
+        Err(OutboundUrlError::HttpsRequired { .. })
+    ));
+}

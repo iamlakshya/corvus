@@ -419,6 +419,9 @@ impl MailStore for MemStore {
     async fn list_threads(&self, _filter: &ThreadListFilter) -> StorageResult<Page<Thread>> {
         Ok(Page::empty())
     }
+    async fn delete_thread(&self, _id: ThreadId) -> StorageResult<bool> {
+        Ok(false)
+    }
     async fn upsert_message(&self, message: &Message) -> StorageResult<()> {
         self.state
             .lock()

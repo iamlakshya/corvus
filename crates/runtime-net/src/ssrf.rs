@@ -23,10 +23,33 @@ use ipnet::IpNet;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::redirect::Policy as RedirectPolicy;
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 use url::{Host, Url};
 
 use crate::error::NetError;
 use crate::tls::{TlsOptions, build_rustls_client_config};
+
+/// Typed error returned by [`IpPolicy::verify_https_or_allowlisted`].
+#[derive(Debug, Error)]
+pub enum OutboundUrlError {
+    /// URL scheme was neither `https` nor `http`.
+    #[error("unsupported URL scheme '{scheme}'; expected https")]
+    UnsupportedScheme {
+        /// The rejected scheme string.
+        scheme: String,
+    },
+
+    /// Plaintext `http://` was requested without an explicit allowlist match and enabled HTTP scheme.
+    #[error("HTTPS is required for host '{host}'")]
+    HttpsRequired {
+        /// The host string for which plaintext HTTP was rejected.
+        host: String,
+    },
+
+    /// URL failed underlying SSRF, credential, or host validation.
+    #[error(transparent)]
+    SsrfBlocked(#[from] NetError),
+}
 
 /// AWS EC2 IPv6 Instance Metadata Service address (`fd00:ec2::254/128`).
 const AWS_IPV6_IMDS: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
@@ -91,6 +114,57 @@ impl IpPolicy {
     pub fn https_only(mut self) -> Self {
         self.allow_http_scheme = false;
         self
+    }
+
+    /// Returns `true` if `host` matches an entry in [`Self::allowed_hosts`] after canonical
+    /// normalization (case-insensitive, port and trailing dots stripped on both sides).
+    #[must_use]
+    pub fn is_host_allowlisted(&self, host: &str) -> bool {
+        let norm = normalize_host(host);
+        self.matches_normalized_allowed_host(&norm)
+    }
+
+    fn matches_normalized_allowed_host(&self, normalized_host: &str) -> bool {
+        !normalized_host.is_empty()
+            && self
+                .allowed_hosts
+                .iter()
+                .any(|allowed| normalize_host(allowed) == normalized_host)
+    }
+
+    /// Canonical outbound URL validator combining [`Self::verify_url`] with an HTTPS-by-default
+    /// policy: accepts `https://` (subject to SSRF checks) and permits plaintext `http://`
+    /// **only** when `self.allow_http_scheme` is `true` AND the host is allowlisted via
+    /// [`Self::is_host_allowlisted`].
+    pub fn verify_https_or_allowlisted(&self, url: &Url) -> Result<(), OutboundUrlError> {
+        match url.scheme() {
+            "https" | "http" => {}
+            other => {
+                return Err(OutboundUrlError::UnsupportedScheme {
+                    scheme: other.to_owned(),
+                });
+            }
+        }
+
+        if let Err(err) = self.verify_url(url) {
+            if url.scheme() == "http" && !self.allow_http_scheme {
+                return Err(OutboundUrlError::HttpsRequired {
+                    host: url.host_str().unwrap_or("").to_owned(),
+                });
+            }
+            return Err(OutboundUrlError::SsrfBlocked(err));
+        }
+
+        if url.scheme() == "http" {
+            let host = url.host_str().unwrap_or("");
+            if !(self.allow_http_scheme && self.is_host_allowlisted(host)) {
+                return Err(OutboundUrlError::HttpsRequired {
+                    host: host.to_owned(),
+                });
+            }
+        }
+
+        Ok(())
     }
 
     /// Pre-validate a URL before dispatching via `reqwest`.
@@ -228,13 +302,7 @@ impl IpPolicy {
         {
             return true;
         }
-        normalized_host.is_some_and(|norm| {
-            !norm.is_empty()
-                && self
-                    .allowed_hosts
-                    .iter()
-                    .any(|allowed| normalize_host(allowed) == norm)
-        })
+        normalized_host.is_some_and(|norm| self.matches_normalized_allowed_host(norm))
     }
 }
 

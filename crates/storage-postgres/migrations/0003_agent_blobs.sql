@@ -3,7 +3,7 @@
 
 CREATE TABLE IF NOT EXISTS agent_blobs (
     blob_sha256        TEXT NOT NULL,
-    owner_principal_id TEXT NOT NULL,
+    owner_principal_id UUID NOT NULL,
     size_bytes         BIGINT NOT NULL,
     media_type         TEXT NOT NULL,
     created_at         TIMESTAMPTZ NOT NULL,

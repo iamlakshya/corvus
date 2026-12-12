@@ -185,9 +185,6 @@ pub(super) async fn transition_mailbox_status(
     };
 
     let mut mailbox: AgentMailbox = row_to_payload(&row, "agent_mailbox")?;
-    if mailbox.status == AgentMailboxStatus::Archived {
-        return Ok(false);
-    }
     mailbox.status = status;
     mailbox.updated_at = now;
     if status == AgentMailboxStatus::Archived {
@@ -316,18 +313,17 @@ pub(super) async fn upsert_channel(pool: &PgPool, channel: &AgentChannel) -> Sto
         .await
         .map_err(|e| map_sqlx_error(e, "agent_channel_member", channel.id.to_string()))?;
 
-        for member_uuid in &member_uuids {
-            sqlx::query(
-                "INSERT INTO agent_channel_members (channel_id, mailbox_id, joined_at) \
-                 VALUES ($1, $2, $3) ON CONFLICT (channel_id, mailbox_id) DO NOTHING",
-            )
-            .bind(channel.id.as_uuid())
-            .bind(*member_uuid)
-            .bind(channel.updated_at)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| map_sqlx_error(e, "agent_channel_member", channel.id.to_string()))?;
-        }
+        sqlx::query(
+            "INSERT INTO agent_channel_members (channel_id, mailbox_id, joined_at) \
+             SELECT $1, UNNEST($2::uuid[]), $3 \
+             ON CONFLICT (channel_id, mailbox_id) DO NOTHING",
+        )
+        .bind(channel.id.as_uuid())
+        .bind(&member_uuids)
+        .bind(channel.updated_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_sqlx_error(e, "agent_channel_member", channel.id.to_string()))?;
     }
 
     let synced_members = fetch_channel_members(&mut *tx, channel.id).await?;

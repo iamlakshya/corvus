@@ -167,8 +167,12 @@ pub trait AgentMailboxStore: Send + Sync {
         &self,
         message_id: AgentMessageId,
     ) -> StorageResult<Vec<AgentDelivery>>;
+    /// Returns all deliveries for the given `message_ids`, ordered by `created_at ASC, id ASC`.
+    async fn list_deliveries_for_messages(
+        &self,
+        message_ids: &[AgentMessageId],
+    ) -> StorageResult<Vec<AgentDelivery>>;
     async fn list_inbox(&self, filter: &AgentInboxFilter) -> StorageResult<Vec<AgentInboxItem>>;
-    async fn update_delivery_state(&self, delivery: &AgentDelivery) -> StorageResult<()>;
     /// Atomically updates `delivery` iff its current persisted state is in `expected_states`.
     /// Returns `Ok(true)` if the row transitioned, `Ok(false)` if missing or state diverged.
     async fn transition_delivery_state(
@@ -338,11 +342,14 @@ impl AgentMailboxStore for UnavailableAgentMailboxStore {
         Err(Self::unavailable())
     }
 
-    async fn list_inbox(&self, _filter: &AgentInboxFilter) -> StorageResult<Vec<AgentInboxItem>> {
+    async fn list_deliveries_for_messages(
+        &self,
+        _message_ids: &[AgentMessageId],
+    ) -> StorageResult<Vec<AgentDelivery>> {
         Err(Self::unavailable())
     }
 
-    async fn update_delivery_state(&self, _delivery: &AgentDelivery) -> StorageResult<()> {
+    async fn list_inbox(&self, _filter: &AgentInboxFilter) -> StorageResult<Vec<AgentInboxItem>> {
         Err(Self::unavailable())
     }
 

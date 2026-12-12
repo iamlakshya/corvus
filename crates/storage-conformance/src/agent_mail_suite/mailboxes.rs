@@ -83,6 +83,21 @@ pub(super) async fn test_mailboxes_and_filtering(
     h.put_mbx(&w1).await;
     assert_eq!(h.get_mbx(w1.id).await, w1);
 
+    // Handle uniqueness conflict and (runtime, session_id) uniqueness conflict
+    let mut dup_handle = mk_mbx(owner_a, "dup-h", tag, Rk::Custom, base);
+    dup_handle.handle.clone_from(&coord.handle);
+    assert!(matches!(
+        h.0.upsert_mailbox(&dup_handle).await,
+        Err(StorageError::Conflict { .. })
+    ));
+
+    let mut dup_session = mk_mbx(owner_a, "dup-s", tag, coord.runtime, base);
+    dup_session.session_id.clone_from(&coord.session_id);
+    assert!(matches!(
+        h.0.upsert_mailbox(&dup_session).await,
+        Err(StorageError::Conflict { .. })
+    ));
+
     // Filtering by swarm_id, status, runtime, role, capability, owner_principal_id, parent, tag/git
     let (cid, w1i, w2i, ai) = (coord.id, w1.id, w2.id, arch.id);
     let sa = swarm_a.clone();
@@ -186,7 +201,7 @@ pub(super) async fn test_mailbox_lifecycle(
         );
     }
 
-    // P1-2: Archived is strictly terminal for both transition_mailbox_status and upsert_mailbox.
+    // Archived is strictly terminal for both transition_mailbox_status and upsert_mailbox.
     assert!(!must(
         h.0.transition_mailbox_status(mbx.id, Ms::Active, t4).await,
         "archived->active forbidden"
@@ -275,6 +290,12 @@ pub(super) async fn test_channels(
     assert!(must(h.0.add_channel_member(cid, m2, t_add).await, "add m2"));
     assert!(!must(h.0.add_channel_member(cid, m2, t_add).await, "dup"));
     assert!(must(h.0.add_channel_member(cid, m3, t_add).await, "add m3"));
+    // Adding an unknown mailbox fails with InvalidInput (foreign-key violation).
+    assert!(matches!(
+        h.0.add_channel_member(cid, AgentMailboxId::new_v7(), t_add)
+            .await,
+        Err(StorageError::InvalidInput { .. })
+    ));
     assert!(!must(
         h.0.add_channel_member(miss_ch, m1, t_add).await,
         "am"
@@ -304,7 +325,7 @@ pub(super) async fn test_expire_stale_heartbeats(
     let check_now = base + sec(1_000);
     let arch_at = base + sec(10);
 
-    // P1-1: Only mailboxes strictly past 2 * heartbeat_ttl_secs (Offline) transition to Dormant.
+    // Only mailboxes strictly past 2 * heartbeat_ttl_secs (Offline) transition to Dormant.
     // Mailboxes in the 1x..=2x TTL grace window (Stale) MUST remain Active.
     let fixtures = [
         ("hb-off1", Rk::Codex, 0, 60, Ms::Active, Ms::Dormant), // elapsed 1000 > 120 -> Offline

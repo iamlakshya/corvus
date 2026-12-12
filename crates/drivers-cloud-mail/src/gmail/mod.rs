@@ -20,6 +20,7 @@
 pub mod client;
 pub mod history;
 pub(crate) mod ingest;
+pub mod lifecycle;
 pub mod mutations;
 pub mod oauth;
 pub mod sync;
@@ -45,16 +46,19 @@ pub use history::{
     CoalescedHistoryDelta, GmailHistoryRecord, GmailMessageRef, GmailSyncCursor, GmailSyncMode,
     coalesce_history_records,
 };
+pub use lifecycle::{
+    VaultBackedGoogleTokenBackend, activate_gmail_driver, build_gmail_driver_for_account,
+    restore_gmail_drivers_from_storage, seal_gmail_credentials, unseal_gmail_credentials,
+    upsert_gmail_binding, verify_gmail_credentials_and_profile,
+};
 pub use mutations::translate_gmail_search_query;
 pub use oauth::{
     DEFAULT_GMAIL_SCOPES, GMAIL_SCOPE_COMPOSE, GMAIL_SCOPE_FULL, GMAIL_SCOPE_LABELS,
     GMAIL_SCOPE_METADATA, GMAIL_SCOPE_MODIFY, GMAIL_SCOPE_READONLY, GMAIL_SCOPE_SEND,
     GMAIL_SCOPE_SETTINGS_BASIC, GOOGLE_OAUTH_AUTH_URL, GOOGLE_OAUTH_REVOKE_URL,
     GOOGLE_OAUTH_TOKEN_URL, GmailOAuthCredentials, GoogleAuthCodeExchange, GoogleOAuthStart,
-    VaultBackedGoogleTokenBackend, activate_gmail_driver, build_gmail_driver_for_account,
     exchange_google_auth_code, gmail_scopes_to_grant_ceiling, prepare_google_oauth_start,
-    refresh_google_access_token, restore_gmail_drivers_from_storage, revoke_google_token,
-    seal_gmail_credentials, unseal_gmail_credentials, upsert_gmail_binding,
+    prepare_google_oauth_start_with_policy, refresh_google_access_token, revoke_google_token,
 };
 pub use sync::GmailUserProfile;
 pub use watch::{

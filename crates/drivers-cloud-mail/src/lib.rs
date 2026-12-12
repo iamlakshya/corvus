@@ -33,9 +33,10 @@ pub use gmail::{
     build_gmail_driver_for_account, coalesce_history_records, decode_pubsub_notification,
     decode_pubsub_payload_bytes, dispatch_pubsub_wakeup, exchange_google_auth_code,
     gmail_scopes_to_grant_ceiling, needs_watch_renewal, prepare_google_oauth_start,
-    refresh_google_access_token, restore_gmail_drivers_from_storage, revoke_google_token,
-    seal_gmail_credentials, translate_gmail_search_query, unseal_gmail_credentials,
-    upsert_gmail_binding,
+    prepare_google_oauth_start_with_policy, refresh_google_access_token,
+    restore_gmail_drivers_from_storage, revoke_google_token, seal_gmail_credentials,
+    translate_gmail_search_query, unseal_gmail_credentials, upsert_gmail_binding,
+    verify_gmail_credentials_and_profile,
 };
 pub use graph::{
     GRAPH_API_BASE_URL, GRAPH_IMMUTABLE_ID_HEADER, GRAPH_SIMPLE_SEND_LIMIT_BYTES,

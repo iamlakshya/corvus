@@ -1,7 +1,11 @@
 #![allow(clippy::expect_used, clippy::unwrap_used, dead_code)]
 
-//! No-op auxiliary storage-core stubs for `MailStore`, `SearchAndVectorStore`,
+//! Auxiliary storage-core test doubles: an in-memory `MailStore` (with pagination
+//! and rebuild-call instrumentation) plus no-op stubs for `SearchAndVectorStore`,
 //! `CalendarStore`, `ContactsStore`, `FilesStore`, and `SecretVaultStore`.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -22,19 +26,86 @@ use storage_core::{
 
 pub struct StubAux;
 
+#[derive(Default)]
+struct MailStoreState {
+    containers: HashMap<ContainerId, Container>,
+    threads: HashMap<ThreadId, Thread>,
+    messages: HashMap<MessageId, Message>,
+    bodies: HashMap<MessageId, MessageBody>,
+    attachments: HashMap<AttachmentId, AttachmentMeta>,
+    locators: HashMap<(AccountId, LocatorKind, String), LocatorRecord>,
+    list_messages_page_calls: usize,
+    upsert_thread_calls: usize,
+    delete_thread_calls: usize,
+    force_page_size: Option<usize>,
+}
+
+/// Pure-Rust in-memory [`MailStore`] for cloud driver integration tests with optional
+/// forced page-size pagination and call-count instrumentation.
+pub struct InMemoryMailStore {
+    state: Mutex<MailStoreState>,
+}
+
+impl InMemoryMailStore {
+    #[must_use]
+    pub fn new(force_page_size: Option<usize>) -> Self {
+        Self {
+            state: Mutex::new(MailStoreState {
+                force_page_size,
+                ..MailStoreState::default()
+            }),
+        }
+    }
+
+    #[must_use]
+    pub fn list_messages_page_calls(&self) -> usize {
+        self.state.lock().unwrap().list_messages_page_calls
+    }
+
+    #[must_use]
+    pub fn upsert_thread_calls(&self) -> usize {
+        self.state.lock().unwrap().upsert_thread_calls
+    }
+
+    #[must_use]
+    pub fn delete_thread_calls(&self) -> usize {
+        self.state.lock().unwrap().delete_thread_calls
+    }
+
+    pub fn reset_counters(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.list_messages_page_calls = 0;
+        st.upsert_thread_calls = 0;
+        st.delete_thread_calls = 0;
+    }
+}
+
 #[async_trait]
-impl MailStore for StubAux {
-    async fn upsert_container(&self, _c: &Container) -> StorageResult<()> {
+impl MailStore for InMemoryMailStore {
+    async fn upsert_container(&self, c: &Container) -> StorageResult<()> {
+        self.state
+            .lock()
+            .unwrap()
+            .containers
+            .insert(c.id, c.clone());
         Ok(())
     }
-    async fn get_container(&self, _id: ContainerId) -> StorageResult<Option<Container>> {
-        Ok(None)
+    async fn get_container(&self, id: ContainerId) -> StorageResult<Option<Container>> {
+        Ok(self.state.lock().unwrap().containers.get(&id).cloned())
     }
-    async fn list_containers(&self, _a: AccountId) -> StorageResult<Vec<Container>> {
-        Ok(Vec::new())
+    async fn list_containers(&self, a: AccountId) -> StorageResult<Vec<Container>> {
+        Ok(self
+            .state
+            .lock()
+            .unwrap()
+            .containers
+            .values()
+            .filter(|c| c.account_id == a)
+            .cloned()
+            .collect())
     }
-    async fn delete_container(&self, _id: ContainerId) -> StorageResult<bool> {
-        Ok(false)
+    async fn delete_container(&self, id: ContainerId) -> StorageResult<bool> {
+        Ok(self.state.lock().unwrap().containers.remove(&id).is_some())
     }
     async fn upsert_label(&self, _l: &Label) -> StorageResult<()> {
         Ok(())
@@ -81,32 +152,78 @@ impl MailStore for StubAux {
     async fn list_blocked_senders(&self, _a: AccountId) -> StorageResult<Vec<String>> {
         Ok(Vec::new())
     }
-    async fn upsert_thread(&self, _t: &Thread) -> StorageResult<()> {
+    async fn upsert_thread(&self, t: &Thread) -> StorageResult<()> {
+        let mut st = self.state.lock().unwrap();
+        st.upsert_thread_calls += 1;
+        st.threads.insert(t.id, t.clone());
         Ok(())
     }
-    async fn get_thread(&self, _id: ThreadId) -> StorageResult<Option<Thread>> {
-        Ok(None)
+    async fn get_thread(&self, id: ThreadId) -> StorageResult<Option<Thread>> {
+        Ok(self.state.lock().unwrap().threads.get(&id).cloned())
     }
-    async fn list_threads(&self, _f: &ThreadListFilter) -> StorageResult<Page<Thread>> {
-        Ok(Page::empty())
+    async fn list_threads(&self, f: &ThreadListFilter) -> StorageResult<Page<Thread>> {
+        let items: Vec<Thread> = self
+            .state
+            .lock()
+            .unwrap()
+            .threads
+            .values()
+            .filter(|t| f.account_ids.is_empty() || f.account_ids.contains(&t.account_id))
+            .cloned()
+            .collect();
+        let len = items.len() as u64;
+        Ok(Page::new(items, None, Some(len)))
     }
-    async fn upsert_message(&self, _m: &Message) -> StorageResult<()> {
+    async fn delete_thread(&self, id: ThreadId) -> StorageResult<bool> {
+        let mut st = self.state.lock().unwrap();
+        st.delete_thread_calls += 1;
+        Ok(st.threads.remove(&id).is_some())
+    }
+    async fn upsert_message(&self, m: &Message) -> StorageResult<()> {
+        self.state.lock().unwrap().messages.insert(m.id, m.clone());
         Ok(())
     }
-    async fn get_message(&self, _id: MessageId) -> StorageResult<Option<Message>> {
-        Ok(None)
+    async fn get_message(&self, id: MessageId) -> StorageResult<Option<Message>> {
+        Ok(self.state.lock().unwrap().messages.get(&id).cloned())
     }
-    async fn list_messages(&self, _f: &MessageListFilter) -> StorageResult<Page<Message>> {
-        Ok(Page::empty())
+    async fn list_messages(&self, f: &MessageListFilter) -> StorageResult<Page<Message>> {
+        let mut st = self.state.lock().unwrap();
+        st.list_messages_page_calls += 1;
+        let mut all: Vec<Message> = st
+            .messages
+            .values()
+            .filter(|m| f.account_ids.is_empty() || f.account_ids.contains(&m.account_id))
+            .filter(|m| f.thread_id.is_none_or(|tid| m.thread_id == tid))
+            .cloned()
+            .collect();
+        all.sort_by_key(|a| a.id);
+        let offset: usize = f
+            .cursor
+            .as_ref()
+            .and_then(|c| c.as_str().parse::<usize>().ok())
+            .unwrap_or(0);
+        let page_cap = st
+            .force_page_size
+            .map_or(f.limit as usize, |forced| forced.min(f.limit as usize));
+        let slice: Vec<Message> = all.iter().skip(offset).take(page_cap).cloned().collect();
+        let next_offset = offset + slice.len();
+        let next_cursor =
+            (next_offset < all.len()).then(|| PageCursor::new(next_offset.to_string()));
+        Ok(Page::new(slice, next_cursor, None))
     }
-    async fn delete_message(&self, _id: MessageId) -> StorageResult<bool> {
-        Ok(false)
+    async fn delete_message(&self, id: MessageId) -> StorageResult<bool> {
+        Ok(self.state.lock().unwrap().messages.remove(&id).is_some())
     }
-    async fn upsert_message_body(&self, _b: &MessageBody) -> StorageResult<()> {
+    async fn upsert_message_body(&self, b: &MessageBody) -> StorageResult<()> {
+        self.state
+            .lock()
+            .unwrap()
+            .bodies
+            .insert(b.message_id, b.clone());
         Ok(())
     }
-    async fn get_message_body(&self, _id: MessageId) -> StorageResult<Option<MessageBody>> {
-        Ok(None)
+    async fn get_message_body(&self, id: MessageId) -> StorageResult<Option<MessageBody>> {
+        Ok(self.state.lock().unwrap().bodies.get(&id).cloned())
     }
     async fn upsert_draft(&self, _d: &Draft) -> StorageResult<()> {
         Ok(())
@@ -128,20 +245,30 @@ impl MailStore for StubAux {
     ) -> StorageResult<bool> {
         Ok(false)
     }
-    async fn upsert_attachment_meta(&self, _m: &AttachmentMeta) -> StorageResult<()> {
+    async fn upsert_attachment_meta(&self, m: &AttachmentMeta) -> StorageResult<()> {
+        self.state
+            .lock()
+            .unwrap()
+            .attachments
+            .insert(m.id, m.clone());
         Ok(())
     }
-    async fn get_attachment_meta(
-        &self,
-        _id: AttachmentId,
-    ) -> StorageResult<Option<AttachmentMeta>> {
-        Ok(None)
+    async fn get_attachment_meta(&self, id: AttachmentId) -> StorageResult<Option<AttachmentMeta>> {
+        Ok(self.state.lock().unwrap().attachments.get(&id).cloned())
     }
     async fn list_attachments_for_message(
         &self,
-        _id: MessageId,
+        id: MessageId,
     ) -> StorageResult<Vec<AttachmentMeta>> {
-        Ok(Vec::new())
+        Ok(self
+            .state
+            .lock()
+            .unwrap()
+            .attachments
+            .values()
+            .filter(|a| a.message_id == Some(id))
+            .cloned()
+            .collect())
     }
     async fn list_attachments_for_draft(&self, _id: DraftId) -> StorageResult<Vec<AttachmentMeta>> {
         Ok(Vec::new())
@@ -158,33 +285,57 @@ impl MailStore for StubAux {
     async fn get_returned_receipt(&self, _id: MessageId) -> StorageResult<Option<ReturnedReceipt>> {
         Ok(None)
     }
-    async fn upsert_locator(&self, _l: &LocatorRecord) -> StorageResult<()> {
+    async fn upsert_locator(&self, l: &LocatorRecord) -> StorageResult<()> {
+        self.state
+            .lock()
+            .unwrap()
+            .locators
+            .insert((l.account_id, l.kind, l.entity_id.clone()), l.clone());
         Ok(())
     }
     async fn get_locator_by_entity(
         &self,
-        _a: AccountId,
-        _k: LocatorKind,
-        _e: &str,
+        a: AccountId,
+        k: LocatorKind,
+        e: &str,
     ) -> StorageResult<Option<LocatorRecord>> {
-        Ok(None)
+        Ok(self
+            .state
+            .lock()
+            .unwrap()
+            .locators
+            .get(&(a, k, e.to_owned()))
+            .cloned())
     }
     async fn resolve_entity_by_remote_locator(
         &self,
-        _a: AccountId,
-        _k: LocatorKind,
-        _r: &str,
-        _secondary_key: Option<&str>,
+        a: AccountId,
+        k: LocatorKind,
+        r: &str,
+        secondary_key: Option<&str>,
     ) -> StorageResult<Option<LocatorRecord>> {
-        Ok(None)
+        Ok(self
+            .state
+            .lock()
+            .unwrap()
+            .locators
+            .values()
+            .find(|l| {
+                l.account_id == a
+                    && l.kind == k
+                    && l.remote_id == r
+                    && secondary_key.is_none_or(|sk| l.secondary_key.as_deref() == Some(sk))
+            })
+            .cloned())
     }
-    async fn delete_locator(
-        &self,
-        _a: AccountId,
-        _k: LocatorKind,
-        _e: &str,
-    ) -> StorageResult<bool> {
-        Ok(false)
+    async fn delete_locator(&self, a: AccountId, k: LocatorKind, e: &str) -> StorageResult<bool> {
+        Ok(self
+            .state
+            .lock()
+            .unwrap()
+            .locators
+            .remove(&(a, k, e.to_owned()))
+            .is_some())
     }
 }
 

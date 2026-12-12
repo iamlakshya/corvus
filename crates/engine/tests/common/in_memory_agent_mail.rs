@@ -2,7 +2,7 @@
 
 //! In-memory [`AgentMailboxStore`] implementation for engine integration tests.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -152,7 +152,7 @@ impl AgentMailboxStore for InMemoryStorage {
             })
             .cloned()
             .collect();
-        out.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+        out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id)));
         out.truncate(filter.limit as usize);
         Ok(out)
     }
@@ -402,12 +402,23 @@ impl AgentMailboxStore for InMemoryStorage {
         &self,
         message_id: AgentMessageId,
     ) -> StorageResult<Vec<AgentDelivery>> {
+        self.list_deliveries_for_messages(&[message_id]).await
+    }
+
+    async fn list_deliveries_for_messages(
+        &self,
+        message_ids: &[AgentMessageId],
+    ) -> StorageResult<Vec<AgentDelivery>> {
+        if message_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let wanted: HashSet<AgentMessageId> = message_ids.iter().copied().collect();
         let st = self.state.lock().unwrap();
         let mut out: Vec<AgentDelivery> = st
             .agent_mail
             .deliveries
             .values()
-            .filter(|d| d.message_id == message_id)
+            .filter(|d| wanted.contains(&d.message_id))
             .cloned()
             .collect();
         out.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
@@ -489,24 +500,13 @@ impl AgentMailboxStore for InMemoryStorage {
             })
             .collect();
         out.sort_by(|a, b| {
-            b.message
-                .priority
-                .cmp(&a.message.priority)
-                .then(b.delivery.created_at.cmp(&a.delivery.created_at))
+            b.delivery
+                .created_at
+                .cmp(&a.delivery.created_at)
                 .then(b.delivery.id.cmp(&a.delivery.id))
         });
         out.truncate(filter.limit as usize);
         Ok(out)
-    }
-
-    async fn update_delivery_state(&self, delivery: &AgentDelivery) -> StorageResult<()> {
-        self.state
-            .lock()
-            .unwrap()
-            .agent_mail
-            .deliveries
-            .insert(delivery.id, delivery.clone());
-        Ok(())
     }
 
     async fn transition_delivery_state(
@@ -603,10 +603,10 @@ impl AgentMailboxStore for InMemoryStorage {
         }
 
         recent_unread.sort_by(|a, b| {
-            b.message
-                .priority
-                .cmp(&a.message.priority)
-                .then(b.delivery.created_at.cmp(&a.delivery.created_at))
+            b.delivery
+                .created_at
+                .cmp(&a.delivery.created_at)
+                .then(b.delivery.id.cmp(&a.delivery.id))
         });
         recent_unread.truncate(recent_limit as usize);
 

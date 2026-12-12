@@ -7,7 +7,7 @@ use core_model::{
 };
 use sqlx::sqlite::SqliteRow;
 use sqlx::{QueryBuilder, Sqlite, SqlitePool};
-use storage_core::{AgentBlobRecord, AgentInboxFilter, StorageError, StorageResult};
+use storage_core::{AgentBlobRecord, AgentInboxFilter, StorageResult};
 
 use crate::codec::{
     fmt_opt_ts, fmt_ts, from_json, i64_to_u64, map_sqlx, parse_id, parse_ts, to_json, u64_to_i64,
@@ -111,22 +111,8 @@ pub(super) async fn list_thread_messages(
     thread_id: AgentThreadId,
     limit: u32,
 ) -> StorageResult<Vec<AgentMessage>> {
-    if limit == 0 {
-        return Ok(Vec::new());
-    }
-    let rows: Vec<String> = sqlx::query_scalar(
-        "SELECT payload_json
-         FROM agent_messages
-         WHERE thread_id = ?1
-         ORDER BY created_at ASC, id ASC
-         LIMIT ?2",
-    )
-    .bind(thread_id.to_string())
-    .bind(i64::from(limit))
-    .fetch_all(pool)
-    .await
-    .map_err(map_sqlx)?;
-    rows.iter().map(|raw| from_json(raw)).collect()
+    let sql = "SELECT payload_json FROM agent_messages WHERE thread_id = ?1 ORDER BY created_at ASC, id ASC LIMIT ?2";
+    list_messages_by_key(pool, sql, &thread_id.to_string(), limit).await
 }
 
 pub(super) async fn list_task_messages(
@@ -134,22 +120,8 @@ pub(super) async fn list_task_messages(
     task_id: AgentTaskId,
     limit: u32,
 ) -> StorageResult<Vec<AgentMessage>> {
-    if limit == 0 {
-        return Ok(Vec::new());
-    }
-    let rows: Vec<String> = sqlx::query_scalar(
-        "SELECT payload_json
-         FROM agent_messages
-         WHERE task_id = ?1
-         ORDER BY created_at ASC, id ASC
-         LIMIT ?2",
-    )
-    .bind(task_id.to_string())
-    .bind(i64::from(limit))
-    .fetch_all(pool)
-    .await
-    .map_err(map_sqlx)?;
-    rows.iter().map(|raw| from_json(raw)).collect()
+    let sql = "SELECT payload_json FROM agent_messages WHERE task_id = ?1 ORDER BY created_at ASC, id ASC LIMIT ?2";
+    list_messages_by_key(pool, sql, &task_id.to_string(), limit).await
 }
 
 pub(super) async fn list_latest_task_messages(
@@ -157,27 +129,28 @@ pub(super) async fn list_latest_task_messages(
     task_id: AgentTaskId,
     limit: u32,
 ) -> StorageResult<Vec<AgentMessage>> {
+    let sql = "SELECT payload_json FROM agent_messages WHERE task_id = ?1 ORDER BY created_at DESC, id DESC LIMIT ?2";
+    let mut messages = list_messages_by_key(pool, sql, &task_id.to_string(), limit).await?;
+    messages.reverse();
+    Ok(messages)
+}
+
+async fn list_messages_by_key(
+    pool: &SqlitePool,
+    sql: &'static str,
+    key: &str,
+    limit: u32,
+) -> StorageResult<Vec<AgentMessage>> {
     if limit == 0 {
         return Ok(Vec::new());
     }
-    let rows: Vec<String> = sqlx::query_scalar(
-        "SELECT payload_json
-         FROM agent_messages
-         WHERE task_id = ?1
-         ORDER BY created_at DESC, id DESC
-         LIMIT ?2",
-    )
-    .bind(task_id.to_string())
-    .bind(i64::from(limit))
-    .fetch_all(pool)
-    .await
-    .map_err(map_sqlx)?;
-    let mut messages: Vec<AgentMessage> = rows
-        .iter()
-        .map(|raw| from_json(raw))
-        .collect::<StorageResult<_>>()?;
-    messages.reverse();
-    Ok(messages)
+    let rows: Vec<String> = sqlx::query_scalar(sql)
+        .bind(key)
+        .bind(i64::from(limit))
+        .fetch_all(pool)
+        .await
+        .map_err(map_sqlx)?;
+    rows.iter().map(|raw| from_json(raw)).collect()
 }
 
 pub(super) async fn get_delivery(
@@ -203,6 +176,28 @@ pub(super) async fn list_deliveries_for_message(
          ORDER BY created_at ASC, id ASC",
     )
     .bind(message_id.to_string())
+    .fetch_all(pool)
+    .await
+    .map_err(map_sqlx)?;
+    rows.iter().map(|raw| from_json(raw)).collect()
+}
+
+pub(super) async fn list_deliveries_for_messages(
+    pool: &SqlitePool,
+    message_ids: &[AgentMessageId],
+) -> StorageResult<Vec<AgentDelivery>> {
+    if message_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let id_strings: Vec<String> = message_ids.iter().map(ToString::to_string).collect();
+    let ids_json = to_json(&id_strings)?;
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT payload_json
+         FROM agent_deliveries
+         WHERE message_id IN (SELECT value FROM json_each(?1))
+         ORDER BY created_at ASC, id ASC",
+    )
+    .bind(&ids_json)
     .fetch_all(pool)
     .await
     .map_err(map_sqlx)?;
@@ -272,39 +267,6 @@ pub(super) async fn list_inbox(
 
     let rows = qb.build().fetch_all(pool).await.map_err(map_sqlx)?;
     rows.iter().map(decode_inbox_item_row).collect()
-}
-
-pub(super) async fn update_delivery_state(
-    pool: &SqlitePool,
-    delivery: &AgentDelivery,
-) -> StorageResult<()> {
-    let res = sqlx::query(
-        "UPDATE agent_deliveries
-         SET state = ?2,
-             expires_at = CASE
-                 WHEN ?3 IS NOT NULL THEN ?3
-                 ELSE (SELECT m.expires_at FROM agent_messages m WHERE m.id = agent_deliveries.message_id)
-             END,
-             payload_json = ?4,
-             updated_at = ?5
-         WHERE id = ?1",
-    )
-    .bind(delivery.id.to_string())
-    .bind(delivery.state.as_str())
-    .bind(fmt_opt_ts(delivery.expires_at))
-    .bind(to_json(delivery)?)
-    .bind(fmt_ts(delivery.updated_at))
-    .execute(pool)
-    .await
-    .map_err(map_sqlx)?;
-
-    if res.rows_affected() == 0 {
-        return Err(StorageError::NotFound {
-            entity: "agent_delivery",
-            id: delivery.id.to_string(),
-        });
-    }
-    Ok(())
 }
 
 pub(super) async fn transition_delivery_state(

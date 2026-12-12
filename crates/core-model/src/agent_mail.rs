@@ -415,7 +415,7 @@ mod tests {
             parent_mailbox_id: None,
             role: Some("implementer".to_owned()),
             capabilities: vec!["rust".to_owned()],
-            tags: vec!["wave1".to_owned()],
+            tags: vec!["backend".to_owned()],
             status: AgentMailboxStatus::Active,
             lease_generation: 1,
             last_heartbeat_at: now,

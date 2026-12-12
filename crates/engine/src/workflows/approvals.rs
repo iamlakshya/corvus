@@ -15,7 +15,7 @@ use crate::audit::{AuditRecord, append_audit, emit_outbox_event, ensure_active_p
 use crate::drivers::{DriverCtx, DriverError, SendResult, SentCopyPolicy};
 use crate::guardrails::{GuardrailGate, PendingApprovalPayload, policy_denied_error, sha256_hex};
 use crate::mail::dispatch::{append_to_sent_container, park_new_maybe_sent_automation};
-use crate::workspace::CorvusEngine;
+use crate::workspace::{CorvusEngine, filter_visible_page};
 
 /// Outcome returned when an operator approves a queued outbound send.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,7 +48,8 @@ impl ScopedApprovals {
         cursor: Option<&PageCursor>,
     ) -> Result<Page<ApprovalRequest>, CorvusError> {
         ensure_active_principal(&self.principal)?;
-        if !self.has_human_plane_approval_access() {
+        let eff = self.workspace_eff();
+        if !has_human_plane_approval_access(eff) {
             return Ok(Page::new(Vec::new(), None, Some(0)));
         }
         if let Some(acc_id) = account_id
@@ -67,31 +68,17 @@ impl ScopedApprovals {
             .list_approvals(status, account_id, limit, cursor)
             .await?;
 
-        let tail_visible = page
-            .items
-            .last()
-            .is_some_and(|last| self.is_approval_visible(last));
-        let visible: Vec<ApprovalRequest> = page
-            .items
-            .into_iter()
-            .filter(|req| self.is_approval_visible(req))
-            .collect();
-        // Never leak an unfiltered next_cursor pointing to an invisible human approval row.
-        let storage_had_more = page.next_cursor.is_some();
-        let next_cursor = if !visible.is_empty() && tail_visible {
-            page.next_cursor
-        } else {
-            None
-        };
-        let total = (!storage_had_more && next_cursor.is_none()).then_some(visible.len() as u64);
-        Ok(Page::new(visible, next_cursor, total))
+        Ok(filter_visible_page(page, |req| {
+            self.is_approval_visible_with_eff(req, eff)
+        }))
     }
 
     /// Retrieves a single approval request if caller holds human-plane capability and
     /// the approval's account and requester are within caller scope.
     pub async fn get_approval(&self, id: ApprovalId) -> Result<ApprovalRequest, CorvusError> {
         ensure_active_principal(&self.principal)?;
-        if !self.has_human_plane_approval_access() {
+        let eff = self.workspace_eff();
+        if !has_human_plane_approval_access(eff) {
             return Err(CorvusError::NotFound {
                 resource: "approval",
                 id: id.to_string(),
@@ -103,7 +90,7 @@ impl ScopedApprovals {
             .accounts
             .get_approval(id)
             .await?
-            .filter(|r| self.is_approval_visible(r))
+            .filter(|r| self.is_approval_visible_with_eff(r, eff))
             .ok_or_else(|| CorvusError::NotFound {
                 resource: "approval",
                 id: id.to_string(),
@@ -408,23 +395,19 @@ impl ScopedApprovals {
         })
     }
 
-    fn has_human_plane_approval_access(&self) -> bool {
-        let l1 = self.engine.instance_policy().resolve();
-        let l4 = self.principal.policy.resolve();
-        (l1 & l4).intersects(
-            PermissionSet::HUMAN_PLANE_READ | PermissionSet::MAIL_SEND | PermissionSet::ADMIN,
-        )
+    fn workspace_eff(&self) -> PermissionSet {
+        self.engine.instance_policy().resolve() & self.principal.policy.resolve()
     }
 
-    fn is_approval_visible(&self, req: &ApprovalRequest) -> bool {
-        if !self.has_human_plane_approval_access() {
+    fn is_approval_visible_with_eff(&self, req: &ApprovalRequest, eff: PermissionSet) -> bool {
+        if !has_human_plane_approval_access(eff) {
             return false;
         }
         if !self.principal.scope.is_account_visible(req.account_id) {
             return false;
         }
         self.principal.actor_kind == ActorKind::Human
-            || self.engine.is_effective_admin(&self.principal)
+            || eff.contains(PermissionSet::ADMIN)
             || req.requested_by == self.principal.id
     }
 
@@ -492,4 +475,10 @@ impl ScopedApprovals {
 
         Ok(())
     }
+}
+
+fn has_human_plane_approval_access(eff: PermissionSet) -> bool {
+    eff.intersects(
+        PermissionSet::HUMAN_PLANE_READ | PermissionSet::MAIL_SEND | PermissionSet::ADMIN,
+    )
 }

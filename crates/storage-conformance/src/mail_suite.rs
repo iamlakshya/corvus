@@ -457,7 +457,7 @@ async fn test_threads_messages_and_bodies(
         None
     );
 
-    // P1-7: delete_thread removes empty/orphaned thread summaries cleanly.
+    // delete_thread removes empty/orphaned thread summaries cleanly.
     let ephemeral_ts = ts(1_735_003_500);
     let ephemeral_thread = Thread {
         id: ThreadId::new_v7(),
