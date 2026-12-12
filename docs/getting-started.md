@@ -1,73 +1,192 @@
-# Getting started
+# Getting Started
 
-This guide walks through building Corvus from source (or with Docker Compose), retrieving the bootstrap token, enabling admin permissions, and making your first API and CLI calls.
+This tutorial takes you from a clean checkout to working examples on **both** Corvus planes in about 15 minutes:
 
-## Prerequisites
+1. Build and boot `corvusd` with embedded SQLite.
+2. **Track A (2 minutes, no external accounts):** Exchange durable Agent Mail messages with delivery receipts and spotlighting.
+3. **Track B (10 minutes):** Connect a Gmail account via OAuth 2.0 PKCE and create a scoped AI triage agent gated behind `approval_queue`.
 
-- Rust 1.95 or newer (`Cargo.toml` sets `rust-version = "1.95"`).
-- Optional: Docker Compose v2.24+ for containerized SQLite or PostgreSQL 17 (`pgvector`) runs.
-- Unix (Linux or macOS) is recommended because `0600` file permissions on newly written `vault.key`, `bootstrap-admin.token`, and `mailctl`'s `credentials.json` rely on Unix file modes.
+Want Docker Compose, PostgreSQL 17, or a Linux VPS with TLS instead of a local build? Head straight to [Deployment & Operations](deployment.md).
 
-## Build and run from source
+## 1. Prerequisites and Build
 
-Start the daemon with its default embedded SQLite configuration:
+- **Rust `1.95+`** (`Cargo.toml` sets `rust-version = "1.95"`).
+- **Unix (Linux or macOS)** is recommended so newly created `vault.key` and `credentials.json` files receive `0600` permissions automatically.
+
+Build both binaries in release mode (or install `mailctl` globally onto your `PATH`):
 
 ```bash
-cargo run -p corvusd
+cargo build --release -p corvusd -p mailctl
+export PATH="$PWD/target/release:$PATH"
+
+# Optional: install mailctl into ~/.cargo/bin
+cargo install --path crates/mailctl
+```
+
+## 2. First Boot and Authentication
+
+Start `corvusd` in terminal 1:
+
+```bash
+corvusd
 ```
 
 On first boot with zero principals in the database, `corvusd`:
 
-1. Creates `./data/corvus.db` and runs SQLite migrations.
-2. Initializes `./data/blobs/` (local content-addressed blob storage) and `./data/vault.key` (`0600`).
-3. Creates a bootstrap admin principal and prints its persistent Bearer token once to stderr:
+1. Creates `./data/corvus.db` (SQLite WAL) and runs embedded migrations.
+2. Initializes `./data/blobs/` (local CAS) and `./data/vault.key` (`0600`).
+3. Creates a bootstrap admin principal and prints its persistent Bearer token **once** to stderr:
 
 ```text
 CORVUS_BOOTSTRAP_TOKEN=cvk_...
 ```
 
-4. Binds the HTTP server to `127.0.0.1:8080` (interactive Scalar docs at `http://127.0.0.1:8080/docs`, OpenAPI JSON at `/openapi.json`).
+4. Binds `http://127.0.0.1:8080` (interactive Scalar docs at `/docs`, OpenAPI JSON at `/openapi.json`, agent discovery at `/llms.txt`).
 
-To build release binaries or install `mailctl` onto your `PATH`:
-
-```bash
-cargo build --release -p corvusd -p mailctl
-cargo install --path crates/mailctl
-```
-
-## Authenticate and enable admin routes
-
-Export the bootstrap token in another terminal:
+In terminal 2, store the token in `~/.config/corvus/credentials.json` (`0600`) without passing secrets as CLI flags, then verify daemon health and your identity:
 
 ```bash
+export PATH="$PWD/target/release:$PATH"
 export CORVUS_TOKEN="cvk_..."
+
+mailctl auth set-token
+mailctl status -o yaml
+mailctl auth whoami --jq '{principal_id: .principal_id, name: .principal_name, actor: .actor_kind, preset: .instance_policy.preset}'
 ```
 
-Check daemon health and caller identity:
+Expected output from `mailctl auth whoami`:
 
-```bash
-cargo run -p mailctl -- status --output table
-cargo run -p mailctl -- auth whoami
+```json
+{
+  "actor": "human",
+  "name": "bootstrap-admin",
+  "preset": "standard",
+  "principal_id": "tok_..."
+}
 ```
 
-The default `standard` instance preset leaves `admin` disabled until explicitly enabled. Because instance policy is checked before principal permissions, creating accounts or principals returns `403` until you add `admin` (or switch to `full`) on the instance policy:
+> `mailctl ... --jq '<expr>'` prints quoted JSON strings by default (`-o json`). Append `-o yaml` when capturing an ID into a shell variable (e.g. `$(mailctl ... --jq '.id' -o yaml)`) to get an unquoted raw value.
+
+## Track A: Try Agent Mail Locally (2 Minutes)
+
+Agent Mail works out of the box with zero external credentials and is isolated from human email.
+
+### 1. Enable two mailboxes and discover peers
 
 ```bash
-cargo run -p mailctl -- policy set --preset standard --allow-extra admin
+CODER=$(mailctl agent enable \
+  --runtime custom --session-id tutorial-coder --handle coder-1 \
+  --role coder --swarm-id tutorial --jq '.id' -o yaml)
+
+REVIEWER=$(mailctl agent enable \
+  --runtime custom --session-id tutorial-rev --handle reviewer-1 \
+  --role reviewer --swarm-id tutorial --jq '.id' -o yaml)
+
+mailctl agent peers --swarm-id tutorial --status active --no-spotlight \
+  --jq '[.[] | {handle: .handle, id: .id, role: .role, liveness: .liveness}]' \
+  -o table
 ```
 
-> Instance policy updates via `PUT /v1/policy` are held in memory and reset to `CORVUS_INITIAL_PRESET` when `corvusd` restarts. If you want `admin` available across restarts, start `corvusd` with `CORVUS_INITIAL_PRESET=full`.
-
-Now create an account record and a scoped AI agent principal (restricted to that account, limited to `triage_and_draft` plus `mail:send` routed through `approval_queue`):
+### 2. Send a handoff with `--requires-ack`
 
 ```bash
-ACCOUNT_ID=$(curl -s -X POST http://127.0.0.1:8080/v1/accounts \
-  -H "Authorization: Bearer $CORVUS_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"display_name":"Work","primary_email":"alice@example.com","provider_hint":"imap"}' \
-  | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+THREAD_ID=$(mailctl agent send \
+  --from "$CODER" --to @reviewer-1 \
+  --subject "Auth middleware ready" \
+  --text "Please check rate-limit handling in middleware.rs" \
+  --kind handoff --priority high --requires-ack \
+  --jq '.message.thread_id' -o yaml)
+```
 
-curl -s -X POST http://127.0.0.1:8080/v1/principals \
+### 3. Inspect the inbox with CSPRNG spotlighting, read the thread, and `ack`
+
+When `--spotlight` is passed (or `CORVUS_AGENT_RUNTIME` is set inside a coding agent), `mailctl agent inbox` wraps untrusted peer text in 128-bit CSPRNG delimiters and envelopes the list under `.items`:
+
+```bash
+# Inspect unread deliveries with CSPRNG prompt-injection framing
+mailctl agent inbox "$REVIEWER" --unread-only --spotlight \
+  --jq '.items[] | {delivery: .delivery.id, from: .message.sender_handle, subject: .message.subject}'
+
+# Read the full thread context
+mailctl agent thread "$THREAD_ID" --mailbox-id "$REVIEWER" --spotlight \
+  --jq '{thread: .thread_id, messages: [.messages[] | {from: .sender_handle, subject: .subject}]}'
+
+# Capture the delivery ID and acknowledge receipt
+DELIVERY_ID=$(mailctl agent inbox "$REVIEWER" --unread-only --spotlight --jq '.items[0].delivery.id' -o yaml)
+mailctl agent ack "$DELIVERY_ID" --jq '{id: .id, state: .state, acked_at: .acked_at}'
+```
+
+### 4. Optional: install Zero-MCP coding-agent plugins
+
+To wire Antigravity, Claude Code, and Codex CLI into your local or remote `corvusd` with native lifecycle hooks (and zero idle MCP schema tokens):
+
+```bash
+mailctl plugin install all
+```
+
+See [Agent Mail Guide](agent-mail.md) for isolated `agent_mail_only` principals, `#channels`, `mailctl agent-reconcile`, and Google A2A v1.0.
+
+## Track B: Connect Gmail and Add an Approval-Queued Agent
+
+### 1. Enable `admin` on the instance policy
+
+`corvusd` boots with the `standard` instance preset, which intentionally leaves `admin` disabled until you opt in (see [Permissions & Guardrails](permissions.md) for why and how `CORVUS_INITIAL_PRESET` works across restarts). Enable `admin` now:
+
+```bash
+mailctl policy set --preset standard --allow-extra admin
+```
+
+### 2. Create the connected account
+
+Use `mailctl accounts create` with `--provider-hint gmail`:
+
+```bash
+ACCOUNT_ID=$(mailctl accounts create \
+  --display-name "Personal" \
+  --email "alice@gmail.com" \
+  --provider-hint gmail \
+  --jq '.id' -o yaml)
+```
+
+### 3. Authorize via Google OAuth 2.0 PKCE and connect Gmail
+
+1. In Google Cloud Console, enable the **Gmail API** and create an OAuth 2.0 Client ID with redirect URI `http://127.0.0.1:8787/callback`. Save the client secret to a `0600` file (`./google-client-secret.txt`).
+2. Generate a PKCE `S256` authorization URL (defaults to `https://www.googleapis.com/auth/gmail.modify`):
+
+```bash
+mailctl gmail auth-url \
+  --client-id "$GOOGLE_CLIENT_ID" \
+  --redirect-uri "http://127.0.0.1:8787/callback" \
+  --login-hint "alice@gmail.com"
+```
+
+3. Open the returned `authorization_url` in your browser, approve consent, and copy the `code` query parameter from the redirect URL along with the `code_verifier` printed above.
+4. Connect the account so `corvusd` exchanges the code, verifies `users/me/profile`, seals the refresh token in `vault.key`, and runs an initial sync:
+
+```bash
+mailctl gmail connect "$ACCOUNT_ID" \
+  --client-id "$GOOGLE_CLIENT_ID" \
+  --client-secret-file ./google-client-secret.txt \
+  --auth-code "$GOOGLE_AUTH_CODE" \
+  --redirect-uri "http://127.0.0.1:8787/callback" \
+  --code-verifier "$CODE_VERIFIER"
+```
+
+5. List synced threads and trigger an incremental delta sync anytime:
+
+```bash
+mailctl mail list -a "$ACCOUNT_ID" --threads -o table
+mailctl accounts sync "$ACCOUNT_ID"
+```
+
+Credentials are stored as an encrypted `EndpointBinding` and restored automatically when `corvusd` restarts.
+
+### 4. Create a scoped `approval_queue` AI agent and test the guardrail
+
+`mailctl` does not yet have a `principals create` subcommand, so mint scoped principals via `POST /v1/principals`. This principal can triage and draft only on `$ACCOUNT_ID`, and any `mail:send` attempt is parked in the human approval queue:
+
+```bash
+curl -sS -X POST http://127.0.0.1:8080/v1/principals \
   -H "Authorization: Bearer $CORVUS_TOKEN" \
   -H "Content-Type: application/json" \
   -d "{
@@ -79,84 +198,43 @@ curl -s -X POST http://127.0.0.1:8080/v1/principals \
   }"
 ```
 
-`POST /v1/principals` returns the plaintext `bearer_token` (`cvk_...`) once. Note that omitting `policy` and `scope` defaults to the `standard` preset across all accounts; pass both explicitly for least-privilege principals.
-
-To save `CORVUS_TOKEN` into `mailctl` (`~/.config/corvus/credentials.json`, `0600`) without exposing the secret in shell history or process arguments:
+Copy the one-time `bearer_token` (`cvk_...`) from the JSON response into `AGENT_TOKEN`, then submit a send as the agent:
 
 ```bash
-cargo run -p mailctl -- auth set-token
+export AGENT_TOKEN="cvk_..."
+
+# Principals created via POST /v1/principals require an Idempotency-Key by default
+APPROVAL_ID=$(mailctl --token "$AGENT_TOKEN" mail send \
+  -a "$ACCOUNT_ID" \
+  --to "bob@example.com" \
+  --subject "Quick follow-up" \
+  --body "Drafted by triage-agent for your review." \
+  --idempotency-key "tutorial-send-1" \
+  --jq '.approval_id' -o yaml)
 ```
 
-## Connect a Gmail account (Google OAuth 2.0 + Gmail REST API v1)
-
-1. Create an OAuth 2.0 Client ID in Google Cloud Console with the **Gmail API** enabled and a redirect URI (for example `http://127.0.0.1:8787/callback`).
-2. Generate a Google OAuth 2.0 PKCE `S256` authorization URL requesting offline access (`access_type=offline`, `prompt=consent`, default scope `https://www.googleapis.com/auth/gmail.modify`):
+Nothing is sent yet — the request returns `status: "approval_required"` with `apr_...`. Switch back to your admin token to inspect and decide:
 
 ```bash
-mailctl gmail auth-url \
-  --client-id "$GOOGLE_CLIENT_ID" \
-  --redirect-uri "http://127.0.0.1:8787/callback" \
-  --login-hint "alice@gmail.com"
+mailctl approvals list --status pending -o table
+
+# Approve to dispatch via Gmail (or reject to cancel without sending):
+mailctl approvals reject "$APPROVAL_ID" --note "Tutorial dry run"
+# mailctl approvals approve "$APPROVAL_ID" --note "Looks good"
 ```
 
-3. Open `authorization_url` in a browser, approve consent, copy the `code` query parameter from the redirect URL, and connect the account so `corvusd` exchanges the code, seals the refresh token in `vault.key`, verifies `users/me/profile`, and runs an initial sync:
+## First-Run Troubleshooting
 
-```bash
-mailctl gmail connect "$ACCOUNT_ID" \
-  --client-id "$GOOGLE_CLIENT_ID" \
-  --client-secret-file ./google-client-secret.txt \
-  --auth-code "$GOOGLE_AUTH_CODE" \
-  --redirect-uri "http://127.0.0.1:8787/callback" \
-  --code-verifier "$CODE_VERIFIER"
-```
+| Error / Symptom | Fix |
+| :--- | :--- |
+| **`403 policy.instance_capability_disabled`** when creating an account or principal | The default `standard` instance preset omits `admin`. Run `mailctl policy set --preset standard --allow-extra admin`, or start `corvusd` with `CORVUS_INITIAL_PRESET=full`. |
+| **`mail_driver` not found** when syncing or sending | Connect Gmail with `mailctl gmail connect "$ACCOUNT_ID" ...`. IMAP, SMTP, POP3, JMAP, and Microsoft Graph currently live in workspace library crates; embed them via a custom Rust host ([Architecture](architecture.md)). |
+| **No `CORVUS_BOOTSTRAP_TOKEN` printed on restart** | Bootstrap runs only when the `principals` table is empty. Mint a new principal using an existing admin token, or delete `./data/corvus.db` in local development. |
+| **Address `127.0.0.1:8080` already in use** | Start `corvusd` with `CORVUS_BIND_ADDR=127.0.0.1:8090`, and point `mailctl` at it via `CORVUS_URL=http://127.0.0.1:8090` or `--url`. |
+| **`410 Gone` (exit code `6`) on an Agent Mail command** | The target mailbox or channel is permanently `archived` (terminal read-only). Enable a new mailbox for the session instead; see [Agent Mail Guide](agent-mail.md). |
 
-Credentials are persisted as an encrypted `EndpointBinding` and restored automatically when `corvusd` restarts. Trigger on-demand incremental syncs any time with `mailctl accounts sync "$ACCOUNT_ID"`.
+## Next Steps
 
-## Run with Docker Compose
-
-There are no prebuilt GHCR images yet, so Compose builds the image locally from `deploy/Dockerfile`.
-
-### SQLite profile
-
-```bash
-cp deploy/.env.example deploy/.env
-docker compose -f deploy/compose.yaml --profile sqlite up -d --build
-```
-
-`deploy/.env.example` sets `CORVUS_PRINT_BOOTSTRAP_TOKEN=false` and writes the bootstrap admin token to `/data/bootstrap-admin.token`. Copy it into your secret store and remove the file (the token itself remains valid until revoked via `POST /v1/principals/{id}/revoke`):
-
-```bash
-docker compose -f deploy/compose.yaml exec corvus-sqlite cat /data/bootstrap-admin.token
-docker compose -f deploy/compose.yaml exec corvus-sqlite rm -f /data/bootstrap-admin.token
-```
-
-### PostgreSQL 17 (`pgvector`) profile
-
-Edit `deploy/.env` before starting the stack:
-
-1. Set a URL-safe `POSTGRES_PASSWORD` (avoid `@`, `:`, `/`, `#`, `%`, and `?` because Compose interpolates it directly into `DATABASE_URL`).
-2. Generate and set `CORVUS_VAULT_KEY_HEX=$(openssl rand -hex 32)` so `corvus-server` and `corvus-worker` share an explicit vault master key.
-3. Optionally set `CORVUS_BOOTSTRAP_TOKEN` and unset/comment out `CORVUS_BOOTSTRAP_TOKEN_FILE` (note that if `CORVUS_BOOTSTRAP_TOKEN_FILE` remains set, `corvusd` still writes the token to `/data/bootstrap-admin.token` on first boot).
-
-Then start the stack:
-
-```bash
-docker compose -f deploy/compose.yaml --profile postgres up -d --build
-# Copy and delete the token file written by deploy/.env.example (if CORVUS_BOOTSTRAP_TOKEN_FILE is set):
-docker compose -f deploy/compose.yaml exec corvus-server cat /data/bootstrap-admin.token
-docker compose -f deploy/compose.yaml exec corvus-server rm -f /data/bootstrap-admin.token
-```
-
-## Troubleshooting
-
-**`403 policy.instance_capability_disabled` when creating an account or principal**
-The default `standard` instance preset omits `admin`. Run `mailctl policy set --preset standard --allow-extra admin`, or restart `corvusd` with `CORVUS_INITIAL_PRESET=full`.
-
-**Account list is empty / sending returns `mail_driver` not found**
-Gmail accounts can be enrolled directly over HTTP/CLI using `POST /v1/accounts/{acc}/gmail/connect` (or `mailctl gmail connect`). Other providers (IMAP/SMTP/POP3, JMAP, Microsoft Graph) are currently library crates not yet wired into `corvusd` and require a custom Rust host that registers drivers on `CorvusEngine` (see [docs/architecture.md](architecture.md#embedding-drivers-in-a-custom-host)).
-
-**Bootstrap token was not printed on restart**
-Bootstrap only runs when the `principals` table is empty. Setting `CORVUS_BOOTSTRAP_TOKEN` or `CORVUS_PRINT_BOOTSTRAP_TOKEN=true` after principals already exist does not reset credentials. Mint a new principal using an existing admin token, or reset the local database in development.
-
-**Bind address already in use**
-Change `CORVUS_BIND_ADDR` (for example `CORVUS_BIND_ADDR=127.0.0.1:8090`), and point `mailctl` at it via `--url http://127.0.0.1:8090` or `CORVUS_URL`.
+- [Agent Mail Guide](agent-mail.md) — isolate coding-agent tokens, install plugins, and interoperate over A2A v1.0.
+- [Permissions & Guardrails](permissions.md) — presets, all 31 capabilities, container scopes, and guardrail limits.
+- [Deployment & Operations](deployment.md) — Docker Compose, PostgreSQL 17, systemd, Caddy TLS, and backups.

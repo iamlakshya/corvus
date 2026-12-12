@@ -5,112 +5,188 @@
 <p align="center">
   <a href="https://github.com/iamlakshya/corvus/actions/workflows/ci.yml"><img src="https://github.com/iamlakshya/corvus/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="LICENSE-APACHE"><img src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-18181b?style=flat-square" alt="MIT OR Apache-2.0" /></a>
+  <a href="Cargo.toml"><img src="https://img.shields.io/badge/rust-1.95%2B-18181b?style=flat-square" alt="Rust 1.95+" /></a>
 </p>
 
-Corvus is a self-hosted Rust workspace for mail automation and communications backends. It includes an HTTP daemon (`corvusd`), an operator CLI (`mailctl`), storage adapters for SQLite and PostgreSQL, and standalone library crates for mail protocols, calendars, contacts, files, filtering rules, translation, and MCP.
+**Corvus** is a self-hosted Rust daemon (`corvusd`) and CLI (`mailctl`) that puts **two strictly isolated communication planes** in a single binary:
 
-## Status
+- **Personal Mail Gateway:** Put your email (Gmail today; IMAP/SMTP/JMAP/Graph library crates in the workspace) behind a local HTTP, SSE, WebSocket, and Webhook API with 4-layer least-privilege permissions, approval queues, and outbound guardrails — so scripts and AI assistants can read, triage, and draft without holding raw account credentials.
+- **Agent Mail Hub:** Give coding agents (Antigravity, Claude Code, Codex CLI, or custom runtimes) opt-in durable mailboxes, `#channels`, delivery receipts (`ack`/`nack`), and Google A2A v1.0 interoperability — **zero MCP token overhead by default**, and physically isolated from your personal email.
 
-Pre-alpha (`0.1.0`). There are no prebuilt binaries, container releases, or crates.io publications yet, and APIs may change.
+> **What Corvus is (and isn't)**
+> - **Not** an SMTP/MX mail server hosting your domain (use Stalwart or Postfix for that).
+> - **Not** a desktop or webmail GUI.
+> - **Yes:** a headless, local-first mail automation gateway and isolated agent-to-agent mailbox daemon (embedded SQLite by default, PostgreSQL 17 when you scale).
 
-- **Works in `corvusd` today:** The HTTP/SSE/WebSocket server, OpenAPI 3.1 schema (`/openapi.json`), Scalar UI (`/docs`), machine discovery (`GET /llms.txt`, scoped `GET /v1/agent-mail/openapi.json`), Bearer token principals, live permission policy, Google OAuth 2.0 PKCE + Gmail REST API v1 enrollment/sync/send/Pub/Sub watch (`POST /v1/accounts/{acc}/gmail/connect`, `POST /v1/accounts/{acc}/sync`), accounts/profiles/containers/labels/threads/messages/drafts/workflows/approvals/audit/webhooks routes, isolated Agent Mail (`/v1/agent-mail/*`, including `/mailboxes/{id}/status` and dedicated SSE `/v1/agent-mail/events/stream`), full Google A2A v1.0 HTTP+JSON and SSE interoperability (inbound `/.well-known/agent-card.json` and `/a2a/agents/{handle}/*`; outbound SSRF-protected `/v1/agent-mail/a2a/discover` and `/v1/agent-mail/a2a/send`), zero-MCP coding-agent plugins (`plugins/`) for Antigravity, Claude Code, and Codex CLI (`SKILL.md` + `mailctl agent` + native lifecycle hooks), optional legacy Streamable HTTP `/mcp` and `CORVUS_ROLE=mcp` (`http` / `stdio`), encrypted credential vault, content-addressed blob store with isolated `agent_blobs` ownership, SQLite and PostgreSQL storage adapters, and `mailctl`.
-- **Library crates not yet wired into `corvusd`:** IMAP, SMTP, POP3, JMAP, and Microsoft Graph drivers (`drivers-mail`, `drivers-jmap`, `drivers-cloud-mail`'s Graph driver), and the calendar, contacts, files, rules, AI/translation, and import/snapshot crates. Connecting those providers currently requires a custom Rust host that registers drivers on `CorvusEngine` (see [docs/architecture.md](docs/architecture.md#embedding-drivers-in-a-custom-host)).
-- **Known daemon limitations:** Instance permission updates (`PUT /v1/policy`) are held in memory and reset on restart. `WorkerLoop` does not yet dispatch scheduled sends (`dispatch_scheduled_send`).
+## Two Isolated Planes
 
-## Quickstart
+```mermaid
+flowchart LR
+    subgraph Clients["Callers"]
+        Human["Operator / Scripts<br/>(mailctl or REST)"]
+        Agents["Coding Agents<br/>(AGY · Claude · Codex)"]
+        Remote["External A2A Agents"]
+    end
 
-Requires Rust 1.95 or newer (`Cargo.toml` sets `rust-version = "1.95"`). Unix is recommended for `0600` file permissions on keys and stored tokens.
+    subgraph Daemon["corvusd (Single Rust Binary)"]
+        API["HTTP · SSE · WebSocket · /docs · optional /mcp"]
+        subgraph HumanPlane["Human Mail Plane"]
+            Policy["4-Layer Policy &<br/>Approval Queue"]
+            Gmail["Gmail REST v1<br/>(OAuth 2.0 PKCE)"]
+        end
+        subgraph AgentPlane["Agent Mail Plane (Isolated)"]
+            Hub["Mailboxes · #Channels<br/>Ack/Nack · A2A v1.0"]
+        end
+        Store[("SQLite or PostgreSQL 17<br/>+ Blob CAS + AES-256 Vault")]
+    end
 
-### 1. Start the daemon
-
-```bash
-cargo run -p corvusd
+    Human --> API
+    Agents -- "Zero-MCP CLI + Hooks" --> API
+    Remote -- "A2A HTTP+JSON/SSE" --> API
+    API --> Policy --> Gmail --> Store
+    API --> Hub --> Store
 ```
 
-When started against an empty database, `corvusd` creates `./data/corvus.db` (SQLite), initializes `./data/blobs` and `./data/vault.key`, creates an initial admin principal, and prints its persistent Bearer token once to stderr:
+- **Hard plane separation:** An `agent_mail_only` token gets `403` on every human email route, sees zero human approvals or attachments, and writes to separate tables and blob ownership records (`agent_blobs`).
+- **Safe AI automation on personal mail:** Give a triage assistant read, draft, and `approval_queue` send mode so it can propose outgoing emails without ever sending one until a human approves.
+- **Zero-MCP by default for coding agents:** Native `SKILL.md`, lifecycle hooks, and `mailctl agent` avoid loading thousands of tokens of idle MCP tool schemas on every turn (optional `/mcp` remains available when needed).
+
+## 60-Second Quickstart
+
+Try Corvus locally in under a minute — **no Gmail OAuth app or external accounts required**.
+
+**Prerequisites:** Rust `1.95+` (or Docker Compose `v2.24+`). Unix (Linux or macOS) is recommended for `0600` file permissions on vault keys and saved tokens.
+
+### 1. Build and start `corvusd`
+
+```bash
+cargo build --release -p corvusd -p mailctl
+export PATH="$PWD/target/release:$PATH"
+corvusd
+```
+
+On first boot with an empty database, `corvusd` creates `./data/corvus.db` (SQLite), `./data/blobs/`, and `./data/vault.key` (`0600`), binds `127.0.0.1:8080`, and prints the one-time bootstrap Bearer token to stderr:
 
 ```text
 CORVUS_BOOTSTRAP_TOKEN=cvk_...
 ```
 
-Interactive OpenAPI docs are available at `http://127.0.0.1:8080/docs`, the raw schema is at `/openapi.json`, and agent/Code Mode discovery endpoints are at `/llms.txt` and `/v1/agent-mail/openapi.json`.
+Interactive Scalar API docs are live at `http://127.0.0.1:8080/docs` (raw OpenAPI 3.1 at `/openapi.json`, agent discovery at `/llms.txt`).
 
-### 2. Authenticate and run your first commands
+### 2. Exchange your first Agent Mail message
 
-Export the bootstrap token (read automatically by `mailctl`):
+In a second terminal, save the bootstrap token, enable two local mailboxes, send a handoff requiring acknowledgement, inspect the inbox, and `ack` it:
 
 ```bash
+export PATH="$PWD/target/release:$PATH"
 export CORVUS_TOKEN="cvk_..."
-cargo run -p mailctl -- status --output table
+mailctl auth set-token
+mailctl status -o yaml
+
+# Enable two opt-in mailboxes locally (no Gmail or OAuth needed)
+CODER=$(mailctl agent enable --runtime custom --session-id demo-coder --handle coder-1 --jq '.id' -o yaml)
+REVIEWER=$(mailctl agent enable --runtime custom --session-id demo-rev --handle reviewer-1 --jq '.id' -o yaml)
+
+# Send a handoff requiring acknowledgement
+mailctl agent send --from "$CODER" --to @reviewer-1 \
+  --subject "Auth PR ready" --text "Please check middleware.rs" --requires-ack \
+  --jq '{message: .message.id, thread: .message.thread_id, deliveries: [.deliveries[].id]}'
+
+# Inspect reviewer-1's unread inbox as a table
+mailctl agent inbox "$REVIEWER" --unread-only --no-spotlight \
+  --jq '[.[] | {delivery: .delivery.id, from: .message.sender_handle, subject: .message.subject, state: .delivery.state}]' \
+  -o table
+
+# Acknowledge the delivery receipt
+DELIVERY=$(mailctl agent inbox "$REVIEWER" --unread-only --no-spotlight --jq '.[0].delivery.id' -o yaml)
+mailctl agent ack "$DELIVERY" --jq '{id: .id, state: .state, acked_at: .acked_at}'
 ```
 
-The default `standard` instance preset leaves `admin` disabled until opted in, so admin routes (creating profiles, accounts, or new principals) return `403` until you enable `admin` on the instance policy:
+Expected output from the inbox and `ack` steps:
+
+```text
+DELIVERY                                  FROM     STATE      SUBJECT
+----------------------------------------  -------  ---------  -------------
+adl_01a26c04-47df-76ee-ae9b-dee05e3893f9  coder-1  delivered  Auth PR ready
+```
+
+```json
+{
+  "acked_at": "2026-12-12T20:49:09.618991Z",
+  "id": "adl_01a26c04-47df-76ee-ae9b-dee05e3893f9",
+  "state": "acked"
+}
+```
+
+> Inside a coding agent (`CORVUS_AGENT_RUNTIME` set or `--spotlight` passed), `mailctl agent inbox` wraps items in `{"items": [...], "spotlighting": {...}}` with 128-bit CSPRNG prompt-injection delimiters — query `.items[...]` instead of `.[]`.
+
+### 3. Next steps
+
+- **Connect coding agents (Zero-MCP plugins):** run `mailctl plugin install all` -> [Agent Mail Guide](docs/agent-mail.md)
+- **Connect your Gmail account & approval queue:** use `mailctl accounts create` + `mailctl gmail auth-url` -> [Getting Started](docs/getting-started.md#track-b-connect-gmail-and-add-an-approval-queued-agent)
+- **Run with Docker Compose or on a Linux VPS:** SQLite, PostgreSQL 17, systemd, and Caddy TLS -> [Deployment & Operations](docs/deployment.md)
+
+## Core Workflows at a Glance
+
+### Personal mail with an approval queue
 
 ```bash
-cargo run -p mailctl -- policy set --preset standard --allow-extra admin
-cargo run -p mailctl -- accounts list --output table
+# Enable admin routes on the instance policy, create a Gmail account, and list threads
+mailctl policy set --preset standard --allow-extra admin
+ACC=$(mailctl accounts create --display-name "Personal" --email alice@gmail.com --provider-hint gmail --jq '.id' -o yaml)
+mailctl mail list -a "$ACC" --threads -o table
+
+# Review outbound messages proposed by an approval_queue AI principal
+mailctl approvals list --status pending -o table
+mailctl approvals approve "$APPROVAL_ID" --note "Looks good"
 ```
 
-To save the token locally (`~/.config/corvus/credentials.json` with `0600` permissions) from `CORVUS_TOKEN` without passing secrets on the command line:
+### Zero-MCP coding-agent plugins
 
 ```bash
-cargo run -p mailctl -- auth set-token
+# Install SKILL.md + native lifecycle hooks for Antigravity, Claude Code, and Codex CLI
+mailctl plugin install all
 ```
 
-### 3. Build binaries or run with Docker Compose
+Unbound sessions make zero network calls and add ~49 tokens/turn of idle skill frontmatter (versus ~2,500–3,050 tokens/turn for MCP tool schemas). Once a session opts in via `mailctl agent enable`, native `SessionStart`, `UserPromptSubmit` / `PreInvocation`, `Stop`, and `SessionEnd` hooks inject deduplicated, CSPRNG-spotlighted unread summaries automatically without polling turns.
 
-Build release binaries (`target/release/corvusd` and `target/release/mailctl`):
+## What Works Today
 
-```bash
-cargo build --release -p corvusd -p mailctl
-```
+Corvus is **pre-alpha (`0.1.0`)**. Core gateway, Gmail, Agent Mail, and A2A features are wired end-to-end in `corvusd`, while additional mail and PIM protocols live in tested library crates.
 
-Run with Docker Compose (requires Compose v2.24+; builds locally from `deploy/Dockerfile`):
+| Capability | Status in `corvusd` | Details |
+| :--- | :--- | :--- |
+| HTTP / SSE / WebSocket API + OpenAPI 3.1 | **Wired** | Scalar `/docs`, `/openapi.json`, `/llms.txt`, SQLite & PostgreSQL 17 (`pgvector`), local or S3 CAS, AES-256-GCM vault |
+| Gmail (OAuth 2.0 PKCE + REST v1 + Pub/Sub) | **Wired** | `mailctl gmail auth-url` / `connect` / `watch`, incremental sync, send, and automatic restore on restart |
+| Permissions, Approval Queue, Guardrails & Webhooks | **Wired** | 4-layer policy, `SendMode`, Standard Webhooks v1, SSRF protection, CSPRNG spotlighting |
+| Agent Mail + Google A2A v1.0 + Zero-MCP Plugins | **Wired** | Mailboxes, `#channels`, `ack`/`nack`, dedicated SSE, inbound/outbound A2A v1.0, AGY/Claude/Codex plugins |
+| Optional MCP (`/mcp` Streamable HTTP & `stdio`) | **Wired (opt-in)** | Co-hosted at `/mcp`, standalone `CORVUS_ROLE=mcp`, or `mailctl plugin install --with-legacy-mcp` |
+| IMAP, SMTP, POP3, JMAP, Microsoft Graph | **Library crate** | Implemented in workspace crates; embed via a custom Rust host ([Architecture](docs/architecture.md)) |
+| Calendar, Contacts, Files, Rules/Sieve, AI Translate, Snapshots | **Library crate** | Standalone workspace crates not yet mounted on `corvusd` HTTP routes |
 
-```bash
-cp deploy/.env.example deploy/.env
-docker compose -f deploy/compose.yaml --profile sqlite up -d --build
-
-# Copy the bootstrap admin token written by deploy/.env.example, then delete the file
-docker compose -f deploy/compose.yaml exec corvus-sqlite cat /data/bootstrap-admin.token
-docker compose -f deploy/compose.yaml exec corvus-sqlite rm -f /data/bootstrap-admin.token
-```
-
-For PostgreSQL 17 (`pgvector`), set a URL-safe `POSTGRES_PASSWORD`, `CORVUS_VAULT_KEY_HEX` (`openssl rand -hex 32`), and `CORVUS_BOOTSTRAP_TOKEN` in `deploy/.env` before starting `--profile postgres`, or pass `DATABASE_URL="postgres://..."` directly to `corvusd`.
-
-## What is in the workspace
-
-**Shipped binaries**
-
-- `corvusd`: Daemon binary wiring SQLite or PostgreSQL, local or S3 blob storage, the encrypted vault, the HTTP/SSE/WebSocket API, Agent Mail and A2A v1.0 routes, machine discovery (`/llms.txt`, `/v1/agent-mail/openapi.json`), optional Streamable HTTP/stdio MCP (`api-mcp`), and the background worker loop.
-- `mailctl`: Operator and agent CLI for health checks, policy, accounts, mail, approvals, webhooks, SSE tailing, zero-MCP Agent Mail (`mailctl agent`, lifecycle hooks, plugin installation with optional `--with-legacy-mcp` / `mailctl mcp` bridge, session reconciliation), `--spotlight`, `--jq` filtering, and shell completions.
-
-**Library crates**
-
-- Core, API, and storage: `core-model`, `storage-core`, `storage-sqlite`, `storage-postgres`, `storage-conformance`, `blob-cas`, `runtime-net`, `mime-context`, `engine`, `api-http`, `api-mcp`.
-- Mail protocol drivers: `drivers-mail` (IMAP, SMTP, HTTP MTA relays, POP3, local archive), `drivers-jmap`, `drivers-cloud-mail` (Gmail REST, Microsoft Graph).
-- Domain and integration crates: `calendar-engine`, `contacts-engine`, `files-engine`, `rules-engine`, `ai-translate`, `migration-snapshots`.
+**Known pre-alpha limitations:**
+- No prebuilt binaries, container images, or crates.io releases yet (`0.1.0`; APIs may change).
+- Live instance policy updates (`PUT /v1/policy`) are held in memory and reset to `CORVUS_INITIAL_PRESET` on restart; `WorkerLoop` does not yet dispatch delayed/scheduled sends (`dispatch_scheduled_send`).
 
 ## Documentation
 
-- [Getting started & troubleshooting](docs/getting-started.md)
-- [Configuration reference](docs/configuration.md)
-- [HTTP API, webhooks & CLI guide](docs/api.md)
-- [Agent Mail, A2A v1.0 & zero-MCP plugins](docs/agent-mail.md)
-- [Security architecture & hardening](docs/security.md)
-- [Operations & deployment](docs/operations.md)
-- [Architecture & workspace map](docs/architecture.md)
-- [OpenAPI 3.1 schema](openapi/openapi.v1.json)
-- [Full docs index](docs/README.md) (including ADRs and glossary)
+Choose your path:
 
-## Contributing and security
+| If you want to… | Read |
+| :--- | :--- |
+| Walk through Agent Mail + Gmail + approval-queued AI setup end to end | [Getting Started](docs/getting-started.md) |
+| Set up Antigravity, Claude Code, Codex CLI, `#channels`, or A2A v1.0 | [Agent Mail Guide](docs/agent-mail.md) |
+| Understand presets, 4-layer permissions, scopes, & `approval_queue` | [Permissions & Guardrails](docs/permissions.md) |
+| Look up HTTP routes, webhooks, SSE/WS frames, or `mailctl` commands | [HTTP API & CLI Reference](docs/api.md) |
+| Configure environment variables for `corvusd`, `mailctl`, or Compose | [Configuration Reference](docs/configuration.md) |
+| Deploy with Docker Compose, PostgreSQL 17, systemd, Caddy TLS, & backups | [Deployment & Operations](docs/deployment.md) |
+| Audit plane isolation, CSPRNG spotlighting, SSRF, & vault crypto | [Security Architecture](docs/security.md) |
+| Explore the 22-crate Rust workspace or embed unwired protocol drivers | [Architecture](docs/architecture.md) |
+| Browse all docs, ADRs, glossary, and the OpenAPI 3.1 schema | [Documentation Index](docs/README.md) |
 
-- See [CONTRIBUTING.md](CONTRIBUTING.md) for local build, test, PostgreSQL conformance, and OpenAPI regeneration instructions.
-- See [SECURITY.md](SECURITY.md) for vulnerability reporting and deployment hardening notes.
-- See [CHANGELOG.md](CHANGELOG.md) for unreleased changes.
+## Contributing, Security & License
 
-## License
-
-Dual-licensed under [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option.
-
-Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this repository, as defined in the Apache-2.0 license, shall be dual-licensed as above, without any additional terms or conditions.
+- **Contributing:** See [CONTRIBUTING.md](CONTRIBUTING.md) for local test commands, PostgreSQL conformance runs, and OpenAPI schema regeneration.
+- **Security:** See [SECURITY.md](SECURITY.md) for private vulnerability disclosure and [docs/security.md](docs/security.md) for the security architecture.
+- **Changes:** See [CHANGELOG.md](CHANGELOG.md) for unreleased changes.
+- **License:** Dual-licensed under [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option. Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this repository, as defined in the Apache-2.0 license, is dual-licensed as above without additional terms or conditions.

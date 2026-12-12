@@ -11,6 +11,9 @@ Corvus needs to run locally with minimal setup (single binary, embedded database
 
 Isolate domain logic in `crates/engine` behind ten async persistence traits grouped into `storage_core::StorageBundle`, with no SQL dialect or database-driver dependencies in domain crates. Provide two adapters implementing those traits—`crates/storage-sqlite` and `crates/storage-postgres`—selected at startup from `DATABASE_URL` and checked against a shared conformance test suite (`crates/storage-conformance`).
 
+> [!NOTE]
+> **Evolution:** `StorageBundle` later grew from 10 to **11** async persistence traits with the addition of `AgentMailboxStore` for the isolated Agent Mail plane.
+
 ## Considered Options
 
 - **PostgreSQL-only persistence:** Maximizes single-backend SQL expressiveness (`pgvector`, `SKIP LOCKED`, `LISTEN/NOTIFY`), but forces every local developer, homelab operator, and unit test run to manage a PostgreSQL server.

@@ -1,10 +1,10 @@
 # Security Policy
 
-## Supported versions
+## Supported Versions
 
 Corvus is currently pre-alpha (`0.1.0`) with no tagged releases. Security fixes are applied directly to `main`.
 
-## Reporting a vulnerability
+## Reporting a Vulnerability
 
 Please do not disclose security vulnerabilities in public issues or pull requests.
 
@@ -18,11 +18,13 @@ Include:
 
 We aim to acknowledge reports within 72 hours and coordinate a fix before public disclosure.
 
-## Deployment security guidance
+## Deployment Security Guidance
 
-- **Bind address and TLS:** `corvusd` serves plain HTTP and defaults to `127.0.0.1:8080`. Always place a TLS-terminating reverse proxy (Caddy, nginx, Envoy, etc.) in front of it before exposing it beyond loopback.
-- **CORS:** Leaving `CORVUS_CORS_ORIGINS` unset allows `*` for local development. Set an explicit comma-separated origin list in production (invalid entries fail closed rather than widening to `*`).
-- **Vault master key (`vault.key`):** Stored credentials are encrypted with HKDF-SHA256 + AES-256-GCM using the master key loaded from `CORVUS_VAULT_KEY_HEX`, `CORVUS_VAULT_KEY_BASE64`, or `CORVUS_VAULT_KEY_FILE` (default `<CORVUS_DATA_DIR>/vault.key`). Losing this key makes sealed credentials unrecoverable; exposing it compromises them. Back it up separately from database dumps.
-- **File permissions:** When Corvus creates `vault.key`, `bootstrap-admin.token`, or `mailctl`'s `credentials.json` on Unix, it sets `0600` permissions. Existing pre-provisioned files are read as-is without altering their mode, so operators must secure pre-provisioned key files themselves.
-- **Bearer tokens:** Principal tokens are shown once on creation and stored as SHA-256 hashes. Revoke compromised principals immediately via `POST /v1/principals/{id}/revoke`.
-- **LLM / automation hardening:** For untrusted automation or AI agents, use least-privilege principal policies, explicit `scope.allowed_accounts`, and `send_mode: "approval_queue"`. Note that CSPRNG spotlighting (`api-mcp`, `ai-translate`) currently lives in library crates that are not yet wired into `corvusd`, and principals created via HTTP default `content_framing` to `structured_json`.
+For the full threat model — including Human vs. Agent plane isolation, `VerifiedOutbound<T>`, CSPRNG spotlighting mechanics, 4-stage SSRF hardening, and Gmail host pinning — see [Security Architecture](docs/security.md). For least-privilege presets and guardrails, see [Permissions & Guardrails](docs/permissions.md).
+
+- **Bind address and TLS:** `corvusd` serves plain HTTP and defaults to `127.0.0.1:8080`. Always place a TLS-terminating reverse proxy (Caddy, nginx, Envoy, etc.) in front of it before exposing it beyond loopback (see [Deployment & Operations](docs/deployment.md)).
+- **CORS:** Leaving `CORVUS_CORS_ORIGINS` unset allows `*` for local development. Set an explicit comma-separated origin list in production; invalid entries fail closed rather than widening to `*`.
+- **Vault master key (`vault.key`):** Stored credentials and webhook secrets are encrypted with HKDF-SHA256 + AES-256-GCM using the master key from `CORVUS_VAULT_KEY_HEX`, `CORVUS_VAULT_KEY_BASE64`, or `CORVUS_VAULT_KEY_FILE` (default `<CORVUS_DATA_DIR>/vault.key`). Back it up separately from database dumps, and restore it before starting `corvusd`.
+- **File permissions:** On Unix, Corvus creates `vault.key`, `bootstrap-admin.token`, `~/.config/corvus/credentials.json`, and `~/.config/corvus/agent-sessions.json` with mode `0600`. Pre-provisioned key files are read as-is without modifying permissions, so operators must secure them manually.
+- **Bearer tokens:** Principal tokens are shown once on creation and stored only as SHA-256 hashes. Revoke compromised principals immediately via `POST /v1/principals/{id}/revoke` (takes effect live across REST, SSE, WebSocket, HTTP `/mcp`, and stdio MCP).
+- **LLM and automation hardening:** Use least-privilege principal policies (`read_only`, `triage_and_draft`, or `agent_mail_only`), explicit `scope.allowed_accounts`, and `send_mode: "approval_queue"` or `"disabled"`. Per-output 128-bit CSPRNG spotlighting (`NonceSpotlighter` in `core-model`) is wired into `mailctl agent` (`--spotlight`, auto-enabled under `CORVUS_AGENT_RUNTIME`), `mailctl agent-hook` unread/resume injections, and `/mcp` responses; principals created via `POST /v1/principals` default `content_framing` to `structured_json` for raw HTTP REST callers.
