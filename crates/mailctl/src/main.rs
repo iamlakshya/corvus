@@ -11,7 +11,7 @@ use mailctl::{Cli, run_cli};
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
-    let mut stdout = io::stdout().lock();
+    let mut stdout = io::stdout();
     match run_cli(cli, &mut stdout).await {
         Ok(code) => ExitCode::from(code),
         Err(err) => {

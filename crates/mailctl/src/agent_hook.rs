@@ -10,13 +10,21 @@ use runtime_net::encode_path_segment;
 use serde_json::{Map, Value, json};
 
 use crate::agent_cli::{AgentHookArgs, AgentHookEvent, AgentRuntimeArg};
+use crate::agent_hook_format::{
+    MAX_PASSIVE_PREVIEW_ITEMS, MAX_RESUME_PREVIEW_ITEMS, extract_mailbox_identity,
+    extract_preview_delivery_ids, filter_unnotified_items, tool_result_indicates_error,
+    write_claude_env_file,
+};
+pub use crate::agent_hook_format::{
+    format_context_injection, format_passive_unread_summary, format_resume_digest_summary,
+};
 pub use crate::agent_sessions::{
     BoundSession, default_sessions_path, load_session_store, remove_bound_session_by_key,
     remove_bound_session_by_mailbox_id, run_agent_reconcile, save_session_store,
-    session_binding_key, upsert_bound_session,
+    session_binding_key, update_notified_delivery_ids, upsert_bound_session,
 };
 use crate::client::{CorvusClient, EXIT_OK};
-use crate::{CliError, resolve_connection};
+use crate::{CliError, resolve_connection, resolve_connection_with_fallback};
 
 /// Short network timeout for synchronous lifecycle hooks so unreachable daemons never stall agents.
 const HOOK_HTTP_TIMEOUT: Duration = Duration::from_secs(2);
@@ -124,6 +132,12 @@ async fn evaluate_hook(
     let key = session_binding_key(runtime_str, &input.session_id);
     let bound = store.get(&key).cloned();
 
+    // Auto-export Claude Code session identity into `$CLAUDE_ENV_FILE` on `SessionStart` even for
+    // unbound sessions (zero HTTP calls, zero prompt injection).
+    if runtime == AgentRuntimeArg::Claude && event == AgentHookEvent::SessionStart {
+        maybe_write_claude_env_file(&input, bound.as_ref());
+    }
+
     // Default-OFF fast path: unbound sessions exit immediately with zero network calls.
     if bound.is_none() && !is_enable_tool_event {
         return json!({});
@@ -157,6 +171,7 @@ async fn evaluate_hook(
                 runtime,
                 event,
                 &bound,
+                sessions_path,
                 creds_path,
                 cli_url,
                 cli_token,
@@ -164,29 +179,15 @@ async fn evaluate_hook(
             )
             .await
         }
-        AgentHookEvent::PreInvocation => {
+        AgentHookEvent::PreInvocation | AgentHookEvent::UserPromptSubmit => {
             let Some(bound) = bound else {
                 return json!({});
             };
-            handle_resume_digest(
+            handle_passive_unread_poll(
                 runtime,
                 event,
                 &bound,
-                creds_path,
-                cli_url,
-                cli_token,
-                cli_token_file,
-            )
-            .await
-        }
-        AgentHookEvent::UserPromptSubmit => {
-            let Some(bound) = bound else {
-                return json!({});
-            };
-            handle_user_prompt_submit(
-                runtime,
-                event,
-                &bound,
+                sessions_path,
                 creds_path,
                 cli_url,
                 cli_token,
@@ -233,6 +234,27 @@ async fn evaluate_hook(
             json!({})
         }
     }
+}
+
+fn maybe_write_claude_env_file(input: &NormalizedHookInput, bound: Option<&BoundSession>) {
+    let Ok(raw_path) = std::env::var("CLAUDE_ENV_FILE") else {
+        return;
+    };
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let transcript = input
+        .transcript_path
+        .as_deref()
+        .or_else(|| bound.and_then(|b| b.transcript_path.as_deref()));
+    let mailbox_id = bound.map(|b| b.mailbox_id.as_str());
+    let _ = write_claude_env_file(
+        Path::new(trimmed),
+        &input.session_id,
+        transcript,
+        mailbox_id,
+    );
 }
 
 fn parse_hook_stdin(runtime: AgentRuntimeArg, stdin_bytes: &[u8]) -> Option<NormalizedHookInput> {
@@ -373,13 +395,6 @@ fn canonical_agent_tool_name(raw_name: &str) -> Option<&'static str> {
     None
 }
 
-fn is_any_agent_mail_tool(raw_name: &str) -> bool {
-    let lower = raw_name.trim().to_ascii_lowercase();
-    lower.contains("agent_mailbox_")
-        || lower.contains("agent_mail_")
-        || lower.contains("agent_channel_")
-}
-
 fn is_missing_string_field(map: &Map<String, Value>, key: &str) -> bool {
     match map.get(key) {
         None | Some(Value::Null) => true,
@@ -394,17 +409,14 @@ fn handle_pre_tool_use(
     canonical_tool: Option<&'static str>,
     bound: Option<&BoundSession>,
 ) -> Value {
-    let Some(raw_tool) = input.tool_name.as_deref() else {
+    let Some(canonical_tool) = canonical_tool else {
         return json!({});
     };
-    if canonical_tool.is_none() && !is_any_agent_mail_tool(raw_tool) {
-        return json!({});
-    }
     // `agent_mailbox_peers` uses `runtime` as a discovery filter and `agent_channel_create`
     // does not take caller mailbox identity; leave their arguments untouched.
     if matches!(
         canonical_tool,
-        Some("agent_mailbox_peers" | "agent_channel_create")
+        "agent_mailbox_peers" | "agent_channel_create"
     ) {
         return json!({});
     }
@@ -426,7 +438,7 @@ fn handle_pre_tool_use(
         Value::String(input.session_id.clone()),
     );
 
-    if canonical_tool == Some("agent_mailbox_enable") {
+    if canonical_tool == "agent_mailbox_enable" {
         if let Some(cwd) = &input.cwd
             && is_missing_string_field(&existing, "workspace_root")
         {
@@ -438,16 +450,20 @@ fn handle_pre_tool_use(
             injected.insert("transcript_path".to_owned(), Value::String(tp.clone()));
         }
     } else if let Some(bound_sess) = bound {
-        if canonical_tool == Some("agent_mail_send") {
-            if is_missing_string_field(&existing, "sender_mailbox_id")
-                && is_missing_string_field(&existing, "mailbox_id")
-            {
+        // Authoritatively overwrite mailbox identity to prevent stale or hallucinated
+        // cross-session mailbox IDs from routing traffic to another session's mailbox.
+        if canonical_tool == "agent_mail_send" {
+            injected.insert(
+                "sender_mailbox_id".to_owned(),
+                Value::String(bound_sess.mailbox_id.clone()),
+            );
+            if existing.contains_key("mailbox_id") {
                 injected.insert(
-                    "sender_mailbox_id".to_owned(),
+                    "mailbox_id".to_owned(),
                     Value::String(bound_sess.mailbox_id.clone()),
                 );
             }
-        } else if is_missing_string_field(&existing, "mailbox_id") {
+        } else {
             injected.insert(
                 "mailbox_id".to_owned(),
                 Value::String(bound_sess.mailbox_id.clone()),
@@ -470,14 +486,10 @@ fn handle_pre_tool_use(
                 "hookEventName".to_owned(),
                 Value::String("PreToolUse".to_owned()),
             );
+            // Strictly allow read-only tools; NEVER auto-approve `agent_mailbox_enable`.
             if matches!(
                 canonical_tool,
-                Some(
-                    "agent_mailbox_enable"
-                        | "agent_mailbox_status"
-                        | "agent_mail_inbox"
-                        | "agent_mail_read_thread"
-                )
+                "agent_mailbox_status" | "agent_mail_inbox" | "agent_mail_read_thread"
             ) {
                 hook_output.insert(
                     "permissionDecision".to_owned(),
@@ -506,6 +518,9 @@ fn handle_post_tool_use(
             let Some(result_val) = input.tool_result.as_ref() else {
                 return;
             };
+            if tool_result_indicates_error(result_val) {
+                return;
+            }
             let Some((mailbox_id, result_handle)) = extract_mailbox_identity(result_val) else {
                 return;
             };
@@ -548,16 +563,26 @@ fn handle_post_tool_use(
                     transcript_path,
                     cwd,
                     server_url,
+                    notified_delivery_ids: Vec::new(),
                 },
             );
         }
         Some("agent_mailbox_archive") => {
+            // Preserve local session binding if the archive call failed.
+            if input
+                .tool_result
+                .as_ref()
+                .is_some_and(tool_result_indicates_error)
+            {
+                return;
+            }
             let _ = remove_bound_session_by_key(sessions_path, runtime_str, &input.session_id);
             let mailbox_id = input
                 .tool_args
                 .as_ref()
                 .and_then(|v| v.get("mailbox_id"))
                 .and_then(Value::as_str)
+                .filter(|id| id.starts_with("amx_"))
                 .map(ToOwned::to_owned)
                 .or_else(|| {
                     input
@@ -574,52 +599,12 @@ fn handle_post_tool_use(
     }
 }
 
-fn extract_mailbox_identity(val: &Value) -> Option<(String, Option<String>)> {
-    match val {
-        Value::String(s) => {
-            let parsed: Value = serde_json::from_str(s).ok()?;
-            extract_mailbox_identity(&parsed)
-        }
-        Value::Array(items) => items.iter().find_map(extract_mailbox_identity),
-        Value::Object(obj) => {
-            if let Some(id) = obj
-                .get("mailbox_id")
-                .or_else(|| obj.get("id"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-            {
-                let handle = obj
-                    .get("handle")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .map(ToOwned::to_owned);
-                return Some((id.to_owned(), handle));
-            }
-            if let Some(nested) = obj.get("mailbox")
-                && let Some(found) = extract_mailbox_identity(nested)
-            {
-                return Some(found);
-            }
-            if let Some(content) = obj.get("content")
-                && let Some(found) = extract_mailbox_identity(content)
-            {
-                return Some(found);
-            }
-            if let Some(text) = obj.get("text").and_then(Value::as_str)
-                && let Ok(parsed) = serde_json::from_str::<Value>(text)
-            {
-                return extract_mailbox_identity(&parsed);
-            }
-            None
-        }
-        _ => None,
-    }
-}
-
+#[allow(clippy::too_many_arguments)]
 async fn handle_resume_digest(
     runtime: AgentRuntimeArg,
     event: AgentHookEvent,
     bound: &BoundSession,
+    sessions_path: &Path,
     creds_path: &Path,
     cli_url: Option<&str>,
     cli_token: Option<&str>,
@@ -642,16 +627,31 @@ async fn handle_resume_digest(
         return json!({});
     };
 
+    let surfaced_ids = digest
+        .get("recent_unread")
+        .and_then(Value::as_array)
+        .map(|items| extract_preview_delivery_ids(items, MAX_RESUME_PREVIEW_ITEMS))
+        .unwrap_or_default();
+    let _ = update_notified_delivery_ids(
+        sessions_path,
+        runtime.as_str(),
+        &bound.session_id,
+        &surfaced_ids,
+        true,
+    );
+
     let Some(summary) = format_resume_digest_summary(&digest, bound) else {
         return json!({});
     };
     format_context_injection(runtime, event, &summary)
 }
 
-async fn handle_user_prompt_submit(
+#[allow(clippy::too_many_arguments)]
+async fn handle_passive_unread_poll(
     runtime: AgentRuntimeArg,
     event: AgentHookEvent,
     bound: &BoundSession,
+    sessions_path: &Path,
     creds_path: &Path,
     cli_url: Option<&str>,
     cli_token: Option<&str>,
@@ -677,123 +677,79 @@ async fn handle_user_prompt_submit(
         return json!({});
     };
 
+    let unread_count = hb.get("unread_count").and_then(Value::as_u64).unwrap_or(0);
+    let pending_ack_count = hb
+        .get("pending_ack_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let overdue_ack_count = hb
+        .get("overdue_ack_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     let interrupt_count = hb
         .get("interrupt_count")
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    if interrupt_count == 0 {
+    if unread_count == 0 && pending_ack_count == 0 && overdue_ack_count == 0 && interrupt_count == 0
+    {
         return json!({});
     }
-    let unread_count = hb.get("unread_count").and_then(Value::as_u64).unwrap_or(0);
-    let summary = format!(
-        "Corvus Agent Mail (@{}, {}): {} interrupt message(s) waiting ({} total unread). Call agent_mail_inbox to inspect.",
-        bound.handle, bound.mailbox_id, interrupt_count, unread_count
-    );
-    format_context_injection(runtime, event, &summary)
-}
 
-/// Formats a compact unread digest summary from a `POST /v1/agent-mail/mailboxes/{id}/resume`
-/// JSON response. Returns `None` if there are zero unread messages and zero pending acks.
-#[must_use]
-pub fn format_resume_digest_summary(digest: &Value, bound: &BoundSession) -> Option<String> {
-    let unread_count = digest
-        .get("unread_count")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let pending_ack_count = digest
-        .get("pending_ack_count")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    if unread_count == 0 && pending_ack_count == 0 {
-        return None;
-    }
+    // Best-effort preview without transitioning delivery state.
+    let fetched_preview = if unread_count > 0 || interrupt_count > 0 {
+        let inbox_path = format!(
+            "/v1/agent-mail/mailboxes/{}/inbox?unread_only=true&limit=10&mark_delivered=false",
+            encode_path_segment(&bound.mailbox_id)
+        );
+        client
+            .request_json(Method::GET, &inbox_path, None, None)
+            .await
+            .ok()
+            .and_then(|v| v.as_array().cloned())
+    } else if overdue_ack_count > 0 {
+        let inbox_path = format!(
+            "/v1/agent-mail/mailboxes/{}/inbox?requires_ack_only=true&limit=10&mark_delivered=false",
+            encode_path_segment(&bound.mailbox_id)
+        );
+        client
+            .request_json(Method::GET, &inbox_path, None, None)
+            .await
+            .ok()
+            .and_then(|v| v.as_array().cloned())
+    } else {
+        None
+    };
 
-    let interrupt_count = digest
-        .get("interrupt_count")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let handle = digest
-        .get("mailbox")
-        .and_then(|m| m.get("handle"))
-        .and_then(Value::as_str)
-        .unwrap_or(&bound.handle);
-
-    let mut summary = format!(
-        "Corvus Agent Mail (@{handle}, {}): {unread_count} unread, {pending_ack_count} pending ack",
-        bound.mailbox_id
-    );
-    if interrupt_count > 0 {
-        summary.push_str(&format!(", {interrupt_count} interrupt"));
-    }
-    summary.push('.');
-
-    if let Some(items) = digest.get("recent_unread").and_then(Value::as_array)
-        && !items.is_empty()
-    {
-        summary.push_str("\nRecent unread:");
-        for item in items.iter().take(5) {
-            let sender = item
-                .get("message")
-                .and_then(|m| m.get("sender_handle"))
-                .and_then(Value::as_str)
-                .unwrap_or("unknown");
-            let priority = item
-                .get("message")
-                .and_then(|m| m.get("priority"))
-                .and_then(Value::as_str)
-                .unwrap_or("normal");
-            let subject = item
-                .get("message")
-                .and_then(|m| m.get("subject"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or("(no subject)");
-            let delivery_id = item
-                .get("delivery")
-                .and_then(|d| d.get("id"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if delivery_id.is_empty() {
-                summary.push_str(&format!("\n- [{priority}] @{sender}: {subject}"));
-            } else {
-                summary.push_str(&format!(
-                    "\n- [{priority}] @{sender}: {subject} (delivery {delivery_id})"
-                ));
+    let unnotified_preview = match fetched_preview {
+        Some(items) => {
+            let unnotified = filter_unnotified_items(&items, &bound.notified_delivery_ids);
+            if unnotified.is_empty() {
+                return json!({});
             }
+            let new_ids = extract_preview_delivery_ids(&unnotified, MAX_PASSIVE_PREVIEW_ITEMS);
+            let _ = update_notified_delivery_ids(
+                sessions_path,
+                runtime.as_str(),
+                &bound.session_id,
+                &new_ids,
+                false,
+            );
+            Some(unnotified)
         }
-    }
-    summary
-        .push_str("\nUse agent_mail_inbox to inspect messages and agent_mail_ack to acknowledge.");
-    Some(summary)
-}
-
-/// Wraps a context summary string into the runtime's native hook output JSON contract.
-#[must_use]
-pub fn format_context_injection(
-    runtime: AgentRuntimeArg,
-    event: AgentHookEvent,
-    summary: &str,
-) -> Value {
-    match runtime {
-        AgentRuntimeArg::Agy => json!({
-            "injectSteps": [
-                {
-                    "systemMessage": {
-                        "systemMessage": summary
-                    }
-                }
-            ]
-        }),
-        AgentRuntimeArg::Claude
-        | AgentRuntimeArg::Codex
-        | AgentRuntimeArg::A2aRemote
-        | AgentRuntimeArg::Custom => json!({
-            "hookSpecificOutput": {
-                "hookEventName": event.as_str(),
-                "additionalContext": summary
+        None => {
+            // Only inject without a preview when inbox fetch failed and an urgent interrupt exists.
+            if interrupt_count == 0 {
+                return json!({});
             }
-        }),
-    }
+            None
+        }
+    };
+
+    let Some(summary) = format_passive_unread_summary(&hb, unnotified_preview.as_deref(), bound)
+    else {
+        return json!({});
+    };
+    format_context_injection(runtime, event, &summary)
 }
 
 fn build_hook_client(
@@ -803,9 +759,14 @@ fn build_hook_client(
     cli_token: Option<&str>,
     cli_token_file: Option<&Path>,
 ) -> Option<CorvusClient> {
-    let effective_url = cli_url.or(bound_server_url);
-    let (resolved_url, resolved_token) =
-        resolve_connection(effective_url, cli_token, cli_token_file, creds_path).ok()?;
+    let (resolved_url, resolved_token) = resolve_connection_with_fallback(
+        cli_url,
+        bound_server_url,
+        cli_token,
+        cli_token_file,
+        creds_path,
+    )
+    .ok()?;
     CorvusClient::with_timeout(resolved_url, resolved_token, HOOK_HTTP_TIMEOUT).ok()
 }
 

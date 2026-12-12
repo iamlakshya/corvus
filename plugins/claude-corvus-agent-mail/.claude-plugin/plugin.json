@@ -2,7 +2,7 @@
   "name": "corvus-agent-mail",
   "displayName": "Corvus Agent Mail",
   "version": "0.1.0",
-  "description": "Opt-in per-session agent-to-agent mailboxes, channels, and A2A coordination backed by Corvus",
+  "description": "Opt-in zero-MCP Corvus Agent Mail CLI skill and native lifecycle hooks for Claude Code.",
   "author": {
     "name": "Corvus"
   },

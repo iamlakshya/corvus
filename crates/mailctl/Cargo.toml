@@ -13,13 +13,15 @@ workspace = true
 [dependencies]
 clap = { version = "4.5", features = ["derive", "env"] }
 clap_complete = "4.5"
+core-model.workspace = true
 futures = "0.3"
+rand = "0.9"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "json", "stream"] }
 runtime-net.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "time"] }
 url = "2"
 
 [dev-dependencies]

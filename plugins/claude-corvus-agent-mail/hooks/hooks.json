@@ -12,25 +12,12 @@
         ]
       }
     ],
-    "PreToolUse": [
+    "UserPromptSubmit": [
       {
-        "matcher": ".*agent_mail.*|.*agent_channel.*",
         "hooks": [
           {
             "type": "command",
-            "command": "mailctl agent-hook --runtime claude --event PreToolUse",
-            "timeout": 10
-          }
-        ]
-      }
-    ],
-    "PostToolUse": [
-      {
-        "matcher": ".*agent_mail.*|.*agent_channel.*",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "mailctl agent-hook --runtime claude --event PostToolUse",
+            "command": "mailctl agent-hook --runtime claude --event UserPromptSubmit",
             "timeout": 10
           }
         ]

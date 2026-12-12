@@ -105,6 +105,9 @@ pub struct AgentReconcileArgs {
     /// Optional override for the Antigravity data directory (defaults to `~/.gemini/antigravity-cli`).
     #[arg(long, hide = true)]
     pub agy_home: Option<PathBuf>,
+    /// Optional override for the Codex CLI data directory (defaults to `$CODEX_HOME` or `~/.codex`).
+    #[arg(long, hide = true)]
+    pub codex_home: Option<PathBuf>,
 }
 
 /// Subcommands under `mailctl agent`.
@@ -112,30 +115,30 @@ pub struct AgentReconcileArgs {
 pub enum AgentCommand {
     /// Enable (or reactivate) an opt-in Agent Mail mailbox and persist its local session binding.
     Enable(Box<AgentEnableArgs>),
-    /// Inspect an agent mailbox (`GET /v1/agent-mail/mailboxes/{id}`).
+    /// Inspect an agent mailbox and unread/ack summary (`GET /v1/agent-mail/mailboxes/{id}/status`).
     Status {
-        /// Agent mailbox ID (`amx_...`).
-        mailbox_id: String,
+        /// Optional agent mailbox ID (`amx_...`); defaults to the active session mailbox.
+        mailbox_id: Option<String>,
     },
     /// Resume a dormant or active mailbox and fetch its unread digest (`POST /v1/agent-mail/mailboxes/{id}/resume`).
     Resume {
-        /// Agent mailbox ID (`amx_...`).
-        mailbox_id: String,
+        /// Optional agent mailbox ID (`amx_...`); defaults to the active session mailbox.
+        mailbox_id: Option<String>,
     },
     /// Transition an active mailbox to dormant (`POST /v1/agent-mail/mailboxes/{id}/deactivate`).
     Deactivate {
-        /// Agent mailbox ID (`amx_...`).
-        mailbox_id: String,
+        /// Optional agent mailbox ID (`amx_...`); defaults to the active session mailbox.
+        mailbox_id: Option<String>,
     },
     /// Permanently archive a mailbox and remove its local binding (`POST /v1/agent-mail/mailboxes/{id}/archive`).
     Archive {
-        /// Agent mailbox ID (`amx_...`).
-        mailbox_id: String,
+        /// Optional agent mailbox ID (`amx_...`); defaults to the active session mailbox.
+        mailbox_id: Option<String>,
     },
     /// Send a liveness heartbeat (`POST /v1/agent-mail/mailboxes/{id}/heartbeat`).
     Heartbeat {
-        /// Agent mailbox ID (`amx_...`).
-        mailbox_id: String,
+        /// Optional agent mailbox ID (`amx_...`); defaults to the active session mailbox.
+        mailbox_id: Option<String>,
         /// Optional updated git branch name.
         #[arg(long)]
         git_branch: Option<String>,
@@ -161,8 +164,8 @@ pub enum AgentCommand {
     Send(Box<AgentSendArgs>),
     /// Poll an agent mailbox inbox (`GET /v1/agent-mail/mailboxes/{id}/inbox`).
     Inbox {
-        /// Agent mailbox ID (`amx_...`).
-        mailbox_id: String,
+        /// Optional agent mailbox ID (`amx_...`); defaults to the active session mailbox.
+        mailbox_id: Option<String>,
         #[arg(long)]
         unread_only: bool,
         #[arg(long)]
@@ -206,15 +209,37 @@ pub enum AgentCommand {
         #[command(subcommand)]
         action: AgentChannelCommand,
     },
+    /// Tail live Agent Mail SSE events (`GET /v1/agent-mail/events/stream`).
+    Watch {
+        /// Optional agent mailbox ID filter (`amx_...`).
+        #[arg(long)]
+        mailbox_id: Option<String>,
+        /// Optional swarm ID filter.
+        #[arg(long)]
+        swarm_id: Option<String>,
+        /// Optional starting sequence cursor (also sent as `Last-Event-ID`).
+        #[arg(long)]
+        after_seq: Option<u64>,
+        /// Stop after receiving N events (useful for scripts and automated tests).
+        #[arg(long)]
+        max_events: Option<usize>,
+    },
+    /// Discover remote Google A2A v1.0 agents and send outbound A2A task messages.
+    A2a {
+        #[command(subcommand)]
+        action: AgentA2aCommand,
+    },
 }
 
 /// Arguments for `mailctl agent enable`.
 #[derive(Debug, Args)]
 pub struct AgentEnableArgs {
+    /// Coding-agent runtime (defaults to `CORVUS_AGENT_RUNTIME`, or `custom`).
     #[arg(long, value_enum)]
     pub runtime: Option<AgentRuntimeArg>,
+    /// Runtime session ID (defaults to `CORVUS_AGENT_SESSION_ID`).
     #[arg(long)]
-    pub session_id: String,
+    pub session_id: Option<String>,
     #[arg(long)]
     pub handle: String,
     #[arg(long)]
@@ -246,9 +271,9 @@ pub struct AgentEnableArgs {
 /// Arguments for `mailctl agent send`.
 #[derive(Debug, Args)]
 pub struct AgentSendArgs {
-    /// Sender mailbox ID (`amx_...`).
+    /// Optional sender mailbox ID (`amx_...`); defaults to the active session mailbox.
     #[arg(long)]
-    pub from: String,
+    pub from: Option<String>,
     /// Direct recipient selector (`@handle`, `amx_...`, `role:<role>`, or `cap:<cap>`).
     #[arg(long = "to")]
     pub to: Vec<String>,
@@ -260,8 +285,14 @@ pub struct AgentSendArgs {
     pub channel: Option<String>,
     #[arg(long)]
     pub subject: Option<String>,
-    #[arg(long)]
+    #[arg(long, conflicts_with = "text_file")]
     pub text: Option<String>,
+    /// Read message text body from a UTF-8 file path (or `-` to read from stdin).
+    #[arg(long, conflicts_with = "text")]
+    pub text_file: Option<PathBuf>,
+    /// Attach a structured `code_ref` part (`<path>`, `<path>:<line>`, or `<path>:<start>-<end>`). Repeatable.
+    #[arg(long = "code-ref")]
+    pub code_refs: Vec<String>,
     /// Optional raw JSON string attached as a structured `data` message part.
     #[arg(long)]
     pub data_json: Option<String>,
@@ -312,20 +343,60 @@ pub enum AgentChannelCommand {
     },
     /// Add an owned mailbox to a channel (`POST /v1/agent-mail/channels/{id}/members`).
     Join {
-        /// Channel ID (`ach_...`).
+        /// Channel selector (`ach_...`, `#slug`, or `slug`).
         channel_id: String,
-        /// Agent mailbox ID (`amx_...`).
+        /// Optional agent mailbox ID (`amx_...`); defaults to the active session mailbox.
         #[arg(long)]
-        mailbox_id: String,
+        mailbox_id: Option<String>,
     },
     /// Remove an owned mailbox from a channel (`DELETE /v1/agent-mail/channels/{id}/members/{mailbox_id}`).
     Leave {
-        /// Channel ID (`ach_...`).
+        /// Channel selector (`ach_...`, `#slug`, or `slug`).
         channel_id: String,
-        /// Agent mailbox ID (`amx_...`).
+        /// Optional agent mailbox ID (`amx_...`); defaults to the active session mailbox.
         #[arg(long)]
-        mailbox_id: String,
+        mailbox_id: Option<String>,
     },
+}
+
+/// Subcommands under `mailctl agent a2a`.
+#[derive(Debug, Subcommand)]
+pub enum AgentA2aCommand {
+    /// Discover a remote Google A2A v1.0 Agent Card (`POST /v1/agent-mail/a2a/discover`).
+    Discover {
+        /// Target remote A2A agent base URL or Agent Card URL.
+        agent_url: String,
+        /// Optional path to a file containing a Bearer token for authenticating to the remote agent.
+        #[arg(long)]
+        bearer_token_file: Option<PathBuf>,
+    },
+    /// Send an outbound A2A v1.0 task message via Corvus (`POST /v1/agent-mail/a2a/send`).
+    Send(Box<AgentA2aSendArgs>),
+}
+
+/// Arguments for `mailctl agent a2a send`.
+#[derive(Debug, Args)]
+pub struct AgentA2aSendArgs {
+    /// Target remote A2A agent URL.
+    pub agent_url: String,
+    /// Optional sender agent mailbox ID (`amx_...`).
+    #[arg(long)]
+    pub sender_mailbox_id: Option<String>,
+    /// Optional text content sent as an A2A text part.
+    #[arg(long)]
+    pub text: Option<String>,
+    /// Optional raw JSON string sent as an A2A structured data part.
+    #[arg(long)]
+    pub data_json: Option<String>,
+    /// Optional A2A conversation `context_id`.
+    #[arg(long)]
+    pub context_id: Option<String>,
+    /// Optional A2A `task_id` to continue an existing task.
+    #[arg(long)]
+    pub task_id: Option<String>,
+    /// Optional path to a file containing a Bearer token for authenticating to the remote agent.
+    #[arg(long)]
+    pub bearer_token_file: Option<PathBuf>,
 }
 
 /// Target coding-agent runtime(s) for `mailctl plugin install`.
@@ -358,7 +429,7 @@ impl PluginScope {
 /// Subcommands under `mailctl plugin`.
 #[derive(Debug, Subcommand)]
 pub enum PluginCommand {
-    /// Install Corvus Agent Mail plugin manifests, lifecycle hooks, MCP config, and skill files.
+    /// Install zero-MCP Corvus Agent Mail plugins (CLI skill + native lifecycle hooks; opt-in `--with-legacy-mcp`).
     Install {
         /// Target runtime (`agy`, `claude`, `codex`, or `all`).
         #[arg(value_enum)]
@@ -369,8 +440,11 @@ pub enum PluginCommand {
         /// Optional explicit target directory (overrides default user/project plugin locations).
         #[arg(long)]
         target_dir: Option<PathBuf>,
-        /// Optional Corvus server URL written into MCP configuration.
+        /// Optional Corvus server URL recorded in the installation report.
         #[arg(long)]
         server_url: Option<String>,
+        /// Opt in to writing legacy `mcp_config.json` / `.mcp.json` (`mailctl mcp` bridge) and MCP tool hooks.
+        #[arg(long)]
+        with_legacy_mcp: bool,
     },
 }

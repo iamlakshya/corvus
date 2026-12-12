@@ -1,16 +1,24 @@
 //! Command handlers for `mailctl agent <subcommand>` over the `corvusd` Agent Mail REST API.
 
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use reqwest::Method;
 use runtime_net::encode_path_segment;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
-use crate::agent_cli::{AgentChannelCommand, AgentCommand, AgentEnableArgs, AgentSendArgs};
+use crate::agent_cli::{
+    AgentA2aCommand, AgentA2aSendArgs, AgentChannelCommand, AgentCommand, AgentEnableArgs,
+    AgentSendArgs,
+};
+use crate::agent_helpers::{
+    parse_code_ref, read_optional_bearer_token_file, read_text_file_or_stdin,
+    resolve_active_mailbox_id, resolve_enable_runtime, rfc3339_after_secs,
+    validate_remote_agent_url,
+};
 use crate::agent_hook::{BoundSession, remove_bound_session_by_mailbox_id, upsert_bound_session};
-use crate::client::CorvusClient;
-use crate::{CliError, build_path_with_query};
+use crate::client::{ApiClientError, CorvusClient};
+use crate::spotlight::{SpotlightTarget, spotlight_agent_json_output};
+use crate::{CliError, build_path_with_query, non_empty_env};
 
 /// Dispatches `mailctl agent <subcommand>` against the Corvus HTTP API and keeps the local
 /// `agent-sessions.json` binding index synchronized on `enable` and `archive`.
@@ -19,24 +27,38 @@ pub(crate) async fn handle_agent(
     client: &CorvusClient,
     server_url: &str,
     sessions_path: &Path,
+    spotlight_enabled: bool,
 ) -> Result<Value, CliError> {
     match action {
         AgentCommand::Enable(args) => handle_enable(*args, client, server_url, sessions_path).await,
         AgentCommand::Status { mailbox_id } => {
+            let mailbox_id = resolve_active_mailbox_id(mailbox_id, sessions_path)?;
             let path = format!(
-                "/v1/agent-mail/mailboxes/{}",
+                "/v1/agent-mail/mailboxes/{}/status",
                 encode_path_segment(&mailbox_id)
             );
-            Ok(client.request_json(Method::GET, &path, None, None).await?)
+            let resp = client.request_json(Method::GET, &path, None, None).await?;
+            Ok(maybe_spotlight(
+                resp,
+                SpotlightTarget::Status,
+                spotlight_enabled,
+            ))
         }
         AgentCommand::Resume { mailbox_id } => {
+            let mailbox_id = resolve_active_mailbox_id(mailbox_id, sessions_path)?;
             let path = format!(
                 "/v1/agent-mail/mailboxes/{}/resume",
                 encode_path_segment(&mailbox_id)
             );
-            Ok(client.request_json(Method::POST, &path, None, None).await?)
+            let resp = client.request_json(Method::POST, &path, None, None).await?;
+            Ok(maybe_spotlight(
+                resp,
+                SpotlightTarget::Resume,
+                spotlight_enabled,
+            ))
         }
         AgentCommand::Deactivate { mailbox_id } => {
+            let mailbox_id = resolve_active_mailbox_id(mailbox_id, sessions_path)?;
             let path = format!(
                 "/v1/agent-mail/mailboxes/{}/deactivate",
                 encode_path_segment(&mailbox_id)
@@ -44,6 +66,7 @@ pub(crate) async fn handle_agent(
             Ok(client.request_json(Method::POST, &path, None, None).await?)
         }
         AgentCommand::Archive { mailbox_id } => {
+            let mailbox_id = resolve_active_mailbox_id(mailbox_id, sessions_path)?;
             let path = format!(
                 "/v1/agent-mail/mailboxes/{}/archive",
                 encode_path_segment(&mailbox_id)
@@ -56,6 +79,7 @@ pub(crate) async fn handle_agent(
             mailbox_id,
             git_branch,
         } => {
+            let mailbox_id = resolve_active_mailbox_id(mailbox_id, sessions_path)?;
             let path = format!(
                 "/v1/agent-mail/mailboxes/{}/heartbeat",
                 encode_path_segment(&mailbox_id)
@@ -89,9 +113,14 @@ pub(crate) async fn handle_agent(
                     ("limit", limit_str.as_deref()),
                 ],
             );
-            Ok(client.request_json(Method::GET, &path, None, None).await?)
+            let resp = client.request_json(Method::GET, &path, None, None).await?;
+            Ok(maybe_spotlight(
+                resp,
+                SpotlightTarget::Peers,
+                spotlight_enabled,
+            ))
         }
-        AgentCommand::Send(args) => handle_send(*args, client).await,
+        AgentCommand::Send(args) => handle_send(*args, client, sessions_path).await,
         AgentCommand::Inbox {
             mailbox_id,
             unread_only,
@@ -100,6 +129,7 @@ pub(crate) async fn handle_agent(
             limit,
             no_mark_delivered,
         } => {
+            let mailbox_id = resolve_active_mailbox_id(mailbox_id, sessions_path)?;
             let unread_str = unread_only.then_some("true");
             let ack_str = requires_ack_only.then_some("true");
             let limit_str = limit.map(|l| l.to_string());
@@ -118,7 +148,12 @@ pub(crate) async fn handle_agent(
                     ("mark_delivered", mark_delivered_str),
                 ],
             );
-            Ok(client.request_json(Method::GET, &path, None, None).await?)
+            let resp = client.request_json(Method::GET, &path, None, None).await?;
+            Ok(maybe_spotlight(
+                resp,
+                SpotlightTarget::Inbox,
+                spotlight_enabled,
+            ))
         }
         AgentCommand::Thread {
             thread_id,
@@ -134,7 +169,12 @@ pub(crate) async fn handle_agent(
                     ("limit", limit_str.as_deref()),
                 ],
             );
-            Ok(client.request_json(Method::GET, &path, None, None).await?)
+            let resp = client.request_json(Method::GET, &path, None, None).await?;
+            Ok(maybe_spotlight(
+                resp,
+                SpotlightTarget::Thread,
+                spotlight_enabled,
+            ))
         }
         AgentCommand::Ack { delivery_id } => {
             let path = format!(
@@ -163,7 +203,19 @@ pub(crate) async fn handle_agent(
             );
             Ok(client.request_json(Method::POST, &path, None, None).await?)
         }
-        AgentCommand::Channel { action } => handle_channel(action, client).await,
+        AgentCommand::Channel { action } => {
+            handle_channel(action, client, sessions_path, spotlight_enabled).await
+        }
+        AgentCommand::Watch { .. } => Ok(Value::Null),
+        AgentCommand::A2a { action } => handle_a2a(action, client, spotlight_enabled).await,
+    }
+}
+
+fn maybe_spotlight(value: Value, target: SpotlightTarget, enabled: bool) -> Value {
+    if enabled {
+        spotlight_agent_json_output(value, target)
+    } else {
+        value
     }
 }
 
@@ -173,12 +225,26 @@ async fn handle_enable(
     server_url: &str,
     sessions_path: &Path,
 ) -> Result<Value, CliError> {
-    let runtime_str = args.runtime.map(|r| r.as_str()).unwrap_or("custom");
+    let runtime_str = resolve_enable_runtime(args.runtime)?;
+    let session_id = args
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| non_empty_env("CORVUS_AGENT_SESSION_ID"))
+        .ok_or_else(|| {
+            CliError::Usage("provide --session-id or set CORVUS_AGENT_SESSION_ID".to_owned())
+        })?;
+    let transcript_path = args
+        .transcript_path
+        .or_else(|| non_empty_env("CORVUS_AGENT_TRANSCRIPT_PATH"));
+
     let body = json!({
         "handle": args.handle,
         "display_name": args.display_name,
         "runtime": runtime_str,
-        "session_id": args.session_id,
+        "session_id": session_id,
         "machine_id": args.machine_id,
         "workspace_root": args.workspace_root,
         "git_repo": args.git_repo,
@@ -189,7 +255,7 @@ async fn handle_enable(
         "capabilities": args.capabilities,
         "tags": args.tags,
         "heartbeat_ttl_secs": args.heartbeat_ttl_secs,
-        "transcript_path": args.transcript_path,
+        "transcript_path": transcript_path,
         "metadata": {},
     });
 
@@ -206,7 +272,7 @@ async fn handle_enable(
         let resolved_session = resp
             .get("session_id")
             .and_then(Value::as_str)
-            .unwrap_or(&args.session_id)
+            .unwrap_or(&session_id)
             .to_owned();
         let resolved_handle = resp
             .get("handle")
@@ -217,7 +283,7 @@ async fn handle_enable(
             .get("transcript_path")
             .and_then(Value::as_str)
             .map(ToOwned::to_owned)
-            .or(args.transcript_path);
+            .or(transcript_path);
         let resolved_cwd = resp
             .get("workspace_root")
             .and_then(Value::as_str)
@@ -234,6 +300,7 @@ async fn handle_enable(
                 transcript_path: resolved_transcript,
                 cwd: resolved_cwd,
                 server_url: Some(server_url.to_owned()),
+                notified_delivery_ids: Vec::new(),
             },
         )?;
     }
@@ -241,21 +308,33 @@ async fn handle_enable(
     Ok(resp)
 }
 
-async fn handle_send(args: AgentSendArgs, client: &CorvusClient) -> Result<Value, CliError> {
+async fn handle_send(
+    args: AgentSendArgs,
+    client: &CorvusClient,
+    sessions_path: &Path,
+) -> Result<Value, CliError> {
+    if args.text.is_some() && args.text_file.is_some() {
+        return Err(CliError::Usage(
+            "cannot specify both --text and --text-file".to_owned(),
+        ));
+    }
+
+    let sender_mailbox_id = resolve_active_mailbox_id(args.from, sessions_path)?;
+
     let mut parts: Vec<Value> = Vec::new();
     if let Some(text) = args.text {
-        parts.push(json!({
-            "type": "text",
-            "text": text,
-        }));
+        parts.push(json!({ "type": "text", "text": text }));
+    } else if let Some(text_file) = args.text_file {
+        let text = read_text_file_or_stdin(&text_file)?;
+        parts.push(json!({ "type": "text", "text": text }));
     }
     if let Some(raw_data) = args.data_json {
         let parsed: Value = serde_json::from_str(&raw_data)
             .map_err(|err| CliError::Usage(format!("invalid --data-json payload: {err}")))?;
-        parts.push(json!({
-            "type": "data",
-            "data": parsed,
-        }));
+        parts.push(json!({ "type": "data", "data": parsed }));
+    }
+    for raw_ref in &args.code_refs {
+        parts.push(parse_code_ref(raw_ref)?);
     }
 
     let (channel_id, channel_slug) = match args.channel {
@@ -282,7 +361,7 @@ async fn handle_send(args: AgentSendArgs, client: &CorvusClient) -> Result<Value
 
     let idempotency_header = args.idempotency_key.clone();
     let body = json!({
-        "sender_mailbox_id": args.from,
+        "sender_mailbox_id": sender_mailbox_id,
         "to": args.to,
         "cc": args.cc,
         "channel_id": channel_id,
@@ -312,9 +391,48 @@ async fn handle_send(args: AgentSendArgs, client: &CorvusClient) -> Result<Value
         .await?)
 }
 
+async fn resolve_channel_id(raw: &str, client: &CorvusClient) -> Result<String, CliError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::Usage(
+            "channel selector must not be empty".to_owned(),
+        ));
+    }
+    if trimmed.starts_with("ach_") {
+        return Ok(trimmed.to_owned());
+    }
+    let slug = trimmed.trim_start_matches('#').trim();
+    if slug.is_empty() {
+        return Err(CliError::Usage("channel slug must not be empty".to_owned()));
+    }
+    let channels = client
+        .request_json(Method::GET, "/v1/agent-mail/channels", None, None)
+        .await?;
+    let found = channels.as_array().and_then(|arr| {
+        arr.iter().find_map(|ch| {
+            let ch_slug = ch.get("slug").and_then(Value::as_str)?;
+            if ch_slug.eq_ignore_ascii_case(slug) {
+                ch.get("id").and_then(Value::as_str).map(ToOwned::to_owned)
+            } else {
+                None
+            }
+        })
+    });
+    found.ok_or_else(|| {
+        CliError::Client(ApiClientError::Problem {
+            status: 404,
+            error_code: "agent_channel.not_found".to_owned(),
+            detail: format!("no agent channel found matching slug '#{slug}'"),
+            request_id: None,
+        })
+    })
+}
+
 async fn handle_channel(
     action: AgentChannelCommand,
     client: &CorvusClient,
+    sessions_path: &Path,
+    spotlight_enabled: bool,
 ) -> Result<Value, CliError> {
     match action {
         AgentChannelCommand::Create {
@@ -340,79 +458,149 @@ async fn handle_channel(
                 "/v1/agent-mail/channels",
                 &[("swarm_id", swarm_id.as_deref())],
             );
-            Ok(client.request_json(Method::GET, &path, None, None).await?)
+            let resp = client.request_json(Method::GET, &path, None, None).await?;
+            Ok(maybe_spotlight(
+                resp,
+                SpotlightTarget::Channels,
+                spotlight_enabled,
+            ))
         }
         AgentChannelCommand::Join {
             channel_id,
             mailbox_id,
         } => {
+            let resolved_channel = resolve_channel_id(&channel_id, client).await?;
+            let resolved_mailbox = resolve_active_mailbox_id(mailbox_id, sessions_path)?;
             let path = format!(
                 "/v1/agent-mail/channels/{}/members",
-                encode_path_segment(&channel_id)
+                encode_path_segment(&resolved_channel)
             );
-            let body = json!({ "mailbox_id": mailbox_id });
-            Ok(client
+            let body = json!({ "mailbox_id": resolved_mailbox });
+            let resp = client
                 .request_json(Method::POST, &path, Some(&body), None)
-                .await?)
+                .await?;
+            Ok(maybe_spotlight(
+                resp,
+                SpotlightTarget::Channels,
+                spotlight_enabled,
+            ))
         }
         AgentChannelCommand::Leave {
             channel_id,
             mailbox_id,
         } => {
+            let resolved_channel = resolve_channel_id(&channel_id, client).await?;
+            let resolved_mailbox = resolve_active_mailbox_id(mailbox_id, sessions_path)?;
             let path = format!(
                 "/v1/agent-mail/channels/{}/members/{}",
-                encode_path_segment(&channel_id),
-                encode_path_segment(&mailbox_id)
+                encode_path_segment(&resolved_channel),
+                encode_path_segment(&resolved_mailbox)
             );
-            Ok(client
+            let resp = client
                 .request_json(Method::DELETE, &path, None, None)
-                .await?)
+                .await?;
+            Ok(maybe_spotlight(
+                resp,
+                SpotlightTarget::Channels,
+                spotlight_enabled,
+            ))
         }
     }
 }
 
-fn rfc3339_after_secs(delta_secs: u64, flag: &str) -> Result<String, CliError> {
-    let now_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|err| CliError::Usage(format!("system clock before UNIX epoch: {err}")))?
-        .as_secs();
-    let target = now_secs
-        .checked_add(delta_secs)
-        .ok_or_else(|| CliError::Usage(format!("{flag} exceeds supported timestamp range")))?;
-    Ok(format_unix_rfc3339(target))
+async fn handle_a2a(
+    action: AgentA2aCommand,
+    client: &CorvusClient,
+    spotlight_enabled: bool,
+) -> Result<Value, CliError> {
+    match action {
+        AgentA2aCommand::Discover {
+            agent_url,
+            bearer_token_file,
+        } => {
+            let normalized_url = validate_remote_agent_url(&agent_url)?;
+            let mut body = Map::new();
+            body.insert("agent_url".to_owned(), Value::String(normalized_url));
+            if let Some(tok) = read_optional_bearer_token_file(bearer_token_file.as_deref())? {
+                body.insert("bearer_token".to_owned(), Value::String(tok));
+            }
+            let payload = Value::Object(body);
+            let resp = client
+                .request_json(
+                    Method::POST,
+                    "/v1/agent-mail/a2a/discover",
+                    Some(&payload),
+                    None,
+                )
+                .await?;
+            Ok(maybe_spotlight(
+                resp,
+                SpotlightTarget::ExternalJson,
+                spotlight_enabled,
+            ))
+        }
+        AgentA2aCommand::Send(args) => {
+            let resp = handle_a2a_send(*args, client).await?;
+            Ok(maybe_spotlight(
+                resp,
+                SpotlightTarget::ExternalJson,
+                spotlight_enabled,
+            ))
+        }
+    }
 }
 
-fn format_unix_rfc3339(epoch_secs: u64) -> String {
-    let days = (epoch_secs / 86_400) as i64;
-    let rem = epoch_secs % 86_400;
-    let hour = rem / 3_600;
-    let minute = (rem % 3_600) / 60;
-    let second = rem % 60;
+async fn handle_a2a_send(args: AgentA2aSendArgs, client: &CorvusClient) -> Result<Value, CliError> {
+    let normalized_url = validate_remote_agent_url(&args.agent_url)?;
+    let data = args
+        .data_json
+        .as_deref()
+        .map(|raw| {
+            serde_json::from_str::<Value>(raw)
+                .map_err(|err| CliError::Usage(format!("invalid --data-json payload: {err}")))
+        })
+        .transpose()?;
 
-    // Howard Hinnant's civil-from-days algorithm (proleptic Gregorian calendar).
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097) as u64;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let mut year = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    if month <= 2 {
-        year += 1;
+    let has_text = args
+        .text
+        .as_deref()
+        .is_some_and(|text| !text.trim().is_empty());
+    if !has_text && data.is_none() {
+        return Err(CliError::Usage(
+            "provide --text and/or --data-json for `mailctl agent a2a send`".to_owned(),
+        ));
     }
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
-}
 
-#[cfg(test)]
-mod tests {
-    use super::format_unix_rfc3339;
+    let bearer_token = read_optional_bearer_token_file(args.bearer_token_file.as_deref())?;
 
-    #[test]
-    fn formats_known_utc_timestamps_as_rfc3339() {
-        assert_eq!(format_unix_rfc3339(0), "1970-01-01T00:00:00Z");
-        assert_eq!(format_unix_rfc3339(1_709_208_000), "2024-02-29T12:00:00Z");
-        assert_eq!(format_unix_rfc3339(1_735_689_599), "2024-12-31T23:59:59Z");
+    let mut body = Map::new();
+    body.insert("agent_url".to_owned(), Value::String(normalized_url));
+    if let Some(sender) = args.sender_mailbox_id {
+        body.insert("sender_mailbox_id".to_owned(), Value::String(sender));
     }
+    if let Some(text) = args.text {
+        body.insert("text".to_owned(), Value::String(text));
+    }
+    if let Some(data_val) = data {
+        body.insert("data".to_owned(), data_val);
+    }
+    if let Some(context_id) = args.context_id {
+        body.insert("context_id".to_owned(), Value::String(context_id));
+    }
+    if let Some(task_id) = args.task_id {
+        body.insert("task_id".to_owned(), Value::String(task_id));
+    }
+    if let Some(token) = bearer_token {
+        body.insert("bearer_token".to_owned(), Value::String(token));
+    }
+
+    let payload = Value::Object(body);
+    Ok(client
+        .request_json(
+            Method::POST,
+            "/v1/agent-mail/a2a/send",
+            Some(&payload),
+            None,
+        )
+        .await?)
 }

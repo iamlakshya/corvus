@@ -6,15 +6,19 @@
 
 mod agent;
 pub mod agent_cli;
+mod agent_helpers;
 pub mod agent_hook;
+mod agent_hook_format;
 pub mod agent_sessions;
 pub mod cli;
 pub mod client;
 pub mod format;
 mod gmail;
 pub mod jq;
+pub mod mcp_bridge;
 pub mod oauth;
 pub mod plugin_install;
+pub mod spotlight;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -29,25 +33,27 @@ use thiserror::Error;
 use tokio::net::TcpListener;
 
 pub use agent_cli::{
-    AgentChannelCommand, AgentCommand, AgentEnableArgs, AgentHookArgs, AgentHookEvent,
-    AgentReconcileArgs, AgentRuntimeArg, AgentSendArgs, PluginCommand, PluginScope, PluginTarget,
+    AgentA2aCommand, AgentA2aSendArgs, AgentChannelCommand, AgentCommand, AgentEnableArgs,
+    AgentHookArgs, AgentHookEvent, AgentReconcileArgs, AgentRuntimeArg, AgentSendArgs,
+    PluginCommand, PluginScope, PluginTarget,
 };
 pub use agent_hook::{
-    BoundSession, default_sessions_path, format_context_injection, format_resume_digest_summary,
-    load_session_store, remove_bound_session_by_key, remove_bound_session_by_mailbox_id,
-    run_agent_hook_with_input, run_agent_reconcile, save_session_store, session_binding_key,
-    upsert_bound_session,
+    BoundSession, default_sessions_path, format_context_injection, format_passive_unread_summary,
+    format_resume_digest_summary, load_session_store, remove_bound_session_by_key,
+    remove_bound_session_by_mailbox_id, run_agent_hook_with_input, run_agent_reconcile,
+    save_session_store, session_binding_key, update_notified_delivery_ids, upsert_bound_session,
 };
 pub use cli::{
     AccountsCommand, ApprovalsCommand, AuthCommand, Cli, Command, DraftCommand, EventsCommand,
     GmailCommand, MailCommand, OAuthMode, PolicyCommand, SendArgs, TriageAction, WebhooksCommand,
 };
 pub use client::{
-    ApiClientError, CorvusClient, EXIT_AUTH_OR_POLICY, EXIT_CONFLICT_OR_RATE_LIMIT, EXIT_NOT_FOUND,
-    EXIT_OK, EXIT_SERVER_OR_TRANSPORT, EXIT_USAGE_OR_VALIDATION,
+    ApiClientError, CorvusClient, EXIT_AUTH_OR_POLICY, EXIT_CONFLICT_OR_RATE_LIMIT, EXIT_GONE,
+    EXIT_NOT_FOUND, EXIT_OK, EXIT_SERVER_OR_TRANSPORT, EXIT_USAGE_OR_VALIDATION,
 };
 pub use format::{OutputFormat, render_value, render_values};
 pub use jq::{JqError, eval_jq};
+pub use mcp_bridge::{run_mcp_stdio_bridge, run_mcp_stdio_bridge_on_io};
 pub use oauth::{
     OAuthHelperError, PreparedOAuthFlow, StoredCredentials, await_loopback_callback,
     default_credentials_path, load_credentials, parse_manual_callback, prepare_pkce_flow,
@@ -92,8 +98,11 @@ pub async fn run_cli(cli: Cli, out: &mut dyn Write) -> Result<u8, CliError> {
         credentials_file,
         output,
         jq,
+        spotlight,
+        no_spotlight,
         command,
     } = cli;
+    let spotlight_enabled = spotlight::resolve_spotlight_enabled(spotlight, no_spotlight);
     let explicit_creds_file = credentials_file.clone();
     let creds_path = credentials_file.unwrap_or_else(default_credentials_path);
 
@@ -151,6 +160,13 @@ pub async fn run_cli(cli: Cli, out: &mut dyn Write) -> Result<u8, CliError> {
                 token_file.as_deref(),
                 &creds_path,
             )?;
+
+            if let Command::Mcp { runtime } = command {
+                mcp_bridge::run_mcp_stdio_bridge(&resolved_url, resolved_token.as_deref(), runtime)
+                    .await?;
+                return Ok(EXIT_OK);
+            }
+
             let client = CorvusClient::new(resolved_url.clone(), resolved_token)?;
 
             if let Command::Events {
@@ -175,8 +191,40 @@ pub async fn run_cli(cli: Cli, out: &mut dyn Write) -> Result<u8, CliError> {
                 return Ok(EXIT_OK);
             }
 
+            if let Command::Agent {
+                action:
+                    AgentCommand::Watch {
+                        mailbox_id,
+                        swarm_id,
+                        after_seq,
+                        max_events,
+                    },
+            } = command
+            {
+                let watch_spotlight =
+                    spotlight_enabled.then_some(spotlight::SpotlightTarget::ExternalJson);
+                let _ = client
+                    .watch_agent_events_with_spotlight(
+                        mailbox_id.as_deref(),
+                        swarm_id.as_deref(),
+                        after_seq,
+                        max_events,
+                        watch_spotlight,
+                        out,
+                    )
+                    .await?;
+                return Ok(EXIT_OK);
+            }
+
             let sessions_path = resolve_sessions_path(None, explicit_creds_file.as_deref());
-            dispatch_command(command, &client, &resolved_url, &sessions_path).await?
+            dispatch_command(
+                command,
+                &client,
+                &resolved_url,
+                &sessions_path,
+                spotlight_enabled,
+            )
+            .await?
         }
     };
     let projected = match jq.as_deref() {
@@ -199,6 +247,7 @@ async fn dispatch_command(
     client: &CorvusClient,
     server_url: &str,
     sessions_path: &Path,
+    spotlight_enabled: bool,
 ) -> Result<Value, CliError> {
     match command {
         Command::Auth {
@@ -241,7 +290,7 @@ async fn dispatch_command(
         Command::Approvals { action } => Ok(handle_approvals(action, client).await?),
         Command::Webhooks { action } => Ok(handle_webhooks(action, client).await?),
         Command::Agent { action } => {
-            agent::handle_agent(action, client, server_url, sessions_path).await
+            agent::handle_agent(action, client, server_url, sessions_path, spotlight_enabled).await
         }
         Command::AgentReconcile(args) => {
             let effective_path = args
@@ -252,6 +301,7 @@ async fn dispatch_command(
         }
         Command::AgentHook(_)
         | Command::Plugin { .. }
+        | Command::Mcp { .. }
         | Command::Events { .. }
         | Command::Completion { .. } => Ok(Value::Null),
     }
@@ -724,7 +774,7 @@ pub(crate) fn build_path_with_query(path: &str, params: &[(&str, Option<&str>)])
 
 const DEFAULT_SERVER_URL: &str = "http://127.0.0.1:8080";
 
-fn non_empty_env(name: &str) -> Option<String> {
+pub(crate) fn non_empty_env(name: &str) -> Option<String> {
     std::env::var(name)
         .ok()
         .map(|v| v.trim().to_owned())
@@ -736,8 +786,18 @@ fn resolve_server_url(
     env_url: Option<&str>,
     saved_url: Option<&str>,
 ) -> String {
+    resolve_server_url_with_fallback(cli_url, env_url, None, saved_url)
+}
+
+pub(crate) fn resolve_server_url_with_fallback(
+    cli_url: Option<&str>,
+    env_url: Option<&str>,
+    fallback_url: Option<&str>,
+    saved_url: Option<&str>,
+) -> String {
     cli_url
         .or(env_url)
+        .or(fallback_url)
         .or(saved_url)
         .unwrap_or(DEFAULT_SERVER_URL)
         .to_owned()
@@ -769,10 +829,21 @@ pub(crate) fn resolve_connection(
     cli_token_file: Option<&Path>,
     creds_path: &Path,
 ) -> Result<(String, Option<String>), CliError> {
+    resolve_connection_with_fallback(cli_url, None, cli_token, cli_token_file, creds_path)
+}
+
+pub(crate) fn resolve_connection_with_fallback(
+    cli_url: Option<&str>,
+    fallback_url: Option<&str>,
+    cli_token: Option<&str>,
+    cli_token_file: Option<&Path>,
+    creds_path: &Path,
+) -> Result<(String, Option<String>), CliError> {
     let saved = load_credentials(creds_path)?;
-    let url = resolve_server_url(
+    let url = resolve_server_url_with_fallback(
         cli_url,
         non_empty_env("CORVUS_URL").as_deref(),
+        fallback_url,
         saved.as_ref().and_then(|c| c.server_url.as_deref()),
     );
     let token = resolve_token(

@@ -1,7 +1,8 @@
 //! Thin async HTTP & SSE client for `mailctl` mapping RFC 9457 `ProblemDetails`
 //! into deterministic CLI exit codes (`0` success, `1` server/transport, `2` usage/validation,
-//! `3` auth/policy, `4` not found, `5` conflict/rate-limit).
+//! `3` auth/policy, `4` not found, `5` conflict/rate-limit, `6` gone).
 
+use std::borrow::Cow;
 use std::io::Write;
 use std::time::Duration;
 
@@ -11,6 +12,8 @@ use runtime_net::http_util::{read_bounded_bytes, read_truncated_bytes};
 use serde::Deserialize;
 use serde_json::Value;
 use thiserror::Error;
+
+use crate::spotlight::{SpotlightTarget, spotlight_agent_json_output};
 
 /// Maximum JSON API response body size read by `mailctl` (64 MiB).
 const MAX_JSON_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
@@ -26,6 +29,7 @@ pub const EXIT_USAGE_OR_VALIDATION: u8 = 2;
 pub const EXIT_AUTH_OR_POLICY: u8 = 3;
 pub const EXIT_NOT_FOUND: u8 = 4;
 pub const EXIT_CONFLICT_OR_RATE_LIMIT: u8 = 5;
+pub const EXIT_GONE: u8 = 6;
 
 /// Minimal RFC 9457 Problem Details envelope decoded from non-2xx API responses.
 #[derive(Debug, Clone, Deserialize)]
@@ -69,6 +73,7 @@ impl ApiClientError {
                 401 | 403 => EXIT_AUTH_OR_POLICY,
                 404 => EXIT_NOT_FOUND,
                 409 | 429 => EXIT_CONFLICT_OR_RATE_LIMIT,
+                410 => EXIT_GONE,
                 _ => EXIT_SERVER_OR_TRANSPORT,
             },
             Self::InvalidInput(_) => EXIT_USAGE_OR_VALIDATION,
@@ -121,6 +126,7 @@ impl CorvusClient {
             .transpose()?;
         let http = reqwest::Client::builder()
             .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(map_reqwest_err)?;
         let base = parsed.as_str().trim_end_matches('/').to_owned();
@@ -217,14 +223,84 @@ impl CorvusClient {
         if let Some(et) = event_types {
             query_pairs.push(("event_types", et.to_owned()));
         }
-        let url = format!("{}/v1/events/stream", self.base_url);
+        self.stream_sse(
+            "/v1/events/stream",
+            &query_pairs,
+            after_seq,
+            max_events,
+            None,
+            out,
+        )
+        .await
+    }
+
+    /// Streams Agent Mail SSE frames from `GET /v1/agent-mail/events/stream`, writing each JSON
+    /// data line to `out` until `max_events` (if specified) have been received or the stream closes.
+    pub async fn watch_agent_events(
+        &self,
+        mailbox_id: Option<&str>,
+        swarm_id: Option<&str>,
+        after_seq: Option<u64>,
+        max_events: Option<usize>,
+        out: &mut dyn Write,
+    ) -> Result<usize, ApiClientError> {
+        self.watch_agent_events_with_spotlight(
+            mailbox_id, swarm_id, after_seq, max_events, None, out,
+        )
+        .await
+    }
+
+    /// Streams Agent Mail SSE frames from `GET /v1/agent-mail/events/stream`, optionally wrapping
+    /// each emitted JSON event frame with CSPRNG spotlighting (`spotlight_target`) before writing
+    /// it to `out`.
+    pub async fn watch_agent_events_with_spotlight(
+        &self,
+        mailbox_id: Option<&str>,
+        swarm_id: Option<&str>,
+        after_seq: Option<u64>,
+        max_events: Option<usize>,
+        spotlight_target: Option<SpotlightTarget>,
+        out: &mut dyn Write,
+    ) -> Result<usize, ApiClientError> {
+        let mut query_pairs: Vec<(&str, String)> = Vec::new();
+        if let Some(mbx) = mailbox_id {
+            query_pairs.push(("mailbox_id", mbx.to_owned()));
+        }
+        if let Some(swarm) = swarm_id {
+            query_pairs.push(("swarm_id", swarm.to_owned()));
+        }
+        if let Some(seq) = after_seq {
+            query_pairs.push(("after_seq", seq.to_string()));
+        }
+        self.stream_sse(
+            "/v1/agent-mail/events/stream",
+            &query_pairs,
+            after_seq,
+            max_events,
+            spotlight_target,
+            out,
+        )
+        .await
+    }
+
+    async fn stream_sse(
+        &self,
+        path: &str,
+        query_pairs: &[(&str, String)],
+        after_seq: Option<u64>,
+        max_events: Option<usize>,
+        spotlight_target: Option<SpotlightTarget>,
+        out: &mut dyn Write,
+    ) -> Result<usize, ApiClientError> {
+        let url = format!("{}{path}", self.base_url);
 
         let stream_client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(map_reqwest_err)?;
         let mut req = stream_client
             .get(&url)
-            .query(&query_pairs)
+            .query(query_pairs)
             .header("Accept", "text/event-stream");
         if let Some(auth_val) = &self.auth_header {
             req = req.header(reqwest::header::AUTHORIZATION, auth_val.clone());
@@ -238,10 +314,22 @@ impl CorvusClient {
         if !status.is_success() {
             let err_bytes = read_truncated_bytes(resp, MAX_ERROR_BODY_BYTES).await;
             let text = String::from_utf8_lossy(&err_bytes).into_owned();
+            if let Ok(problem) = serde_json::from_str::<RemoteProblem>(&text) {
+                return Err(ApiClientError::Problem {
+                    status: problem.status,
+                    error_code: problem.error_code,
+                    detail: problem.detail,
+                    request_id: problem.request_id,
+                });
+            }
             return Err(ApiClientError::Problem {
                 status: status.as_u16(),
                 error_code: "events.stream_failed".to_owned(),
-                detail: text,
+                detail: if text.trim().is_empty() {
+                    status.to_string()
+                } else {
+                    text
+                },
                 request_id: None,
             });
         }
@@ -269,7 +357,16 @@ impl CorvusClient {
                 if let Some(data) = line.strip_prefix("data:") {
                     let payload = data.trim();
                     if !payload.is_empty() {
-                        if let Err(err) = writeln!(out, "{payload}").and_then(|()| out.flush()) {
+                        let rendered: Cow<'_, str> = match spotlight_target {
+                            Some(target) => {
+                                let parsed = serde_json::from_str::<Value>(payload)
+                                    .unwrap_or_else(|_| Value::String(payload.to_owned()));
+                                let wrapped = spotlight_agent_json_output(parsed, target);
+                                Cow::Owned(serde_json::to_string(&wrapped)?)
+                            }
+                            None => Cow::Borrowed(payload),
+                        };
+                        if let Err(err) = writeln!(out, "{rendered}").and_then(|()| out.flush()) {
                             if err.kind() == std::io::ErrorKind::BrokenPipe {
                                 return Ok(received);
                             }

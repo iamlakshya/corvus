@@ -1,5 +1,6 @@
 {
   "name": "corvus-agent-mail",
+  "description": "Opt-in zero-MCP Corvus Agent Mail CLI skill and native lifecycle hooks for Antigravity.",
   "author": {
     "name": "Corvus",
     "url": "https://github.com/iamlakshya/corvus"

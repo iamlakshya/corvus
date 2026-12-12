@@ -5,7 +5,9 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 
-use crate::agent_cli::{AgentCommand, AgentHookArgs, AgentReconcileArgs, PluginCommand};
+use crate::agent_cli::{
+    AgentCommand, AgentHookArgs, AgentReconcileArgs, AgentRuntimeArg, PluginCommand,
+};
 use crate::format::OutputFormat;
 
 /// Corvus operator & automation CLI (`mailctl`).
@@ -40,6 +42,14 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub jq: Option<String>,
 
+    /// Wrap untrusted peer Agent Mail fields in CSPRNG prompt-injection delimiters (auto-enabled when `CORVUS_AGENT_SPOTLIGHT=1` or `CORVUS_AGENT_RUNTIME` is set).
+    #[arg(long, global = true, conflicts_with = "no_spotlight")]
+    pub spotlight: bool,
+
+    /// Disable CSPRNG prompt-injection spotlighting even when running inside an agent runtime.
+    #[arg(long, global = true, conflicts_with = "spotlight")]
+    pub no_spotlight: bool,
+
     #[command(subcommand)]
     pub command: Command,
 }
@@ -53,6 +63,8 @@ impl std::fmt::Debug for Cli {
             .field("credentials_file", &self.credentials_file)
             .field("output", &self.output)
             .field("jq", &self.jq)
+            .field("spotlight", &self.spotlight)
+            .field("no_spotlight", &self.no_spotlight)
             .field("command", &self.command)
             .finish()
     }
@@ -118,6 +130,12 @@ pub enum Command {
     Plugin {
         #[command(subcommand)]
         action: PluginCommand,
+    },
+    /// Opt-in legacy stdio-to-Streamable-HTTP MCP bridge (`POST <server_url>/mcp`) using saved Corvus credentials.
+    Mcp {
+        /// Optional coding-agent runtime invoking this bridge (`agy`, `claude`, or `codex`).
+        #[arg(long, value_enum)]
+        runtime: Option<AgentRuntimeArg>,
     },
     /// Generate dynamic shell completion scripts (`bash`, `zsh`, `fish`, `powershell`, `elvish`).
     Completion {

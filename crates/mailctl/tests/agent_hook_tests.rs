@@ -348,6 +348,7 @@ async fn resume_digest_stop_and_session_end_emit_runtime_native_formats() {
             transcript_path: None,
             cwd: None,
             server_url: Some(base_url.clone()),
+            notified_delivery_ids: Vec::new(),
         },
     );
     store.insert(
@@ -360,16 +361,18 @@ async fn resume_digest_stop_and_session_end_emit_runtime_native_formats() {
             transcript_path: None,
             cwd: None,
             server_url: Some(base_url.clone()),
+            notified_delivery_ids: Vec::new(),
         },
     );
     save_session_store(&sessions, &store).unwrap();
 
-    // 1. AGY PreInvocation emits injectSteps[0].systemMessage.systemMessage.
+    // 1. AGY SessionStart emits injectSteps[0].systemMessage.systemMessage via /resume,
+    //    and records surfaced delivery IDs while AGY PreInvocation uses /heartbeat + dedup.
     let agy_in = serde_json::to_vec(&json!({ "conversationId": "agy-1" })).unwrap();
     let mut out = Vec::new();
     run_agent_hook_with_input(
         AgentRuntimeArg::Agy,
-        AgentHookEvent::PreInvocation,
+        AgentHookEvent::SessionStart,
         &agy_in,
         &sessions,
         &creds,
@@ -387,6 +390,7 @@ async fn resume_digest_stop_and_session_end_emit_runtime_native_formats() {
     assert!(agy_msg.contains("2 unread"));
     assert!(agy_msg.contains("1 pending ack"));
     assert!(agy_msg.contains("Please review patch"));
+    assert!(agy_msg.contains("<<<UNTRUSTED_EMAIL_DATA_"));
 
     // 2. Claude SessionStart(resume) emits hookSpecificOutput.additionalContext.
     let claude_in = serde_json::to_vec(&json!({
@@ -461,4 +465,159 @@ async fn resume_digest_stop_and_session_end_emit_runtime_native_formats() {
             .iter()
             .any(|(m, p, _)| m == "POST" && p == "/v1/agent-mail/mailboxes/amx_agy1/heartbeat")
     );
+}
+
+#[tokio::test]
+async fn user_prompt_submit_injects_passive_unread_and_interrupt_notifications_zero_mcp() {
+    let (base_url, state) = start_agent_mock_server().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let sessions = tmp.path().join("agent-sessions.json");
+    let creds = tmp.path().join("creds.json");
+
+    let mut store = std::collections::BTreeMap::new();
+    store.insert(
+        session_binding_key("claude", "claude-push-1"),
+        BoundSession {
+            runtime: "claude".to_owned(),
+            session_id: "claude-push-1".to_owned(),
+            mailbox_id: "amx_claude_push".to_owned(),
+            handle: "builder-claude".to_owned(),
+            transcript_path: None,
+            cwd: None,
+            server_url: Some(base_url.clone()),
+            notified_delivery_ids: Vec::new(),
+        },
+    );
+    store.insert(
+        session_binding_key("codex", "codex-push-1"),
+        BoundSession {
+            runtime: "codex".to_owned(),
+            session_id: "codex-push-1".to_owned(),
+            mailbox_id: "amx_codex_push".to_owned(),
+            handle: "builder-codex".to_owned(),
+            transcript_path: None,
+            cwd: None,
+            server_url: Some(base_url.clone()),
+            notified_delivery_ids: Vec::new(),
+        },
+    );
+    store.insert(
+        session_binding_key("agy", "agy-push-1"),
+        BoundSession {
+            runtime: "agy".to_owned(),
+            session_id: "agy-push-1".to_owned(),
+            mailbox_id: "amx_agy_push".to_owned(),
+            handle: "builder-agy".to_owned(),
+            transcript_path: None,
+            cwd: None,
+            server_url: Some(base_url.clone()),
+            notified_delivery_ids: Vec::new(),
+        },
+    );
+    save_session_store(&sessions, &store).unwrap();
+
+    // 1. Zero unread / pending_ack / interrupt -> emits `{}` (zero noise).
+    let claude_in = serde_json::to_vec(&json!({ "session_id": "claude-push-1" })).unwrap();
+    let mut out = Vec::new();
+    run_agent_hook_with_input(
+        AgentRuntimeArg::Claude,
+        AgentHookEvent::UserPromptSubmit,
+        &claude_in,
+        &sessions,
+        &creds,
+        None,
+        Some("cvk_tok"),
+        None,
+        &mut out,
+    )
+    .await
+    .unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&out).unwrap(), json!({}));
+
+    // 2. Normal unread messages (interrupt_count == 0) still passively inject unread push on Claude.
+    state.heartbeat_unread.store(2, Ordering::SeqCst);
+    state.heartbeat_pending_ack.store(1, Ordering::SeqCst);
+    state.heartbeat_interrupt.store(0, Ordering::SeqCst);
+
+    let mut out = Vec::new();
+    run_agent_hook_with_input(
+        AgentRuntimeArg::Claude,
+        AgentHookEvent::UserPromptSubmit,
+        &claude_in,
+        &sessions,
+        &creds,
+        None,
+        Some("cvk_tok"),
+        None,
+        &mut out,
+    )
+    .await
+    .unwrap();
+    let claude_resp: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(
+        claude_resp["hookSpecificOutput"]["hookEventName"],
+        "UserPromptSubmit"
+    );
+    let claude_ctx = claude_resp["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("Claude passive unread additionalContext");
+    assert!(claude_ctx.contains("2 unread"));
+    assert!(claude_ctx.contains("1 pending ack"));
+    assert!(claude_ctx.contains("Heads up on migration"));
+    assert!(claude_ctx.contains("mailctl agent inbox amx_claude_push --unread-only"));
+
+    // 3. Interrupt message triggers interrupt-first push on Codex and AGY injectSteps.
+    state.heartbeat_interrupt.store(1, Ordering::SeqCst);
+    let codex_in = serde_json::to_vec(&json!({ "session_id": "codex-push-1" })).unwrap();
+    let mut out = Vec::new();
+    run_agent_hook_with_input(
+        AgentRuntimeArg::Codex,
+        AgentHookEvent::UserPromptSubmit,
+        &codex_in,
+        &sessions,
+        &creds,
+        None,
+        Some("cvk_tok"),
+        None,
+        &mut out,
+    )
+    .await
+    .unwrap();
+    let codex_resp: Value = serde_json::from_slice(&out).unwrap();
+    let codex_ctx = codex_resp["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("Codex passive interrupt additionalContext");
+    assert!(codex_ctx.contains("1 interrupt"));
+    assert!(codex_ctx.contains("2 unread"));
+    assert!(codex_ctx.contains("mailctl agent ack"));
+
+    let agy_in = serde_json::to_vec(&json!({ "conversationId": "agy-push-1" })).unwrap();
+    let mut out = Vec::new();
+    run_agent_hook_with_input(
+        AgentRuntimeArg::Agy,
+        AgentHookEvent::UserPromptSubmit,
+        &agy_in,
+        &sessions,
+        &creds,
+        None,
+        Some("cvk_tok"),
+        None,
+        &mut out,
+    )
+    .await
+    .unwrap();
+    let agy_resp: Value = serde_json::from_slice(&out).unwrap();
+    let agy_msg = agy_resp["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .expect("AGY passive unread systemMessage");
+    assert!(agy_msg.contains("1 interrupt"));
+    assert!(agy_msg.contains("mailctl agent inbox amx_agy_push --unread-only"));
+
+    // Verify passive preview requested mark_delivered=false so unread deliveries stay untouched.
+    let calls = state.calls.lock().await;
+    assert!(calls.iter().any(|(m, p, q)| {
+        m == "GET"
+            && p == "/v1/agent-mail/mailboxes/amx_claude_push/inbox"
+            && q["mark_delivered"] == "false"
+    }));
 }
