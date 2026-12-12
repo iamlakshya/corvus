@@ -1,6 +1,10 @@
 //! `clap 4.5` command-line interface specification for `mailctl`.
 
+use std::convert::Infallible;
+use std::fmt;
+use std::ops::Deref;
 use std::path::PathBuf;
+use std::str::FromStr;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
@@ -10,8 +14,60 @@ use crate::agent_cli::{
 };
 use crate::format::OutputFormat;
 
+/// Secret-bearing CLI string whose [`fmt::Debug`] representation always prints `"[REDACTED]"`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RedactedString(String);
+
+impl RedactedString {
+    /// Returns the underlying string slice.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Consumes the wrapper and returns the inner `String`.
+    #[must_use]
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+}
+
+impl fmt::Debug for RedactedString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("\"[REDACTED]\"")
+    }
+}
+
+impl FromStr for RedactedString {
+    type Err = Infallible;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(Self(s.to_owned()))
+    }
+}
+
+impl Deref for RedactedString {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl AsRef<str> for RedactedString {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for RedactedString {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
 /// Corvus operator & automation CLI (`mailctl`).
-#[derive(Parser)]
+#[derive(Debug, Parser)]
 #[command(
     name = "mailctl",
     version,
@@ -24,7 +80,7 @@ pub struct Cli {
 
     /// Bearer token (`cvk_...`). Prefer `--token-file` or `CORVUS_TOKEN` env var in shared hosts.
     #[arg(long, global = true)]
-    pub token: Option<String>,
+    pub token: Option<RedactedString>,
 
     /// Path to a file containing the Bearer token (prevents leaking secrets in `ps` output).
     #[arg(long, global = true)]
@@ -52,22 +108,6 @@ pub struct Cli {
 
     #[command(subcommand)]
     pub command: Command,
-}
-
-impl std::fmt::Debug for Cli {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Cli")
-            .field("url", &self.url)
-            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
-            .field("token_file", &self.token_file)
-            .field("credentials_file", &self.credentials_file)
-            .field("output", &self.output)
-            .field("jq", &self.jq)
-            .field("spotlight", &self.spotlight)
-            .field("no_spotlight", &self.no_spotlight)
-            .field("command", &self.command)
-            .finish()
-    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -115,7 +155,7 @@ pub enum Command {
         #[command(subcommand)]
         action: EventsCommand,
     },
-    /// Manage opt-in Agent Mail mailboxes, messages, deliveries, and channels.
+    /// Manage opt-in Agent Mail mailboxes, messages, deliveries, channels, live SSE watch, and A2A interop.
     Agent {
         #[command(subcommand)]
         action: AgentCommand,
@@ -152,7 +192,7 @@ pub enum OAuthMode {
     Headless,
 }
 
-#[derive(Subcommand)]
+#[derive(Debug, Subcommand)]
 pub enum AuthCommand {
     /// Run a 3-path PKCE OAuth helper (`loopback`, `manual`, or `headless`).
     Login {
@@ -168,7 +208,7 @@ pub enum AuthCommand {
         scopes: Vec<String>,
         /// Optional pasted redirect URL (for `--mode manual` verification).
         #[arg(long)]
-        callback_url: Option<String>,
+        callback_url: Option<RedactedString>,
         /// Expected CSRF state when validating `--callback-url` in a second invocation.
         #[arg(long)]
         expected_state: Option<String>,
@@ -180,42 +220,10 @@ pub enum AuthCommand {
     SetToken {
         /// Optional raw token (or read from `--token-file` / `CORVUS_TOKEN`).
         #[arg(long)]
-        bearer_token: Option<String>,
+        bearer_token: Option<RedactedString>,
     },
     /// Display caller principal identity and effective capabilities (`GET /v1/capabilities`).
     Whoami,
-}
-
-impl std::fmt::Debug for AuthCommand {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Login {
-                mode,
-                auth_endpoint,
-                client_id,
-                redirect_uri,
-                scopes,
-                callback_url,
-                expected_state,
-                timeout_secs,
-            } => f
-                .debug_struct("Login")
-                .field("mode", mode)
-                .field("auth_endpoint", auth_endpoint)
-                .field("client_id", client_id)
-                .field("redirect_uri", redirect_uri)
-                .field("scopes", scopes)
-                .field("callback_url", &callback_url.as_ref().map(|_| "[REDACTED]"))
-                .field("expected_state", expected_state)
-                .field("timeout_secs", timeout_secs)
-                .finish(),
-            Self::SetToken { bearer_token } => f
-                .debug_struct("SetToken")
-                .field("bearer_token", &bearer_token.as_ref().map(|_| "[REDACTED]"))
-                .finish(),
-            Self::Whoami => f.write_str("Whoami"),
-        }
-    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -224,7 +232,7 @@ pub enum PolicyCommand {
     Get,
     /// Live-reconfigure L1 instance policy (`PUT /v1/policy`).
     Set {
-        /// Preset (`full`, `standard`, `triage_and_draft`, `triage_only`, `read_only`, `custom`).
+        /// Preset (`full`, `standard`, `triage_and_draft`, `triage_only`, `read_only`, `agent_mail_only`, `custom`).
         #[arg(long)]
         preset: String,
         #[arg(long = "allow-extra")]
@@ -262,7 +270,7 @@ pub enum AccountsCommand {
     },
 }
 
-#[derive(Subcommand)]
+#[derive(Debug, Subcommand)]
 pub enum GmailCommand {
     /// Generate a Google OAuth 2.0 PKCE `S256` authorization URL requesting offline Gmail access.
     AuthUrl {
@@ -283,22 +291,22 @@ pub enum GmailCommand {
         client_id: String,
         /// Google OAuth client secret (prefer `--client-secret-file` on shared hosts).
         #[arg(long)]
-        client_secret: Option<String>,
+        client_secret: Option<RedactedString>,
         /// Path to a file containing the Google OAuth client secret.
         #[arg(long)]
         client_secret_file: Option<PathBuf>,
         /// One-time authorization code returned by Google's consent redirect.
         #[arg(long)]
-        auth_code: Option<String>,
+        auth_code: Option<RedactedString>,
         /// Redirect URI used when generating the authorization URL (required with `--auth-code`).
         #[arg(long)]
         redirect_uri: Option<String>,
         /// PKCE `S256` code verifier returned by `mailctl gmail auth-url`.
         #[arg(long)]
-        code_verifier: Option<String>,
+        code_verifier: Option<RedactedString>,
         /// Existing Google OAuth refresh token (prefer `--refresh-token-file` on shared hosts).
         #[arg(long)]
-        refresh_token: Option<String>,
+        refresh_token: Option<RedactedString>,
         /// Path to a file containing the Google OAuth refresh token.
         #[arg(long)]
         refresh_token_file: Option<PathBuf>,
@@ -333,84 +341,6 @@ pub enum GmailCommand {
         #[arg(long)]
         label_filter_behavior: Option<String>,
     },
-}
-
-impl std::fmt::Debug for GmailCommand {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::AuthUrl {
-                client_id,
-                redirect_uri,
-                scopes,
-                login_hint,
-            } => f
-                .debug_struct("AuthUrl")
-                .field("client_id", client_id)
-                .field("redirect_uri", redirect_uri)
-                .field("scopes", scopes)
-                .field("login_hint", login_hint)
-                .finish(),
-            Self::Connect {
-                account_id,
-                client_id,
-                client_secret,
-                client_secret_file,
-                auth_code,
-                redirect_uri,
-                code_verifier,
-                refresh_token,
-                refresh_token_file,
-                scopes,
-                user_id,
-                no_verify,
-                no_sync,
-            } => f
-                .debug_struct("Connect")
-                .field("account_id", account_id)
-                .field("client_id", client_id)
-                .field(
-                    "client_secret",
-                    &client_secret.as_ref().map(|_| "[REDACTED]"),
-                )
-                .field("client_secret_file", client_secret_file)
-                .field("auth_code", &auth_code.as_ref().map(|_| "[REDACTED]"))
-                .field("redirect_uri", redirect_uri)
-                .field(
-                    "code_verifier",
-                    &code_verifier.as_ref().map(|_| "[REDACTED]"),
-                )
-                .field(
-                    "refresh_token",
-                    &refresh_token.as_ref().map(|_| "[REDACTED]"),
-                )
-                .field("refresh_token_file", refresh_token_file)
-                .field("scopes", scopes)
-                .field("user_id", user_id)
-                .field("no_verify", no_verify)
-                .field("no_sync", no_sync)
-                .finish(),
-            Self::Disconnect {
-                account_id,
-                revoke_remote,
-            } => f
-                .debug_struct("Disconnect")
-                .field("account_id", account_id)
-                .field("revoke_remote", revoke_remote)
-                .finish(),
-            Self::Watch {
-                account_id,
-                topic_name,
-                label_ids,
-                label_filter_behavior,
-            } => f
-                .debug_struct("Watch")
-                .field("account_id", account_id)
-                .field("topic_name", topic_name)
-                .field("label_ids", label_ids)
-                .field("label_filter_behavior", label_filter_behavior)
-                .finish(),
-        }
-    }
 }
 
 /// Triage actions supported by `mailctl mail triage`.

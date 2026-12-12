@@ -56,19 +56,7 @@ impl fmt::Debug for StoredCredentials {
 /// `$XDG_CONFIG_HOME/corvus/credentials.json` or `$HOME/.config/corvus/credentials.json`).
 #[must_use]
 pub fn default_credentials_path() -> PathBuf {
-    if let Ok(dir) = std::env::var("CORVUS_CONFIG_DIR") {
-        return PathBuf::from(dir).join("credentials.json");
-    }
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-        return PathBuf::from(xdg).join("corvus").join("credentials.json");
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        return PathBuf::from(home)
-            .join(".config")
-            .join("corvus")
-            .join("credentials.json");
-    }
-    PathBuf::from(".corvus-credentials.json")
+    crate::connection::default_config_file("credentials.json", ".corvus-credentials.json")
 }
 
 /// Loads stored credentials from `path` if the file exists.

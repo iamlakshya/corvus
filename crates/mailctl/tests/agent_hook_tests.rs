@@ -7,87 +7,54 @@ mod common;
 
 use std::sync::atomic::Ordering;
 
-use mailctl::{
-    AgentHookEvent, AgentRuntimeArg, BoundSession, EXIT_OK, load_session_store,
-    run_agent_hook_with_input, save_session_store, session_binding_key,
-};
-use serde_json::{Value, json};
+use mailctl::{AgentHookEvent, AgentRuntimeArg};
+use serde_json::json;
 
-use common::start_agent_mock_server;
+use common::{TestEnv, make_bound, start_agent_mock_server};
 
 #[tokio::test]
 async fn default_off_unbound_session_returns_empty_json_with_zero_http_requests() {
     let (base_url, state) = start_agent_mock_server().await;
-    let tmp = tempfile::tempdir().unwrap();
-    let sessions = tmp.path().join("agent-sessions.json");
-    let creds = tmp.path().join("creds.json");
+    let env = TestEnv::new(base_url, Some("cvk_tok"));
 
     // 1. Unbound Claude SessionStart(resume) -> {} and 0 HTTP calls.
-    let claude_stdin = serde_json::to_vec(&json!({
-        "session_id": "sess-unbound-claude",
-        "cwd": "/repo",
-        "transcript_path": "/tmp/unbound.jsonl",
-        "source": "resume"
-    }))
-    .unwrap();
-    let mut out = Vec::new();
-    let code = run_agent_hook_with_input(
-        AgentRuntimeArg::Claude,
-        AgentHookEvent::SessionStart,
-        &claude_stdin,
-        &sessions,
-        &creds,
-        Some(&base_url),
-        Some("cvk_tok"),
-        None,
-        &mut out,
-    )
-    .await
-    .unwrap();
-    assert_eq!(code, EXIT_OK);
-    assert_eq!(serde_json::from_slice::<Value>(&out).unwrap(), json!({}));
+    let claude_out = env
+        .run_hook_json(
+            AgentRuntimeArg::Claude,
+            AgentHookEvent::SessionStart,
+            &json!({
+                "session_id": "sess-unbound-claude",
+                "cwd": "/repo",
+                "transcript_path": "/tmp/unbound.jsonl",
+                "source": "resume"
+            }),
+        )
+        .await;
+    assert_eq!(claude_out, json!({}));
 
     // 2. Unbound AGY PreInvocation -> {} and 0 HTTP calls.
-    let agy_stdin = serde_json::to_vec(&json!({
-        "conversationId": "conv-unbound-agy",
-        "cwd": "/repo",
-        "transcriptPath": "/tmp/agy.jsonl"
-    }))
-    .unwrap();
-    let mut out = Vec::new();
-    let code = run_agent_hook_with_input(
-        AgentRuntimeArg::Agy,
-        AgentHookEvent::PreInvocation,
-        &agy_stdin,
-        &sessions,
-        &creds,
-        Some(&base_url),
-        Some("cvk_tok"),
-        None,
-        &mut out,
-    )
-    .await
-    .unwrap();
-    assert_eq!(code, EXIT_OK);
-    assert_eq!(serde_json::from_slice::<Value>(&out).unwrap(), json!({}));
+    let agy_out = env
+        .run_hook_json(
+            AgentRuntimeArg::Agy,
+            AgentHookEvent::PreInvocation,
+            &json!({
+                "conversationId": "conv-unbound-agy",
+                "cwd": "/repo",
+                "transcriptPath": "/tmp/agy.jsonl"
+            }),
+        )
+        .await;
+    assert_eq!(agy_out, json!({}));
 
     // 3. Malformed stdin never crashes and returns {} with 0 HTTP calls.
-    let mut out = Vec::new();
-    let code = run_agent_hook_with_input(
-        AgentRuntimeArg::Codex,
-        AgentHookEvent::Stop,
-        b"not-valid-json",
-        &sessions,
-        &creds,
-        Some(&base_url),
-        Some("cvk_tok"),
-        None,
-        &mut out,
-    )
-    .await
-    .unwrap();
-    assert_eq!(code, EXIT_OK);
-    assert_eq!(serde_json::from_slice::<Value>(&out).unwrap(), json!({}));
+    let bad_out = env
+        .run_hook_raw(
+            AgentRuntimeArg::Codex,
+            AgentHookEvent::Stop,
+            b"not-valid-json",
+        )
+        .await;
+    assert_eq!(bad_out, json!({}));
 
     assert_eq!(
         state.request_count.load(Ordering::SeqCst),
@@ -98,140 +65,99 @@ async fn default_off_unbound_session_returns_empty_json_with_zero_http_requests(
 
 #[tokio::test]
 async fn agy_and_claude_codex_pre_and_post_tool_use_injection_and_binding() {
-    let tmp = tempfile::tempdir().unwrap();
-    let sessions = tmp.path().join("agent-sessions.json");
-    let creds = tmp.path().join("creds.json");
+    let env = TestEnv::new("http://127.0.0.1:8080", None);
 
     // 1. AGY camelCase PreToolUse on agent_mailbox_enable injects overwrite fields.
-    let agy_pre = serde_json::to_vec(&json!({
-        "conversationId": "agy-conv-1",
-        "cwd": "/work/corvus",
-        "transcriptPath": "/home/u/.gemini/antigravity-cli/brain/agy-conv-1/.system_generated/logs/transcript.jsonl",
-        "toolCall": {
-            "id": "call_1",
-            "name": "mcp_corvus-agent-mail_agent_mailbox_enable",
-            "args": { "handle": "builder-agy" }
-        }
-    }))
-    .unwrap();
-    let mut out = Vec::new();
-    run_agent_hook_with_input(
-        AgentRuntimeArg::Agy,
-        AgentHookEvent::PreToolUse,
-        &agy_pre,
-        &sessions,
-        &creds,
-        Some("http://127.0.0.1:8080"),
-        None,
-        None,
-        &mut out,
-    )
-    .await
-    .unwrap();
-    let parsed: Value = serde_json::from_slice(&out).unwrap();
-    assert_eq!(parsed["overwrite"]["runtime"], "agy");
-    assert_eq!(parsed["overwrite"]["session_id"], "agy-conv-1");
-    assert_eq!(parsed["overwrite"]["workspace_root"], "/work/corvus");
+    let agy_pre = env
+        .run_hook_json(
+            AgentRuntimeArg::Agy,
+            AgentHookEvent::PreToolUse,
+            &json!({
+                "conversationId": "agy-conv-1",
+                "cwd": "/work/corvus",
+                "transcriptPath": "/home/u/.gemini/antigravity-cli/brain/agy-conv-1/.system_generated/logs/transcript.jsonl",
+                "toolCall": {
+                    "id": "call_1",
+                    "name": "mcp_corvus-agent-mail_agent_mailbox_enable",
+                    "args": { "handle": "builder-agy" }
+                }
+            }),
+        )
+        .await;
+    assert_eq!(agy_pre["overwrite"]["runtime"], "agy");
+    assert_eq!(agy_pre["overwrite"]["session_id"], "agy-conv-1");
+    assert_eq!(agy_pre["overwrite"]["workspace_root"], "/work/corvus");
     assert_eq!(
-        parsed["overwrite"]["transcript_path"],
+        agy_pre["overwrite"]["transcript_path"],
         "/home/u/.gemini/antigravity-cli/brain/agy-conv-1/.system_generated/logs/transcript.jsonl"
     );
 
     // 2. AGY PostToolUse on agent_mailbox_enable persists binding in agent-sessions.json.
-    let agy_post = serde_json::to_vec(&json!({
-        "conversationId": "agy-conv-1",
-        "cwd": "/work/corvus",
-        "transcriptPath": "/home/u/.gemini/antigravity-cli/brain/agy-conv-1/.system_generated/logs/transcript.jsonl",
-        "toolCall": {
-            "id": "call_1",
-            "name": "mcp_corvus-agent-mail_agent_mailbox_enable",
-            "args": { "handle": "builder-agy" }
-        },
-        "toolResult": {
-            "content": [
-                {
-                    "type": "text",
-                    "text": "{\"mailbox\":{\"id\":\"amx_agy1\",\"handle\":\"builder-agy\"},\"liveness\":\"online\"}"
+    let agy_post = env
+        .run_hook_json(
+            AgentRuntimeArg::Agy,
+            AgentHookEvent::PostToolUse,
+            &json!({
+                "conversationId": "agy-conv-1",
+                "cwd": "/work/corvus",
+                "transcriptPath": "/home/u/.gemini/antigravity-cli/brain/agy-conv-1/.system_generated/logs/transcript.jsonl",
+                "toolCall": {
+                    "id": "call_1",
+                    "name": "mcp_corvus-agent-mail_agent_mailbox_enable",
+                    "args": { "handle": "builder-agy" }
+                },
+                "toolResult": {
+                    "content": [{
+                        "type": "text",
+                        "text": "{\"mailbox\":{\"id\":\"amx_agy1\",\"handle\":\"builder-agy\"},\"liveness\":\"online\"}"
+                    }]
                 }
-            ]
-        }
-    }))
-    .unwrap();
-    let mut out = Vec::new();
-    run_agent_hook_with_input(
-        AgentRuntimeArg::Agy,
-        AgentHookEvent::PostToolUse,
-        &agy_post,
-        &sessions,
-        &creds,
-        Some("http://127.0.0.1:8080"),
-        None,
-        None,
-        &mut out,
-    )
-    .await
-    .unwrap();
-    assert_eq!(serde_json::from_slice::<Value>(&out).unwrap(), json!({}));
-
-    let store = load_session_store(&sessions).unwrap();
+            }),
+        )
+        .await;
+    assert_eq!(agy_post, json!({}));
+    let store = env.load_sessions();
     let agy_bound = store.get("agy:agy-conv-1").expect("AGY binding persisted");
     assert_eq!(agy_bound.mailbox_id, "amx_agy1");
     assert_eq!(agy_bound.handle, "builder-agy");
 
     // 3. AGY PreToolUse on bound session's agent_mail_send injects sender_mailbox_id.
-    let agy_send = serde_json::to_vec(&json!({
-        "conversationId": "agy-conv-1",
-        "toolCall": {
-            "id": "call_2",
-            "name": "agent_mail_send",
-            "args": { "to": ["@reviewer"], "text": "hello" }
-        }
-    }))
-    .unwrap();
-    let mut out = Vec::new();
-    run_agent_hook_with_input(
-        AgentRuntimeArg::Agy,
-        AgentHookEvent::PreToolUse,
-        &agy_send,
-        &sessions,
-        &creds,
-        Some("http://127.0.0.1:8080"),
-        None,
-        None,
-        &mut out,
-    )
-    .await
-    .unwrap();
-    let parsed: Value = serde_json::from_slice(&out).unwrap();
-    assert_eq!(parsed["overwrite"]["sender_mailbox_id"], "amx_agy1");
-    assert_eq!(parsed["overwrite"]["runtime"], "agy");
+    let agy_send = env
+        .run_hook_json(
+            AgentRuntimeArg::Agy,
+            AgentHookEvent::PreToolUse,
+            &json!({
+                "conversationId": "agy-conv-1",
+                "toolCall": {
+                    "id": "call_2",
+                    "name": "agent_mail_send",
+                    "args": { "to": ["@reviewer"], "text": "hello" }
+                }
+            }),
+        )
+        .await;
+    assert_eq!(agy_send["overwrite"]["sender_mailbox_id"], "amx_agy1");
+    assert_eq!(agy_send["overwrite"]["runtime"], "agy");
 
     // 4. Claude snake_case PreToolUse preserves existing tool_input keys + merges injected keys.
-    let claude_pre = serde_json::to_vec(&json!({
-        "session_id": "claude-sess-42",
-        "cwd": "/work/app",
-        "transcript_path": "/home/u/.claude/projects/app/claude-sess-42.jsonl",
-        "tool_name": "mcp__corvus-agent-mail__agent_mailbox_enable",
-        "tool_input": { "handle": "claude-worker", "role": "reviewer" }
-    }))
-    .unwrap();
-    let mut out = Vec::new();
-    run_agent_hook_with_input(
-        AgentRuntimeArg::Claude,
-        AgentHookEvent::PreToolUse,
-        &claude_pre,
-        &sessions,
-        &creds,
-        Some("http://127.0.0.1:8080"),
-        None,
-        None,
-        &mut out,
-    )
-    .await
-    .unwrap();
-    let parsed: Value = serde_json::from_slice(&out).unwrap();
-    assert_eq!(parsed["hookSpecificOutput"]["hookEventName"], "PreToolUse");
-    let updated = &parsed["hookSpecificOutput"]["updatedInput"];
+    let claude_pre = env
+        .run_hook_json(
+            AgentRuntimeArg::Claude,
+            AgentHookEvent::PreToolUse,
+            &json!({
+                "session_id": "claude-sess-42",
+                "cwd": "/work/app",
+                "transcript_path": "/home/u/.claude/projects/app/claude-sess-42.jsonl",
+                "tool_name": "mcp__corvus-agent-mail__agent_mailbox_enable",
+                "tool_input": { "handle": "claude-worker", "role": "reviewer" }
+            }),
+        )
+        .await;
+    assert_eq!(
+        claude_pre["hookSpecificOutput"]["hookEventName"],
+        "PreToolUse"
+    );
+    let updated = &claude_pre["hookSpecificOutput"]["updatedInput"];
     assert_eq!(updated["handle"], "claude-worker");
     assert_eq!(updated["role"], "reviewer");
     assert_eq!(updated["runtime"], "claude");
@@ -243,147 +169,68 @@ async fn agy_and_claude_codex_pre_and_post_tool_use_injection_and_binding() {
     );
 
     // 5. Codex PostToolUse binds on enable, PreToolUse injects mailbox_id, PostToolUse removes on archive.
-    let codex_post_enable = serde_json::to_vec(&json!({
-        "session_id": "codex-sess-7",
-        "cwd": "/work/codex",
-        "transcript_path": "/home/u/.codex/sessions/2026/rollout-codex-sess-7.jsonl",
-        "tool_name": "mcp__corvus-agent-mail__agent_mailbox_enable",
-        "tool_input": { "handle": "codex-worker" },
-        "tool_response": { "id": "amx_codex7", "handle": "codex-worker" }
-    }))
-    .unwrap();
-    let mut out = Vec::new();
-    run_agent_hook_with_input(
+    env.run_hook_json(
         AgentRuntimeArg::Codex,
         AgentHookEvent::PostToolUse,
-        &codex_post_enable,
-        &sessions,
-        &creds,
-        Some("http://127.0.0.1:8080"),
-        None,
-        None,
-        &mut out,
+        &json!({
+            "session_id": "codex-sess-7",
+            "cwd": "/work/codex",
+            "transcript_path": "/home/u/.codex/sessions/2026/rollout-codex-sess-7.jsonl",
+            "tool_name": "mcp__corvus-agent-mail__agent_mailbox_enable",
+            "tool_input": { "handle": "codex-worker" },
+            "tool_response": { "id": "amx_codex7", "handle": "codex-worker" }
+        }),
     )
-    .await
-    .unwrap();
-    assert!(
-        load_session_store(&sessions)
-            .unwrap()
-            .contains_key("codex:codex-sess-7")
-    );
+    .await;
+    assert!(env.load_sessions().contains_key("codex:codex-sess-7"));
 
-    let codex_inbox = serde_json::to_vec(&json!({
-        "session_id": "codex-sess-7",
-        "tool_name": "mcp__corvus-agent-mail__agent_mail_inbox",
-        "tool_input": { "unread_only": true }
-    }))
-    .unwrap();
-    let mut out = Vec::new();
-    run_agent_hook_with_input(
-        AgentRuntimeArg::Codex,
-        AgentHookEvent::PreToolUse,
-        &codex_inbox,
-        &sessions,
-        &creds,
-        Some("http://127.0.0.1:8080"),
-        None,
-        None,
-        &mut out,
-    )
-    .await
-    .unwrap();
-    let parsed: Value = serde_json::from_slice(&out).unwrap();
+    let codex_inbox = env
+        .run_hook_json(
+            AgentRuntimeArg::Codex,
+            AgentHookEvent::PreToolUse,
+            &json!({
+                "session_id": "codex-sess-7",
+                "tool_name": "mcp__corvus-agent-mail__agent_mail_inbox",
+                "tool_input": { "unread_only": true }
+            }),
+        )
+        .await;
     assert_eq!(
-        parsed["hookSpecificOutput"]["updatedInput"]["unread_only"],
+        codex_inbox["hookSpecificOutput"]["updatedInput"]["unread_only"],
         true
     );
     assert_eq!(
-        parsed["hookSpecificOutput"]["updatedInput"]["mailbox_id"],
+        codex_inbox["hookSpecificOutput"]["updatedInput"]["mailbox_id"],
         "amx_codex7"
     );
 
-    let codex_archive = serde_json::to_vec(&json!({
-        "session_id": "codex-sess-7",
-        "tool_name": "mcp__corvus-agent-mail__agent_mailbox_archive",
-        "tool_input": { "mailbox_id": "amx_codex7" },
-        "tool_response": { "id": "amx_codex7", "status": "archived" }
-    }))
-    .unwrap();
-    let mut out = Vec::new();
-    run_agent_hook_with_input(
+    env.run_hook_json(
         AgentRuntimeArg::Codex,
         AgentHookEvent::PostToolUse,
-        &codex_archive,
-        &sessions,
-        &creds,
-        Some("http://127.0.0.1:8080"),
-        None,
-        None,
-        &mut out,
+        &json!({
+            "session_id": "codex-sess-7",
+            "tool_name": "mcp__corvus-agent-mail__agent_mailbox_archive",
+            "tool_input": { "mailbox_id": "amx_codex7" },
+            "tool_response": { "id": "amx_codex7", "status": "archived" }
+        }),
     )
-    .await
-    .unwrap();
-    assert!(
-        !load_session_store(&sessions)
-            .unwrap()
-            .contains_key("codex:codex-sess-7")
-    );
+    .await;
+    assert!(!env.load_sessions().contains_key("codex:codex-sess-7"));
 }
 
 #[tokio::test]
 async fn resume_digest_stop_and_session_end_emit_runtime_native_formats() {
     let (base_url, state) = start_agent_mock_server().await;
-    let tmp = tempfile::tempdir().unwrap();
-    let sessions = tmp.path().join("agent-sessions.json");
-    let creds = tmp.path().join("creds.json");
+    let env = TestEnv::new(&base_url, Some("cvk_tok"));
+    env.save_sessions([
+        make_bound("agy", "agy-1", "amx_agy1", "builder", &base_url),
+        make_bound("claude", "claude-1", "amx_claude1", "reviewer", &base_url),
+    ]);
 
-    let mut store = std::collections::BTreeMap::new();
-    store.insert(
-        session_binding_key("agy", "agy-1"),
-        BoundSession {
-            runtime: "agy".to_owned(),
-            session_id: "agy-1".to_owned(),
-            mailbox_id: "amx_agy1".to_owned(),
-            handle: "builder".to_owned(),
-            transcript_path: None,
-            cwd: None,
-            server_url: Some(base_url.clone()),
-            notified_delivery_ids: Vec::new(),
-        },
-    );
-    store.insert(
-        session_binding_key("claude", "claude-1"),
-        BoundSession {
-            runtime: "claude".to_owned(),
-            session_id: "claude-1".to_owned(),
-            mailbox_id: "amx_claude1".to_owned(),
-            handle: "reviewer".to_owned(),
-            transcript_path: None,
-            cwd: None,
-            server_url: Some(base_url.clone()),
-            notified_delivery_ids: Vec::new(),
-        },
-    );
-    save_session_store(&sessions, &store).unwrap();
-
-    // 1. AGY SessionStart emits injectSteps[0].systemMessage.systemMessage via /resume,
-    //    and records surfaced delivery IDs while AGY PreInvocation uses /heartbeat + dedup.
-    let agy_in = serde_json::to_vec(&json!({ "conversationId": "agy-1" })).unwrap();
-    let mut out = Vec::new();
-    run_agent_hook_with_input(
-        AgentRuntimeArg::Agy,
-        AgentHookEvent::SessionStart,
-        &agy_in,
-        &sessions,
-        &creds,
-        None,
-        Some("cvk_tok"),
-        None,
-        &mut out,
-    )
-    .await
-    .unwrap();
-    let agy_resp: Value = serde_json::from_slice(&out).unwrap();
+    let agy_in = json!({ "conversationId": "agy-1" });
+    let agy_resp = env
+        .run_hook_json_bound_url(AgentRuntimeArg::Agy, AgentHookEvent::SessionStart, &agy_in)
+        .await;
     let agy_msg = agy_resp["injectSteps"][0]["systemMessage"]["systemMessage"]
         .as_str()
         .expect("AGY systemMessage text");
@@ -392,27 +239,14 @@ async fn resume_digest_stop_and_session_end_emit_runtime_native_formats() {
     assert!(agy_msg.contains("Please review patch"));
     assert!(agy_msg.contains("<<<UNTRUSTED_EMAIL_DATA_"));
 
-    // 2. Claude SessionStart(resume) emits hookSpecificOutput.additionalContext.
-    let claude_in = serde_json::to_vec(&json!({
-        "session_id": "claude-1",
-        "source": "resume"
-    }))
-    .unwrap();
-    let mut out = Vec::new();
-    run_agent_hook_with_input(
-        AgentRuntimeArg::Claude,
-        AgentHookEvent::SessionStart,
-        &claude_in,
-        &sessions,
-        &creds,
-        None,
-        Some("cvk_tok"),
-        None,
-        &mut out,
-    )
-    .await
-    .unwrap();
-    let claude_resp: Value = serde_json::from_slice(&out).unwrap();
+    let claude_in = json!({ "session_id": "claude-1", "source": "resume" });
+    let claude_resp = env
+        .run_hook_json_bound_url(
+            AgentRuntimeArg::Claude,
+            AgentHookEvent::SessionStart,
+            &claude_in,
+        )
+        .await;
     assert_eq!(
         claude_resp["hookSpecificOutput"]["hookEventName"],
         "SessionStart"
@@ -423,38 +257,20 @@ async fn resume_digest_stop_and_session_end_emit_runtime_native_formats() {
     assert!(claude_ctx.contains("2 unread"));
     assert!(claude_ctx.contains("@reviewer"));
 
-    // 3. Claude SessionEnd calls /deactivate and AGY Stop calls /heartbeat.
-    let mut out = Vec::new();
-    run_agent_hook_with_input(
-        AgentRuntimeArg::Claude,
-        AgentHookEvent::SessionEnd,
-        &claude_in,
-        &sessions,
-        &creds,
-        None,
-        Some("cvk_tok"),
-        None,
-        &mut out,
-    )
-    .await
-    .unwrap();
-    assert_eq!(serde_json::from_slice::<Value>(&out).unwrap(), json!({}));
-
-    let mut out = Vec::new();
-    run_agent_hook_with_input(
-        AgentRuntimeArg::Agy,
-        AgentHookEvent::Stop,
-        &agy_in,
-        &sessions,
-        &creds,
-        None,
-        Some("cvk_tok"),
-        None,
-        &mut out,
-    )
-    .await
-    .unwrap();
-    assert_eq!(serde_json::from_slice::<Value>(&out).unwrap(), json!({}));
+    assert_eq!(
+        env.run_hook_json_bound_url(
+            AgentRuntimeArg::Claude,
+            AgentHookEvent::SessionEnd,
+            &claude_in
+        )
+        .await,
+        json!({})
+    );
+    assert_eq!(
+        env.run_hook_json_bound_url(AgentRuntimeArg::Agy, AgentHookEvent::Stop, &agy_in)
+            .await,
+        json!({})
+    );
 
     let calls = state.calls.lock().await;
     assert!(calls.iter().any(|(m, p, _)| {
@@ -470,90 +286,55 @@ async fn resume_digest_stop_and_session_end_emit_runtime_native_formats() {
 #[tokio::test]
 async fn user_prompt_submit_injects_passive_unread_and_interrupt_notifications_zero_mcp() {
     let (base_url, state) = start_agent_mock_server().await;
-    let tmp = tempfile::tempdir().unwrap();
-    let sessions = tmp.path().join("agent-sessions.json");
-    let creds = tmp.path().join("creds.json");
-
-    let mut store = std::collections::BTreeMap::new();
-    store.insert(
-        session_binding_key("claude", "claude-push-1"),
-        BoundSession {
-            runtime: "claude".to_owned(),
-            session_id: "claude-push-1".to_owned(),
-            mailbox_id: "amx_claude_push".to_owned(),
-            handle: "builder-claude".to_owned(),
-            transcript_path: None,
-            cwd: None,
-            server_url: Some(base_url.clone()),
-            notified_delivery_ids: Vec::new(),
-        },
-    );
-    store.insert(
-        session_binding_key("codex", "codex-push-1"),
-        BoundSession {
-            runtime: "codex".to_owned(),
-            session_id: "codex-push-1".to_owned(),
-            mailbox_id: "amx_codex_push".to_owned(),
-            handle: "builder-codex".to_owned(),
-            transcript_path: None,
-            cwd: None,
-            server_url: Some(base_url.clone()),
-            notified_delivery_ids: Vec::new(),
-        },
-    );
-    store.insert(
-        session_binding_key("agy", "agy-push-1"),
-        BoundSession {
-            runtime: "agy".to_owned(),
-            session_id: "agy-push-1".to_owned(),
-            mailbox_id: "amx_agy_push".to_owned(),
-            handle: "builder-agy".to_owned(),
-            transcript_path: None,
-            cwd: None,
-            server_url: Some(base_url.clone()),
-            notified_delivery_ids: Vec::new(),
-        },
-    );
-    save_session_store(&sessions, &store).unwrap();
+    let env = TestEnv::new(&base_url, Some("cvk_tok"));
+    env.save_sessions([
+        make_bound(
+            "claude",
+            "claude-push-1",
+            "amx_claude_push",
+            "builder-claude",
+            &base_url,
+        ),
+        make_bound(
+            "codex",
+            "codex-push-1",
+            "amx_codex_push",
+            "builder-codex",
+            &base_url,
+        ),
+        make_bound(
+            "agy",
+            "agy-push-1",
+            "amx_agy_push",
+            "builder-agy",
+            &base_url,
+        ),
+    ]);
 
     // 1. Zero unread / pending_ack / interrupt -> emits `{}` (zero noise).
-    let claude_in = serde_json::to_vec(&json!({ "session_id": "claude-push-1" })).unwrap();
-    let mut out = Vec::new();
-    run_agent_hook_with_input(
-        AgentRuntimeArg::Claude,
-        AgentHookEvent::UserPromptSubmit,
-        &claude_in,
-        &sessions,
-        &creds,
-        None,
-        Some("cvk_tok"),
-        None,
-        &mut out,
-    )
-    .await
-    .unwrap();
-    assert_eq!(serde_json::from_slice::<Value>(&out).unwrap(), json!({}));
+    let claude_in = json!({ "session_id": "claude-push-1" });
+    assert_eq!(
+        env.run_hook_json_bound_url(
+            AgentRuntimeArg::Claude,
+            AgentHookEvent::UserPromptSubmit,
+            &claude_in
+        )
+        .await,
+        json!({})
+    );
 
-    // 2. Normal unread messages (interrupt_count == 0) still passively inject unread push on Claude.
+    // 2. Normal unread messages passively inject unread push on Claude.
     state.heartbeat_unread.store(2, Ordering::SeqCst);
     state.heartbeat_pending_ack.store(1, Ordering::SeqCst);
     state.heartbeat_interrupt.store(0, Ordering::SeqCst);
 
-    let mut out = Vec::new();
-    run_agent_hook_with_input(
-        AgentRuntimeArg::Claude,
-        AgentHookEvent::UserPromptSubmit,
-        &claude_in,
-        &sessions,
-        &creds,
-        None,
-        Some("cvk_tok"),
-        None,
-        &mut out,
-    )
-    .await
-    .unwrap();
-    let claude_resp: Value = serde_json::from_slice(&out).unwrap();
+    let claude_resp = env
+        .run_hook_json_bound_url(
+            AgentRuntimeArg::Claude,
+            AgentHookEvent::UserPromptSubmit,
+            &claude_in,
+        )
+        .await;
     assert_eq!(
         claude_resp["hookSpecificOutput"]["hookEventName"],
         "UserPromptSubmit"
@@ -568,22 +349,13 @@ async fn user_prompt_submit_injects_passive_unread_and_interrupt_notifications_z
 
     // 3. Interrupt message triggers interrupt-first push on Codex and AGY injectSteps.
     state.heartbeat_interrupt.store(1, Ordering::SeqCst);
-    let codex_in = serde_json::to_vec(&json!({ "session_id": "codex-push-1" })).unwrap();
-    let mut out = Vec::new();
-    run_agent_hook_with_input(
-        AgentRuntimeArg::Codex,
-        AgentHookEvent::UserPromptSubmit,
-        &codex_in,
-        &sessions,
-        &creds,
-        None,
-        Some("cvk_tok"),
-        None,
-        &mut out,
-    )
-    .await
-    .unwrap();
-    let codex_resp: Value = serde_json::from_slice(&out).unwrap();
+    let codex_resp = env
+        .run_hook_json_bound_url(
+            AgentRuntimeArg::Codex,
+            AgentHookEvent::UserPromptSubmit,
+            &json!({ "session_id": "codex-push-1" }),
+        )
+        .await;
     let codex_ctx = codex_resp["hookSpecificOutput"]["additionalContext"]
         .as_str()
         .expect("Codex passive interrupt additionalContext");
@@ -591,29 +363,19 @@ async fn user_prompt_submit_injects_passive_unread_and_interrupt_notifications_z
     assert!(codex_ctx.contains("2 unread"));
     assert!(codex_ctx.contains("mailctl agent ack"));
 
-    let agy_in = serde_json::to_vec(&json!({ "conversationId": "agy-push-1" })).unwrap();
-    let mut out = Vec::new();
-    run_agent_hook_with_input(
-        AgentRuntimeArg::Agy,
-        AgentHookEvent::UserPromptSubmit,
-        &agy_in,
-        &sessions,
-        &creds,
-        None,
-        Some("cvk_tok"),
-        None,
-        &mut out,
-    )
-    .await
-    .unwrap();
-    let agy_resp: Value = serde_json::from_slice(&out).unwrap();
+    let agy_resp = env
+        .run_hook_json_bound_url(
+            AgentRuntimeArg::Agy,
+            AgentHookEvent::UserPromptSubmit,
+            &json!({ "conversationId": "agy-push-1" }),
+        )
+        .await;
     let agy_msg = agy_resp["injectSteps"][0]["systemMessage"]["systemMessage"]
         .as_str()
         .expect("AGY passive unread systemMessage");
     assert!(agy_msg.contains("1 interrupt"));
     assert!(agy_msg.contains("mailctl agent inbox amx_agy_push --unread-only"));
 
-    // Verify passive preview requested mark_delivered=false so unread deliveries stay untouched.
     let calls = state.calls.lock().await;
     assert!(calls.iter().any(|(m, p, q)| {
         m == "GET"

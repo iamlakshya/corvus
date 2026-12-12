@@ -1,21 +1,50 @@
-//! Identity resolution, `--code-ref` / `--text-file` parsing, timestamp formatting,
-//! and URL/token validation helpers for `mailctl agent`.
+//! Identity resolution, channel selector parsing, `--code-ref` / `--text-file` parsing,
+//! timestamp formatting, and URL/token validation helpers for `mailctl agent`.
 
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
 
+use chrono::{SecondsFormat, TimeDelta, Utc};
 use clap::ValueEnum;
-use runtime_net::http_util::{parse_http_base_url, validate_auth_token};
-use serde_json::{Map, Value, json};
+use runtime_net::http_util::validate_auth_token;
+use serde::Serialize;
+use serde_json::Value;
 
+use crate::CliError;
 use crate::agent_cli::AgentRuntimeArg;
-use crate::agent_hook::{BoundSession, load_session_store, session_binding_key};
-use crate::{CliError, non_empty_env};
+use crate::agent_sessions::{BoundSession, load_session_store, session_binding_key};
+use crate::connection::{non_empty_env, read_secret_file};
 
 /// Maximum UTF-8 bytes read from stdin when `--text-file -` is passed (16 MiB).
 const MAX_STDIN_TEXT_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Parsed Agent Mail channel target (`ach_...` ID or normalized `#slug` / `slug`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ChannelSelector {
+    Id(String),
+    Slug(String),
+}
+
+impl ChannelSelector {
+    /// Parses a channel selector, rejecting empty strings and bare `#` prefixes.
+    pub(crate) fn parse(raw: &str) -> Result<Self, CliError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(CliError::Usage(
+                "channel selector must not be empty".to_owned(),
+            ));
+        }
+        if trimmed.starts_with("ach_") {
+            return Ok(Self::Id(trimmed.to_owned()));
+        }
+        let slug = trimmed.trim_start_matches('#').trim();
+        if slug.is_empty() {
+            return Err(CliError::Usage("channel slug must not be empty".to_owned()));
+        }
+        Ok(Self::Slug(slug.to_owned()))
+    }
+}
 
 pub(crate) fn resolve_active_mailbox_id(
     explicit: Option<String>,
@@ -25,7 +54,7 @@ pub(crate) fn resolve_active_mailbox_id(
     let env_runtime = non_empty_env("CORVUS_AGENT_RUNTIME");
     let env_session_id = non_empty_env("CORVUS_AGENT_SESSION_ID");
     let cwd = std::env::current_dir().ok();
-    let store = load_session_store(sessions_path).unwrap_or_default();
+    let store = load_session_store(sessions_path)?;
     resolve_mailbox_id_from(
         explicit.as_deref(),
         env_mailbox.as_deref(),
@@ -141,6 +170,17 @@ pub(crate) fn read_text_file_or_stdin(path: &Path) -> Result<String, CliError> {
     }
 }
 
+#[derive(Serialize)]
+struct CodeRefPart<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    path: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    start_line: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    end_line: Option<u32>,
+}
+
 /// Parses `--code-ref <path>`, `<path>:<line>`, or `<path>:<start>-<end>` into an
 /// `AgentMessagePartDto::CodeRef` JSON object.
 pub(crate) fn parse_code_ref(raw: &str) -> Result<Value, CliError> {
@@ -171,16 +211,12 @@ pub(crate) fn parse_code_ref(raw: &str) -> Result<Value, CliError> {
         (trimmed, None, None)
     };
 
-    let mut obj = Map::new();
-    obj.insert("type".to_owned(), Value::String("code_ref".to_owned()));
-    obj.insert("path".to_owned(), Value::String(path.to_owned()));
-    if let Some(start) = start_line {
-        obj.insert("start_line".to_owned(), json!(start));
-    }
-    if let Some(end) = end_line {
-        obj.insert("end_line".to_owned(), json!(end));
-    }
-    Ok(Value::Object(obj))
+    Ok(serde_json::to_value(CodeRefPart {
+        kind: "code_ref",
+        path,
+        start_line,
+        end_line,
+    })?)
 }
 
 fn parse_line_range(spec: &str, raw: &str) -> Result<(u32, u32), CliError> {
@@ -226,26 +262,13 @@ fn parse_line_range(spec: &str, raw: &str) -> Result<(u32, u32), CliError> {
     }
 }
 
-pub(crate) fn validate_remote_agent_url(raw: &str) -> Result<String, CliError> {
-    let trimmed = raw.trim();
-    let _ = parse_http_base_url(trimmed).map_err(|err| CliError::Usage(err.to_string()))?;
-    Ok(trimmed.to_owned())
-}
-
 pub(crate) fn read_optional_bearer_token_file(
     path: Option<&Path>,
 ) -> Result<Option<String>, CliError> {
     let Some(path) = path else {
         return Ok(None);
     };
-    let content = std::fs::read_to_string(path)?;
-    let trimmed = content.trim().to_owned();
-    if trimmed.is_empty() {
-        return Err(CliError::Usage(format!(
-            "bearer token file '{}' is empty",
-            path.display()
-        )));
-    }
+    let trimmed = read_secret_file(path, "bearer token")?;
     validate_auth_token("bearer token", &trimmed)
         .map_err(|err| CliError::Usage(err.to_string()))?;
     Ok(Some(trimmed))
@@ -257,37 +280,14 @@ pub(crate) fn rfc3339_after_secs(delta_secs: u64, flag: &str) -> Result<String, 
             "{flag} must be greater than 0 seconds"
         )));
     }
-    let now_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|err| CliError::Usage(format!("system clock before UNIX epoch: {err}")))?
-        .as_secs();
-    let target = now_secs
-        .checked_add(delta_secs)
+    let delta_i64 = i64::try_from(delta_secs)
+        .map_err(|_| CliError::Usage(format!("{flag} exceeds supported timestamp range")))?;
+    let delta = TimeDelta::try_seconds(delta_i64)
         .ok_or_else(|| CliError::Usage(format!("{flag} exceeds supported timestamp range")))?;
-    Ok(format_unix_rfc3339(target))
-}
-
-pub(crate) fn format_unix_rfc3339(epoch_secs: u64) -> String {
-    let days = (epoch_secs / 86_400) as i64;
-    let rem = epoch_secs % 86_400;
-    let hour = rem / 3_600;
-    let minute = (rem % 3_600) / 60;
-    let second = rem % 60;
-
-    // Howard Hinnant's civil-from-days algorithm (proleptic Gregorian calendar).
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097) as u64;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let mut year = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    if month <= 2 {
-        year += 1;
-    }
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+    let target = Utc::now()
+        .checked_add_signed(delta)
+        .ok_or_else(|| CliError::Usage(format!("{flag} exceeds supported timestamp range")))?;
+    Ok(target.to_rfc3339_opts(SecondsFormat::Secs, true))
 }
 
 #[cfg(test)]
@@ -298,7 +298,11 @@ mod tests {
 
     use serde_json::json;
 
-    use super::{format_unix_rfc3339, parse_code_ref, resolve_mailbox_id_from, rfc3339_after_secs};
+    use super::{
+        ChannelSelector, parse_code_ref, resolve_active_mailbox_id, resolve_mailbox_id_from,
+        rfc3339_after_secs,
+    };
+    use crate::CliError;
     use crate::agent_sessions::{BoundSession, session_binding_key};
 
     fn bound(rt: &str, sid: &str, mbx: &str, cwd: &str) -> BoundSession {
@@ -315,13 +319,43 @@ mod tests {
     }
 
     #[test]
-    fn formats_known_utc_timestamps_and_rejects_zero_ttl() {
-        assert_eq!(format_unix_rfc3339(0), "1970-01-01T00:00:00Z");
-        assert_eq!(format_unix_rfc3339(1_709_208_000), "2024-02-29T12:00:00Z");
-        assert_eq!(format_unix_rfc3339(1_735_689_599), "2024-12-31T23:59:59Z");
+    fn channel_selector_parses_ids_slugs_and_rejects_empty_or_bare_hash() {
+        assert_eq!(
+            ChannelSelector::parse("ach_01").unwrap(),
+            ChannelSelector::Id("ach_01".to_owned())
+        );
+        assert_eq!(
+            ChannelSelector::parse("#build").unwrap(),
+            ChannelSelector::Slug("build".to_owned())
+        );
+        assert_eq!(
+            ChannelSelector::parse("  build  ").unwrap(),
+            ChannelSelector::Slug("build".to_owned())
+        );
+        for invalid in ["", "   ", "#", "###", "#   "] {
+            assert!(ChannelSelector::parse(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn resolve_active_mailbox_id_propagates_corrupt_session_store_json_error()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let sessions = tmp.path().join("agent-sessions.json");
+        std::fs::write(&sessions, "{corrupt")?;
+        let err = resolve_active_mailbox_id(None, &sessions).unwrap_err();
+        assert!(matches!(err, CliError::Json(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn rfc3339_after_secs_formats_utc_and_rejects_invalid_deltas() {
         assert!(rfc3339_after_secs(0, "--ttl-secs").is_err());
         assert!(rfc3339_after_secs(0, "--ack-deadline-secs").is_err());
-        assert!(rfc3339_after_secs(60, "--ttl-secs").is_ok());
+        assert!(rfc3339_after_secs(u64::MAX, "--ttl-secs").is_err());
+        let ts = rfc3339_after_secs(60, "--ttl-secs").unwrap();
+        assert!(ts.ends_with('Z'));
+        assert!(chrono::DateTime::parse_from_rfc3339(&ts).is_ok());
     }
 
     #[test]

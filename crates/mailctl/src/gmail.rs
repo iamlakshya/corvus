@@ -7,8 +7,9 @@ use runtime_net::encode_path_segment;
 use serde_json::{Value, json};
 
 use crate::CliError;
-use crate::cli::GmailCommand;
+use crate::cli::{GmailCommand, RedactedString};
 use crate::client::CorvusClient;
+use crate::connection::read_secret_file;
 
 /// Dispatches `mailctl gmail <subcommand>` over the `corvusd` HTTP REST API.
 pub(crate) async fn handle_gmail(
@@ -60,9 +61,9 @@ pub(crate) async fn handle_gmail(
             let body = json!({
                 "client_id": client_id,
                 "client_secret": resolved_secret,
-                "auth_code": auth_code,
+                "auth_code": auth_code.as_deref(),
                 "redirect_uri": redirect_uri,
-                "code_verifier": code_verifier,
+                "code_verifier": code_verifier.as_deref(),
                 "refresh_token": resolved_refresh,
                 "scopes": scopes,
                 "user_id": user_id,
@@ -117,19 +118,11 @@ pub(crate) async fn handle_gmail(
 }
 
 fn resolve_optional_secret(
-    inline: Option<String>,
+    inline: Option<RedactedString>,
     file_path: Option<&Path>,
 ) -> Result<Option<String>, CliError> {
     if let Some(path) = file_path {
-        let content = std::fs::read_to_string(path)?;
-        let trimmed = content.trim().to_owned();
-        if trimmed.is_empty() {
-            return Err(CliError::Usage(format!(
-                "secret file '{}' is empty",
-                path.display()
-            )));
-        }
-        return Ok(Some(trimmed));
+        return Ok(Some(read_secret_file(path, "secret")?));
     }
     Ok(inline
         .map(|s| s.trim().to_owned())

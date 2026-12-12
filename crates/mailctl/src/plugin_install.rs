@@ -14,10 +14,16 @@ use serde_json::{Map, Value, json};
 
 use crate::CliError;
 use crate::agent_cli::{PluginCommand, PluginScope, PluginTarget};
+use crate::connection::normalize_http_base_url;
 
 const PLUGIN_NAME: &str = "corvus-agent-mail";
 const PLUGIN_VERSION: &str = env!("CARGO_PKG_VERSION");
 const PLUGIN_REPO_URL: &str = "https://github.com/iamlakshya/corvus";
+
+const LEGACY_MCP_EVENTS: &[(&str, &str)] = &[
+    ("PreToolUse", ".*agent_(mailbox|mail|channel)_.*"),
+    ("PostToolUse", ".*agent_mailbox_(enable|archive)"),
+];
 
 /// Canonical `SKILL.md` shared verbatim across Antigravity, Claude Code, and Codex CLI plugins.
 pub const SHARED_SKILL_MD: &str =
@@ -37,10 +43,7 @@ pub(crate) fn handle_plugin(
             with_legacy_mcp,
         } => {
             let raw_url = server_url.as_deref().unwrap_or(default_server_url);
-            let parsed = runtime_net::http_util::parse_http_base_url(raw_url.trim())
-                .map_err(|err| CliError::Usage(err.to_string()))?;
-            let normalized_url = parsed.as_str().trim_end_matches('/').to_owned();
-            let mcp_url = format!("{normalized_url}/mcp");
+            let normalized_url = normalize_http_base_url(raw_url)?;
 
             let runtimes: &[SingleRuntime] = match target {
                 PluginTarget::Agy => &[SingleRuntime::Agy],
@@ -56,17 +59,18 @@ pub(crate) fn handle_plugin(
             let mut installed = Vec::with_capacity(runtimes.len());
             for &rt in runtimes {
                 let plugin_dir = resolve_plugin_dir(rt, scope, target_dir.as_deref(), target)?;
-                let report = install_single_runtime(rt, &plugin_dir, with_legacy_mcp)?;
-                installed.push(report);
+                installed.push(install_single_runtime(rt, &plugin_dir, with_legacy_mcp)?);
             }
 
-            Ok(json!({
-                "scope": scope.as_str(),
-                "server_url": normalized_url,
-                "mcp_url": mcp_url,
-                "with_legacy_mcp": with_legacy_mcp,
-                "installed": installed,
-            }))
+            let mut report = Map::new();
+            report.insert("scope".to_owned(), json!(scope.as_str()));
+            report.insert("server_url".to_owned(), json!(normalized_url));
+            if with_legacy_mcp {
+                report.insert("mcp_url".to_owned(), json!(format!("{normalized_url}/mcp")));
+            }
+            report.insert("with_legacy_mcp".to_owned(), json!(with_legacy_mcp));
+            report.insert("installed".to_owned(), json!(installed));
+            Ok(Value::Object(report))
         }
     }
 }
@@ -109,7 +113,7 @@ fn resolve_plugin_dir(
                     "HOME environment variable is not set; pass --target-dir".to_owned(),
                 )
             })?;
-            let path = match rt {
+            Ok(match rt {
                 SingleRuntime::Agy => home
                     .join(".gemini")
                     .join("config")
@@ -117,17 +121,15 @@ fn resolve_plugin_dir(
                     .join(PLUGIN_NAME),
                 SingleRuntime::Claude => home.join(".claude").join("plugins").join(PLUGIN_NAME),
                 SingleRuntime::Codex => home.join(".codex").join("plugins").join(PLUGIN_NAME),
-            };
-            Ok(path)
+            })
         }
         PluginScope::Project => {
             let cwd = std::env::current_dir()?;
-            let path = match rt {
+            Ok(match rt {
                 SingleRuntime::Agy => cwd.join(".agents").join("plugins").join(PLUGIN_NAME),
                 SingleRuntime::Claude => cwd.join(".claude").join("plugins").join(PLUGIN_NAME),
                 SingleRuntime::Codex => cwd.join(".codex").join("plugins").join(PLUGIN_NAME),
-            };
-            Ok(path)
+            })
         }
     }
 }
@@ -156,14 +158,10 @@ fn install_single_runtime(
                 "disabled": false
             });
             files.push(write_json_file(&plugin_dir.join("plugin.json"), &manifest)?);
-
-            let hooks = build_agy_hooks_json(with_legacy_mcp);
-            files.push(write_json_file(&plugin_dir.join("hooks.json"), &hooks)?);
-
-            if with_legacy_mcp {
-                let mcp = build_stdio_bridge_mcp_json("agy");
-                files.push(write_json_file(&plugin_dir.join("mcp_config.json"), &mcp)?);
-            }
+            files.push(write_json_file(
+                &plugin_dir.join("hooks.json"),
+                &build_agy_hooks_json(with_legacy_mcp),
+            )?);
         }
         SingleRuntime::Claude => {
             let manifest = json!({
@@ -171,9 +169,7 @@ fn install_single_runtime(
                 "displayName": "Corvus Agent Mail",
                 "version": PLUGIN_VERSION,
                 "description": "Opt-in zero-MCP Corvus Agent Mail CLI skill and native lifecycle hooks for Claude Code.",
-                "author": {
-                    "name": "Corvus"
-                },
+                "author": { "name": "Corvus" },
                 "homepage": PLUGIN_REPO_URL,
                 "repository": PLUGIN_REPO_URL,
                 "license": "MIT OR Apache-2.0"
@@ -182,17 +178,10 @@ fn install_single_runtime(
                 &plugin_dir.join(".claude-plugin").join("plugin.json"),
                 &manifest,
             )?);
-
-            let hooks = build_snake_case_hooks_json("claude", with_legacy_mcp);
             files.push(write_json_file(
                 &plugin_dir.join("hooks").join("hooks.json"),
-                &hooks,
+                &build_snake_case_hooks_json("claude", with_legacy_mcp),
             )?);
-
-            if with_legacy_mcp {
-                let mcp = build_stdio_bridge_mcp_json("claude");
-                files.push(write_json_file(&plugin_dir.join(".mcp.json"), &mcp)?);
-            }
         }
         SingleRuntime::Codex => {
             let manifest = json!({
@@ -214,18 +203,22 @@ fn install_single_runtime(
                 &plugin_dir.join(".codex-plugin").join("plugin.json"),
                 &manifest,
             )?);
-
-            let hooks = build_snake_case_hooks_json("codex", with_legacy_mcp);
             files.push(write_json_file(
                 &plugin_dir.join("hooks").join("hooks.json"),
-                &hooks,
+                &build_snake_case_hooks_json("codex", with_legacy_mcp),
             )?);
-
-            if with_legacy_mcp {
-                let mcp = build_stdio_bridge_mcp_json("codex");
-                files.push(write_json_file(&plugin_dir.join(".mcp.json"), &mcp)?);
-            }
         }
+    }
+
+    if with_legacy_mcp {
+        let mcp_file = match rt {
+            SingleRuntime::Agy => "mcp_config.json",
+            SingleRuntime::Claude | SingleRuntime::Codex => ".mcp.json",
+        };
+        files.push(write_json_file(
+            &plugin_dir.join(mcp_file),
+            &build_stdio_bridge_mcp_json(rt.as_str()),
+        )?);
     }
 
     let skill_path = plugin_dir.join("skills").join(PLUGIN_NAME).join("SKILL.md");
@@ -255,8 +248,6 @@ fn install_single_runtime(
     }))
 }
 
-/// Authenticated local stdio MCP bridge config emitted ONLY when `--with-legacy-mcp` is passed.
-/// Contains zero plaintext tokens; credentials are resolved at runtime from `credentials.json` or env.
 fn build_stdio_bridge_mcp_json(runtime: &str) -> Value {
     json!({
         "mcpServers": {
@@ -268,169 +259,67 @@ fn build_stdio_bridge_mcp_json(runtime: &str) -> Value {
     })
 }
 
+fn cmd_hook(runtime: &str, event: &str) -> Value {
+    json!({
+        "type": "command",
+        "command": format!("mailctl agent-hook --runtime {runtime} --event {event}"),
+        "timeout": 10
+    })
+}
+
+fn matcher_hook_entry(runtime: &str, event: &str, matcher: Option<&str>) -> Value {
+    let mut item = Map::new();
+    if let Some(m) = matcher {
+        item.insert("matcher".to_owned(), json!(m));
+    }
+    item.insert("hooks".to_owned(), json!([cmd_hook(runtime, event)]));
+    json!([Value::Object(item)])
+}
+
 /// AGY native plugins require `hooks.json` at plugin root, keyed by named hook.
 fn build_agy_hooks_json(with_legacy_mcp: bool) -> Value {
     let mut entry = Map::new();
     entry.insert("enabled".to_owned(), Value::Bool(true));
-    entry.insert(
-        "SessionStart".to_owned(),
-        json!([
-            {
-                "type": "command",
-                "command": "mailctl agent-hook --runtime agy --event SessionStart",
-                "timeout": 10
-            }
-        ]),
-    );
-    entry.insert(
-        "PreInvocation".to_owned(),
-        json!([
-            {
-                "type": "command",
-                "command": "mailctl agent-hook --runtime agy --event PreInvocation",
-                "timeout": 10
-            }
-        ]),
-    );
-    if with_legacy_mcp {
-        entry.insert(
-            "PreToolUse".to_owned(),
-            json!([
-                {
-                    "matcher": ".*agent_(mailbox|mail|channel)_.*",
-                    "hooks": [
-                        {
-                            "type": "command",
-                            "command": "mailctl agent-hook --runtime agy --event PreToolUse",
-                            "timeout": 10
-                        }
-                    ]
-                }
-            ]),
-        );
-        entry.insert(
-            "PostToolUse".to_owned(),
-            json!([
-                {
-                    "matcher": ".*agent_mailbox_(enable|archive)",
-                    "hooks": [
-                        {
-                            "type": "command",
-                            "command": "mailctl agent-hook --runtime agy --event PostToolUse",
-                            "timeout": 10
-                        }
-                    ]
-                }
-            ]),
-        );
+    for event in ["SessionStart", "PreInvocation"] {
+        entry.insert(event.to_owned(), json!([cmd_hook("agy", event)]));
     }
-    entry.insert(
-        "Stop".to_owned(),
-        json!([
-            {
-                "type": "command",
-                "command": "mailctl agent-hook --runtime agy --event Stop",
-                "timeout": 10
-            }
-        ]),
-    );
+    if with_legacy_mcp {
+        for &(event, matcher) in LEGACY_MCP_EVENTS {
+            entry.insert(
+                event.to_owned(),
+                matcher_hook_entry("agy", event, Some(matcher)),
+            );
+        }
+    }
+    entry.insert("Stop".to_owned(), json!([cmd_hook("agy", "Stop")]));
+
     let mut root = Map::new();
     root.insert(PLUGIN_NAME.to_owned(), Value::Object(entry));
     Value::Object(root)
 }
 
 fn build_snake_case_hooks_json(runtime: &str, with_legacy_mcp: bool) -> Value {
-    let cmd = |event: &str| format!("mailctl agent-hook --runtime {runtime} --event {event}");
     let mut hooks = Map::new();
-    hooks.insert(
-        "SessionStart".to_owned(),
-        json!([
-            {
-                "matcher": "startup|resume|clear|compact|fork",
-                "hooks": [
-                    {
-                        "type": "command",
-                        "command": cmd("SessionStart"),
-                        "timeout": 10
-                    }
-                ]
-            }
-        ]),
-    );
-    hooks.insert(
-        "UserPromptSubmit".to_owned(),
-        json!([
-            {
-                "hooks": [
-                    {
-                        "type": "command",
-                        "command": cmd("UserPromptSubmit"),
-                        "timeout": 10
-                    }
-                ]
-            }
-        ]),
-    );
-    if with_legacy_mcp {
+    for &(event, matcher) in &[
+        ("SessionStart", Some("startup|resume|clear|compact|fork")),
+        ("UserPromptSubmit", None),
+    ] {
         hooks.insert(
-            "PreToolUse".to_owned(),
-            json!([
-                {
-                    "matcher": ".*agent_(mailbox|mail|channel)_.*",
-                    "hooks": [
-                        {
-                            "type": "command",
-                            "command": cmd("PreToolUse"),
-                            "timeout": 10
-                        }
-                    ]
-                }
-            ]),
-        );
-        hooks.insert(
-            "PostToolUse".to_owned(),
-            json!([
-                {
-                    "matcher": ".*agent_mailbox_(enable|archive)",
-                    "hooks": [
-                        {
-                            "type": "command",
-                            "command": cmd("PostToolUse"),
-                            "timeout": 10
-                        }
-                    ]
-                }
-            ]),
+            event.to_owned(),
+            matcher_hook_entry(runtime, event, matcher),
         );
     }
-    hooks.insert(
-        "Stop".to_owned(),
-        json!([
-            {
-                "hooks": [
-                    {
-                        "type": "command",
-                        "command": cmd("Stop"),
-                        "timeout": 10
-                    }
-                ]
-            }
-        ]),
-    );
-    hooks.insert(
-        "SessionEnd".to_owned(),
-        json!([
-            {
-                "hooks": [
-                    {
-                        "type": "command",
-                        "command": cmd("SessionEnd"),
-                        "timeout": 10
-                    }
-                ]
-            }
-        ]),
-    );
+    if with_legacy_mcp {
+        for &(event, matcher) in LEGACY_MCP_EVENTS {
+            hooks.insert(
+                event.to_owned(),
+                matcher_hook_entry(runtime, event, Some(matcher)),
+            );
+        }
+    }
+    for event in ["Stop", "SessionEnd"] {
+        hooks.insert(event.to_owned(), matcher_hook_entry(runtime, event, None));
+    }
     json!({ "hooks": Value::Object(hooks) })
 }
 
