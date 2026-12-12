@@ -28,7 +28,7 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: "1"
   CARGO_INCREMENTAL: "0"
-  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
 
 jobs:
   ci:
@@ -82,7 +82,7 @@ jobs:
           RUSTDOCFLAGS: "-D warnings"
         run: |
           cargo clippy $CARGO_ARGS --all-targets --all-features -- -D warnings
-          cargo doc $CARGO_ARGS --no-deps
+          cargo doc $CARGO_ARGS --all-features --no-deps
 
       - name: Run unit & integration tests (affected crates)
         if: steps.affected.outputs.mode != 'none'
@@ -103,10 +103,12 @@ jobs:
             -p 127.0.0.1:5432:5432 \
             pgvector/pgvector:pg17
           for i in $(seq 1 30); do
-            if docker exec corvus-ci-pg pg_isready -U corvus -d corvus_test >/dev/null 2>&1; then
+            if docker exec -e PGPASSWORD=corvus_ci_password corvus-ci-pg \
+              psql -h 127.0.0.1 -p 5432 -U corvus -d corvus_test -c "SELECT 1" >/dev/null 2>&1; then
               break
             fi
             sleep 1
           done
-          docker exec corvus-ci-pg pg_isready -U corvus -d corvus_test
+          docker exec -e PGPASSWORD=corvus_ci_password corvus-ci-pg \
+            psql -h 127.0.0.1 -p 5432 -U corvus -d corvus_test -c "SELECT 1" >/dev/null
           cargo nextest run -p storage-postgres --all-features --run-ignored ignored-only --test-threads=1
