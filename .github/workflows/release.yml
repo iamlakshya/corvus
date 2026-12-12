@@ -24,8 +24,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Free runner disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+        run: sudo rm -rf /opt/hostedtoolcache/CodeQL
 
       - name: Enforce <1,000 LOC Rust file ceiling
         run: ./scripts/check_file_lengths.sh --max-lines 999

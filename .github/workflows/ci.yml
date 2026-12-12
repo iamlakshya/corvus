@@ -3,8 +3,18 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "LICENSE-*"
+      - ".gitignore"
   pull_request:
     branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "LICENSE-*"
+      - ".gitignore"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -20,46 +30,8 @@ env:
   CARGO_PROFILE_TEST_DEBUG: "0"
 
 jobs:
-  checks:
-    name: Format, Clippy, Docs & Cargo Deny
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Free runner disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-
-      - name: Enforce <1,000 LOC Rust file ceiling
-        run: ./scripts/check_file_lengths.sh --max-lines 999
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-
-      - name: Cache Cargo registry & target
-        uses: Swatinem/rust-cache@v2
-
-      - name: Install cargo-deny
-        uses: taiki-e/install-action@cargo-deny
-
-      - name: cargo fmt
-        run: cargo fmt --all -- --check
-
-      - name: cargo clippy
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
-
-      - name: cargo doc
-        env:
-          RUSTDOCFLAGS: "-D warnings"
-        run: cargo doc --workspace --no-deps
-
-      - name: cargo deny
-        run: cargo deny check
-
-  test-suite:
-    name: Test Suite (SQLite + PostgreSQL 17 pgvector)
+  ci:
+    name: Check & Test (SQLite + PostgreSQL 17)
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -78,23 +50,37 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Free runner disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - name: Enforce <1,000 LOC Rust file ceiling
+        run: ./scripts/check_file_lengths.sh --max-lines 999
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
       - name: Cache Cargo registry & target
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci
 
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@nextest
+      - name: Install cargo-deny & cargo-nextest
+        uses: taiki-e/install-action@cargo-deny,nextest
 
-      - name: Run workspace test suite
-        run: cargo nextest run --workspace --all-features --no-tests=pass
+      - name: Format & dependency policy
+        run: |
+          cargo fmt --all -- --check
+          cargo deny check
 
-      - name: Run live PostgreSQL 17 conformance suite
+      - name: Clippy & rustdoc
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: |
+          cargo clippy --workspace --all-targets --all-features -- -D warnings
+          cargo doc --workspace --no-deps
+
+      - name: Run workspace test suite (SQLite + live PostgreSQL 17)
         env:
           TEST_POSTGRES_URL: postgres://corvus:corvus_ci_password@127.0.0.1:5432/corvus_test
-        run: cargo nextest run -p storage-postgres --run-ignored ignored-only --test-threads=1
+        run: |
+          cargo nextest run --workspace --all-features --no-tests=pass
+          cargo nextest run -p storage-postgres --all-features --run-ignored ignored-only --test-threads=1
