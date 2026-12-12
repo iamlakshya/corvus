@@ -3,6 +3,7 @@
 pub mod accounts;
 pub mod containers;
 pub mod drafts_send;
+pub mod gmail;
 pub mod mail;
 pub mod system;
 pub mod webhooks_routes;
@@ -33,6 +34,25 @@ pub fn api_routes() -> Router<AppState> {
         .route(
             "/v1/accounts/{id}",
             get(accounts::get_account).delete(accounts::delete_account),
+        )
+        .route("/v1/accounts/{acc}/sync", post(gmail::sync_account_mail))
+        // Google OAuth 2.0 & Gmail REST API v1
+        .route(
+            "/v1/providers/google/oauth/start",
+            post(gmail::google_oauth_start),
+        )
+        .route(
+            "/v1/accounts/{acc}/gmail/connect",
+            post(gmail::gmail_connect),
+        )
+        .route(
+            "/v1/accounts/{acc}/gmail/disconnect",
+            delete(gmail::gmail_disconnect),
+        )
+        .route("/v1/accounts/{acc}/gmail/watch", post(gmail::gmail_watch))
+        .route(
+            "/v1/accounts/{acc}/gmail/pubsub",
+            post(gmail::gmail_pubsub_push),
         )
         .route(
             "/v1/profiles",

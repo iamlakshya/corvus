@@ -27,12 +27,39 @@ pub use super::history::{
     GmailMessageRef, GmailSyncCursor, GmailSyncMode, coalesce_history_records,
 };
 
-const GMAIL_CONTAINER_NAMESPACE: &str = "gmail-label";
+pub(crate) const GMAIL_CONTAINER_NAMESPACE: &str = "gmail-label";
 
-#[derive(Debug, Deserialize)]
-struct GmailProfileResponse {
+/// Gmail `users.getProfile` response (`GET /gmail/v1/users/{userId}/profile`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct GmailUserProfile {
+    #[serde(rename = "emailAddress", default)]
+    pub email_address: String,
+    #[serde(rename = "messagesTotal", default)]
+    pub messages_total: u64,
+    #[serde(rename = "threadsTotal", default)]
+    pub threads_total: u64,
     #[serde(rename = "historyId")]
-    history_id: String,
+    pub history_id: String,
+}
+
+/// Fetches the authenticated Gmail profile (`users.getProfile`, 1 quota unit).
+pub async fn fetch_profile<B: TokenRefreshBackend>(
+    client: &GmailClient<B>,
+    ctx: &DriverCtx,
+) -> DriverResult<GmailUserProfile> {
+    let url = client.user_url("profile", &[])?;
+    client
+        .request_json(
+            ctx,
+            GmailRequest::new(
+                Method::GET,
+                &url,
+                GmailQuotaCost::USERS_GET_PROFILE,
+                "profile",
+                &client.config().user_id,
+            ),
+        )
+        .await
 }
 
 #[derive(Debug, Deserialize)]
@@ -156,11 +183,12 @@ fn label_to_container(
     }
 }
 
-/// Synchronizes all Gmail system and user labels (`labels.list`, 1 quota unit).
-pub async fn sync_containers<B: TokenRefreshBackend>(
+/// Synchronizes all Gmail system and user labels (`labels.list`, 1 quota unit)
+/// and returns `(remote_label_id, Container)` pairs.
+pub async fn sync_containers_with_remote_ids<B: TokenRefreshBackend>(
     client: &GmailClient<B>,
     ctx: &DriverCtx,
-) -> DriverResult<Vec<Container>> {
+) -> DriverResult<Vec<(String, Container)>> {
     let url = client.user_url("labels", &[])?;
     let resp: GmailLabelsListResponse = client
         .request_json(
@@ -184,7 +212,24 @@ pub async fn sync_containers<B: TokenRefreshBackend>(
     Ok(resp
         .labels
         .iter()
-        .map(|label| label_to_container(ctx.account_id, label, &path_to_id))
+        .map(|label| {
+            (
+                label.id.clone(),
+                label_to_container(ctx.account_id, label, &path_to_id),
+            )
+        })
+        .collect())
+}
+
+/// Synchronizes all Gmail system and user labels (`labels.list`, 1 quota unit).
+pub async fn sync_containers<B: TokenRefreshBackend>(
+    client: &GmailClient<B>,
+    ctx: &DriverCtx,
+) -> DriverResult<Vec<Container>> {
+    Ok(sync_containers_with_remote_ids(client, ctx)
+        .await?
+        .into_iter()
+        .map(|(_, c)| c)
         .collect())
 }
 
@@ -319,19 +364,25 @@ pub async fn delete_container<B: TokenRefreshBackend>(
 }
 
 /// Executes either an initial/full-reconciliation pass or an incremental `history.list`
-/// delta sync with draft-churn coalescing and `404` recovery.
+/// delta sync with draft-churn coalescing, `404` recovery, and optional persistence into `storage`.
 pub async fn sync_delta<B: TokenRefreshBackend>(
     client: &GmailClient<B>,
     ctx: &DriverCtx,
     checkpoint: Option<&str>,
+    storage: Option<&storage_core::StorageBundle>,
 ) -> DriverResult<SyncBatch> {
+    if let Some(store) = storage {
+        let pairs = sync_containers_with_remote_ids(client, ctx).await?;
+        super::ingest::persist_gmail_containers(store, ctx.account_id, &pairs).await?;
+    }
+
     let parsed = match checkpoint {
         Some(raw) if !raw.trim().is_empty() => Some(GmailSyncCursor::parse(raw)?),
         _ => None,
     };
 
     match parsed {
-        None => run_full_reconcile(client, ctx, None, None, false).await,
+        None => run_full_reconcile(client, ctx, None, None, false, storage).await,
         Some(cursor) if cursor.mode == GmailSyncMode::FullReconcile => {
             run_full_reconcile(
                 client,
@@ -339,10 +390,11 @@ pub async fn sync_delta<B: TokenRefreshBackend>(
                 Some(cursor.history_id),
                 cursor.page_token,
                 cursor.reset_from_expired_history,
+                storage,
             )
             .await
         }
-        Some(cursor) => run_incremental_history(client, ctx, cursor).await,
+        Some(cursor) => run_incremental_history(client, ctx, cursor, storage).await,
     }
 }
 
@@ -352,12 +404,13 @@ async fn run_full_reconcile<B: TokenRefreshBackend>(
     existing_anchor_history_id: Option<String>,
     page_token: Option<String>,
     reset_from_expired_history: bool,
+    storage: Option<&storage_core::StorageBundle>,
 ) -> DriverResult<SyncBatch> {
     let anchor_history_id = match existing_anchor_history_id {
         Some(id) if !id.trim().is_empty() => id,
         _ => {
             let profile_url = client.user_url("profile", &[])?;
-            let profile: GmailProfileResponse = client
+            let profile: GmailUserProfile = client
                 .request_json(
                     ctx,
                     GmailRequest::new(
@@ -406,7 +459,15 @@ async fn run_full_reconcile<B: TokenRefreshBackend>(
         if id.is_empty() || !seen_ids.insert(id.to_owned()) {
             continue;
         }
-        match fetch_message_metadata_tolerant(client, ctx, id).await? {
+        let outcome = if let Some(store) = storage {
+            match super::ingest::ingest_gmail_message(client, ctx, store, id).await? {
+                super::ingest::IngestOutcome::Upserted => FetchOutcome::Present,
+                super::ingest::IngestOutcome::Vanished404 => FetchOutcome::Vanished404,
+            }
+        } else {
+            fetch_message_metadata_tolerant(client, ctx, id).await?
+        };
+        match outcome {
             FetchOutcome::Present => upserted_count = upserted_count.saturating_add(1),
             FetchOutcome::Vanished404 => deleted_count = deleted_count.saturating_add(1),
         }
@@ -437,6 +498,7 @@ async fn run_incremental_history<B: TokenRefreshBackend>(
     client: &GmailClient<B>,
     ctx: &DriverCtx,
     cursor: GmailSyncCursor,
+    storage: Option<&storage_core::StorageBundle>,
 ) -> DriverResult<SyncBatch> {
     let max_results = client.config().max_results_per_page.to_string();
     let max_pages = client.config().max_pagination_pages;
@@ -485,7 +547,7 @@ async fn run_incremental_history<B: TokenRefreshBackend>(
                     expired_history_id = %cursor.history_id,
                     "Gmail history.list returned 404 (expired startHistoryId); resetting to full reconciliation"
                 );
-                return run_full_reconcile(client, ctx, None, None, true).await;
+                return run_full_reconcile(client, ctx, None, None, true, storage).await;
             }
             Err(err) => return Err(err),
         };
@@ -522,8 +584,22 @@ async fn run_incremental_history<B: TokenRefreshBackend>(
     let mut upserted_count = 0usize;
     let mut deleted_count = delta.delete_ids.len();
 
+    if let Some(store) = storage {
+        for deleted_id in &delta.delete_ids {
+            super::ingest::delete_gmail_message(store, ctx.account_id, deleted_id).await?;
+        }
+    }
+
     for msg_id in &delta.fetch_ids {
-        match fetch_message_metadata_tolerant(client, ctx, msg_id).await? {
+        let outcome = if let Some(store) = storage {
+            match super::ingest::ingest_gmail_message(client, ctx, store, msg_id).await? {
+                super::ingest::IngestOutcome::Upserted => FetchOutcome::Present,
+                super::ingest::IngestOutcome::Vanished404 => FetchOutcome::Vanished404,
+            }
+        } else {
+            fetch_message_metadata_tolerant(client, ctx, msg_id).await?
+        };
+        match outcome {
             FetchOutcome::Present => upserted_count = upserted_count.saturating_add(1),
             FetchOutcome::Vanished404 => {
                 debug!(message_id = %msg_id, "message vanished (404) between history.list and messages.get");

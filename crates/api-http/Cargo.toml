@@ -15,6 +15,7 @@ axum = { version = "0.8", features = ["ws", "macros"] }
 base64 = "0.22"
 chrono.workspace = true
 core-model.workspace = true
+drivers-cloud-mail.workspace = true
 engine.workspace = true
 futures = "0.3"
 hmac = "0.12"

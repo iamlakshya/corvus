@@ -19,7 +19,9 @@
 
 pub mod client;
 pub mod history;
+pub(crate) mod ingest;
 pub mod mutations;
+pub mod oauth;
 pub mod sync;
 pub mod watch;
 
@@ -44,6 +46,17 @@ pub use history::{
     coalesce_history_records,
 };
 pub use mutations::translate_gmail_search_query;
+pub use oauth::{
+    DEFAULT_GMAIL_SCOPES, GMAIL_SCOPE_COMPOSE, GMAIL_SCOPE_FULL, GMAIL_SCOPE_LABELS,
+    GMAIL_SCOPE_METADATA, GMAIL_SCOPE_MODIFY, GMAIL_SCOPE_READONLY, GMAIL_SCOPE_SEND,
+    GMAIL_SCOPE_SETTINGS_BASIC, GOOGLE_OAUTH_AUTH_URL, GOOGLE_OAUTH_REVOKE_URL,
+    GOOGLE_OAUTH_TOKEN_URL, GmailOAuthCredentials, GoogleAuthCodeExchange, GoogleOAuthStart,
+    VaultBackedGoogleTokenBackend, activate_gmail_driver, build_gmail_driver_for_account,
+    exchange_google_auth_code, gmail_scopes_to_grant_ceiling, prepare_google_oauth_start,
+    refresh_google_access_token, restore_gmail_drivers_from_storage, revoke_google_token,
+    seal_gmail_credentials, unseal_gmail_credentials, upsert_gmail_binding,
+};
+pub use sync::GmailUserProfile;
 pub use watch::{
     GMAIL_WATCH_MAX_LIFETIME_SECS, GMAIL_WATCH_RENEW_THRESHOLD_SECS, GmailWakeupTrigger,
     GmailWatchRequest, GmailWatchResponse, LabelFilterBehavior, PubSubMessage, PubSubNotification,
@@ -184,13 +197,17 @@ impl GmailConfig {
 /// Gmail REST API v1 implementation of [`engine::MailDriver`].
 pub struct GmailRestDriver<B: TokenRefreshBackend> {
     client: GmailClient<B>,
+    storage: Option<storage_core::StorageBundle>,
 }
 
 impl<B: TokenRefreshBackend> GmailRestDriver<B> {
     /// Construct a new [`GmailRestDriver`] using `ctx.runtime.http_client()` (SSRF-safe).
     pub fn new(config: GmailConfig, token_broker: Arc<TokenBroker<B>>) -> DriverResult<Self> {
         let client = GmailClient::new(config, token_broker, HttpTransport::RuntimeSsrf)?;
-        Ok(Self { client })
+        Ok(Self {
+            client,
+            storage: None,
+        })
     }
 
     /// Construct a [`GmailRestDriver`] with a custom `reqwest::Client` (for in-process
@@ -201,7 +218,24 @@ impl<B: TokenRefreshBackend> GmailRestDriver<B> {
         http_client: reqwest::Client,
     ) -> DriverResult<Self> {
         let client = GmailClient::new(config, token_broker, HttpTransport::Custom(http_client))?;
-        Ok(Self { client })
+        Ok(Self {
+            client,
+            storage: None,
+        })
+    }
+
+    /// Attaches a [`storage_core::StorageBundle`] so `sync_containers` and `sync_delta`
+    /// persist Gmail labels, parsed messages, bodies, attachments, threads, locators,
+    /// and outbox events directly into Corvus storage.
+    #[must_use]
+    pub fn with_storage(mut self, storage: storage_core::StorageBundle) -> Self {
+        self.storage = Some(storage);
+        self
+    }
+
+    /// Fetches the authenticated Gmail profile (`GET /gmail/v1/users/{userId}/profile`).
+    pub async fn fetch_profile(&self, ctx: &DriverCtx) -> DriverResult<GmailUserProfile> {
+        sync::fetch_profile(&self.client, ctx).await
     }
 
     /// Returns cumulative Gmail API quota units consumed by this driver instance.
@@ -278,7 +312,11 @@ impl<B: TokenRefreshBackend + 'static> MailDriver for GmailRestDriver<B> {
     }
 
     async fn sync_containers(&self, ctx: &DriverCtx) -> DriverResult<Vec<Container>> {
-        sync::sync_containers(&self.client, ctx).await
+        let pairs = sync::sync_containers_with_remote_ids(&self.client, ctx).await?;
+        if let Some(ref storage) = self.storage {
+            ingest::persist_gmail_containers(storage, ctx.account_id, &pairs).await?;
+        }
+        Ok(pairs.into_iter().map(|(_, c)| c).collect())
     }
 
     async fn create_container(
@@ -307,7 +345,7 @@ impl<B: TokenRefreshBackend + 'static> MailDriver for GmailRestDriver<B> {
         ctx: &DriverCtx,
         checkpoint: Option<&str>,
     ) -> DriverResult<SyncBatch> {
-        sync::sync_delta(&self.client, ctx, checkpoint).await
+        sync::sync_delta(&self.client, ctx, checkpoint, self.storage.as_ref()).await
     }
 
     async fn fetch_raw_message(&self, ctx: &DriverCtx, remote_id: &str) -> DriverResult<Bytes> {

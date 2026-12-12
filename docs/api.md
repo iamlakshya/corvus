@@ -62,6 +62,17 @@ Send endpoints (`POST /v1/accounts/{acc}/messages/send`, `POST /v1/accounts/{acc
 - **Default requirement:** Principals created via `POST /v1/principals` require `Idempotency-Key` by default (`guardrails.require_idempotency_key: true`) and inherit default limits of 20 sends/hour, 100 sends/day, and 50 recipients per message unless overridden in `guardrails`. The bootstrap admin principal disables `require_idempotency_key` by default.
 - **Replay semantics:** Replaying the same key with the same payload returns the cached completed outcome. Reusing a key with a different payload, or while an earlier send with that key is still in progress or failed, returns `409 Conflict`.
 
+## Gmail REST API v1 & Google OAuth 2.0
+
+`corvusd` wires Google OAuth 2.0 (`https://accounts.google.com/o/oauth2/v2/auth`, `https://oauth2.googleapis.com/token`, `https://oauth2.googleapis.com/revoke`) and the Gmail REST API v1 (`https://gmail.googleapis.com/gmail/v1`) directly behind REST routes:
+
+- `POST /v1/providers/google/oauth/start`: generates an RFC 7636 PKCE `S256` authorization URL with `access_type=offline`, `prompt=consent`, and Gmail scopes (default `https://www.googleapis.com/auth/gmail.modify`).
+- `POST /v1/accounts/{acc}/gmail/connect`: exchanges an `auth_code` (+ `redirect_uri` + `code_verifier`) or accepts an existing `refresh_token`, seals credentials into `vault.key` as a persisted `EndpointBinding`, bounds the account's `grant_ceiling` from Google's granted scopes, verifies `users/me/profile`, and optionally runs an initial label + raw RFC 5322 sync.
+- `POST /v1/accounts/{acc}/sync`: runs an immediate fenced mail delta sync (`SyncSupervisor::sync_mail_account`) and flushes new outbox events (`message.received`, `message.updated`, `message.purged`).
+- `POST /v1/accounts/{acc}/gmail/watch`: registers/renews a Gmail `users.watch` Google Cloud Pub/Sub channel (grant `roles/pubsub.publisher` to `gmail-api-push@system.gserviceaccount.com` on your topic).
+- `POST /v1/accounts/{acc}/gmail/pubsub`: accepts an authenticated Google Cloud Pub/Sub push envelope and bumps `SyncSupervisor` for immediate incremental `history.list` sync.
+- `DELETE /v1/accounts/{acc}/gmail/disconnect`: removes the sealed `GmailRest` binding, unregisters the live driver, and optionally revokes the refresh token at Google (`?revoke_remote=true`).
+
 ## Real-time streams
 
 ### Server-Sent Events (`GET /v1/events/stream`)

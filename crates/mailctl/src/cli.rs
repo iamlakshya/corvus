@@ -77,6 +77,11 @@ pub enum Command {
         #[command(subcommand)]
         action: AccountsCommand,
     },
+    /// Configure Google OAuth 2.0 and Gmail REST API v1 accounts and Pub/Sub watches.
+    Gmail {
+        #[command(subcommand)]
+        action: GmailCommand,
+    },
     /// List, read, compose, triage, and undo mail operations.
     Mail {
         #[command(subcommand)]
@@ -216,6 +221,161 @@ pub enum AccountsCommand {
     Delete {
         id: String,
     },
+    /// Trigger an immediate mail delta sync (`POST /v1/accounts/{id}/sync`).
+    Sync {
+        id: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum GmailCommand {
+    /// Generate a Google OAuth 2.0 PKCE `S256` authorization URL requesting offline Gmail access.
+    AuthUrl {
+        #[arg(long)]
+        client_id: String,
+        #[arg(long, default_value = "http://127.0.0.1:8787/callback")]
+        redirect_uri: String,
+        #[arg(long = "scope")]
+        scopes: Vec<String>,
+        #[arg(long)]
+        login_hint: Option<String>,
+    },
+    /// Connect an account to Gmail REST API v1 via OAuth `auth_code` exchange or `refresh_token`.
+    Connect {
+        /// Corvus account ID (`acc_...`).
+        account_id: String,
+        #[arg(long)]
+        client_id: String,
+        /// Google OAuth client secret (prefer `--client-secret-file` on shared hosts).
+        #[arg(long)]
+        client_secret: Option<String>,
+        /// Path to a file containing the Google OAuth client secret.
+        #[arg(long)]
+        client_secret_file: Option<PathBuf>,
+        /// One-time authorization code returned by Google's consent redirect.
+        #[arg(long)]
+        auth_code: Option<String>,
+        /// Redirect URI used when generating the authorization URL (required with `--auth-code`).
+        #[arg(long)]
+        redirect_uri: Option<String>,
+        /// PKCE `S256` code verifier returned by `mailctl gmail auth-url`.
+        #[arg(long)]
+        code_verifier: Option<String>,
+        /// Existing Google OAuth refresh token (prefer `--refresh-token-file` on shared hosts).
+        #[arg(long)]
+        refresh_token: Option<String>,
+        /// Path to a file containing the Google OAuth refresh token.
+        #[arg(long)]
+        refresh_token_file: Option<PathBuf>,
+        #[arg(long = "scope")]
+        scopes: Vec<String>,
+        #[arg(long, default_value = "me")]
+        user_id: String,
+        /// Skip initial `GET /users/{userId}/profile` verification call.
+        #[arg(long)]
+        no_verify: bool,
+        /// Skip initial mail delta sync during connect.
+        #[arg(long)]
+        no_sync: bool,
+    },
+    /// Disconnect Gmail REST API v1 from an account and remove its sealed binding.
+    Disconnect {
+        /// Corvus account ID (`acc_...`).
+        account_id: String,
+        /// Also send a best-effort token revocation request to Google.
+        #[arg(long)]
+        revoke_remote: bool,
+    },
+    /// Register or renew a Gmail `users.watch` Google Cloud Pub/Sub channel.
+    Watch {
+        /// Corvus account ID (`acc_...`).
+        account_id: String,
+        /// Full Pub/Sub topic name (`projects/<project>/topics/<topic>`).
+        #[arg(long = "topic")]
+        topic_name: String,
+        #[arg(long = "label")]
+        label_ids: Vec<String>,
+        #[arg(long)]
+        label_filter_behavior: Option<String>,
+    },
+}
+
+impl std::fmt::Debug for GmailCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AuthUrl {
+                client_id,
+                redirect_uri,
+                scopes,
+                login_hint,
+            } => f
+                .debug_struct("AuthUrl")
+                .field("client_id", client_id)
+                .field("redirect_uri", redirect_uri)
+                .field("scopes", scopes)
+                .field("login_hint", login_hint)
+                .finish(),
+            Self::Connect {
+                account_id,
+                client_id,
+                client_secret,
+                client_secret_file,
+                auth_code,
+                redirect_uri,
+                code_verifier,
+                refresh_token,
+                refresh_token_file,
+                scopes,
+                user_id,
+                no_verify,
+                no_sync,
+            } => f
+                .debug_struct("Connect")
+                .field("account_id", account_id)
+                .field("client_id", client_id)
+                .field(
+                    "client_secret",
+                    &client_secret.as_ref().map(|_| "[REDACTED]"),
+                )
+                .field("client_secret_file", client_secret_file)
+                .field("auth_code", &auth_code.as_ref().map(|_| "[REDACTED]"))
+                .field("redirect_uri", redirect_uri)
+                .field(
+                    "code_verifier",
+                    &code_verifier.as_ref().map(|_| "[REDACTED]"),
+                )
+                .field(
+                    "refresh_token",
+                    &refresh_token.as_ref().map(|_| "[REDACTED]"),
+                )
+                .field("refresh_token_file", refresh_token_file)
+                .field("scopes", scopes)
+                .field("user_id", user_id)
+                .field("no_verify", no_verify)
+                .field("no_sync", no_sync)
+                .finish(),
+            Self::Disconnect {
+                account_id,
+                revoke_remote,
+            } => f
+                .debug_struct("Disconnect")
+                .field("account_id", account_id)
+                .field("revoke_remote", revoke_remote)
+                .finish(),
+            Self::Watch {
+                account_id,
+                topic_name,
+                label_ids,
+                label_filter_behavior,
+            } => f
+                .debug_struct("Watch")
+                .field("account_id", account_id)
+                .field("topic_name", topic_name)
+                .field("label_ids", label_ids)
+                .field("label_filter_behavior", label_filter_behavior)
+                .finish(),
+        }
+    }
 }
 
 /// Triage actions supported by `mailctl mail triage`.

@@ -11,6 +11,7 @@ flowchart TB
     subgraph Daemon["corvusd binary (wired today)"]
         HTTP --> Engine["engine (ScopedWorkspace, GuardrailGate, workflows)"]
         Worker["WorkerLoop"] --> Engine
+        Engine --> Gmail["drivers-cloud-mail (Gmail REST v1 + Google OAuth 2.0)"]
         Engine --> StoreCore["storage-core (10 async traits)"]
         StoreCore --> SQLite["storage-sqlite"]
         StoreCore --> PG["storage-postgres"]
@@ -19,7 +20,7 @@ flowchart TB
 
     subgraph Libs["Workspace library crates (embeddable, not yet wired into corvusd)"]
         MCP["api-mcp (rmcp stdio & /mcp)"]
-        Drivers["drivers-mail · drivers-jmap · drivers-cloud-mail"]
+        Drivers["drivers-mail · drivers-jmap · Microsoft Graph"]
         Domains["calendar · contacts · files · rules · ai-translate · migration-snapshots"]
     end
 
@@ -34,7 +35,7 @@ Nineteen of the 22 crates have zero production database driver dependencies. All
 
 ## Embedding drivers in a custom host
 
-Because `corvusd` starts with an empty `DriverRegistry`, syncing external mailboxes or sending mail today requires a small Rust host binary that constructs `CorvusEngine`, registers your drivers per `AccountId`, serves `api_http::build_router(...)`, and runs scheduled-send dispatch if you use delayed sends:
+`corvusd` automatically restores persisted `GmailRest` accounts on startup and exposes `/v1/accounts/{acc}/gmail/connect` for runtime enrollment. To wire additional providers (IMAP/SMTP/POP3, JMAP, Microsoft Graph) or drive scheduled sends (`ScopedMail::dispatch_scheduled_send`), build a small Rust host binary that constructs `CorvusEngine`, registers drivers per `AccountId`, and serves `api_http::build_router(...)`:
 
 ```rust,ignore
 use std::sync::Arc;
@@ -86,7 +87,7 @@ let router = build_router(AppState::new(engine.clone()));
 | [`mailctl`](../crates/mailctl) | Operator CLI (`--jq`, JSON/table/YAML output, shell completions, PKCE OAuth helper) | Binary |
 | [`drivers-mail`](../crates/drivers-mail) | IMAP4rev2/rev1, SMTP, HTTP MTA relays, POP3, local archive | Library only |
 | [`drivers-jmap`](../crates/drivers-jmap) | JMAP RFC 8620/8621 driver | Library only |
-| [`drivers-cloud-mail`](../crates/drivers-cloud-mail) | Gmail REST v1 and Microsoft Graph Mail drivers | Library only |
+| [`drivers-cloud-mail`](../crates/drivers-cloud-mail) | Gmail REST v1 (+ Google OAuth 2.0) and Microsoft Graph Mail drivers | Gmail wired; Graph library only |
 | [`rules-engine`](../crates/rules-engine) | Two-phase rules, ManageSieve/JMAP/Gmail/Graph offload, local Sieve subset evaluator, auto-reply, cloud links | Library only |
 | [`calendar-engine`](../crates/calendar-engine) | iCalendar/JSCalendar codecs, `RRULE` expansion, CalDAV/Google/Graph/JMAP drivers, iMIP | Library only |
 | [`contacts-engine`](../crates/contacts-engine) | vCard 2.1–4.0 diff patcher, CardDAV/Google/Graph/JMAP drivers, ETag merge | Library only |

@@ -7,6 +7,7 @@
 pub mod cli;
 pub mod client;
 pub mod format;
+mod gmail;
 pub mod jq;
 pub mod oauth;
 
@@ -24,7 +25,7 @@ use tokio::net::TcpListener;
 
 pub use cli::{
     AccountsCommand, ApprovalsCommand, AuthCommand, Cli, Command, DraftCommand, EventsCommand,
-    MailCommand, OAuthMode, PolicyCommand, SendArgs, TriageAction, WebhooksCommand,
+    GmailCommand, MailCommand, OAuthMode, PolicyCommand, SendArgs, TriageAction, WebhooksCommand,
 };
 pub use client::{
     ApiClientError, CorvusClient, EXIT_AUTH_OR_POLICY, EXIT_CONFLICT_OR_RATE_LIMIT, EXIT_NOT_FOUND,
@@ -185,6 +186,7 @@ async fn dispatch_command(command: Command, client: &CorvusClient) -> Result<Val
             }
         },
         Command::Accounts { action } => Ok(handle_accounts(action, client).await?),
+        Command::Gmail { action } => gmail::handle_gmail(action, client).await,
         Command::Mail { action } => Ok(handle_mail(action, client).await?),
         Command::Approvals { action } => Ok(handle_approvals(action, client).await?),
         Command::Webhooks { action } => Ok(handle_webhooks(action, client).await?),
@@ -352,6 +354,10 @@ async fn handle_accounts(
         AccountsCommand::Delete { id } => {
             let path = format!("/v1/accounts/{}", encode_path_segment(&id));
             client.request_json(Method::DELETE, &path, None, None).await
+        }
+        AccountsCommand::Sync { id } => {
+            let path = format!("/v1/accounts/{}/sync", encode_path_segment(&id));
+            client.request_json(Method::POST, &path, None, None).await
         }
     }
 }
@@ -778,6 +784,39 @@ mod tests {
             Some("cvk_from_saved"),
         )?;
         assert_eq!(tok.as_deref(), Some("cvk_from_file"));
+        Ok(())
+    }
+
+    #[test]
+    fn gmail_and_account_sync_commands_parse_cleanly() -> Result<(), Box<dyn std::error::Error>> {
+        let parsed = Cli::try_parse_from([
+            "mailctl",
+            "gmail",
+            "connect",
+            "acc_123",
+            "--client-id",
+            "cid.apps.googleusercontent.com",
+            "--auth-code",
+            "code_xyz",
+            "--redirect-uri",
+            "http://127.0.0.1:8787/callback",
+            "--code-verifier",
+            "verifier_abc",
+        ])?;
+        assert!(matches!(
+            parsed.command,
+            Command::Gmail {
+                action: GmailCommand::Connect { .. }
+            }
+        ));
+
+        let sync_cmd = Cli::try_parse_from(["mailctl", "accounts", "sync", "acc_123"])?;
+        assert!(matches!(
+            sync_cmd.command,
+            Command::Accounts {
+                action: AccountsCommand::Sync { .. }
+            }
+        ));
         Ok(())
     }
 }

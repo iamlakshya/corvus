@@ -2,10 +2,12 @@
 //! SSE, WebSocket, and Standard Webhooks v1 payloads.
 
 pub mod admin;
+pub mod gmail;
 pub mod mail;
 pub mod workflows;
 
 pub use admin::*;
+pub use gmail::*;
 pub use mail::*;
 pub use workflows::*;
 

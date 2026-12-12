@@ -87,6 +87,31 @@ To save `CORVUS_TOKEN` into `mailctl` (`~/.config/corvus/credentials.json`, `060
 cargo run -p mailctl -- auth set-token
 ```
 
+## Connect a Gmail account (Google OAuth 2.0 + Gmail REST API v1)
+
+1. Create an OAuth 2.0 Client ID in Google Cloud Console with the **Gmail API** enabled and a redirect URI (for example `http://127.0.0.1:8787/callback`).
+2. Generate a Google OAuth 2.0 PKCE `S256` authorization URL requesting offline access (`access_type=offline`, `prompt=consent`, default scope `https://www.googleapis.com/auth/gmail.modify`):
+
+```bash
+mailctl gmail auth-url \
+  --client-id "$GOOGLE_CLIENT_ID" \
+  --redirect-uri "http://127.0.0.1:8787/callback" \
+  --login-hint "alice@gmail.com"
+```
+
+3. Open `authorization_url` in a browser, approve consent, copy the `code` query parameter from the redirect URL, and connect the account so `corvusd` exchanges the code, seals the refresh token in `vault.key`, verifies `users/me/profile`, and runs an initial sync:
+
+```bash
+mailctl gmail connect "$ACCOUNT_ID" \
+  --client-id "$GOOGLE_CLIENT_ID" \
+  --client-secret-file ./google-client-secret.txt \
+  --auth-code "$GOOGLE_AUTH_CODE" \
+  --redirect-uri "http://127.0.0.1:8787/callback" \
+  --code-verifier "$CODE_VERIFIER"
+```
+
+Credentials are persisted as an encrypted `EndpointBinding` and restored automatically when `corvusd` restarts. Trigger on-demand incremental syncs any time with `mailctl accounts sync "$ACCOUNT_ID"`.
+
 ## Run with Docker Compose
 
 There are no prebuilt GHCR images yet, so Compose builds the image locally from `deploy/Dockerfile`.
@@ -128,7 +153,7 @@ docker compose -f deploy/compose.yaml exec corvus-server rm -f /data/bootstrap-a
 The default `standard` instance preset omits `admin`. Run `mailctl policy set --preset standard --allow-extra admin`, or restart `corvusd` with `CORVUS_INITIAL_PRESET=full`.
 
 **Account list is empty / sending returns `mail_driver` not found**
-`corvusd` currently initializes an empty `DriverRegistry` and has no mail import or credential enrollment HTTP routes yet. External mailbox sync and send dispatch require a custom Rust host that registers drivers from `drivers-mail`, `drivers-jmap`, or `drivers-cloud-mail` on `CorvusEngine` (see [docs/architecture.md](architecture.md#embedding-drivers-in-a-custom-host)).
+Gmail accounts can be enrolled directly over HTTP/CLI using `POST /v1/accounts/{acc}/gmail/connect` (or `mailctl gmail connect`). Other providers (IMAP/SMTP/POP3, JMAP, Microsoft Graph) are currently library crates not yet wired into `corvusd` and require a custom Rust host that registers drivers on `CorvusEngine` (see [docs/architecture.md](architecture.md#embedding-drivers-in-a-custom-host)).
 
 **Bootstrap token was not printed on restart**
 Bootstrap only runs when the `principals` table is empty. Setting `CORVUS_BOOTSTRAP_TOKEN` or `CORVUS_PRINT_BOOTSTRAP_TOKEN=true` after principals already exist does not reset credentials. Mint a new principal using an existing admin token, or reset the local database in development.

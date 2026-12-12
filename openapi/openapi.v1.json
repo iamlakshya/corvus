@@ -821,6 +821,306 @@
         ]
       }
     },
+    "/v1/accounts/{acc}/gmail/connect": {
+      "post": {
+        "tags": [
+          "Gmail"
+        ],
+        "summary": "Enrolls or updates Gmail REST API v1 OAuth 2.0 credentials for an account, seals them in the\nvault, registers the live driver, verifies connectivity, and optionally runs an initial sync.",
+        "operationId": "gmail_connect",
+        "parameters": [
+          {
+            "name": "acc",
+            "in": "path",
+            "description": "Account ID (acc_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GmailConnectRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Gmail REST API v1 connected and driver activated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GmailConnectResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid OAuth credentials or parameters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Admin capability required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Account not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/accounts/{acc}/gmail/disconnect": {
+      "delete": {
+        "tags": [
+          "Gmail"
+        ],
+        "summary": "Disconnects Gmail REST API v1 from an account, removing the sealed binding and unregistering the driver.",
+        "operationId": "gmail_disconnect",
+        "parameters": [
+          {
+            "name": "acc",
+            "in": "path",
+            "description": "Account ID (acc_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "revoke_remote",
+            "in": "query",
+            "description": "When `true`, also sends a best-effort revocation request to Google's OAuth revoke endpoint.",
+            "required": false,
+            "schema": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Gmail driver unregistered and binding removed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GmailDisconnectResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Admin capability required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Account not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/accounts/{acc}/gmail/pubsub": {
+      "post": {
+        "tags": [
+          "Gmail"
+        ],
+        "summary": "Receives an authenticated Google Cloud Pub/Sub push envelope for Gmail and wakes `SyncSupervisor`.",
+        "operationId": "gmail_pubsub_push",
+        "parameters": [
+          {
+            "name": "acc",
+            "in": "path",
+            "description": "Account ID (acc_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GmailPubSubPushRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Pub/Sub wakeup accepted and queued for SyncSupervisor",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GmailPubSubAckResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed Pub/Sub push payload",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing events:read capability",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Account not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/accounts/{acc}/gmail/watch": {
+      "post": {
+        "tags": [
+          "Gmail"
+        ],
+        "summary": "Registers or renews a Gmail `users.watch` Google Cloud Pub/Sub channel (< 7-day expiration).",
+        "operationId": "gmail_watch",
+        "parameters": [
+          {
+            "name": "acc",
+            "in": "path",
+            "description": "Account ID (acc_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GmailWatchApiRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Gmail watch channel registered",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GmailWatchApiResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid watch topic or filter parameters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Admin capability required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Account or Gmail binding not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
     "/v1/accounts/{acc}/labels": {
       "get": {
         "tags": [
@@ -2035,6 +2335,63 @@
           },
           "403": {
             "description": "Missing mail:trash capability",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/accounts/{acc}/sync": {
+      "post": {
+        "tags": [
+          "Accounts"
+        ],
+        "summary": "Triggers an immediate fenced mail delta sync for an account with an active mail driver.",
+        "operationId": "sync_account_mail",
+        "parameters": [
+          {
+            "name": "acc",
+            "in": "path",
+            "description": "Account ID (acc_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Mail sync pass executed (or skipped if another worker holds the lease)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SyncOutcomeDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing mail:read capability",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Account or mail driver not found",
             "content": {
               "application/json": {
                 "schema": {
@@ -3269,6 +3626,62 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProfileDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Admin capability required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/providers/google/oauth/start": {
+      "post": {
+        "tags": [
+          "Gmail"
+        ],
+        "summary": "Generates a Google OAuth 2.0 PKCE `S256` authorization URL requesting offline access for Gmail.",
+        "operationId": "google_oauth_start",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GoogleOAuthStartRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Prepared Google OAuth 2.0 authorization URL and PKCE verifier",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GoogleOAuthStartResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid OAuth parameters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -4560,6 +4973,369 @@
           }
         }
       },
+      "GmailConnectRequest": {
+        "type": "object",
+        "description": "Request payload for `POST /v1/accounts/{acc}/gmail/connect`.\n\nSupply either `auth_code` + `redirect_uri` (with optional `code_verifier` for PKCE S256)\nso `corvusd` exchanges the code directly at Google's token endpoint, or an existing\nlong-lived `refresh_token`.",
+        "required": [
+          "client_id"
+        ],
+        "properties": {
+          "api_base_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional Gmail REST API base URL override (defaults to `https://gmail.googleapis.com/gmail/v1`)."
+          },
+          "auth_code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "One-time OAuth 2.0 authorization code returned by Google's consent screen."
+          },
+          "client_id": {
+            "type": "string",
+            "description": "Google Cloud OAuth 2.0 Client ID."
+          },
+          "client_secret": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Google Cloud OAuth 2.0 Client Secret (required for Web clients; optional for PKCE native clients)."
+          },
+          "code_verifier": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "RFC 7636 PKCE `S256` code verifier (pass the verifier returned by `/v1/providers/google/oauth/start`)."
+          },
+          "redirect_uri": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Redirect URI used during the authorization request (required with `auth_code`)."
+          },
+          "refresh_token": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Existing Google OAuth 2.0 refresh token (alternative to `auth_code`)."
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Optional granted scope list (used when connecting via direct `refresh_token`)."
+          },
+          "sync_now": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether to execute an initial mail delta sync immediately after connecting (default `true`)."
+          },
+          "token_endpoint": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional Google OAuth token endpoint override (defaults to `https://oauth2.googleapis.com/token`)."
+          },
+          "user_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Gmail user path identifier (defaults to `\"me\"`)."
+          },
+          "verify": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether to verify the connection immediately via `GET /users/{userId}/profile` (default `true`)."
+          }
+        }
+      },
+      "GmailConnectResponse": {
+        "type": "object",
+        "description": "Response payload for `POST /v1/accounts/{acc}/gmail/connect`.",
+        "required": [
+          "account_id",
+          "binding_id",
+          "connected",
+          "verified",
+          "granted_scopes"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "string"
+          },
+          "binding_id": {
+            "type": "string"
+          },
+          "connected": {
+            "type": "boolean"
+          },
+          "email_address": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "granted_scopes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "history_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "initial_sync": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SyncOutcomeDto"
+              }
+            ]
+          },
+          "verified": {
+            "type": "boolean"
+          }
+        }
+      },
+      "GmailDisconnectResponse": {
+        "type": "object",
+        "description": "Response payload for `DELETE /v1/accounts/{acc}/gmail/disconnect`.",
+        "required": [
+          "account_id",
+          "disconnected",
+          "remote_revoked"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "string"
+          },
+          "disconnected": {
+            "type": "boolean"
+          },
+          "remote_revoked": {
+            "type": "boolean"
+          }
+        }
+      },
+      "GmailPubSubAckResponse": {
+        "type": "object",
+        "description": "Response payload for `POST /v1/accounts/{acc}/gmail/pubsub`.",
+        "required": [
+          "accepted",
+          "account_id",
+          "email_address",
+          "history_id",
+          "wakeup_seq"
+        ],
+        "properties": {
+          "accepted": {
+            "type": "boolean"
+          },
+          "account_id": {
+            "type": "string"
+          },
+          "email_address": {
+            "type": "string"
+          },
+          "history_id": {
+            "type": "string"
+          },
+          "wakeup_seq": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "GmailPubSubMessageDto": {
+        "type": "object",
+        "description": "Google Cloud Pub/Sub message body nested inside [`GmailPubSubPushRequest`].",
+        "required": [
+          "data"
+        ],
+        "properties": {
+          "data": {
+            "type": "string",
+            "description": "Base64-encoded JSON notification (`{\"emailAddress\":\"...\",\"historyId\":\"...\"}`)."
+          },
+          "messageId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "publishTime": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          }
+        }
+      },
+      "GmailPubSubPushRequest": {
+        "type": "object",
+        "description": "Request payload for `POST /v1/accounts/{acc}/gmail/pubsub`.",
+        "required": [
+          "message"
+        ],
+        "properties": {
+          "message": {
+            "$ref": "#/components/schemas/GmailPubSubMessageDto"
+          },
+          "subscription": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "GmailWatchApiRequest": {
+        "type": "object",
+        "description": "Request payload for `POST /v1/accounts/{acc}/gmail/watch`.",
+        "required": [
+          "topic_name"
+        ],
+        "properties": {
+          "label_filter_behavior": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`\"include\"` (default) or `\"exclude\"`."
+          },
+          "label_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Optional Gmail label IDs to include or exclude (for example `[\"INBOX\"]`)."
+          },
+          "topic_name": {
+            "type": "string",
+            "description": "Full Google Cloud Pub/Sub topic name (`projects/<project>/topics/<topic>`)."
+          }
+        }
+      },
+      "GmailWatchApiResponse": {
+        "type": "object",
+        "description": "Response payload for `POST /v1/accounts/{acc}/gmail/watch`.",
+        "required": [
+          "account_id",
+          "history_id",
+          "expiration"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "string"
+          },
+          "expiration": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "history_id": {
+            "type": "string"
+          }
+        }
+      },
+      "GoogleOAuthStartRequest": {
+        "type": "object",
+        "description": "Request payload for `POST /v1/providers/google/oauth/start`.",
+        "required": [
+          "client_id",
+          "redirect_uri"
+        ],
+        "properties": {
+          "authorization_endpoint": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional authorization endpoint override (defaults to `https://accounts.google.com/o/oauth2/v2/auth`)."
+          },
+          "client_id": {
+            "type": "string",
+            "description": "Google Cloud OAuth 2.0 Client ID."
+          },
+          "login_hint": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional email address passed as `login_hint`."
+          },
+          "redirect_uri": {
+            "type": "string",
+            "description": "Redirect URI registered in your Google Cloud OAuth 2.0 client."
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Requested OAuth scopes (defaults to `[\"https://www.googleapis.com/auth/gmail.modify\"]`)."
+          }
+        }
+      },
+      "GoogleOAuthStartResponse": {
+        "type": "object",
+        "description": "Response payload for `POST /v1/providers/google/oauth/start`.",
+        "required": [
+          "authorization_url",
+          "state",
+          "code_verifier",
+          "code_challenge",
+          "code_challenge_method",
+          "scopes",
+          "redirect_uri"
+        ],
+        "properties": {
+          "authorization_url": {
+            "type": "string"
+          },
+          "code_challenge": {
+            "type": "string"
+          },
+          "code_challenge_method": {
+            "type": "string"
+          },
+          "code_verifier": {
+            "type": "string"
+          },
+          "redirect_uri": {
+            "type": "string"
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "state": {
+            "type": "string"
+          }
+        }
+      },
       "GuardrailConfigDto": {
         "type": "object",
         "description": "Outbound guardrail configuration wire representation.",
@@ -5779,6 +6555,46 @@
           }
         }
       },
+      "SyncOutcomeDto": {
+        "type": "object",
+        "description": "Summary returned after an on-demand or initial mail delta sync pass (`POST /v1/accounts/{acc}/sync`).",
+        "required": [
+          "account_id",
+          "synced",
+          "passes_executed",
+          "processed_wakeup_seq",
+          "pending_wakeup_seq"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "string"
+          },
+          "final_checkpoint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "passes_executed": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "pending_wakeup_seq": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "processed_wakeup_seq": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "synced": {
+            "type": "boolean"
+          }
+        }
+      },
       "ThreadContextDto": {
         "type": "object",
         "description": "Deduplicated, context-engineered conversation view (`GET .../threads/{id}/context`).",
@@ -6134,7 +6950,11 @@
     },
     {
       "name": "Accounts",
-      "description": "Connected account management"
+      "description": "Connected account management and on-demand sync"
+    },
+    {
+      "name": "Gmail",
+      "description": "Google OAuth 2.0 PKCE, Gmail REST API v1 enrollment, watch channels, and Pub/Sub wakeups"
     },
     {
       "name": "Profiles",

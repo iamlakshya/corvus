@@ -17,15 +17,17 @@ bytes.workspace = true
 chrono.workspace = true
 core-model.workspace = true
 engine.workspace = true
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "stream", "socks"] }
+mime-context.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "json", "stream", "socks"] }
 runtime-net.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
+storage-core.workspace = true
 tokio = { version = "1", features = ["io-util", "rt", "sync", "time"] }
 tracing = "0.1"
 url = { version = "2", features = ["serde"] }
+uuid.workspace = true
 
 [dev-dependencies]
-storage-core.workspace = true
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }

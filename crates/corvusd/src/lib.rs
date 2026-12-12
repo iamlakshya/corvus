@@ -15,6 +15,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use api_http::{ApiConfig, AppState, EventBroadcaster, build_router};
+use drivers_cloud_mail::{HttpTransport, restore_gmail_drivers_from_storage};
 use engine::{CorvusEngine, DriverRegistry};
 use runtime_net::{EndpointRuntime, EndpointRuntimeConfig};
 use thiserror::Error;
@@ -49,11 +50,22 @@ pub struct CorvusDaemon {
     pub broadcaster: Arc<EventBroadcaster>,
     pub bootstrap_admin: Option<BootstrapAdmin>,
     opened: OpenedStorage,
+    gmail_http_transport: HttpTransport,
 }
 
 impl CorvusDaemon {
-    /// Initializes storage, CAS, vault, runtime, engine, and optional bootstrap admin token.
+    /// Initializes storage, CAS, vault, runtime, engine, persisted Gmail drivers,
+    /// and optional bootstrap admin token.
     pub async fn init(config: CorvusConfig) -> Result<Self, CorvusdError> {
+        Self::init_with_gmail_transport(config, HttpTransport::RuntimeSsrf).await
+    }
+
+    /// Initializes the daemon with an explicit outbound [`HttpTransport`] for Gmail OAuth/REST
+    /// calls (intended for loopback mock-server integration tests).
+    pub async fn init_with_gmail_transport(
+        config: CorvusConfig,
+        gmail_http_transport: HttpTransport,
+    ) -> Result<Self, CorvusdError> {
         let opened = open_storage(&config).await?;
         let bootstrap_admin =
             ensure_bootstrap_admin(&opened.bundle, config.bootstrap_token.as_deref()).await?;
@@ -66,6 +78,14 @@ impl CorvusDaemon {
             runtime,
             config.initial_policy.clone(),
         );
+        let restored_gmail =
+            restore_gmail_drivers_from_storage(&engine, gmail_http_transport.clone()).await?;
+        if restored_gmail > 0 {
+            info!(
+                restored_gmail,
+                "restored persisted GmailRest drivers from storage"
+            );
+        }
         let broadcaster = Arc::new(EventBroadcaster::default());
 
         Ok(Self {
@@ -74,6 +94,7 @@ impl CorvusDaemon {
             broadcaster,
             bootstrap_admin,
             opened,
+            gmail_http_transport,
         })
     }
 
@@ -117,7 +138,8 @@ impl CorvusDaemon {
                     self.engine.clone(),
                     Arc::clone(&self.broadcaster),
                     api_cfg,
-                );
+                )
+                .with_gmail_http_transport(self.gmail_http_transport.clone());
                 let router = build_router(state);
                 let listener = TcpListener::bind(self.config.bind_addr).await?;
                 let local_addr = listener.local_addr()?;

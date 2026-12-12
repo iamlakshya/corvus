@@ -22,11 +22,20 @@ pub(crate) mod http_core;
 
 pub use common::{HttpTransport, RetryPolicy};
 pub use gmail::{
-    CoalescedHistoryDelta, GMAIL_API_BASE_URL, GMAIL_TOKEN_AUDIENCE, GmailConfig, GmailQuotaCost,
-    GmailRestDriver, GmailSyncCursor, GmailSyncMode, GmailWakeupTrigger, GmailWatchRequest,
-    GmailWatchResponse, LabelFilterBehavior, PubSubMessage, PubSubNotification, PubSubPushEnvelope,
-    coalesce_history_records, decode_pubsub_notification, decode_pubsub_payload_bytes,
-    dispatch_pubsub_wakeup, needs_watch_renewal, translate_gmail_search_query,
+    CoalescedHistoryDelta, DEFAULT_GMAIL_SCOPES, GMAIL_API_BASE_URL, GMAIL_SCOPE_COMPOSE,
+    GMAIL_SCOPE_FULL, GMAIL_SCOPE_LABELS, GMAIL_SCOPE_METADATA, GMAIL_SCOPE_MODIFY,
+    GMAIL_SCOPE_READONLY, GMAIL_SCOPE_SEND, GMAIL_SCOPE_SETTINGS_BASIC, GMAIL_TOKEN_AUDIENCE,
+    GOOGLE_OAUTH_AUTH_URL, GOOGLE_OAUTH_REVOKE_URL, GOOGLE_OAUTH_TOKEN_URL, GmailConfig,
+    GmailOAuthCredentials, GmailQuotaCost, GmailRestDriver, GmailSyncCursor, GmailSyncMode,
+    GmailUserProfile, GmailWakeupTrigger, GmailWatchRequest, GmailWatchResponse,
+    GoogleAuthCodeExchange, GoogleOAuthStart, LabelFilterBehavior, PubSubMessage,
+    PubSubNotification, PubSubPushEnvelope, VaultBackedGoogleTokenBackend, activate_gmail_driver,
+    build_gmail_driver_for_account, coalesce_history_records, decode_pubsub_notification,
+    decode_pubsub_payload_bytes, dispatch_pubsub_wakeup, exchange_google_auth_code,
+    gmail_scopes_to_grant_ceiling, needs_watch_renewal, prepare_google_oauth_start,
+    refresh_google_access_token, restore_gmail_drivers_from_storage, revoke_google_token,
+    seal_gmail_credentials, translate_gmail_search_query, unseal_gmail_credentials,
+    upsert_gmail_binding,
 };
 pub use graph::{
     GRAPH_API_BASE_URL, GRAPH_IMMUTABLE_ID_HEADER, GRAPH_SIMPLE_SEND_LIMIT_BYTES,

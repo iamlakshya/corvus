@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use drivers_cloud_mail::HttpTransport;
 use engine::CorvusEngine;
 use storage_core::{EventOutboxStore, OutboxEvent};
 use tokio::sync::broadcast;
@@ -109,6 +110,9 @@ pub struct AppState {
     pub events: Arc<EventBroadcaster>,
     pub config: ApiConfig,
     pub started_at: DateTime<Utc>,
+    /// Outbound HTTP transport used when connecting or refreshing Gmail accounts.
+    /// Defaults to [`HttpTransport::RuntimeSsrf`].
+    pub gmail_http_transport: HttpTransport,
 }
 
 impl AppState {
@@ -134,7 +138,16 @@ impl AppState {
             events,
             config,
             started_at: Utc::now(),
+            gmail_http_transport: HttpTransport::RuntimeSsrf,
         }
+    }
+
+    /// Overrides the outbound HTTP transport used for Gmail OAuth/REST connections
+    /// (intended for loopback mock-server integration tests).
+    #[must_use]
+    pub fn with_gmail_http_transport(mut self, transport: HttpTransport) -> Self {
+        self.gmail_http_transport = transport;
+        self
     }
 
     /// Pulls any newly persisted outbox events into the live broadcaster so SSE/WS clients

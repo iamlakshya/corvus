@@ -10,14 +10,17 @@ use crate::dto::{
     BlockSenderRequest, BlockSenderResponse, CapabilitiesResponse, ContainerDto,
     CreateAccountRequest, CreateContainerRequest, CreateDraftRequest, CreateLabelRequest,
     CreatePrincipalRequest, CreatePrincipalResponse, CreateProfileRequest, CreateWebhookRequest,
-    DeleteResponse, DraftDto, EmailAddressDto, GuardrailConfigDto, HealthzResponse, LabelDto,
-    MarkAllReadReceiptDto, MarkAllReadRequest, MarkReadRequest, MessageDto, MessagePageDto,
-    ModifyContainersRequest, ModifyLabelsRequest, OutboxEventDto, PatchDraftRequest,
-    PatchWebhookRequest, PolicyLayerDto, PreflightReportDto, PreflightRequest, PreflightWarningDto,
-    PrincipalDto, ProfileDto, PurgeReceiptDto, ReadyzResponse, ReplyMessageRequest,
-    ReplyReminderDto, ResourceScopeDto, SendDraftRequest, SendMessageRequest, SendOutcomeDto,
-    SnoozeDto, SnoozeThreadRequest, StarRequest, ThreadContextDto, ThreadContextTurnDto, ThreadDto,
-    ThreadPageDto, TriageReceiptDto, UpdatePolicyRequest, WebhookDto, WebhookWithSecretResponse,
+    DeleteResponse, DraftDto, EmailAddressDto, GmailConnectRequest, GmailConnectResponse,
+    GmailDisconnectResponse, GmailPubSubAckResponse, GmailPubSubMessageDto, GmailPubSubPushRequest,
+    GmailWatchApiRequest, GmailWatchApiResponse, GoogleOAuthStartRequest, GoogleOAuthStartResponse,
+    GuardrailConfigDto, HealthzResponse, LabelDto, MarkAllReadReceiptDto, MarkAllReadRequest,
+    MarkReadRequest, MessageDto, MessagePageDto, ModifyContainersRequest, ModifyLabelsRequest,
+    OutboxEventDto, PatchDraftRequest, PatchWebhookRequest, PolicyLayerDto, PreflightReportDto,
+    PreflightRequest, PreflightWarningDto, PrincipalDto, ProfileDto, PurgeReceiptDto,
+    ReadyzResponse, ReplyMessageRequest, ReplyReminderDto, ResourceScopeDto, SendDraftRequest,
+    SendMessageRequest, SendOutcomeDto, SnoozeDto, SnoozeThreadRequest, StarRequest,
+    SyncOutcomeDto, ThreadContextDto, ThreadContextTurnDto, ThreadDto, ThreadPageDto,
+    TriageReceiptDto, UpdatePolicyRequest, WebhookDto, WebhookWithSecretResponse,
 };
 use crate::problem::ProblemDetails;
 
@@ -53,7 +56,8 @@ impl Modify for BearerSecurityAddon {
     modifiers(&BearerSecurityAddon),
     tags(
         (name = "System", description = "Liveness, readiness, caller capabilities, and live L1 instance policy"),
-        (name = "Accounts", description = "Connected account management"),
+        (name = "Accounts", description = "Connected account management and on-demand sync"),
+        (name = "Gmail", description = "Google OAuth 2.0 PKCE, Gmail REST API v1 enrollment, watch channels, and Pub/Sub wakeups"),
         (name = "Profiles", description = "Named account profile groupings"),
         (name = "Principals", description = "Scoped Bearer token principals and revocation"),
         (name = "Containers & Labels", description = "Mail folders, provider labels, and user labels"),
@@ -74,6 +78,12 @@ impl Modify for BearerSecurityAddon {
         crate::routes::accounts::create_account,
         crate::routes::accounts::get_account,
         crate::routes::accounts::delete_account,
+        crate::routes::gmail::sync_account_mail,
+        crate::routes::gmail::google_oauth_start,
+        crate::routes::gmail::gmail_connect,
+        crate::routes::gmail::gmail_disconnect,
+        crate::routes::gmail::gmail_watch,
+        crate::routes::gmail::gmail_pubsub_push,
         crate::routes::accounts::list_profiles,
         crate::routes::accounts::create_profile,
         crate::routes::accounts::list_principals,
@@ -191,7 +201,18 @@ impl Modify for BearerSecurityAddon {
         WebhookDto,
         CreateWebhookRequest,
         PatchWebhookRequest,
-        WebhookWithSecretResponse
+        WebhookWithSecretResponse,
+        GoogleOAuthStartRequest,
+        GoogleOAuthStartResponse,
+        GmailConnectRequest,
+        GmailConnectResponse,
+        GmailDisconnectResponse,
+        SyncOutcomeDto,
+        GmailWatchApiRequest,
+        GmailWatchApiResponse,
+        GmailPubSubMessageDto,
+        GmailPubSubPushRequest,
+        GmailPubSubAckResponse
     ))
 )]
 pub struct ApiDoc;

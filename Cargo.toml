@@ -51,6 +51,7 @@ storage-postgres = { path = "crates/storage-postgres", version = "0.1.0" }
 engine = { path = "crates/engine", version = "0.1.0" }
 api-http = { path = "crates/api-http", version = "0.1.0" }
 drivers-jmap = { path = "crates/drivers-jmap", version = "0.1.0" }
+drivers-cloud-mail = { path = "crates/drivers-cloud-mail", version = "0.1.0" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 uuid = { version = "1.11", features = ["v7", "serde"] }
