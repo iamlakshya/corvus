@@ -2,7 +2,8 @@
 //!
 //! Every tool advertised by `tools/list` is dynamically gated by the caller's
 //! resolved [`core_model::EffectivePermissions`] and [`SendMode`], and every tool returning
-//! untrusted email data wraps it in per-response CSPRNG spotlighting delimiters.
+//! untrusted email, Agent Mail, or external A2A data wraps it in per-response CSPRNG
+//! spotlighting delimiters.
 
 use core_model::{
     AccountId, ActorKind, ApprovalId, ApprovalStatus, CorvusError, EmailAddress, MessageId,
@@ -33,8 +34,8 @@ pub const TOOL_APPROVALS_LIST: &str = "approvals_list";
 pub const TOOL_APPROVALS_DECIDE: &str = "approvals_decide";
 
 /// Aggregated effective capability summary split strictly between workspace-plane
-/// permissions (`L1 Instance ∩ L4 Principal`, used for Agent Mail) and human-plane
-/// permissions (four-layer union across visible connected accounts).
+/// permissions (`L1 Instance ∩ L4 Principal`, used for Agent Mail and outbound A2A tools)
+/// and human-plane permissions (four-layer union across visible connected accounts).
 #[derive(Debug, Clone, Copy)]
 pub struct CallerEffectiveSummary {
     pub workspace_permissions: PermissionSet,
@@ -45,7 +46,7 @@ pub struct CallerEffectiveSummary {
 
 impl CallerEffectiveSummary {
     /// Resolves the caller's workspace permissions (`L1 ∩ L4`) and, only when permitted
-    /// on the human plane (`HUMAN_PLANE_READ | ADMIN`), its effective permission union
+    /// on the human plane (`HUMAN_PLANE_ALL | ADMIN`), its effective permission union
     /// across all visible connected accounts.
     pub async fn resolve(workspace: &ScopedWorkspace) -> Result<Self, CorvusError> {
         let principal = workspace.principal();
@@ -55,21 +56,14 @@ impl CallerEffectiveSummary {
             .resolve()
             .intersection(principal.policy.resolve());
 
-        let has_human_plane_access = workspace_permissions
-            .intersects(PermissionSet::HUMAN_PLANE_READ | PermissionSet::ADMIN);
+        // P1-13: Check HUMAN_PLANE_ALL | ADMIN (not only HUMAN_PLANE_READ | ADMIN) so custom
+        // write-only human principals (e.g. MAIL_SEND or MAIL_DRAFT_OWN without MAIL_READ)
+        // still resolve their four-layer account permissions.
+        let has_human_plane_access =
+            workspace_permissions.intersects(PermissionSet::HUMAN_PLANE_ALL | PermissionSet::ADMIN);
 
-        let accounts = if has_human_plane_access {
-            workspace.accounts().list_accounts(None).await?
-        } else {
-            Vec::new()
-        };
-
-        let account_union_permissions = if !has_human_plane_access {
-            PermissionSet::empty()
-        } else if accounts.is_empty() {
-            // Only fall back to `L1 ∩ L4` when the instance genuinely has zero accounts
-            // enrolled AND the principal is not restricted to a disallowed/empty scope.
-            let any_account_exists = !workspace
+        let all_accounts = if has_human_plane_access {
+            workspace
                 .engine()
                 .storage()
                 .accounts
@@ -78,15 +72,27 @@ impl CallerEffectiveSummary {
                 .map_err(|err| CorvusError::Internal {
                     detail: err.to_string(),
                 })?
-                .is_empty();
-            if any_account_exists || principal.scope.allowed_accounts.is_some() {
+        } else {
+            Vec::new()
+        };
+        let visible_accounts: Vec<_> = all_accounts
+            .iter()
+            .filter(|acc| principal.scope.is_account_visible(acc.id))
+            .collect();
+
+        let account_union_permissions = if !has_human_plane_access {
+            PermissionSet::empty()
+        } else if visible_accounts.is_empty() {
+            // Only fall back to `L1 ∩ L4` when the instance genuinely has zero accounts
+            // enrolled AND the principal is not restricted to a disallowed/empty scope.
+            if !all_accounts.is_empty() || principal.scope.allowed_accounts.is_some() {
                 PermissionSet::empty()
             } else {
                 workspace_permissions
             }
         } else {
             let mut acc_union = PermissionSet::empty();
-            for acc in accounts {
+            for acc in visible_accounts {
                 if let Ok((_, eff)) = workspace.resolve_account_permissions(acc.id).await {
                     acc_union |= eff.bits();
                 }

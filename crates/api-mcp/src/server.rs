@@ -3,9 +3,10 @@
 use std::sync::Arc;
 
 use axum::Router;
+use axum::body::{Body, HttpBody as _};
 use axum::extract::{Request, State};
-use axum::http::StatusCode;
-use axum::http::header::{AUTHORIZATION, WWW_AUTHENTICATE};
+use axum::http::header::{AUTHORIZATION, CONTENT_LENGTH, HeaderName, WWW_AUTHENTICATE};
+use axum::http::{HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use chrono::Utc;
@@ -22,8 +23,18 @@ use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, Stream
 use rmcp::{ErrorData as McpError, transport};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::sync::CancellationToken;
+use tower_http::cors::{Any, CorsLayer};
+use tower_http::limit::RequestBodyLimitLayer;
+use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer};
+use tower_http::trace::TraceLayer;
 
 use crate::tools::{invoke_tool, list_permitted_tools};
+
+/// Default maximum HTTP request payload size enforced on `/mcp` (16 MiB).
+pub const DEFAULT_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+/// Header name used for correlation request IDs on `/mcp`.
+const REQUEST_ID_HEADER: &str = "x-request-id";
 
 /// Source of the authenticated caller [`Principal`] for [`CorvusMcpHandler`].
 #[derive(Clone)]
@@ -46,6 +57,10 @@ pub struct McpHttpConfig {
     /// Allowed `Host` header values (`None` disables host check for reverse-proxy / test callers;
     /// pass `Some(vec![...])` to restrict to explicit authorities).
     pub allowed_hosts: Option<Vec<String>>,
+    /// Maximum HTTP request body size enforced by `RequestBodyLimitLayer` (defaults to 16 MiB).
+    pub max_body_bytes: usize,
+    /// Allowed CORS origins (`*` when empty; fails closed if all configured entries are invalid).
+    pub cors_allowed_origins: Vec<String>,
 }
 
 impl Default for McpHttpConfig {
@@ -55,6 +70,8 @@ impl Default for McpHttpConfig {
             json_response: true,
             cancellation_token: CancellationToken::new(),
             allowed_hosts: None,
+            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+            cors_allowed_origins: Vec::new(),
         }
     }
 }
@@ -89,7 +106,25 @@ impl CorvusMcpHandler {
         context: &RequestContext<RoleServer>,
     ) -> Result<ScopedWorkspace, McpError> {
         let principal = match &self.principal_source {
-            PrincipalSource::Static(p) => p.as_ref().clone(),
+            // P0-11: Re-fetch static stdio principals from storage on every call so revocations,
+            // expirations, and policy/scope downgrades take effect immediately.
+            PrincipalSource::Static(p) => self
+                .engine
+                .storage()
+                .accounts
+                .get_principal(p.id)
+                .await
+                .map_err(|err| {
+                    tracing::error!(
+                        principal_id = %p.id,
+                        error = %err,
+                        "failed to reload static MCP principal from storage"
+                    );
+                    McpError::internal_error("authentication backend temporarily unavailable", None)
+                })?
+                .ok_or_else(|| {
+                    McpError::invalid_request("authenticated principal no longer exists", None)
+                })?,
             PrincipalSource::HttpRequestExtension => {
                 let parts = context
                     .extensions
@@ -220,13 +255,107 @@ pub fn mcp_http_router_with_config(engine: CorvusEngine, config: McpHttpConfig) 
     } else {
         format!("/{}", config.mount_path)
     };
+    let max_body_bytes = config.max_body_bytes;
+    let cors = build_cors_layer(&config.cors_allowed_origins);
+    let x_request_id = HeaderName::from_static(REQUEST_ID_HEADER);
+    let trace_layer = TraceLayer::new_for_http().make_span_with(|req: &Request| {
+        let req_id = req
+            .headers()
+            .get(REQUEST_ID_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("-");
+        tracing::info_span!(
+            "http_request",
+            method = %req.method(),
+            path = %req.uri().path(),
+            request_id = %req_id,
+        )
+    });
 
     Router::new()
         .nest_service(&mount_path, service)
+        .layer(middleware::from_fn(move |req: Request, next: Next| {
+            mcp_body_limit_middleware(max_body_bytes, req, next)
+        }))
         .layer(middleware::from_fn_with_state(
             engine,
             mcp_bearer_auth_middleware,
         ))
+        .layer(RequestBodyLimitLayer::new(max_body_bytes))
+        .layer(cors)
+        .layer(trace_layer)
+        .layer(PropagateRequestIdLayer::new(x_request_id.clone()))
+        .layer(SetRequestIdLayer::new(x_request_id, MakeRequestUuid))
+}
+
+async fn mcp_body_limit_middleware(max_body_bytes: usize, req: Request, next: Next) -> Response {
+    if let Some(len) = req
+        .headers()
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        && len > max_body_bytes as u64
+    {
+        return (StatusCode::PAYLOAD_TOO_LARGE, "request body too large").into_response();
+    }
+    if req.body().size_hint().lower() > max_body_bytes as u64 {
+        return (StatusCode::PAYLOAD_TOO_LARGE, "request body too large").into_response();
+    }
+
+    if req.method() == Method::POST {
+        let (parts, body) = req.into_parts();
+        match axum::body::to_bytes(body, max_body_bytes).await {
+            Ok(bytes) => {
+                let rebuilt = Request::from_parts(parts, Body::from(bytes));
+                return next.run(rebuilt).await;
+            }
+            Err(err) => {
+                if err
+                    .to_string()
+                    .to_ascii_lowercase()
+                    .contains("length limit exceeded")
+                {
+                    return (StatusCode::PAYLOAD_TOO_LARGE, "request body too large")
+                        .into_response();
+                }
+                return (StatusCode::BAD_REQUEST, "failed to read MCP request body")
+                    .into_response();
+            }
+        }
+    }
+
+    next.run(req).await
+}
+
+fn build_cors_layer(origins: &[String]) -> CorsLayer {
+    let base = CorsLayer::new()
+        .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
+        .allow_headers(Any);
+
+    if origins.is_empty() {
+        return base.allow_origin(Any);
+    }
+
+    let mut parsed = Vec::with_capacity(origins.len());
+    for origin in origins {
+        match HeaderValue::from_str(origin) {
+            Ok(val) => parsed.push(val),
+            Err(err) => {
+                tracing::warn!(
+                    origin = %origin,
+                    error = %err,
+                    "ignoring invalid CORS allowed origin entry on MCP router"
+                );
+            }
+        }
+    }
+    if parsed.is_empty() {
+        tracing::warn!(
+            configured_count = origins.len(),
+            "all configured MCP cors_allowed_origins were invalid; failing closed"
+        );
+    }
+    base.allow_origin(parsed)
 }
 
 async fn mcp_bearer_auth_middleware(

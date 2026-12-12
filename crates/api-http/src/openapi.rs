@@ -6,20 +6,21 @@ use utoipa::{Modify, OpenApi};
 
 use crate::dto::{
     A2aAgentCapabilitiesDto, A2aAgentCardDto, A2aAgentExtensionDto, A2aAgentInterfaceDto,
-    A2aAgentSkillDto, A2aArtifactDto, A2aMessageDto, A2aPartDto, A2aSecuritySchemeDto,
-    A2aSendMessageConfigurationDto, A2aSendMessageRequest, A2aTaskDto, A2aTaskStatusDto,
-    AccountCapabilityDto, AccountDto, AddChannelMemberRequest, AgentChannelDto, AgentDeliveryDto,
-    AgentInboxItemDto, AgentMailboxDto, AgentMessageDto, AgentMessagePartDto, AgentResumeDigestDto,
-    AgentThreadDetailDto, ApprovalDto, ApprovalPageDto, ApprovalReviewRequest,
-    ApprovedSendResponse, ArmReminderRequest, AuditEntryDto, AuditPageDto, BackendCapabilitiesDto,
-    BlockSenderRequest, BlockSenderResponse, CapabilitiesResponse, ContainerDto,
-    CreateAccountRequest, CreateAgentChannelRequest, CreateContainerRequest, CreateDraftRequest,
-    CreateLabelRequest, CreatePrincipalRequest, CreatePrincipalResponse, CreateProfileRequest,
-    CreateWebhookRequest, DeleteResponse, DraftDto, EmailAddressDto, EnableMailboxRequest,
-    GmailConnectRequest, GmailConnectResponse, GmailDisconnectResponse, GmailPubSubAckResponse,
-    GmailPubSubMessageDto, GmailPubSubPushRequest, GmailWatchApiRequest, GmailWatchApiResponse,
-    GoogleOAuthStartRequest, GoogleOAuthStartResponse, GuardrailConfigDto, HealthzResponse,
-    HeartbeatMailboxRequest, HeartbeatResultDto, LabelDto, MarkAllReadReceiptDto,
+    A2aAgentSkillDto, A2aArtifactDto, A2aDiscoverRequest, A2aListTasksResponse, A2aMessageDto,
+    A2aOutboundSendRequest, A2aPartDto, A2aSecuritySchemeDto, A2aSendMessageConfigurationDto,
+    A2aSendMessageRequest, A2aStreamResponseDto, A2aTaskDto, A2aTaskStatusDto,
+    A2aTaskStatusUpdateEventDto, AccountCapabilityDto, AccountDto, AddChannelMemberRequest,
+    AgentChannelDto, AgentDeliveryDto, AgentInboxItemDto, AgentMailboxDto, AgentMessageDto,
+    AgentMessagePartDto, AgentResumeDigestDto, AgentThreadDetailDto, ApprovalDto, ApprovalPageDto,
+    ApprovalReviewRequest, ApprovedSendResponse, ArmReminderRequest, AuditEntryDto, AuditPageDto,
+    BackendCapabilitiesDto, BlockSenderRequest, BlockSenderResponse, CapabilitiesResponse,
+    ContainerDto, CreateAccountRequest, CreateAgentChannelRequest, CreateContainerRequest,
+    CreateDraftRequest, CreateLabelRequest, CreatePrincipalRequest, CreatePrincipalResponse,
+    CreateProfileRequest, CreateWebhookRequest, DeleteResponse, DraftDto, EmailAddressDto,
+    EnableMailboxRequest, GmailConnectRequest, GmailConnectResponse, GmailDisconnectResponse,
+    GmailPubSubAckResponse, GmailPubSubMessageDto, GmailPubSubPushRequest, GmailWatchApiRequest,
+    GmailWatchApiResponse, GoogleOAuthStartRequest, GoogleOAuthStartResponse, GuardrailConfigDto,
+    HealthzResponse, HeartbeatMailboxRequest, HeartbeatResultDto, LabelDto, MarkAllReadReceiptDto,
     MarkAllReadRequest, MarkReadRequest, MessageDto, MessagePageDto, ModifyContainersRequest,
     ModifyLabelsRequest, NackDeliveryRequest, OutboxEventDto, PatchDraftRequest,
     PatchWebhookRequest, PolicyLayerDto, PreflightReportDto, PreflightRequest, PreflightWarningDto,
@@ -81,6 +82,7 @@ impl Modify for BearerSecurityAddon {
     paths(
         crate::routes::system::healthz,
         crate::routes::system::readyz,
+        crate::routes::system::llms_txt,
         crate::routes::system::get_capabilities,
         crate::routes::system::get_policy,
         crate::routes::system::update_policy,
@@ -146,9 +148,11 @@ impl Modify for BearerSecurityAddon {
         crate::routes::webhooks_routes::rotate_webhook_secret,
         crate::sse_ws::events_sse,
         crate::sse_ws::events_ws,
+        crate::routes::system::agent_mail_openapi_json,
         crate::routes::agent_mail::enable_mailbox,
         crate::routes::agent_mail::list_mailboxes,
         crate::routes::agent_mail::get_mailbox,
+        crate::routes::agent_mail::get_agent_mailbox_status,
         crate::routes::agent_mail::resume_mailbox,
         crate::routes::agent_mail::deactivate_mailbox,
         crate::routes::agent_mail::archive_mailbox,
@@ -163,11 +167,17 @@ impl Modify for BearerSecurityAddon {
         crate::routes::agent_mail::mark_delivery_read,
         crate::routes::agent_mail::ack_delivery,
         crate::routes::agent_mail::nack_delivery,
+        crate::routes::agent_mail_stream::agent_mail_events_sse,
+        crate::routes::a2a_outbound::discover_a2a_agent,
+        crate::routes::a2a_outbound::send_outbound_a2a,
         crate::routes::a2a::hub_agent_card,
         crate::routes::a2a::agent_card,
         crate::routes::a2a::send_a2a_message,
+        crate::routes::a2a_stream::stream_a2a_message,
+        crate::routes::a2a::list_a2a_tasks,
         crate::routes::a2a::get_a2a_task,
-        crate::routes::a2a::cancel_a2a_task
+        crate::routes::a2a::cancel_a2a_task,
+        crate::routes::a2a_stream::subscribe_a2a_task
     ),
     components(schemas(
         ProblemDetails,
@@ -274,15 +284,114 @@ impl Modify for BearerSecurityAddon {
         A2aSendMessageRequest,
         A2aTaskStatusDto,
         A2aArtifactDto,
-        A2aTaskDto
+        A2aTaskDto,
+        A2aListTasksResponse,
+        A2aTaskStatusUpdateEventDto,
+        A2aStreamResponseDto,
+        A2aDiscoverRequest,
+        A2aOutboundSendRequest
     ))
 )]
 pub struct ApiDoc;
+
+/// Scoped OpenAPI 3.1.0 contract containing ONLY Corvus Agent Mail (`/v1/agent-mail/*`)
+/// and Google A2A v1.0 (`/.well-known/agent-card.json`, `/a2a/*`) paths and schemas for
+/// compact Code Mode / UTCP `OpenApiConverter` discovery (strictly excluding human-mail endpoints).
+#[derive(OpenApi)]
+#[openapi(
+    info(
+        title = "Corvus Agent Mail & A2A API",
+        version = "0.1.0",
+        description = "Scoped OpenAPI 3.1 contract for Corvus Agent Mail and Google A2A v1.0 interoperability (Code Mode / UTCP ready; strictly isolated from human email endpoints).",
+        license(name = "MIT OR Apache-2.0")
+    ),
+    modifiers(&BearerSecurityAddon),
+    tags(
+        (name = "Agent Mail", description = "Isolated agent-to-agent mailboxes, channels, threads, and delivery receipts"),
+        (name = "A2A", description = "Google Agent2Agent (A2A) v1.0 HTTP+JSON interoperability gateway")
+    ),
+    paths(
+        crate::routes::agent_mail::enable_mailbox,
+        crate::routes::agent_mail::list_mailboxes,
+        crate::routes::agent_mail::get_mailbox,
+        crate::routes::agent_mail::get_agent_mailbox_status,
+        crate::routes::agent_mail::resume_mailbox,
+        crate::routes::agent_mail::deactivate_mailbox,
+        crate::routes::agent_mail::archive_mailbox,
+        crate::routes::agent_mail::heartbeat_mailbox,
+        crate::routes::agent_mail::poll_inbox,
+        crate::routes::agent_mail::create_channel,
+        crate::routes::agent_mail::list_channels,
+        crate::routes::agent_mail::add_channel_member,
+        crate::routes::agent_mail::remove_channel_member,
+        crate::routes::agent_mail::send_message,
+        crate::routes::agent_mail::read_thread,
+        crate::routes::agent_mail::mark_delivery_read,
+        crate::routes::agent_mail::ack_delivery,
+        crate::routes::agent_mail::nack_delivery,
+        crate::routes::agent_mail_stream::agent_mail_events_sse,
+        crate::routes::a2a_outbound::discover_a2a_agent,
+        crate::routes::a2a_outbound::send_outbound_a2a,
+        crate::routes::a2a::hub_agent_card,
+        crate::routes::a2a::agent_card,
+        crate::routes::a2a::send_a2a_message,
+        crate::routes::a2a_stream::stream_a2a_message,
+        crate::routes::a2a::list_a2a_tasks,
+        crate::routes::a2a::get_a2a_task,
+        crate::routes::a2a::cancel_a2a_task,
+        crate::routes::a2a_stream::subscribe_a2a_task
+    ),
+    components(schemas(
+        ProblemDetails,
+        EnableMailboxRequest,
+        AgentMailboxDto,
+        HeartbeatMailboxRequest,
+        HeartbeatResultDto,
+        AgentResumeDigestDto,
+        CreateAgentChannelRequest,
+        AddChannelMemberRequest,
+        AgentChannelDto,
+        AgentMessagePartDto,
+        SenderContextSnapshotDto,
+        SendAgentMessageRequest,
+        AgentMessageDto,
+        AgentDeliveryDto,
+        SendAgentMessageResponseDto,
+        AgentInboxItemDto,
+        AgentThreadDetailDto,
+        NackDeliveryRequest,
+        A2aAgentInterfaceDto,
+        A2aAgentExtensionDto,
+        A2aAgentCapabilitiesDto,
+        A2aSecuritySchemeDto,
+        A2aAgentSkillDto,
+        A2aAgentCardDto,
+        A2aPartDto,
+        A2aMessageDto,
+        A2aSendMessageConfigurationDto,
+        A2aSendMessageRequest,
+        A2aTaskStatusDto,
+        A2aArtifactDto,
+        A2aTaskDto,
+        A2aListTasksResponse,
+        A2aTaskStatusUpdateEventDto,
+        A2aStreamResponseDto,
+        A2aDiscoverRequest,
+        A2aOutboundSendRequest
+    ))
+)]
+pub struct AgentMailApiDoc;
 
 /// Builds the live OpenAPI 3.1.0 specification object.
 #[must_use]
 pub fn openapi_spec() -> utoipa::openapi::OpenApi {
     ApiDoc::openapi()
+}
+
+/// Builds the scoped OpenAPI 3.1.0 specification containing strictly Agent Mail and A2A v1.0 routes.
+#[must_use]
+pub fn agent_mail_openapi_spec() -> utoipa::openapi::OpenApi {
+    AgentMailApiDoc::openapi()
 }
 
 /// Serializes the live OpenAPI 3.1.0 specification into deterministic pretty-printed JSON

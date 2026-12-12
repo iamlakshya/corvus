@@ -1,9 +1,12 @@
 //! Route composition wiring all v1 REST, SSE, and WebSocket endpoints onto an Axum [`Router`].
 
 pub mod a2a;
+pub mod a2a_outbound;
 mod a2a_projection;
+pub mod a2a_stream;
 pub mod accounts;
 pub mod agent_mail;
+pub mod agent_mail_stream;
 pub mod containers;
 pub mod drafts_send;
 pub mod gmail;
@@ -21,9 +24,10 @@ use crate::state::AppState;
 /// Builds the complete v1 API router (without OpenAPI UI / middleware layers).
 pub fn api_routes() -> Router<AppState> {
     Router::new()
-        // Health, meta & live L1 policy
+        // Health, meta, agent discovery & live L1 policy
         .route("/healthz", get(system::healthz))
         .route("/readyz", get(system::readyz))
+        .route("/llms.txt", get(system::llms_txt))
         .route("/v1/capabilities", get(system::get_capabilities))
         .route(
             "/v1/policy",
@@ -194,12 +198,20 @@ pub fn api_routes() -> Router<AppState> {
         .route("/v1/ws", get(events_ws))
         // Native Corvus Agent Mail REST API
         .route(
+            "/v1/agent-mail/openapi.json",
+            get(system::agent_mail_openapi_json),
+        )
+        .route(
             "/v1/agent-mail/mailboxes",
             get(agent_mail::list_mailboxes).post(agent_mail::enable_mailbox),
         )
         .route(
             "/v1/agent-mail/mailboxes/{id}",
             get(agent_mail::get_mailbox),
+        )
+        .route(
+            "/v1/agent-mail/mailboxes/{id}/status",
+            get(agent_mail::get_agent_mailbox_status),
         )
         .route(
             "/v1/agent-mail/mailboxes/{id}/resume",
@@ -247,6 +259,18 @@ pub fn api_routes() -> Router<AppState> {
             "/v1/agent-mail/deliveries/{id}/nack",
             post(agent_mail::nack_delivery),
         )
+        .route(
+            "/v1/agent-mail/events/stream",
+            get(agent_mail_stream::agent_mail_events_sse),
+        )
+        .route(
+            "/v1/agent-mail/a2a/discover",
+            post(a2a_outbound::discover_a2a_agent),
+        )
+        .route(
+            "/v1/agent-mail/a2a/send",
+            post(a2a_outbound::send_outbound_a2a),
+        )
         // Google A2A v1.0 Interoperability Gateway
         .route("/.well-known/agent-card.json", get(a2a::hub_agent_card))
         .route(
@@ -258,7 +282,12 @@ pub fn api_routes() -> Router<AppState> {
             post(a2a::send_a2a_message),
         )
         .route(
+            "/a2a/agents/{handle}/message:stream",
+            post(a2a_stream::stream_a2a_message),
+        )
+        .route("/a2a/agents/{handle}/tasks", get(a2a::list_a2a_tasks))
+        .route(
             "/a2a/agents/{handle}/tasks/{task_id}",
-            get(a2a::get_a2a_task).post(a2a::cancel_a2a_task),
+            get(a2a::get_a2a_task).post(a2a_stream::dispatch_a2a_task_action),
         )
 }

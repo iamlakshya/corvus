@@ -2,9 +2,9 @@
 
 use chrono::{DateTime, Utc};
 use core_model::{
-    AgentChannel, AgentDelivery, AgentDeliveryState, AgentInboxItem, AgentLivenessState,
-    AgentMailbox, AgentMailboxStatus, AgentMessage, AgentMessageKind, AgentMessagePart,
-    AgentMessagePriority, AgentResumeDigest, AgentRuntimeKind, SenderContextSnapshot,
+    AgentChannel, AgentDelivery, AgentInboxItem, AgentLivenessState, AgentMailbox,
+    AgentMailboxStatus, AgentMessage, AgentMessageKind, AgentMessagePart, AgentMessagePriority,
+    AgentResumeDigest, AgentRuntimeKind, SenderContextSnapshot,
 };
 use engine::{AgentThreadDetail, HeartbeatResult, SendAgentMessageResult};
 use serde::{Deserialize, Serialize};
@@ -629,12 +629,6 @@ pub const fn agent_liveness_to_str(state: AgentLivenessState) -> &'static str {
         AgentLivenessState::Stale => "stale",
         AgentLivenessState::Offline => "offline",
     }
-}
-
-/// Converts [`AgentDeliveryState`] to its canonical snake_case wire representation.
-#[must_use]
-pub const fn agent_delivery_state_to_str(state: AgentDeliveryState) -> &'static str {
-    state.as_str()
 }
 
 /// Parses an [`AgentRuntimeKind`] from its canonical snake_case wire string.

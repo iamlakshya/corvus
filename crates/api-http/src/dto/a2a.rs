@@ -33,11 +33,14 @@ pub struct A2aAgentExtensionDto {
 }
 
 /// Capability flags advertised in an A2A v1.0 Agent Card.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct A2aAgentCapabilitiesDto {
+    #[serde(default)]
     pub streaming: bool,
+    #[serde(default)]
     pub push_notifications: bool,
+    #[serde(default)]
     pub state_transition_history: bool,
     #[serde(default)]
     pub extensions: Vec<A2aAgentExtensionDto>,
@@ -197,4 +200,103 @@ pub struct A2aTaskDto {
     pub artifacts: Vec<A2aArtifactDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Value>,
+}
+
+/// Paginated response returned by A2A v1.0 `ListTasks` (`GET /a2a/agents/{handle}/tasks`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct A2aListTasksResponse {
+    pub tasks: Vec<A2aTaskDto>,
+    pub total_size: usize,
+}
+
+/// Incremental status update emitted inside an A2A v1.0 SSE `StreamResponse` frame.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct A2aTaskStatusUpdateEventDto {
+    pub task_id: String,
+    pub context_id: String,
+    pub status: A2aTaskStatusDto,
+    #[serde(rename = "final")]
+    pub is_final: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Value>,
+}
+
+/// A2A v1.0 SSE `StreamResponse` frame emitted by `message:stream` and `tasks/{task_id}:subscribe`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct A2aStreamResponseDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<A2aTaskDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_update: Option<A2aTaskStatusUpdateEventDto>,
+}
+
+/// Outbound A2A v1.0 discovery request payload for `POST /v1/agent-mail/a2a/discover`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct A2aDiscoverRequest {
+    /// Base URL of the remote A2A agent (or exact URL ending in `.json`).
+    pub agent_url: String,
+    /// Optional Bearer token forwarded to authenticated remote Agent Card endpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bearer_token: Option<String>,
+}
+
+impl std::fmt::Debug for A2aDiscoverRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("A2aDiscoverRequest")
+            .field("agent_url", &self.agent_url)
+            .field(
+                "bearer_token",
+                &self.bearer_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
+/// Outbound A2A v1.0 send request payload for `POST /v1/agent-mail/a2a/send`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct A2aOutboundSendRequest {
+    /// Base URL of the remote A2A agent (e.g. `https://peer.example/a2a/agents/worker`).
+    pub agent_url: String,
+    /// Optional local sender mailbox ID (`amx_...`) whose handle is attached in extension metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_mailbox_id: Option<String>,
+    /// Optional text content part to send to the remote A2A agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// Optional structured JSON data part to send to the remote A2A agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
+    /// Optional A2A conversation context identifier (`contextId`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_id: Option<String>,
+    /// Optional existing A2A task identifier (`taskId`) to continue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    /// Optional Bearer token sent to the remote A2A endpoint (`Authorization: Bearer ...`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bearer_token: Option<String>,
+    /// Optional A2A v1.0 `configuration.returnImmediately` flag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub return_immediately: Option<bool>,
+}
+
+impl std::fmt::Debug for A2aOutboundSendRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("A2aOutboundSendRequest")
+            .field("agent_url", &self.agent_url)
+            .field("sender_mailbox_id", &self.sender_mailbox_id)
+            .field("text", &self.text)
+            .field("data", &self.data)
+            .field("context_id", &self.context_id)
+            .field("task_id", &self.task_id)
+            .field(
+                "bearer_token",
+                &self.bearer_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("return_immediately", &self.return_immediately)
+            .finish()
+    }
 }

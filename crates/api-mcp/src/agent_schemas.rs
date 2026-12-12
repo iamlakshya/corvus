@@ -12,6 +12,7 @@ use rmcp::model::Tool;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::agent_a2a::{TOOL_AGENT_A2A_DISCOVER, TOOL_AGENT_A2A_SEND};
 use crate::agent_tools::{
     TOOL_AGENT_CHANNEL_CREATE, TOOL_AGENT_CHANNEL_JOIN, TOOL_AGENT_MAIL_ACK, TOOL_AGENT_MAIL_INBOX,
     TOOL_AGENT_MAIL_NACK, TOOL_AGENT_MAIL_READ_THREAD, TOOL_AGENT_MAIL_SEND,
@@ -278,6 +279,57 @@ pub(crate) fn agent_tool_definitions() -> Vec<Tool> {
             false,
             false,
         ),
+        build_tool(
+            TOOL_AGENT_A2A_DISCOVER,
+            "Fetch an external Google A2A v1.0 Agent Card (<agent_url>/.well-known/agent-card.json or an explicit .json card URL) through the SSRF-safe HTTP client. Untrusted remote card fields are wrapped in CSPRNG spotlighting delimiters.",
+            json!({
+                "type": "object",
+                "required": ["agent_url"],
+                "properties": {
+                    "agent_url": {
+                        "type": "string",
+                        "description": "Base URL of a remote Google A2A v1.0 agent (fetches /.well-known/agent-card.json) or an explicit .json Agent Card URL."
+                    }
+                }
+            }),
+            true,
+            false,
+        ),
+        build_tool(
+            TOOL_AGENT_A2A_SEND,
+            "Send an outbound Google A2A v1.0 HTTP+JSON message (POST <agent_url>/message:send) with text and/or structured JSON data through the SSRF-safe HTTP client. Untrusted remote task and message outputs are wrapped in CSPRNG spotlighting delimiters.",
+            json!({
+                "type": "object",
+                "required": ["agent_url"],
+                "properties": {
+                    "agent_url": {
+                        "type": "string",
+                        "description": "Base URL of a remote Google A2A v1.0 agent endpoint (POSTs to <agent_url>/message:send)."
+                    },
+                    "text": {
+                        "type": "string",
+                        "description": "Optional text content part (at least one of text or data is required)."
+                    },
+                    "data": {
+                        "description": "Optional structured JSON data content part (at least one of text or data is required)."
+                    },
+                    "context_id": {
+                        "type": "string",
+                        "description": "Optional A2A contextId for multi-turn conversation continuity."
+                    },
+                    "task_id": {
+                        "type": "string",
+                        "description": "Optional A2A taskId to continue an existing remote task."
+                    },
+                    "return_immediately": {
+                        "type": "boolean",
+                        "description": "Optional A2A configuration.returnImmediately flag requesting non-blocking submission."
+                    }
+                }
+            }),
+            false,
+            false,
+        ),
     ]
 }
 
@@ -469,6 +521,8 @@ pub(crate) struct AgentMailReadThreadArgs {
 #[derive(Debug, Deserialize)]
 pub(crate) struct AgentMailAckArgs {
     pub delivery_id: String,
+    #[serde(flatten)]
+    pub identity: MailboxIdentityArgs,
 }
 
 #[derive(Debug, Deserialize)]
@@ -476,6 +530,8 @@ pub(crate) struct AgentMailNackArgs {
     pub delivery_id: String,
     #[serde(default)]
     pub reason: Option<String>,
+    #[serde(flatten)]
+    pub identity: MailboxIdentityArgs,
 }
 
 #[derive(Debug, Deserialize)]
@@ -501,4 +557,24 @@ pub(crate) struct ChannelJoinArgs {
     pub channel_slug: Option<String>,
     #[serde(flatten)]
     pub identity: MailboxIdentityArgs,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct AgentA2aDiscoverArgs {
+    pub agent_url: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct AgentA2aSendArgs {
+    pub agent_url: String,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub data: Option<Value>,
+    #[serde(default)]
+    pub context_id: Option<String>,
+    #[serde(default)]
+    pub task_id: Option<String>,
+    #[serde(default)]
+    pub return_immediately: Option<bool>,
 }

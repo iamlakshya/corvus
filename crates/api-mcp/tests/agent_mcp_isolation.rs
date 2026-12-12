@@ -4,12 +4,13 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use api_mcp::{
-    SPOTLIGHT_CLOSE_PREFIX, SPOTLIGHT_OPEN_PREFIX, TOOL_AGENT_CHANNEL_CREATE,
-    TOOL_AGENT_CHANNEL_JOIN, TOOL_AGENT_MAIL_ACK, TOOL_AGENT_MAIL_INBOX, TOOL_AGENT_MAIL_NACK,
-    TOOL_AGENT_MAIL_READ_THREAD, TOOL_AGENT_MAIL_SEND, TOOL_AGENT_MAILBOX_ARCHIVE,
-    TOOL_AGENT_MAILBOX_DEACTIVATE, TOOL_AGENT_MAILBOX_ENABLE, TOOL_AGENT_MAILBOX_PEERS,
-    TOOL_AGENT_MAILBOX_STATUS, TOOL_APPROVALS_LIST, TOOL_MAIL_LIST_THREADS, TOOL_MAIL_SEND,
-    TOOL_WORKSPACE_CAPABILITIES, hash_bearer_token, mcp_http_router,
+    SPOTLIGHT_CLOSE_PREFIX, SPOTLIGHT_OPEN_PREFIX, TOOL_AGENT_A2A_DISCOVER, TOOL_AGENT_A2A_SEND,
+    TOOL_AGENT_CHANNEL_CREATE, TOOL_AGENT_CHANNEL_JOIN, TOOL_AGENT_MAIL_ACK, TOOL_AGENT_MAIL_INBOX,
+    TOOL_AGENT_MAIL_NACK, TOOL_AGENT_MAIL_READ_THREAD, TOOL_AGENT_MAIL_SEND,
+    TOOL_AGENT_MAILBOX_ARCHIVE, TOOL_AGENT_MAILBOX_DEACTIVATE, TOOL_AGENT_MAILBOX_ENABLE,
+    TOOL_AGENT_MAILBOX_PEERS, TOOL_AGENT_MAILBOX_STATUS, TOOL_APPROVALS_LIST,
+    TOOL_MAIL_LIST_THREADS, TOOL_MAIL_SEND, TOOL_WORKSPACE_CAPABILITIES, hash_bearer_token,
+    mcp_http_router,
 };
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
@@ -28,7 +29,7 @@ use storage_sqlite::SqliteStorage;
 use tempfile::TempDir;
 use tower::ServiceExt as _;
 
-const ALL_AGENT_TOOLS: [&str; 12] = [
+const ALL_AGENT_TOOLS: [&str; 14] = [
     TOOL_AGENT_MAILBOX_ENABLE,
     TOOL_AGENT_MAILBOX_STATUS,
     TOOL_AGENT_MAILBOX_DEACTIVATE,
@@ -41,6 +42,8 @@ const ALL_AGENT_TOOLS: [&str; 12] = [
     TOOL_AGENT_MAIL_NACK,
     TOOL_AGENT_CHANNEL_CREATE,
     TOOL_AGENT_CHANNEL_JOIN,
+    TOOL_AGENT_A2A_DISCOVER,
+    TOOL_AGENT_A2A_SEND,
 ];
 
 struct AgentMcpFixture {
@@ -347,7 +350,7 @@ async fn agent_mail_only_principal_is_strictly_isolated_from_human_mail_plane() 
         ALL_AGENT_TOOLS.iter().map(|s| (*s).to_owned()).collect();
     expected_agent_set.insert(TOOL_WORKSPACE_CAPABILITIES.to_owned());
 
-    // Both AiAgent and Human principals with AgentMailOnly see ONLY workspace_capabilities + 12 agent_* tools.
+    // Both AiAgent and Human principals with AgentMailOnly see ONLY workspace_capabilities + 14 agent_* tools.
     for tok in [agent_tok, human_agent_only_tok] {
         let (status, listed) = post_mcp(
             &router,
@@ -450,7 +453,7 @@ async fn agent_mail_only_principal_is_strictly_isolated_from_human_mail_plane() 
     .await;
     assert_eq!(ro_denied["data"]["status"], 403);
 
-    // Narrow custom principal with ONLY AGENT_MAIL_DISCOVER sees only workspace_capabilities + agent_mailbox_peers.
+    // Narrow custom principal with ONLY AGENT_MAIL_DISCOVER sees workspace_capabilities + agent_mailbox_peers + agent_a2a_discover.
     let (status, disc_list) = post_mcp(
         &router,
         discover_only_tok,
@@ -466,7 +469,24 @@ async fn agent_mail_only_principal_is_strictly_isolated_from_human_mail_plane() 
         .collect();
     assert_eq!(
         disc_names,
-        BTreeSet::from([TOOL_WORKSPACE_CAPABILITIES, TOOL_AGENT_MAILBOX_PEERS])
+        BTreeSet::from([
+            TOOL_WORKSPACE_CAPABILITIES,
+            TOOL_AGENT_MAILBOX_PEERS,
+            TOOL_AGENT_A2A_DISCOVER,
+        ])
+    );
+    let disc_send_denied = call_tool_err(
+        &router,
+        discover_only_tok,
+        9,
+        TOOL_AGENT_A2A_SEND,
+        json!({ "agent_url": "https://agent.example.com", "text": "blocked" }),
+    )
+    .await;
+    assert_eq!(disc_send_denied["data"]["status"], 403);
+    assert_eq!(
+        disc_send_denied["data"]["code"],
+        "policy.tool_not_permitted"
     );
 }
 
@@ -569,7 +589,8 @@ async fn agent_mail_full_roundtrip_dormant_receive_spotlighting_ack_and_archive_
         }),
     )
     .await;
-    let members: Vec<&str> = chan_joined["channel"]["member_mailbox_ids"]
+    assert!(chan_joined["spotlighting"]["open_delimiter"].is_string());
+    let members: Vec<&str> = chan_joined["data"]["channel"]["member_mailbox_ids"]
         .as_array()
         .unwrap()
         .iter()
@@ -578,7 +599,7 @@ async fn agent_mail_full_roundtrip_dormant_receive_spotlighting_ack_and_archive_
     assert!(members.contains(&coder_id.as_str()));
     assert!(members.contains(&reviewer_id.as_str()));
 
-    // 3. Discover peers filtered by swarm + capability and confirm channel appears.
+    // 3. Discover peers filtered by swarm + capability and confirm spotlighted peer & channel.
     let peers = call_tool_ok(
         &router,
         swarm_tok,
@@ -590,10 +611,24 @@ async fn agent_mail_full_roundtrip_dormant_receive_spotlighting_ack_and_archive_
         }),
     )
     .await;
-    assert_eq!(peers["peers"].as_array().unwrap().len(), 1);
-    assert_eq!(peers["peers"][0]["mailbox"]["handle"], "reviewer-1");
-    assert_eq!(peers["channels"].as_array().unwrap().len(), 1);
-    assert_eq!(peers["channels"][0]["slug"], "wave2-dev");
+    let peers_open = peers["spotlighting"]["open_delimiter"].as_str().unwrap();
+    let peers_close = peers["spotlighting"]["close_delimiter"].as_str().unwrap();
+    assert_eq!(peers["data"]["peers"].as_array().unwrap().len(), 1);
+    assert_eq!(peers["data"]["peers"][0]["mailbox"]["handle"], "reviewer-1");
+    assert!(
+        peers["data"]["peers"][0]["mailbox"]["display_name"]
+            .as_str()
+            .unwrap()
+            .starts_with(peers_open)
+    );
+    assert!(
+        peers["data"]["peers"][0]["mailbox"]["display_name"]
+            .as_str()
+            .unwrap()
+            .ends_with(peers_close)
+    );
+    assert_eq!(peers["data"]["channels"].as_array().unwrap().len(), 1);
+    assert_eq!(peers["data"]["channels"][0]["slug"], "wave2-dev");
 
     // 4. Transition reviewer-1 Active -> Dormant (still receives messages!).
     let deactivated = call_tool_ok(
@@ -755,13 +790,15 @@ async fn agent_mail_full_roundtrip_dormant_receive_spotlighting_ack_and_archive_
     assert!(!inner_text.contains(SPOTLIGHT_CLOSE_PREFIX));
     assert!(inner_text.contains("[SPOOFED_DELIMITER_"));
 
-    let wrapped_data_note = item["message"]["parts"][1]["data"]["note"]
+    let note_key = format!("{open1}\nnote\n{close1}");
+    let pr_key = format!("{open1}\npr\n{close1}");
+    let wrapped_data_note = item["message"]["parts"][1]["data"][&note_key]
         .as_str()
         .unwrap();
     assert!(wrapped_data_note.starts_with(&open1));
     assert!(wrapped_data_note.ends_with(&close1));
     assert!(wrapped_data_note.contains("[SPOOFED_DELIMITER_"));
-    assert_eq!(item["message"]["parts"][1]["data"]["pr"], 42);
+    assert_eq!(item["message"]["parts"][1]["data"][&pr_key], 42);
 
     // 8. Ack delivery 1, Nack delivery 2 with reason.
     let acked = call_tool_ok(
@@ -849,4 +886,96 @@ async fn agent_mail_full_roundtrip_dormant_receive_spotlighting_ack_and_archive_
     .await;
     assert_eq!(gone_err["data"]["status"], 410);
     assert_eq!(gone_err["data"]["code"], "agent_mailbox.archived");
+}
+
+#[tokio::test]
+async fn outbound_a2a_tools_enforce_ssrf_policy_and_permissions() {
+    let fx = setup_fixture().await;
+
+    let agent_tok = "cvk_agent_a2a_ssrf_check";
+    let readonly_tok = "cvk_human_readonly_a2a_check";
+    let agent_principal = make_principal(
+        "agent-a2a",
+        ActorKind::AiAgent,
+        PolicyLayer::from_preset(PermissionPreset::AgentMailOnly),
+        agent_tok,
+    );
+    let readonly_principal = make_principal(
+        "human-readonly-a2a",
+        ActorKind::Human,
+        PolicyLayer::from_preset(PermissionPreset::ReadOnly),
+        readonly_tok,
+    );
+    for p in [&agent_principal, &readonly_principal] {
+        fx.engine
+            .storage()
+            .accounts
+            .upsert_principal(p)
+            .await
+            .unwrap();
+    }
+
+    let router = mcp_http_router(fx.engine.clone());
+
+    // ReadOnly human principal cannot invoke outbound A2A tools.
+    for (id, tool, args) in [
+        (
+            1,
+            TOOL_AGENT_A2A_DISCOVER,
+            json!({ "agent_url": "http://127.0.0.1:9999" }),
+        ),
+        (
+            2,
+            TOOL_AGENT_A2A_SEND,
+            json!({ "agent_url": "http://127.0.0.1:9999", "text": "hi" }),
+        ),
+    ] {
+        let denied = call_tool_err(&router, readonly_tok, id, tool, args).await;
+        assert_eq!(denied["data"]["status"], 403);
+        assert_eq!(denied["data"]["code"], "policy.tool_not_permitted");
+    }
+
+    // Loopback and RFC 1918 private IPs are rejected cleanly by EndpointRuntime's SSRF policy.
+    for (id, url) in [
+        (3, "http://127.0.0.1:9999"),
+        (4, "http://10.0.0.1:8080"),
+        (5, "http://169.254.169.254/latest/meta-data"),
+    ] {
+        let disc_err = call_tool_err(
+            &router,
+            agent_tok,
+            id,
+            TOOL_AGENT_A2A_DISCOVER,
+            json!({ "agent_url": url }),
+        )
+        .await;
+        assert_eq!(
+            disc_err["data"]["status"], 403,
+            "discover error: {disc_err:?}"
+        );
+        assert_eq!(disc_err["data"]["code"], "a2a.ssrf_blocked");
+
+        let send_err = call_tool_err(
+            &router,
+            agent_tok,
+            id + 10,
+            TOOL_AGENT_A2A_SEND,
+            json!({ "agent_url": url, "text": "ping", "return_immediately": true }),
+        )
+        .await;
+        assert_eq!(send_err["data"]["status"], 403, "send error: {send_err:?}");
+        assert_eq!(send_err["data"]["code"], "a2a.ssrf_blocked");
+    }
+
+    // Missing both `text` and `data` is rejected with 400 before any outbound network call.
+    let empty_err = call_tool_err(
+        &router,
+        agent_tok,
+        20,
+        TOOL_AGENT_A2A_SEND,
+        json!({ "agent_url": "https://agent.example.com" }),
+    )
+    .await;
+    assert_eq!(empty_err["data"]["status"], 400);
+    assert_eq!(empty_err["data"]["code"], "a2a.empty_message");
 }

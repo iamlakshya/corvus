@@ -1,19 +1,19 @@
 //! Projection and translation helpers for the Google A2A v1.0 gateway:
 //! Agent Card construction, A2A <-> native part translation, and task state derivation.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
-use axum::body::Bytes;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use chrono::Utc;
 use core_model::{
-    AgentDelivery, AgentDeliveryState, AgentMailbox, AgentMessage, AgentMessageKind,
-    AgentMessagePart, AgentTaskId, AgentThreadId,
+    AgentDelivery, AgentDeliveryState, AgentMailbox, AgentMessage, AgentMessageId,
+    AgentMessageKind, AgentMessagePart, AgentTaskId, AgentThreadId,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use crate::auth::AuthContext;
 use crate::dto::{
     A2A_MAILBOX_EXTENSION_URI, A2aAgentCapabilitiesDto, A2aAgentCardDto, A2aAgentExtensionDto,
     A2aAgentInterfaceDto, A2aAgentSkillDto, A2aArtifactDto, A2aMessageDto, A2aPartDto,
@@ -25,7 +25,8 @@ use crate::state::AppState;
 pub(super) const A2A_PROTOCOL_BINDING: &str = "HTTP+JSON";
 pub(super) const A2A_PROTOCOL_VERSION: &str = "1.0";
 pub(super) const A2A_HUB_VERSION: &str = "0.1.0";
-const MAX_INLINE_A2A_BLOB_BYTES: usize = 1024 * 1024;
+pub(super) const MAX_INLINE_A2A_BLOB_BYTES: usize = 1024 * 1024;
+pub(super) const MAX_TOTAL_INLINE_A2A_BYTES: usize = 4 * 1024 * 1024;
 
 pub(super) fn default_modes() -> Vec<String> {
     vec!["text/plain".to_owned(), "application/json".to_owned()]
@@ -152,11 +153,45 @@ pub(super) fn parse_a2a_task_id(raw: &str) -> Result<AgentTaskId, ApiError> {
     ))
 }
 
+enum ValidatedA2aPart {
+    Text {
+        text: String,
+        media_type: Option<String>,
+    },
+    Data {
+        data: Value,
+        media_type: Option<String>,
+    },
+    Raw {
+        bytes: Vec<u8>,
+        filename: Option<String>,
+        media_type: String,
+    },
+    Url {
+        url: String,
+        filename: Option<String>,
+        media_type: Option<String>,
+    },
+}
+
 pub(super) async fn translate_a2a_parts_to_native(
-    state: &AppState,
+    auth: &AuthContext,
     parts: &[A2aPartDto],
 ) -> Result<Vec<AgentMessagePart>, ApiError> {
-    let mut out = Vec::with_capacity(parts.len());
+    if parts.len() > engine::agent_mail::MAX_MESSAGE_PARTS {
+        return Err(ApiError::bad_request(
+            "agent_message.too_many_parts",
+            format!(
+                "A2A message has {} parts, exceeding maximum of {}",
+                parts.len(),
+                engine::agent_mail::MAX_MESSAGE_PARTS
+            ),
+        ));
+    }
+
+    // Validate every part and decode all base64 payloads before writing any bytes to CAS
+    // so a malformed later part never leaves orphaned blobs behind.
+    let mut validated = Vec::with_capacity(parts.len());
     for part in parts {
         let variant_count = usize::from(part.text.is_some())
             + usize::from(part.data.is_some())
@@ -170,12 +205,12 @@ pub(super) async fn translate_a2a_parts_to_native(
         }
 
         if let Some(ref text) = part.text {
-            out.push(AgentMessagePart::Text {
+            validated.push(ValidatedA2aPart::Text {
                 text: text.clone(),
                 media_type: part.media_type.clone(),
             });
         } else if let Some(ref data) = part.data {
-            out.push(AgentMessagePart::Data {
+            validated.push(ValidatedA2aPart::Data {
                 data: data.clone(),
                 media_type: part.media_type.clone(),
             });
@@ -186,33 +221,70 @@ pub(super) async fn translate_a2a_parts_to_native(
                     format!("invalid base64 payload in A2A raw part: {err}"),
                 )
             })?;
-            let meta = state
-                .engine
-                .storage()
-                .blobs
-                .put_bytes(Bytes::from(decoded))
-                .await?;
-            out.push(AgentMessagePart::BlobRef {
-                blob_sha256: meta.sha256,
+            validated.push(ValidatedA2aPart::Raw {
+                bytes: decoded,
                 filename: part.filename.clone(),
                 media_type: part
                     .media_type
                     .clone()
                     .unwrap_or_else(|| "application/octet-stream".to_owned()),
-                size_bytes: meta.size_bytes,
             });
         } else if let Some(ref url) = part.url {
-            out.push(AgentMessagePart::Url {
+            validated.push(ValidatedA2aPart::Url {
                 url: url.clone(),
                 filename: part.filename.clone(),
                 media_type: part.media_type.clone(),
             });
         }
     }
+
+    let mut out = Vec::with_capacity(validated.len());
+    for part in validated {
+        match part {
+            ValidatedA2aPart::Text { text, media_type } => {
+                out.push(AgentMessagePart::Text { text, media_type });
+            }
+            ValidatedA2aPart::Data { data, media_type } => {
+                out.push(AgentMessagePart::Data { data, media_type });
+            }
+            ValidatedA2aPart::Raw {
+                bytes,
+                filename,
+                media_type,
+            } => {
+                let record = auth
+                    .workspace
+                    .agent_mail()
+                    .put_agent_blob(&bytes, &media_type)
+                    .await?;
+                out.push(AgentMessagePart::BlobRef {
+                    blob_sha256: record.blob_sha256,
+                    filename,
+                    media_type: record.media_type,
+                    size_bytes: record.size_bytes,
+                });
+            }
+            ValidatedA2aPart::Url {
+                url,
+                filename,
+                media_type,
+            } => {
+                out.push(AgentMessagePart::Url {
+                    url,
+                    filename,
+                    media_type,
+                });
+            }
+        }
+    }
     Ok(out)
 }
 
-async fn translate_native_part_to_a2a(state: &AppState, part: &AgentMessagePart) -> A2aPartDto {
+async fn translate_native_part_to_a2a(
+    state: &AppState,
+    part: &AgentMessagePart,
+    remaining_inline_budget: &mut usize,
+) -> A2aPartDto {
     match part {
         AgentMessagePart::Text { text, media_type } => A2aPartDto {
             text: Some(text.clone()),
@@ -240,24 +312,62 @@ async fn translate_native_part_to_a2a(state: &AppState, part: &AgentMessagePart)
             media_type,
             size_bytes,
         } => {
+            // P0-1: Strictly consult the isolated `agent_blobs` registry and NEVER trust
+            // caller-supplied `BlobRef.size_bytes` or read human-plane blobs from shared CAS.
+            let agent_blob = state
+                .engine
+                .storage()
+                .agent_mail
+                .get_agent_blob(blob_sha256, None)
+                .await
+                .ok()
+                .flatten();
+
+            let Some(record) = agent_blob else {
+                let blob_meta = json!({
+                    "blob_sha256": blob_sha256,
+                    "size_bytes": size_bytes,
+                });
+                return A2aPartDto {
+                    data: Some(blob_meta),
+                    filename: filename.clone(),
+                    media_type: Some(media_type.clone()),
+                    ..A2aPartDto::default()
+                };
+            };
+
+            let authoritative_size = record.size_bytes;
             let blob_meta = json!({
                 "blob_sha256": blob_sha256,
-                "size_bytes": size_bytes,
+                "size_bytes": authoritative_size,
             });
-            let inline_raw =
-                if usize::try_from(*size_bytes).is_ok_and(|n| n <= MAX_INLINE_A2A_BLOB_BYTES) {
-                    state
-                        .engine
-                        .storage()
-                        .blobs
-                        .get_bytes(blob_sha256)
-                        .await
-                        .ok()
-                        .flatten()
-                        .map(|bytes| STANDARD.encode(bytes))
-                } else {
-                    None
-                };
+            let within_limits = usize::try_from(authoritative_size)
+                .is_ok_and(|n| n <= MAX_INLINE_A2A_BLOB_BYTES && n <= *remaining_inline_budget);
+
+            let inline_raw = if within_limits {
+                match state
+                    .engine
+                    .storage()
+                    .blobs
+                    .get_bytes(blob_sha256)
+                    .await
+                    .ok()
+                    .flatten()
+                {
+                    Some(bytes)
+                        if bytes.len() <= MAX_INLINE_A2A_BLOB_BYTES
+                            && bytes.len() <= *remaining_inline_budget =>
+                    {
+                        *remaining_inline_budget =
+                            remaining_inline_budget.saturating_sub(bytes.len());
+                        Some(STANDARD.encode(bytes))
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+
             if let Some(raw) = inline_raw {
                 A2aPartDto {
                     raw: Some(raw),
@@ -305,13 +415,140 @@ pub(super) fn is_task_canceled(messages: &[AgentMessage]) -> bool {
     })
 }
 
+pub(super) fn is_terminal_a2a_state(state: &str) -> bool {
+    matches!(
+        state,
+        "TASK_STATE_COMPLETED" | "TASK_STATE_FAILED" | "TASK_STATE_CANCELED"
+    )
+}
+
+pub(super) fn parse_a2a_task_status_filter(raw: &str) -> Result<&'static str, ApiError> {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "TASK_STATE_SUBMITTED" | "SUBMITTED" => Ok("TASK_STATE_SUBMITTED"),
+        "TASK_STATE_WORKING" | "WORKING" => Ok("TASK_STATE_WORKING"),
+        "TASK_STATE_COMPLETED" | "COMPLETED" => Ok("TASK_STATE_COMPLETED"),
+        "TASK_STATE_FAILED" | "FAILED" => Ok("TASK_STATE_FAILED"),
+        "TASK_STATE_CANCELED" | "CANCELED" | "CANCELLED" => Ok("TASK_STATE_CANCELED"),
+        "TASK_STATE_INPUT_REQUIRED" | "INPUT_REQUIRED" => Ok("TASK_STATE_INPUT_REQUIRED"),
+        "TASK_STATE_REJECTED" | "REJECTED" => Ok("TASK_STATE_REJECTED"),
+        other => Err(ApiError::bad_request(
+            "a2a.invalid_task_status",
+            format!(
+                "unknown A2A task status '{other}'; expected one of TASK_STATE_SUBMITTED, TASK_STATE_WORKING, TASK_STATE_COMPLETED, TASK_STATE_FAILED, TASK_STATE_CANCELED"
+            ),
+        )),
+    }
+}
+
 pub(super) async fn project_a2a_task(
     state: &AppState,
     target: &AgentMailbox,
     task_id: AgentTaskId,
     messages: &[AgentMessage],
     deliveries: &[AgentDelivery],
+    include_history_and_artifacts: bool,
 ) -> A2aTaskDto {
+    let mut inline_budget = MAX_TOTAL_INLINE_A2A_BYTES;
+    project_a2a_task_with_budget(
+        state,
+        target,
+        task_id,
+        messages,
+        deliveries,
+        include_history_and_artifacts,
+        &mut inline_budget,
+    )
+    .await
+}
+
+pub(super) async fn project_a2a_task_with_budget(
+    state: &AppState,
+    target: &AgentMailbox,
+    task_id: AgentTaskId,
+    messages: &[AgentMessage],
+    deliveries: &[AgentDelivery],
+    include_history_and_artifacts: bool,
+    inline_budget: &mut usize,
+) -> A2aTaskDto {
+    let (context_id, status) =
+        project_a2a_task_status(target, messages, deliveries, include_history_and_artifacts);
+
+    let mut history = Vec::new();
+    let mut artifacts = Vec::new();
+    if include_history_and_artifacts {
+        history.reserve(messages.len());
+        for msg in messages {
+            let mut parts = Vec::with_capacity(msg.parts.len());
+            for p in &msg.parts {
+                parts.push(translate_native_part_to_a2a(state, p, inline_budget).await);
+            }
+            let role = if msg.sender_mailbox_id == target.id {
+                "ROLE_AGENT".to_owned()
+            } else {
+                msg.metadata
+                    .get("a2a_role")
+                    .and_then(Value::as_str)
+                    .unwrap_or("ROLE_USER")
+                    .to_owned()
+            };
+            let metadata = match &msg.metadata {
+                Value::Object(obj) if !obj.is_empty() => Some(msg.metadata.clone()),
+                _ => None,
+            };
+            if (msg.kind == AgentMessageKind::Artifact || msg.kind == AgentMessageKind::Response)
+                && msg.sender_mailbox_id == target.id
+            {
+                artifacts.push(A2aArtifactDto {
+                    artifact_id: msg.id.to_string(),
+                    name: msg.subject.clone(),
+                    description: None,
+                    parts: parts.clone(),
+                    metadata: metadata.clone(),
+                });
+            }
+            history.push(A2aMessageDto {
+                message_id: Some(msg.id.to_string()),
+                role,
+                parts,
+                context_id: Some(msg.thread_id.to_string()),
+                task_id: Some(task_id.to_string()),
+                metadata,
+            });
+        }
+    }
+
+    let extension_meta = if include_history_and_artifacts {
+        let delivery_ids: Vec<String> = deliveries.iter().map(|d| d.id.to_string()).collect();
+        json!({
+            "target_handle": target.handle,
+            "target_mailbox_id": target.id.to_string(),
+            "delivery_ids": delivery_ids,
+        })
+    } else {
+        json!({
+            "target_handle": target.handle,
+            "target_mailbox_id": target.id.to_string(),
+        })
+    };
+
+    A2aTaskDto {
+        id: task_id.to_string(),
+        context_id,
+        status,
+        history,
+        artifacts,
+        metadata: Some(json!({
+            A2A_MAILBOX_EXTENSION_URI: extension_meta,
+        })),
+    }
+}
+
+pub(super) fn project_a2a_task_status(
+    target: &AgentMailbox,
+    messages: &[AgentMessage],
+    deliveries: &[AgentDelivery],
+    include_status_message: bool,
+) -> (String, A2aTaskStatusDto) {
     let context_id = messages.first().map_or_else(
         || AgentThreadId::new_v7().to_string(),
         |m| m.thread_id.to_string(),
@@ -322,49 +559,7 @@ pub(super) async fn project_a2a_task(
         .filter(|d| d.recipient_mailbox_id == target.id)
         .collect();
 
-    let (state_str, status_msg) = derive_a2a_task_state(target, messages, &target_deliveries);
-
-    let mut history = Vec::with_capacity(messages.len());
-    let mut artifacts = Vec::new();
-    for msg in messages {
-        let mut parts = Vec::with_capacity(msg.parts.len());
-        for p in &msg.parts {
-            parts.push(translate_native_part_to_a2a(state, p).await);
-        }
-        let role = if msg.sender_mailbox_id == target.id {
-            "ROLE_AGENT".to_owned()
-        } else {
-            msg.metadata
-                .get("a2a_role")
-                .and_then(Value::as_str)
-                .unwrap_or("ROLE_USER")
-                .to_owned()
-        };
-        let metadata = match &msg.metadata {
-            Value::Object(obj) if !obj.is_empty() => Some(msg.metadata.clone()),
-            _ => None,
-        };
-        if msg.kind == AgentMessageKind::Artifact
-            || (msg.kind == AgentMessageKind::Response && msg.sender_mailbox_id == target.id)
-        {
-            artifacts.push(A2aArtifactDto {
-                artifact_id: msg.id.to_string(),
-                name: msg.subject.clone(),
-                description: None,
-                parts: parts.clone(),
-                metadata: metadata.clone(),
-            });
-        }
-        history.push(A2aMessageDto {
-            message_id: Some(msg.id.to_string()),
-            role,
-            parts,
-            context_id: Some(msg.thread_id.to_string()),
-            task_id: Some(task_id.to_string()),
-            metadata,
-        });
-    }
-
+    let (state_str, raw_status_msg) = derive_a2a_task_state(target, messages, &target_deliveries);
     let latest_ts = messages
         .iter()
         .map(|m| m.created_at)
@@ -372,26 +567,16 @@ pub(super) async fn project_a2a_task(
         .max()
         .unwrap_or_else(Utc::now);
 
-    let delivery_ids: Vec<String> = deliveries.iter().map(|d| d.id.to_string()).collect();
-
-    A2aTaskDto {
-        id: task_id.to_string(),
-        context_id,
-        status: A2aTaskStatusDto {
-            state: state_str.to_owned(),
-            message: status_msg,
-            timestamp: Some(latest_ts),
+    let status = A2aTaskStatusDto {
+        state: state_str.to_owned(),
+        message: if include_status_message {
+            raw_status_msg
+        } else {
+            None
         },
-        history,
-        artifacts,
-        metadata: Some(json!({
-            A2A_MAILBOX_EXTENSION_URI: {
-                "target_handle": target.handle,
-                "target_mailbox_id": target.id.to_string(),
-                "delivery_ids": delivery_ids,
-            }
-        })),
-    }
+        timestamp: Some(latest_ts),
+    };
+    (context_id, status)
 }
 
 pub(super) fn derive_a2a_task_state(
@@ -402,7 +587,29 @@ pub(super) fn derive_a2a_task_state(
     if is_task_canceled(messages) {
         return ("TASK_STATE_CANCELED", None);
     }
-    if let Some(nacked) = target_deliveries
+
+    // P1-8: Derive multi-turn state strictly from the latest non-system inbound turn so
+    // sending a follow-up A2aTask/Request transitions cleanly back to Submitted/Working
+    // instead of remaining stuck on a previous turn's Response, Acked, or Nacked state.
+    let latest_turn_start = messages
+        .iter()
+        .rposition(|m| {
+            m.sender_mailbox_id != target.id
+                && matches!(
+                    m.kind,
+                    AgentMessageKind::A2aTask | AgentMessageKind::Request
+                )
+        })
+        .unwrap_or(0);
+    let turn_messages = &messages[latest_turn_start..];
+    let turn_msg_ids: HashSet<AgentMessageId> = turn_messages.iter().map(|m| m.id).collect();
+    let turn_target_deliveries: Vec<&AgentDelivery> = target_deliveries
+        .iter()
+        .copied()
+        .filter(|d| turn_msg_ids.contains(&d.message_id))
+        .collect();
+
+    if let Some(nacked) = turn_target_deliveries
         .iter()
         .find(|d| d.state == AgentDeliveryState::Nacked)
     {
@@ -421,31 +628,36 @@ pub(super) fn derive_a2a_task_state(
         return ("TASK_STATE_FAILED", status_msg);
     }
 
-    let has_response = messages.iter().any(|m| {
-        m.kind == AgentMessageKind::Response
-            || (m.sender_mailbox_id == target.id && m.kind == AgentMessageKind::Artifact)
+    // Require `m.sender_mailbox_id == target.id` for both Response and Artifact so
+    // callers cannot forge task completion from the sender side.
+    let has_target_completion = turn_messages.iter().any(|m| {
+        m.sender_mailbox_id == target.id
+            && matches!(
+                m.kind,
+                AgentMessageKind::Response | AgentMessageKind::Artifact
+            )
     });
-    let has_acked = target_deliveries
+    let has_acked = turn_target_deliveries
         .iter()
         .any(|d| d.state == AgentDeliveryState::Acked);
-    if has_response || has_acked {
+    if has_target_completion || has_acked {
         return ("TASK_STATE_COMPLETED", None);
     }
 
-    if target_deliveries
-        .iter()
-        .all(|d| d.state == AgentDeliveryState::Expired)
-        && !target_deliveries.is_empty()
+    if !turn_target_deliveries.is_empty()
+        && turn_target_deliveries
+            .iter()
+            .all(|d| d.state == AgentDeliveryState::Expired)
     {
         return ("TASK_STATE_FAILED", None);
     }
 
-    let is_working = target_deliveries.iter().any(|d| {
+    let is_working = turn_target_deliveries.iter().any(|d| {
         matches!(
             d.state,
             AgentDeliveryState::Delivered | AgentDeliveryState::Read
         )
-    }) || messages
+    }) || turn_messages
         .iter()
         .any(|m| m.sender_mailbox_id == target.id && m.kind == AgentMessageKind::Status);
     if is_working {
@@ -646,6 +858,108 @@ mod tests {
         assert_eq!(
             derive_a2a_task_state(&target, &[req, cancel], &[&d_acked]).0,
             "TASK_STATE_CANCELED"
+        );
+    }
+
+    #[test]
+    fn derive_a2a_task_state_blocks_sender_response_forgery_and_tracks_multi_turn() {
+        let sender = sample_mailbox("coder-1");
+        let target = sample_mailbox("reviewer-1");
+        let tid = AgentThreadId::new_v7();
+        let task_id = AgentTaskId::new_v7();
+
+        let turn1_req = sample_message(
+            &sender,
+            &target,
+            tid,
+            task_id,
+            AgentMessageKind::A2aTask,
+            json!({}),
+        );
+        let turn1_queued = sample_delivery(&turn1_req, target.id, AgentDeliveryState::Queued, None);
+
+        // Sender-side Response forgery MUST NOT mark the task completed.
+        let forged_resp = sample_message(
+            &sender,
+            &target,
+            tid,
+            task_id,
+            AgentMessageKind::Response,
+            json!({}),
+        );
+        assert_eq!(
+            derive_a2a_task_state(&target, &[turn1_req.clone(), forged_resp], &[&turn1_queued],).0,
+            "TASK_STATE_SUBMITTED"
+        );
+
+        // Target's own Response completes Turn 1.
+        let turn1_resp = sample_message(
+            &target,
+            &sender,
+            tid,
+            task_id,
+            AgentMessageKind::Response,
+            json!({}),
+        );
+        let turn1_acked = sample_delivery(&turn1_req, target.id, AgentDeliveryState::Acked, None);
+        assert_eq!(
+            derive_a2a_task_state(
+                &target,
+                &[turn1_req.clone(), turn1_resp.clone()],
+                &[&turn1_acked],
+            )
+            .0,
+            "TASK_STATE_COMPLETED"
+        );
+
+        // Follow-up Turn 2 inbound A2aTask transitions back to SUBMITTED -> WORKING -> COMPLETED.
+        let turn2_req = sample_message(
+            &sender,
+            &target,
+            tid,
+            task_id,
+            AgentMessageKind::A2aTask,
+            json!({}),
+        );
+        let turn2_queued = sample_delivery(&turn2_req, target.id, AgentDeliveryState::Queued, None);
+        assert_eq!(
+            derive_a2a_task_state(
+                &target,
+                &[turn1_req.clone(), turn1_resp.clone(), turn2_req.clone()],
+                &[&turn1_acked, &turn2_queued],
+            )
+            .0,
+            "TASK_STATE_SUBMITTED"
+        );
+
+        let turn2_delivered =
+            sample_delivery(&turn2_req, target.id, AgentDeliveryState::Delivered, None);
+        assert_eq!(
+            derive_a2a_task_state(
+                &target,
+                &[turn1_req.clone(), turn1_resp.clone(), turn2_req.clone()],
+                &[&turn1_acked, &turn2_delivered],
+            )
+            .0,
+            "TASK_STATE_WORKING"
+        );
+
+        let turn2_resp = sample_message(
+            &target,
+            &sender,
+            tid,
+            task_id,
+            AgentMessageKind::Response,
+            json!({}),
+        );
+        assert_eq!(
+            derive_a2a_task_state(
+                &target,
+                &[turn1_req, turn1_resp, turn2_req, turn2_resp],
+                &[&turn1_acked, &turn2_delivered],
+            )
+            .0,
+            "TASK_STATE_COMPLETED"
         );
     }
 

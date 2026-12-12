@@ -47,7 +47,7 @@ pub(crate) async fn event_visible_to_subscriber(
     event_visible_to_human_scope(state, event, &subscriber.scope).await
 }
 
-async fn agent_mail_event_visible(
+pub(crate) async fn agent_mail_event_visible(
     state: &AppState,
     event: &OutboxEvent,
     principal_id: PrincipalId,

@@ -80,7 +80,10 @@ impl std::fmt::Debug for EventStreamQuery {
 }
 
 /// Strictly parses an optional `Last-Event-ID` header, rejecting malformed values with `400`.
-fn parse_last_event_id(headers: &HeaderMap, fallback: Option<u64>) -> Result<u64, ApiError> {
+pub(crate) fn parse_last_event_id(
+    headers: &HeaderMap,
+    fallback: Option<u64>,
+) -> Result<u64, ApiError> {
     let Some(raw_val) = headers.get("last-event-id") else {
         return Ok(fallback.unwrap_or(0));
     };
@@ -228,7 +231,7 @@ async fn replay_sse_batch(
     true
 }
 
-async fn send_sse_event(
+pub(crate) async fn send_sse_event(
     tx: &mpsc::Sender<Result<SseEvent, Infallible>>,
     event: &OutboxEvent,
 ) -> bool {

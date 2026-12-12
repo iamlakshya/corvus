@@ -113,6 +113,9 @@ pub struct AppState {
     /// Outbound HTTP transport used when connecting or refreshing Gmail accounts.
     /// Defaults to [`HttpTransport::RuntimeSsrf`].
     pub gmail_http_transport: HttpTransport,
+    /// Optional outbound HTTP client override for A2A v1.0 discovery and send routes.
+    /// Defaults to `None` (uses `engine.runtime().http_client()` SSRF-safe client).
+    pub a2a_outbound_http: Option<reqwest::Client>,
 }
 
 impl AppState {
@@ -139,6 +142,7 @@ impl AppState {
             config,
             started_at: Utc::now(),
             gmail_http_transport: HttpTransport::RuntimeSsrf,
+            a2a_outbound_http: None,
         }
     }
 
@@ -147,6 +151,14 @@ impl AppState {
     #[must_use]
     pub fn with_gmail_http_transport(mut self, transport: HttpTransport) -> Self {
         self.gmail_http_transport = transport;
+        self
+    }
+
+    /// Overrides the outbound HTTP client used for A2A v1.0 discovery and send routes
+    /// (intended for loopback E2E integration tests).
+    #[must_use]
+    pub fn with_a2a_outbound_http(mut self, client: reqwest::Client) -> Self {
+        self.a2a_outbound_http = Some(client);
         self
     }
 

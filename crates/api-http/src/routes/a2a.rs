@@ -3,34 +3,54 @@
 use std::collections::HashSet;
 
 use axum::Json;
-use axum::extract::{Path, State};
-use chrono::Utc;
+use axum::extract::{Path, Query, State};
 use core_model::{
-    AgentDelivery, AgentDeliveryId, AgentDeliveryState, AgentMailbox, AgentMailboxId,
-    AgentMailboxStatus, AgentMessage, AgentMessageId, AgentMessageKind, AgentMessagePart,
-    AgentMessagePriority, AgentRuntimeKind, AgentTaskId, AgentThreadId, EventSeqId, PermissionSet,
-    PolicyLayerKind, SenderContextSnapshot,
+    AgentDelivery, AgentMailbox, AgentMailboxId, AgentMailboxStatus, AgentMessage,
+    AgentMessageKind, AgentMessagePriority, AgentRuntimeKind, AgentTaskId, AgentThreadId,
+    CorvusError, PermissionSet, PolicyLayerKind,
 };
+use engine::agent_mail::normalize_handle;
 use engine::{EnableMailboxInput, SendAgentMessageInput};
-use serde_json::{Map, Value, json};
-use storage_core::{AgentMailboxFilter, NewOutboxEvent};
+use serde::Deserialize;
+use serde_json::{Map, Value};
+use storage_core::{AgentInboxFilter, AgentMailboxFilter};
+use utoipa::IntoParams;
 
 use super::a2a_projection::{
-    A2A_HUB_VERSION, A2A_PROTOCOL_BINDING, A2A_PROTOCOL_VERSION, default_modes,
-    default_security_schemes, is_task_canceled, parse_a2a_task_id, project_a2a_task,
+    A2A_HUB_VERSION, A2A_PROTOCOL_BINDING, A2A_PROTOCOL_VERSION, MAX_TOTAL_INLINE_A2A_BYTES,
+    default_modes, default_security_schemes, is_task_canceled, parse_a2a_task_id,
+    parse_a2a_task_status_filter, project_a2a_task, project_a2a_task_with_budget,
     project_mailbox_agent_card, translate_a2a_parts_to_native,
 };
 use crate::auth::AuthContext;
 use crate::dto::{
     A2A_MAILBOX_EXTENSION_URI, A2aAgentCapabilitiesDto, A2aAgentCardDto, A2aAgentExtensionDto,
-    A2aAgentInterfaceDto, A2aAgentSkillDto, A2aSendMessageRequest, A2aTaskDto,
+    A2aAgentInterfaceDto, A2aAgentSkillDto, A2aListTasksResponse, A2aSendMessageRequest,
+    A2aTaskDto,
 };
 use crate::problem::{ApiError, parse_id};
 use crate::state::AppState;
 
-const A2A_TASK_MESSAGE_LIMIT: u32 = 200;
+pub(super) const A2A_TASK_MESSAGE_LIMIT: u32 = 200;
+const A2A_LIST_TASKS_DEFAULT_PAGE_SIZE: u32 = 50;
+const A2A_LIST_TASKS_MAX_PAGE_SIZE: u32 = 200;
+const A2A_LIST_TASKS_SCAN_LIMIT: u32 = 1_000;
 const CANCEL_PERMS: PermissionSet =
     PermissionSet::AGENT_MAIL_SEND.union(PermissionSet::AGENT_MAIL_MANAGE);
+
+/// Query parameters for A2A v1.0 `ListTasks` (`GET /a2a/agents/{handle}/tasks`).
+#[derive(Debug, Default, Deserialize, IntoParams)]
+pub struct ListA2aTasksQuery {
+    /// Optional context/thread ID filter (`ath_...` or custom `contextId`).
+    #[serde(default, alias = "contextId")]
+    pub context_id: Option<String>,
+    /// Optional A2A task status filter (e.g. `TASK_STATE_SUBMITTED`, `TASK_STATE_COMPLETED`).
+    #[serde(default)]
+    pub status: Option<String>,
+    /// Maximum number of tasks to return (default 50, clamped to `1..=200`).
+    #[serde(default, alias = "pageSize")]
+    pub page_size: Option<u32>,
+}
 
 /// Unauthenticated A2A v1.0 discovery card for the Corvus Agent Mail Hub (`GET /.well-known/agent-card.json`).
 #[utoipa::path(
@@ -128,6 +148,17 @@ pub async fn send_a2a_message(
     Path(handle): Path<String>,
     Json(req): Json<A2aSendMessageRequest>,
 ) -> Result<Json<A2aTaskDto>, ApiError> {
+    let (_target, _task_id, task, _threads) =
+        ingest_a2a_message(&auth, &state, &handle, req).await?;
+    Ok(Json(task))
+}
+
+pub(super) async fn ingest_a2a_message(
+    auth: &AuthContext,
+    state: &AppState,
+    handle: &str,
+    req: A2aSendMessageRequest,
+) -> Result<(AgentMailbox, AgentTaskId, A2aTaskDto, HashSet<String>), ApiError> {
     auth.require_workspace_capability(PermissionSet::AGENT_MAIL_SEND)?;
 
     if req.message.parts.is_empty() {
@@ -136,13 +167,58 @@ pub async fn send_a2a_message(
             "A2A message must contain at least one content part",
         ));
     }
+    if req.message.parts.len() > engine::agent_mail::MAX_MESSAGE_PARTS {
+        return Err(ApiError::bad_request(
+            "agent_message.too_many_parts",
+            format!(
+                "A2A message has {} parts, exceeding maximum of {}",
+                req.message.parts.len(),
+                engine::agent_mail::MAX_MESSAGE_PARTS
+            ),
+        ));
+    }
 
-    let sender_mailbox_id = resolve_a2a_sender_mailbox(&auth, &state, &req).await?;
-    let parts = translate_a2a_parts_to_native(&state, &req.message.parts).await?;
-    let task_id = match req.message.task_id.as_deref().map(str::trim) {
-        Some(raw) if !raw.is_empty() => parse_a2a_task_id(raw)?,
-        _ => AgentTaskId::new_v7(),
+    let explicit_task_id = match req.message.task_id.as_deref().map(str::trim) {
+        Some(raw) if !raw.is_empty() => Some(parse_a2a_task_id(raw)?),
+        _ => None,
     };
+    let task_id = explicit_task_id.unwrap_or_else(AgentTaskId::new_v7);
+
+    // P0-1 / P0-3: Resolve & authorize target mailbox, existing task & thread participation,
+    // part count, and sender mailbox ownership BEFORE persisting any A2A `raw` part bytes to
+    // blob CAS or auto-creating remote mailboxes.
+    let target = load_mailbox_by_handle(state, handle).await?;
+    if target.status == AgentMailboxStatus::Archived {
+        return Err(ApiError::from(CorvusError::Gone {
+            code: "agent_mailbox.archived".to_owned(),
+            detail: format!(
+                "agent mailbox '{}' ({}) is permanently archived",
+                target.handle, target.id
+            ),
+        }));
+    }
+
+    if let Some(existing_task_id) = explicit_task_id {
+        let probe = state
+            .engine
+            .storage()
+            .agent_mail
+            .list_latest_task_messages(existing_task_id, 1)
+            .await?;
+        if !probe.is_empty() {
+            let _ = auth
+                .workspace
+                .agent_mail()
+                .authorize_task_messages(
+                    existing_task_id,
+                    target.id,
+                    A2A_TASK_MESSAGE_LIMIT,
+                    "agent_mail.message.send",
+                )
+                .await?;
+        }
+    }
+
     let thread_id = req
         .message
         .context_id
@@ -150,6 +226,12 @@ pub async fn send_a2a_message(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .and_then(|s| s.parse::<AgentThreadId>().ok());
+    if let Some(tid) = thread_id {
+        verify_a2a_thread_participant(auth, state, tid).await?;
+    }
+
+    let sender_mailbox_id = resolve_a2a_sender_mailbox(auth, state, &req).await?;
+    let parts = translate_a2a_parts_to_native(auth, &req.message.parts).await?;
 
     let mut metadata_map = Map::new();
     if let Some(Value::Object(obj)) = req.metadata.clone() {
@@ -181,7 +263,7 @@ pub async fn send_a2a_message(
 
     let send_input = SendAgentMessageInput {
         sender_mailbox_id,
-        to: vec![handle.clone()],
+        to: vec![target.handle.clone()],
         cc: Vec::new(),
         channel_id: None,
         channel_slug: None,
@@ -203,22 +285,263 @@ pub async fn send_a2a_message(
     let sent = auth.workspace.agent_mail().send_message(send_input).await?;
     state.flush_outbox_events().await;
 
-    let target = load_mailbox_by_handle(&state, &handle).await?;
     let messages = state
         .engine
         .storage()
         .agent_mail
-        .list_task_messages(task_id, A2A_TASK_MESSAGE_LIMIT)
+        .list_latest_task_messages(task_id, A2A_TASK_MESSAGE_LIMIT)
         .await?;
     let all_messages = if messages.is_empty() {
         vec![sent.message]
     } else {
         messages
     };
-    let deliveries = load_deliveries_for_messages(&state, &all_messages).await?;
+    let all_threads: HashSet<String> = all_messages
+        .iter()
+        .map(|m| m.thread_id.to_string())
+        .collect();
+    let deliveries = load_deliveries_for_messages(state, &all_messages).await?;
 
-    let task = project_a2a_task(&state, &target, task_id, &all_messages, &deliveries).await;
-    Ok(Json(task))
+    // P0-3: Send-only callers without AGENT_MAIL_READ must not receive task history/artifacts.
+    let include_details = auth.has_workspace_capability(PermissionSet::AGENT_MAIL_READ);
+    let task = project_a2a_task(
+        state,
+        &target,
+        task_id,
+        &all_messages,
+        &deliveries,
+        include_details,
+    )
+    .await;
+    Ok((target, task_id, task, all_threads))
+}
+
+/// Lists distinct A2A v1.0 tasks addressed to or involving `{handle}` (`GET /a2a/agents/{handle}/tasks`).
+#[utoipa::path(
+    get,
+    path = "/a2a/agents/{handle}/tasks",
+    tag = "A2A",
+    params(
+        ("handle" = String, Path, description = "Target agent mailbox handle"),
+        ListA2aTasksQuery
+    ),
+    responses(
+        (status = 200, description = "Matching A2A v1.0 tasks", body = A2aListTasksResponse),
+        (status = 400, description = "Invalid task filter", body = crate::problem::ProblemDetails),
+        (status = 401, description = "Unauthorized", body = crate::problem::ProblemDetails),
+        (status = 403, description = "Missing agent_mail:read capability", body = crate::problem::ProblemDetails),
+        (status = 404, description = "Agent mailbox not found", body = crate::problem::ProblemDetails)
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn list_a2a_tasks(
+    auth: AuthContext,
+    State(state): State<AppState>,
+    Path(handle): Path<String>,
+    Query(query): Query<ListA2aTasksQuery>,
+) -> Result<Json<A2aListTasksResponse>, ApiError> {
+    auth.require_workspace_capability(PermissionSet::AGENT_MAIL_READ)?;
+    let target = auth
+        .workspace
+        .agent_mail()
+        .get_mailbox_by_handle(&handle)
+        .await?;
+
+    let status_filter = query
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(parse_a2a_task_status_filter)
+        .transpose()?;
+    let context_filter = query
+        .context_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let page_size = usize::try_from(
+        query
+            .page_size
+            .unwrap_or(A2A_LIST_TASKS_DEFAULT_PAGE_SIZE)
+            .clamp(1, A2A_LIST_TASKS_MAX_PAGE_SIZE),
+    )
+    .unwrap_or(A2A_LIST_TASKS_DEFAULT_PAGE_SIZE as usize);
+
+    let is_admin = auth.has_workspace_capability(PermissionSet::AGENT_MAIL_ADMIN);
+
+    let owned_mailboxes = state
+        .engine
+        .storage()
+        .agent_mail
+        .list_mailboxes(&AgentMailboxFilter {
+            owner_principal_id: Some(auth.principal.id),
+            include_archived: true,
+            limit: 500,
+            ..AgentMailboxFilter::default()
+        })
+        .await?;
+    let owned_ids: HashSet<AgentMailboxId> = owned_mailboxes.iter().map(|m| m.id).collect();
+    if !is_admin && owned_ids.is_empty() {
+        return Ok(Json(A2aListTasksResponse {
+            tasks: Vec::new(),
+            total_size: 0,
+        }));
+    }
+
+    let thread_filter = context_filter
+        .as_deref()
+        .and_then(|s| s.parse::<AgentThreadId>().ok());
+
+    let mut task_ids = Vec::new();
+    let mut seen_tasks = HashSet::new();
+
+    let mut target_inbox_filter = AgentInboxFilter::for_mailbox(target.id);
+    target_inbox_filter.include_expired = true;
+    target_inbox_filter.thread_id = thread_filter;
+    target_inbox_filter.limit = A2A_LIST_TASKS_SCAN_LIMIT;
+    for item in state
+        .engine
+        .storage()
+        .agent_mail
+        .list_inbox(&target_inbox_filter)
+        .await?
+    {
+        if let Some(tid) = item.message.task_id
+            && seen_tasks.insert(tid)
+        {
+            task_ids.push(tid);
+        }
+    }
+
+    // Also include tasks initiated by `target` to any of the caller's owned mailboxes.
+    for &owned_id in &owned_ids {
+        if owned_id == target.id {
+            continue;
+        }
+        let mut owned_filter = AgentInboxFilter::for_mailbox(owned_id);
+        owned_filter.include_expired = true;
+        owned_filter.thread_id = thread_filter;
+        owned_filter.limit = A2A_LIST_TASKS_SCAN_LIMIT;
+        for item in state
+            .engine
+            .storage()
+            .agent_mail
+            .list_inbox(&owned_filter)
+            .await?
+        {
+            if let Some(tid) = item.message.task_id
+                && (item.message.sender_mailbox_id == target.id
+                    || item.message.to_mailbox_ids.contains(&target.id)
+                    || item.message.cc_mailbox_ids.contains(&target.id))
+                && seen_tasks.insert(tid)
+            {
+                task_ids.push(tid);
+            }
+        }
+    }
+
+    // When an explicit thread_id context filter is supplied, also scan thread messages directly.
+    if let Some(tid) = thread_filter {
+        for msg in state
+            .engine
+            .storage()
+            .agent_mail
+            .list_thread_messages(tid, A2A_LIST_TASKS_SCAN_LIMIT)
+            .await?
+        {
+            if let Some(task_id) = msg.task_id
+                && (msg.sender_mailbox_id == target.id
+                    || msg.to_mailbox_ids.contains(&target.id)
+                    || msg.cc_mailbox_ids.contains(&target.id))
+                && seen_tasks.insert(task_id)
+            {
+                task_ids.push(task_id);
+            }
+        }
+    }
+
+    // Pass 1: Lightweight metadata/status projection (no history, artifacts, or CAS blob reads)
+    // to apply filters, sort by latest activity, and truncate to `page_size`.
+    let mut matched = Vec::new();
+    for task_id in task_ids {
+        let messages = state
+            .engine
+            .storage()
+            .agent_mail
+            .list_latest_task_messages(task_id, A2A_TASK_MESSAGE_LIMIT)
+            .await?;
+        if messages.is_empty() {
+            continue;
+        }
+        let deliveries = load_deliveries_for_messages(&state, &messages).await?;
+        let mut participants = collect_task_participants(&messages, &deliveries);
+        if messages.len() as u32 == A2A_TASK_MESSAGE_LIMIT {
+            let earliest = state
+                .engine
+                .storage()
+                .agent_mail
+                .list_task_messages(task_id, 1)
+                .await?;
+            let early_deliveries = load_deliveries_for_messages(&state, &earliest).await?;
+            participants.extend(collect_task_participants(&earliest, &early_deliveries));
+        }
+        if !participants.contains(&target.id) {
+            continue;
+        }
+        if !is_admin && !participants.iter().any(|pid| owned_ids.contains(pid)) {
+            continue;
+        }
+
+        let summary =
+            project_a2a_task(&state, &target, task_id, &messages, &deliveries, false).await;
+        if let Some(ref wanted_ctx) = context_filter {
+            let matches_ctx = summary.context_id == *wanted_ctx
+                || messages.iter().any(|m| {
+                    m.metadata.get("a2a_context_id").and_then(Value::as_str)
+                        == Some(wanted_ctx.as_str())
+                });
+            if !matches_ctx {
+                continue;
+            }
+        }
+        if let Some(wanted_status) = status_filter
+            && summary.status.state != wanted_status
+        {
+            continue;
+        }
+        matched.push((
+            task_id,
+            summary.id,
+            summary.status.timestamp,
+            messages,
+            deliveries,
+        ));
+    }
+
+    matched.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.1.cmp(&a.1)));
+    let total_size = matched.len();
+    matched.truncate(page_size);
+
+    // Pass 2: Project full history and artifacts ONLY for the `<= page_size` returned tasks
+    // using a single shared cumulative inline blob budget across the entire HTTP response.
+    let mut remaining_inline_budget = MAX_TOTAL_INLINE_A2A_BYTES;
+    let mut tasks = Vec::with_capacity(matched.len());
+    for (task_id, _id, _ts, messages, deliveries) in matched {
+        let task = project_a2a_task_with_budget(
+            &state,
+            &target,
+            task_id,
+            &messages,
+            &deliveries,
+            true,
+            &mut remaining_inline_budget,
+        )
+        .await;
+        tasks.push(task);
+    }
+
+    Ok(Json(A2aListTasksResponse { tasks, total_size }))
 }
 
 /// Retrieves the current status, history, and artifacts of an A2A v1.0 task (`GET /a2a/agents/{handle}/tasks/{task_id}`).
@@ -253,8 +576,8 @@ pub async fn get_a2a_task(
     let task_id = parse_a2a_task_id(&raw_task_id)?;
 
     let (messages, deliveries) =
-        load_authorized_task(&auth, &state, &target, task_id, &raw_task_id).await?;
-    let task = project_a2a_task(&state, &target, task_id, &messages, &deliveries).await;
+        load_authorized_task(&auth, &state, &target, task_id, "agent_mail.task.get").await?;
+    let task = project_a2a_task(&state, &target, task_id, &messages, &deliveries, true).await;
     Ok(Json(task))
 }
 
@@ -288,77 +611,48 @@ pub async fn cancel_a2a_task(
             format!("/a2a/agents/{handle}/tasks/{raw_segment}"),
         ));
     };
+    cancel_a2a_task_inner(auth, state, handle, raw_task_id.to_owned()).await
+}
+
+pub(super) async fn cancel_a2a_task_inner(
+    auth: AuthContext,
+    state: AppState,
+    handle: String,
+    raw_task_id: String,
+) -> Result<Json<A2aTaskDto>, ApiError> {
     auth.require_any_workspace_capability(CANCEL_PERMS, PermissionSet::AGENT_MAIL_SEND)?;
     let target = load_mailbox_by_handle(&state, &handle).await?;
-    let task_id = parse_a2a_task_id(raw_task_id)?;
+    let task_id = parse_a2a_task_id(&raw_task_id)?;
 
     let (messages, deliveries) =
-        load_authorized_task(&auth, &state, &target, task_id, raw_task_id).await?;
+        load_authorized_task(&auth, &state, &target, task_id, "agent_mail.task.cancel").await?;
+    let include_details = auth.has_workspace_capability(PermissionSet::AGENT_MAIL_READ);
 
     if is_task_canceled(&messages) {
-        let task = project_a2a_task(&state, &target, task_id, &messages, &deliveries).await;
+        let task = project_a2a_task(
+            &state,
+            &target,
+            task_id,
+            &messages,
+            &deliveries,
+            include_details,
+        )
+        .await;
         return Ok(Json(task));
     }
 
-    let first_msg = messages
-        .first()
-        .ok_or_else(|| ApiError::not_found("agent_task", raw_task_id))?;
-    let thread_id = first_msg.thread_id;
-    let sender_id = resolve_cancel_sender_mailbox(&auth, &state, &messages, &deliveries).await?;
-
-    let eff = state.engine.instance_policy().resolve() & auth.principal.policy.resolve();
-    let cancel_metadata = json!({
-        "a2a_action": "cancel",
-        "a2a_role": "ROLE_USER",
-    });
-    let cancel_parts = vec![AgentMessagePart::Text {
-        text: format!("A2A task '{task_id}' canceled"),
-        media_type: Some("text/plain".to_owned()),
-    }];
-
-    if eff.contains(PermissionSet::AGENT_MAIL_SEND) {
-        let input = SendAgentMessageInput {
-            sender_mailbox_id: sender_id,
-            to: vec![target.handle.clone()],
-            cc: Vec::new(),
-            channel_id: None,
-            channel_slug: None,
-            thread_id: Some(thread_id),
-            in_reply_to: Some(first_msg.id),
-            kind: AgentMessageKind::System,
-            priority: AgentMessagePriority::High,
-            subject: Some("A2A Task Canceled".to_owned()),
-            parts: cancel_parts,
-            task_id: Some(task_id),
-            correlation_id: None,
-            idempotency_key: None,
-            requires_ack: false,
-            ack_deadline_at: None,
-            expires_at: None,
-            metadata: cancel_metadata,
-        };
-        let _ = auth.workspace.agent_mail().send_message(input).await?;
-    } else {
-        insert_managed_cancel_message(
-            &state,
-            sender_id,
-            &target,
-            thread_id,
-            first_msg.id,
-            task_id,
-            cancel_parts,
-            cancel_metadata,
-        )
+    let _ = auth
+        .workspace
+        .agent_mail()
+        .cancel_a2a_task(task_id, target.id, None, None)
         .await?;
-    }
-
     state.flush_outbox_events().await;
 
     let updated_messages = state
         .engine
         .storage()
         .agent_mail
-        .list_task_messages(task_id, A2A_TASK_MESSAGE_LIMIT)
+        .list_latest_task_messages(task_id, A2A_TASK_MESSAGE_LIMIT)
         .await?;
     let updated_deliveries = load_deliveries_for_messages(&state, &updated_messages).await?;
     let task = project_a2a_task(
@@ -367,120 +661,17 @@ pub async fn cancel_a2a_task(
         task_id,
         &updated_messages,
         &updated_deliveries,
+        include_details,
     )
     .await;
     Ok(Json(task))
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn insert_managed_cancel_message(
-    state: &AppState,
-    sender_id: AgentMailboxId,
-    target: &AgentMailbox,
-    thread_id: AgentThreadId,
-    in_reply_to: AgentMessageId,
-    task_id: AgentTaskId,
-    parts: Vec<AgentMessagePart>,
-    metadata: Value,
-) -> Result<(), ApiError> {
-    if target.status == AgentMailboxStatus::Archived {
-        return Err(ApiError::from(core_model::CorvusError::Gone {
-            code: "agent_mailbox.archived".to_owned(),
-            detail: format!(
-                "agent mailbox '{}' ({}) is permanently archived",
-                target.handle, target.id
-            ),
-        }));
-    }
-    let sender = state
-        .engine
-        .storage()
-        .agent_mail
-        .get_mailbox(sender_id)
-        .await?
-        .ok_or_else(|| ApiError::not_found("agent_mailbox", sender_id.to_string()))?;
-    let now = Utc::now();
-    let msg_id = AgentMessageId::new_v7();
-    let cancel_msg = AgentMessage {
-        id: msg_id,
-        thread_id,
-        sender_mailbox_id: sender.id,
-        sender_handle: sender.handle.clone(),
-        sender_context: SenderContextSnapshot::from_mailbox(&sender),
-        channel_id: None,
-        to_mailbox_ids: vec![target.id],
-        cc_mailbox_ids: Vec::new(),
-        kind: AgentMessageKind::System,
-        priority: AgentMessagePriority::High,
-        subject: Some("A2A Task Canceled".to_owned()),
-        parts,
-        in_reply_to: Some(in_reply_to),
-        task_id: Some(task_id),
-        correlation_id: None,
-        idempotency_key: None,
-        requires_ack: false,
-        ack_deadline_at: None,
-        expires_at: None,
-        metadata,
-        created_at: now,
-    };
-    let delivery = AgentDelivery {
-        id: AgentDeliveryId::new_v7(),
-        message_id: msg_id,
-        thread_id,
-        recipient_mailbox_id: target.id,
-        state: AgentDeliveryState::Queued,
-        delivered_at: None,
-        read_at: None,
-        acked_at: None,
-        nack_reason: None,
-        expires_at: None,
-        created_at: now,
-        updated_at: now,
-    };
-    state
-        .engine
-        .storage()
-        .agent_mail
-        .insert_message_with_deliveries(&cancel_msg, &[delivery])
-        .await?;
-    let event = NewOutboxEvent {
-        id: EventSeqId::new_v7(),
-        event_type: "agent_mail.message.sent".to_owned(),
-        schema_version: "v1".to_owned(),
-        account_id: None,
-        resource_kind: "agent_message".to_owned(),
-        resource_id: msg_id.to_string(),
-        payload_json: json!({
-            "message_id": msg_id,
-            "sender_mailbox_id": sender.id,
-            "recipient_mailbox_ids": [target.id],
-            "thread_id": thread_id,
-            "kind": AgentMessageKind::System,
-            "priority": AgentMessagePriority::High,
-            "a2a_action": "cancel",
-        }),
-        occurred_at: now,
-    };
-    let _ = state.engine.storage().outbox.append_event(&event).await?;
-    Ok(())
 }
 
 async fn load_mailbox_by_handle(
     state: &AppState,
     raw_handle: &str,
 ) -> Result<AgentMailbox, ApiError> {
-    let normalized = raw_handle
-        .trim()
-        .strip_prefix('@')
-        .unwrap_or(raw_handle.trim())
-        .to_ascii_lowercase();
-    if normalized.is_empty() {
-        return Err(ApiError::bad_request(
-            "agent_mailbox.invalid_handle",
-            "agent mailbox handle must not be empty",
-        ));
-    }
+    let normalized = normalize_handle(raw_handle)?;
     state
         .engine
         .storage()
@@ -505,6 +696,7 @@ async fn resolve_a2a_sender_mailbox(
                 .as_ref()
                 .and_then(|m| m.get(A2A_MAILBOX_EXTENSION_URI))
         });
+    let is_admin = auth.has_workspace_capability(PermissionSet::AGENT_MAIL_ADMIN);
 
     if let Some(raw_id) = ext
         .and_then(|v| v.get("sender_mailbox_id"))
@@ -512,7 +704,35 @@ async fn resolve_a2a_sender_mailbox(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        return parse_id::<AgentMailboxId>(raw_id);
+        let sender_id: AgentMailboxId = parse_id(raw_id)?;
+        let sender = state
+            .engine
+            .storage()
+            .agent_mail
+            .get_mailbox(sender_id)
+            .await?
+            .ok_or_else(|| ApiError::not_found("agent_mailbox", raw_id))?;
+        if sender.owner_principal_id != auth.principal.id && !is_admin {
+            return Err(ApiError::forbidden(
+                "policy.agent_mailbox_not_owned",
+                format!(
+                    "principal '{}' does not own agent mailbox '{}' ({})",
+                    auth.principal.id, sender.handle, sender.id
+                ),
+                Some(PolicyLayerKind::Principal),
+                Some("agent_mail:admin".to_owned()),
+            ));
+        }
+        if sender.status == AgentMailboxStatus::Archived {
+            return Err(ApiError::from(CorvusError::Gone {
+                code: "agent_mailbox.archived".to_owned(),
+                detail: format!(
+                    "agent mailbox '{}' ({}) is permanently archived",
+                    sender.handle, sender.id
+                ),
+            }));
+        }
+        return Ok(sender.id);
     }
 
     if let Some(raw_handle) = ext
@@ -521,20 +741,24 @@ async fn resolve_a2a_sender_mailbox(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let normalized = raw_handle
-            .strip_prefix('@')
-            .unwrap_or(raw_handle)
-            .to_ascii_lowercase();
-        let eff = state.engine.instance_policy().resolve() & auth.principal.policy.resolve();
+        let normalized = normalize_handle(raw_handle)?;
         if let Some(existing) = state
             .engine
             .storage()
             .agent_mail
             .get_mailbox_by_handle(&normalized)
             .await?
-            && (existing.owner_principal_id == auth.principal.id
-                || eff.contains(PermissionSet::AGENT_MAIL_ADMIN))
+            && (existing.owner_principal_id == auth.principal.id || is_admin)
         {
+            if existing.status == AgentMailboxStatus::Archived {
+                return Err(ApiError::from(CorvusError::Gone {
+                    code: "agent_mailbox.archived".to_owned(),
+                    detail: format!(
+                        "agent mailbox '{}' ({}) is permanently archived",
+                        existing.handle, existing.id
+                    ),
+                }));
+            }
             return Ok(existing.id);
         }
         let created = auth
@@ -574,7 +798,7 @@ async fn resolve_a2a_sender_mailbox(
     ))
 }
 
-async fn load_deliveries_for_messages(
+pub(super) async fn load_deliveries_for_messages(
     state: &AppState,
     messages: &[AgentMessage],
 ) -> Result<Vec<AgentDelivery>, ApiError> {
@@ -591,110 +815,68 @@ async fn load_deliveries_for_messages(
     Ok(all)
 }
 
-async fn load_authorized_task(
-    auth: &AuthContext,
-    state: &AppState,
-    target: &AgentMailbox,
-    task_id: AgentTaskId,
-    raw_task_id: &str,
-) -> Result<(Vec<AgentMessage>, Vec<AgentDelivery>), ApiError> {
-    let messages = state
-        .engine
-        .storage()
-        .agent_mail
-        .list_task_messages(task_id, A2A_TASK_MESSAGE_LIMIT)
-        .await?;
-    if messages.is_empty() {
-        return Err(ApiError::not_found("agent_task", raw_task_id));
-    }
-    let deliveries = load_deliveries_for_messages(state, &messages).await?;
-
+fn collect_task_participants(
+    messages: &[AgentMessage],
+    deliveries: &[AgentDelivery],
+) -> HashSet<AgentMailboxId> {
     let mut participants = HashSet::new();
-    for msg in &messages {
+    for msg in messages {
         participants.insert(msg.sender_mailbox_id);
         participants.extend(msg.to_mailbox_ids.iter().copied());
         participants.extend(msg.cc_mailbox_ids.iter().copied());
     }
-    for d in &deliveries {
+    for d in deliveries {
         participants.insert(d.recipient_mailbox_id);
     }
-    if !participants.contains(&target.id) {
-        return Err(ApiError::not_found("agent_task", raw_task_id));
-    }
-
-    let eff = state.engine.instance_policy().resolve() & auth.principal.policy.resolve();
-    if !eff.contains(PermissionSet::AGENT_MAIL_ADMIN) {
-        let mut authorized = false;
-        for &pid in &participants {
-            if let Ok(Some(mbx)) = state.engine.storage().agent_mail.get_mailbox(pid).await
-                && mbx.owner_principal_id == auth.principal.id
-            {
-                authorized = true;
-                break;
-            }
-        }
-        if !authorized {
-            return Err(ApiError::forbidden(
-                "policy.agent_task_not_participant",
-                format!("caller does not own a participating mailbox in A2A task '{task_id}'"),
-                Some(PolicyLayerKind::Principal),
-                Some("agent_mail:admin".to_owned()),
-            ));
-        }
-    }
-
-    Ok((messages, deliveries))
+    participants
 }
 
-async fn resolve_cancel_sender_mailbox(
+async fn verify_a2a_thread_participant(
     auth: &AuthContext,
     state: &AppState,
-    messages: &[AgentMessage],
-    deliveries: &[AgentDelivery],
-) -> Result<AgentMailboxId, ApiError> {
-    let mut participants = Vec::new();
-    for msg in messages {
-        participants.push(msg.sender_mailbox_id);
-        participants.extend(msg.to_mailbox_ids.iter().copied());
+    thread_id: AgentThreadId,
+) -> Result<(), ApiError> {
+    if auth.has_workspace_capability(PermissionSet::AGENT_MAIL_ADMIN) {
+        return Ok(());
     }
-    for d in deliveries {
-        participants.push(d.recipient_mailbox_id);
-    }
-
-    for pid in participants {
-        if let Ok(Some(mbx)) = state.engine.storage().agent_mail.get_mailbox(pid).await
-            && mbx.owner_principal_id == auth.principal.id
-            && mbx.status != AgentMailboxStatus::Archived
-        {
-            return Ok(mbx.id);
-        }
-    }
-
-    let eff = state.engine.instance_policy().resolve() & auth.principal.policy.resolve();
-    if eff.contains(PermissionSet::AGENT_MAIL_ADMIN)
-        && let Some(first) = messages.first()
-    {
-        return Ok(first.sender_mailbox_id);
-    }
-
-    let owned = state
+    let existing = state
         .engine
         .storage()
         .agent_mail
-        .list_mailboxes(&AgentMailboxFilter {
-            owner_principal_id: Some(auth.principal.id),
-            status: Some(AgentMailboxStatus::Active),
-            include_archived: false,
-            limit: 1,
-            ..AgentMailboxFilter::default()
-        })
+        .list_thread_messages(thread_id, A2A_TASK_MESSAGE_LIMIT)
         .await?;
-    if let Some(first) = owned.into_iter().next() {
-        return Ok(first.id);
+    if existing.is_empty() {
+        return Ok(());
     }
-
-    Err(ApiError::bad_request(
-        "a2a.missing_sender_mailbox",
-        "caller principal has no active agent mailbox to record task cancellation",
+    let deliveries = load_deliveries_for_messages(state, &existing).await?;
+    let participants = collect_task_participants(&existing, &deliveries);
+    for pid in participants {
+        if let Some(mbx) = state.engine.storage().agent_mail.get_mailbox(pid).await?
+            && mbx.owner_principal_id == auth.principal.id
+        {
+            return Ok(());
+        }
+    }
+    Err(ApiError::forbidden(
+        "policy.agent_thread_not_participant",
+        format!("caller does not own a participating mailbox in thread '{thread_id}'"),
+        Some(PolicyLayerKind::Principal),
+        Some("agent_mail:admin".to_owned()),
     ))
+}
+
+pub(super) async fn load_authorized_task(
+    auth: &AuthContext,
+    state: &AppState,
+    target: &AgentMailbox,
+    task_id: AgentTaskId,
+    operation: &str,
+) -> Result<(Vec<AgentMessage>, Vec<AgentDelivery>), ApiError> {
+    let messages = auth
+        .workspace
+        .agent_mail()
+        .authorize_task_messages(task_id, target.id, A2A_TASK_MESSAGE_LIMIT, operation)
+        .await?;
+    let deliveries = load_deliveries_for_messages(state, &messages).await?;
+    Ok((messages, deliveries))
 }

@@ -379,7 +379,7 @@ async fn send_stdio_notification(writer: &mut tokio::io::DuplexStream, payload: 
 async fn stdio_mcp_filters_tools_by_effective_permissions_and_spotlights_untrusted_email() {
     let fx = setup_fixture().await;
 
-    // 1) ReadOnly AI agent over stdio
+    // 1) ReadOnly AI agent over stdio (persisted in storage so P0-11 live reload succeeds)
     let ro_principal = make_principal(
         "ro-agent",
         ActorKind::AiAgent,
@@ -387,6 +387,12 @@ async fn stdio_mcp_filters_tools_by_effective_permissions_and_spotlights_untrust
         SendMode::Disabled,
         "cvk_ro_stdio",
     );
+    fx.engine
+        .storage()
+        .accounts
+        .upsert_principal(&ro_principal)
+        .await
+        .unwrap();
     let (client_in, server_in) = tokio::io::duplex(64 * 1024);
     let (server_out, client_out) = tokio::io::duplex(64 * 1024);
 

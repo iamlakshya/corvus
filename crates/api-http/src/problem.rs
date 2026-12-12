@@ -174,6 +174,30 @@ impl ApiError {
         })
     }
 
+    /// `502 Bad Gateway` error for failed or invalid remote upstream responses.
+    #[must_use]
+    pub fn bad_gateway(
+        error_code: impl Into<String>,
+        detail: impl Into<String>,
+        retryable: bool,
+    ) -> Self {
+        let code = error_code.into();
+        Self::new(ProblemDetails {
+            r#type: format!("{PROBLEM_TYPE_PREFIX}{code}"),
+            title: "Bad Gateway".to_owned(),
+            status: StatusCode::BAD_GATEWAY.as_u16(),
+            detail: detail.into(),
+            instance: None,
+            error_code: code,
+            request_id: None,
+            retryable,
+            retry_after_secs: None,
+            violated_layer: None,
+            required_capability: None,
+            remediation: None,
+        })
+    }
+
     /// `503 Service Unavailable` error (retryable).
     #[must_use]
     pub fn service_unavailable(

@@ -154,6 +154,8 @@ impl CorvusDaemon {
                     McpHttpConfig {
                         mount_path: "/mcp".to_owned(),
                         cancellation_token: cancel.clone(),
+                        max_body_bytes: api_http::DEFAULT_MAX_BODY_BYTES,
+                        cors_allowed_origins: self.config.cors_allowed_origins.clone(),
                         ..McpHttpConfig::default()
                     },
                 ));
@@ -187,6 +189,8 @@ impl CorvusDaemon {
                         McpHttpConfig {
                             mount_path: "/mcp".to_owned(),
                             cancellation_token: cancel.clone(),
+                            max_body_bytes: api_http::DEFAULT_MAX_BODY_BYTES,
+                            cors_allowed_origins: self.config.cors_allowed_origins.clone(),
                             ..McpHttpConfig::default()
                         },
                     );

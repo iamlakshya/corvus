@@ -194,6 +194,214 @@
         ]
       }
     },
+    "/a2a/agents/{handle}/message:stream": {
+      "post": {
+        "tags": [
+          "A2A"
+        ],
+        "summary": "Submits an A2A v1.0 message and streams task lifecycle updates over SSE (`POST /a2a/agents/{handle}/message:stream`).",
+        "operationId": "stream_a2a_message",
+        "parameters": [
+          {
+            "name": "handle",
+            "in": "path",
+            "description": "Target agent mailbox handle",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/A2aSendMessageRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "A2A v1.0 StreamResponse SSE stream (initial task followed by statusUpdate frames until terminal state)",
+            "content": {
+              "text/event-stream": {}
+            }
+          },
+          "400": {
+            "description": "Invalid A2A message, part, or missing sender mailbox",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing agent_mail:send capability or sender mailbox not owned",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Target agent mailbox not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "Target agent mailbox is permanently archived",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/a2a/agents/{handle}/tasks": {
+      "get": {
+        "tags": [
+          "A2A"
+        ],
+        "summary": "Lists distinct A2A v1.0 tasks addressed to or involving `{handle}` (`GET /a2a/agents/{handle}/tasks`).",
+        "operationId": "list_a2a_tasks",
+        "parameters": [
+          {
+            "name": "handle",
+            "in": "path",
+            "description": "Target agent mailbox handle",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "context_id",
+            "in": "query",
+            "description": "Optional context/thread ID filter (`ath_...` or custom `contextId`).",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "description": "Optional A2A task status filter (e.g. `TASK_STATE_SUBMITTED`, `TASK_STATE_COMPLETED`).",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "page_size",
+            "in": "query",
+            "description": "Maximum number of tasks to return (default 50, clamped to `1..=200`).",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Matching A2A v1.0 tasks",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/A2aListTasksResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid task filter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing agent_mail:read capability",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Agent mailbox not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
     "/a2a/agents/{handle}/tasks/{task_id}": {
       "get": {
         "tags": [
@@ -376,6 +584,88 @@
         ]
       }
     },
+    "/a2a/agents/{handle}/tasks/{task_id}:subscribe": {
+      "post": {
+        "tags": [
+          "A2A"
+        ],
+        "summary": "Subscribes to live A2A v1.0 task status updates over SSE (`POST /a2a/agents/{handle}/tasks/{task_id}:subscribe`).",
+        "operationId": "subscribe_a2a_task",
+        "parameters": [
+          {
+            "name": "handle",
+            "in": "path",
+            "description": "Target agent mailbox handle",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "task_id",
+            "in": "path",
+            "description": "A2A task ID (atk_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A2A v1.0 StreamResponse SSE stream (initial task followed by statusUpdate frames until terminal state)",
+            "content": {
+              "text/event-stream": {}
+            }
+          },
+          "400": {
+            "description": "Invalid task ID",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing agent_mail:read capability or not a task participant",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Agent mailbox or task not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
     "/healthz": {
       "get": {
         "tags": [
@@ -390,6 +680,27 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/HealthzResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/llms.txt": {
+      "get": {
+        "tags": [
+          "System"
+        ],
+        "summary": "Unauthenticated concise agent discovery guide (`GET /llms.txt`) for Zero-MCP CLI,\nCode Mode / UTCP, and Google A2A v1.0 interoperability.",
+        "operationId": "llms_txt",
+        "responses": {
+          "200": {
+            "description": "Concise agent discovery guide in plain text",
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
                 }
               }
             }
@@ -1374,7 +1685,7 @@
             }
           },
           "400": {
-            "description": "Malformed Pub/Sub push payload",
+            "description": "Malformed Pub/Sub push payload or mismatched emailAddress",
             "content": {
               "application/json": {
                 "schema": {
@@ -1384,7 +1695,7 @@
             }
           },
           "403": {
-            "description": "Missing events:read capability",
+            "description": "Missing webhooks:manage or admin capability",
             "content": {
               "application/json": {
                 "schema": {
@@ -3213,6 +3524,166 @@
         ]
       }
     },
+    "/v1/agent-mail/a2a/discover": {
+      "post": {
+        "tags": [
+          "A2A"
+        ],
+        "summary": "Discovers a remote A2A v1.0 Agent Card via SSRF-safe `EndpointRuntime` (`POST /v1/agent-mail/a2a/discover`).",
+        "operationId": "discover_a2a_agent",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/A2aDiscoverRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Discovered remote A2A v1.0 Agent Card",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/A2aAgentCardDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid remote URL, bearer token, or SSRF policy violation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing agent_mail:discover capability",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Remote A2A agent unreachable, returned non-2xx, exceeded 1 MiB, or returned invalid AgentCard JSON",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/agent-mail/a2a/send": {
+      "post": {
+        "tags": [
+          "A2A"
+        ],
+        "summary": "Sends an A2A v1.0 `message:send` request to a remote A2A agent via SSRF-safe `EndpointRuntime`\n(`POST /v1/agent-mail/a2a/send`).",
+        "operationId": "send_outbound_a2a",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/A2aOutboundSendRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Remote A2A v1.0 Task or response JSON",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid remote URL, empty content parts, or SSRF policy violation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing agent_mail:send capability or sender mailbox not owned",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Local sender mailbox not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Remote A2A agent unreachable, returned non-2xx, exceeded 4 MiB, or returned invalid JSON",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
     "/v1/agent-mail/channels": {
       "get": {
         "tags": [
@@ -3667,6 +4138,120 @@
           },
           "409": {
             "description": "Delivery has expired",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/agent-mail/events/stream": {
+      "get": {
+        "tags": [
+          "Agent Mail"
+        ],
+        "summary": "Real-time Server-Sent Events stream dedicated strictly to `agent_mail.*` coordination events\n(`GET /v1/agent-mail/events/stream`).",
+        "operationId": "agent_mail_events_sse",
+        "parameters": [
+          {
+            "name": "after_seq",
+            "in": "query",
+            "description": "Optional starting sequence cursor (overridden by `Last-Event-ID` header when present).",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "mailbox_id",
+            "in": "query",
+            "description": "Optional agent mailbox filter (`amx_...`); must be owned by caller unless holding `agent_mail:admin`.",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "swarm_id",
+            "in": "query",
+            "description": "Optional swarm identifier filter (`swarm_id`).",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "event_types",
+            "in": "query",
+            "description": "Optional comma-separated list of `agent_mail.*` event types to include.",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Text/event-stream of authorized agent_mail.* outbox events",
+            "content": {
+              "text/event-stream": {}
+            }
+          },
+          "400": {
+            "description": "Invalid Last-Event-ID or query filter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing agent_mail:read capability or requested mailbox_id not owned",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Requested mailbox_id not found",
             "content": {
               "application/json": {
                 "schema": {
@@ -4349,6 +4934,77 @@
         ]
       }
     },
+    "/v1/agent-mail/mailboxes/{id}/status": {
+      "get": {
+        "tags": [
+          "Agent Mail"
+        ],
+        "summary": "Returns a read-only liveness and unread inbox digest snapshot for an owned agent mailbox\nwithout mutating delivery states or heartbeat timestamps (`GET /v1/agent-mail/mailboxes/{id}/status`).",
+        "operationId": "get_agent_mailbox_status",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Agent mailbox ID (amx_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "recent_limit",
+            "in": "query",
+            "description": "Maximum number of recent unread inbox items to include (default 10, clamped to `1..=50`).",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Owned mailbox liveness and unread inbox summary digest",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentResumeDigestDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing agent_mail:read capability or mailbox not owned",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Mailbox not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
     "/v1/agent-mail/messages": {
       "post": {
         "tags": [
@@ -4367,6 +5023,16 @@
           "required": true
         },
         "responses": {
+          "200": {
+            "description": "Idempotent replay of previously sent agent message",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SendAgentMessageResponseDto"
+                }
+              }
+            }
+          },
           "201": {
             "description": "Agent message queued for recipients",
             "content": {
@@ -4378,7 +5044,7 @@
             }
           },
           "400": {
-            "description": "Invalid message payload or recipient selector",
+            "description": "Invalid message payload, Idempotency-Key header, or recipient selector",
             "content": {
               "application/json": {
                 "schema": {
@@ -4423,6 +5089,25 @@
             "bearer_auth": []
           }
         ]
+      }
+    },
+    "/v1/agent-mail/openapi.json": {
+      "get": {
+        "tags": [
+          "Agent Mail"
+        ],
+        "summary": "Unauthenticated scoped OpenAPI 3.1.0 specification containing strictly Corvus Agent Mail\n(`/v1/agent-mail/*`) and Google A2A v1.0 (`/.well-known/agent-card.json`, `/a2a/*`) paths\nand schemas for Code Mode / UTCP `OpenApiConverter` consumers (`GET /v1/agent-mail/openapi.json`).",
+        "operationId": "agent_mail_openapi_json",
+        "responses": {
+          "200": {
+            "description": "Scoped OpenAPI 3.1.0 contract for Agent Mail and A2A v1.0",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
       }
     },
     "/v1/agent-mail/threads/{id}": {
@@ -5681,11 +6366,6 @@
       "A2aAgentCapabilitiesDto": {
         "type": "object",
         "description": "Capability flags advertised in an A2A v1.0 Agent Card.",
-        "required": [
-          "streaming",
-          "pushNotifications",
-          "stateTransitionHistory"
-        ],
         "properties": {
           "extensions": {
             "type": "array",
@@ -5872,6 +6552,46 @@
           }
         }
       },
+      "A2aDiscoverRequest": {
+        "type": "object",
+        "description": "Outbound A2A v1.0 discovery request payload for `POST /v1/agent-mail/a2a/discover`.",
+        "required": [
+          "agent_url"
+        ],
+        "properties": {
+          "agent_url": {
+            "type": "string",
+            "description": "Base URL of the remote A2A agent (or exact URL ending in `.json`)."
+          },
+          "bearer_token": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional Bearer token forwarded to authenticated remote Agent Card endpoints."
+          }
+        }
+      },
+      "A2aListTasksResponse": {
+        "type": "object",
+        "description": "Paginated response returned by A2A v1.0 `ListTasks` (`GET /a2a/agents/{handle}/tasks`).",
+        "required": [
+          "tasks",
+          "totalSize"
+        ],
+        "properties": {
+          "tasks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/A2aTaskDto"
+            }
+          },
+          "totalSize": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
       "A2aMessageDto": {
         "type": "object",
         "description": "A2A v1.0 message envelope inside send requests and task history.",
@@ -5903,6 +6623,64 @@
               "string",
               "null"
             ]
+          }
+        }
+      },
+      "A2aOutboundSendRequest": {
+        "type": "object",
+        "description": "Outbound A2A v1.0 send request payload for `POST /v1/agent-mail/a2a/send`.",
+        "required": [
+          "agent_url"
+        ],
+        "properties": {
+          "agent_url": {
+            "type": "string",
+            "description": "Base URL of the remote A2A agent (e.g. `https://peer.example/a2a/agents/worker`)."
+          },
+          "bearer_token": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional Bearer token sent to the remote A2A endpoint (`Authorization: Bearer ...`)."
+          },
+          "context_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional A2A conversation context identifier (`contextId`)."
+          },
+          "data": {
+            "description": "Optional structured JSON data part to send to the remote A2A agent."
+          },
+          "return_immediately": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Optional A2A v1.0 `configuration.returnImmediately` flag."
+          },
+          "sender_mailbox_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional local sender mailbox ID (`amx_...`) whose handle is attached in extension metadata."
+          },
+          "task_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional existing A2A task identifier (`taskId`) to continue."
+          },
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional text content part to send to the remote A2A agent."
           }
         }
       },
@@ -6023,6 +6801,32 @@
           "metadata": {}
         }
       },
+      "A2aStreamResponseDto": {
+        "type": "object",
+        "description": "A2A v1.0 SSE `StreamResponse` frame emitted by `message:stream` and `tasks/{task_id}:subscribe`.",
+        "properties": {
+          "statusUpdate": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/A2aTaskStatusUpdateEventDto"
+              }
+            ]
+          },
+          "task": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/A2aTaskDto"
+              }
+            ]
+          }
+        }
+      },
       "A2aTaskDto": {
         "type": "object",
         "description": "A2A v1.0 Task resource returned by `message:send`, `tasks/{task_id}`, and `tasks/{task_id}:cancel`.",
@@ -6082,6 +6886,31 @@
               "null"
             ],
             "format": "date-time"
+          }
+        }
+      },
+      "A2aTaskStatusUpdateEventDto": {
+        "type": "object",
+        "description": "Incremental status update emitted inside an A2A v1.0 SSE `StreamResponse` frame.",
+        "required": [
+          "taskId",
+          "contextId",
+          "status",
+          "final"
+        ],
+        "properties": {
+          "contextId": {
+            "type": "string"
+          },
+          "final": {
+            "type": "boolean"
+          },
+          "metadata": {},
+          "status": {
+            "$ref": "#/components/schemas/A2aTaskStatusDto"
+          },
+          "taskId": {
+            "type": "string"
           }
         }
       },

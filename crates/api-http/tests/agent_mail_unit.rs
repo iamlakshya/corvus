@@ -3,9 +3,10 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use api_http::dto::{
-    A2A_MAILBOX_EXTENSION_URI, A2aAgentCardDto, A2aSendMessageRequest, AgentMessagePartDto,
-    parse_agent_mailbox_status, parse_agent_message_kind, parse_agent_message_priority,
-    parse_agent_runtime,
+    A2A_MAILBOX_EXTENSION_URI, A2aAgentCardDto, A2aDiscoverRequest, A2aListTasksResponse,
+    A2aOutboundSendRequest, A2aSendMessageRequest, A2aStreamResponseDto, A2aTaskStatusDto,
+    A2aTaskStatusUpdateEventDto, AgentMessagePartDto, parse_agent_mailbox_status,
+    parse_agent_message_kind, parse_agent_message_priority, parse_agent_runtime,
 };
 use core_model::{
     AgentMailboxStatus, AgentMessageKind, AgentMessagePart, AgentMessagePriority, AgentRuntimeKind,
@@ -153,4 +154,57 @@ fn agent_mail_enum_parsers_and_part_conversions_roundtrip() {
     };
     let dto = AgentMessagePartDto::from(native.clone());
     assert_eq!(AgentMessagePart::from(dto), native);
+}
+
+#[test]
+fn outbound_a2a_requests_redact_bearer_token_and_stream_dtos_use_camelcase() {
+    let discover = A2aDiscoverRequest {
+        agent_url: "https://peer.example/a2a/agents/worker".to_owned(),
+        bearer_token: Some("cvk_super_secret_discover_token".to_owned()),
+    };
+    let discover_dbg = format!("{discover:?}");
+    assert!(discover_dbg.contains("[REDACTED]"));
+    assert!(!discover_dbg.contains("cvk_super_secret_discover_token"));
+
+    let send = A2aOutboundSendRequest {
+        agent_url: "https://peer.example/a2a/agents/worker".to_owned(),
+        sender_mailbox_id: Some("amx_01930000-0000-7000-8000-000000000001".to_owned()),
+        text: Some("hello".to_owned()),
+        data: None,
+        context_id: None,
+        task_id: None,
+        bearer_token: Some("cvk_super_secret_send_token".to_owned()),
+        return_immediately: Some(true),
+    };
+    let send_dbg = format!("{send:?}");
+    assert!(send_dbg.contains("[REDACTED]"));
+    assert!(!send_dbg.contains("cvk_super_secret_send_token"));
+
+    let stream_frame = A2aStreamResponseDto {
+        task: None,
+        status_update: Some(A2aTaskStatusUpdateEventDto {
+            task_id: "atk_1".to_owned(),
+            context_id: "ath_1".to_owned(),
+            status: A2aTaskStatusDto {
+                state: "TASK_STATE_COMPLETED".to_owned(),
+                message: None,
+                timestamp: None,
+            },
+            is_final: true,
+            metadata: None,
+        }),
+    };
+    let encoded = serde_json::to_value(&stream_frame).unwrap();
+    assert_eq!(encoded["statusUpdate"]["taskId"], "atk_1");
+    assert_eq!(encoded["statusUpdate"]["contextId"], "ath_1");
+    assert_eq!(encoded["statusUpdate"]["final"], true);
+    assert!(encoded.get("task").is_none());
+
+    let list = A2aListTasksResponse {
+        tasks: Vec::new(),
+        total_size: 7,
+    };
+    let list_json = serde_json::to_value(&list).unwrap();
+    assert_eq!(list_json["totalSize"], 7);
+    assert!(list_json["tasks"].is_array());
 }

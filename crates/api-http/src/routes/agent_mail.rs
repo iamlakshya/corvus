@@ -2,12 +2,14 @@
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use core_model::{
     AgentChannelId, AgentDeliveryId, AgentMailboxId, AgentMessageId, AgentMessageKind,
     AgentMessagePriority, AgentRuntimeKind, AgentTaskId, AgentThreadId,
 };
-use engine::{CreateChannelInput, EnableMailboxInput, SendAgentMessageInput};
+use engine::{
+    CreateChannelInput, DEFAULT_RESUME_RECENT_LIMIT, EnableMailboxInput, SendAgentMessageInput,
+};
 use serde::Deserialize;
 use storage_core::{AgentInboxFilter, AgentMailboxFilter, DEFAULT_PAGE_LIMIT};
 use utoipa::IntoParams;
@@ -39,6 +41,13 @@ pub struct ListAgentMailboxesQuery {
 #[derive(Debug, Default, Deserialize, IntoParams)]
 pub struct ListAgentChannelsQuery {
     pub swarm_id: Option<String>,
+}
+
+/// Query parameters for `GET /v1/agent-mail/mailboxes/{id}/status`.
+#[derive(Debug, Default, Deserialize, IntoParams)]
+pub struct AgentMailboxStatusQuery {
+    /// Maximum number of recent unread inbox items to include (default 10, clamped to `1..=50`).
+    pub recent_limit: Option<u32>,
 }
 
 /// Query parameters for `GET /v1/agent-mail/mailboxes/{id}/inbox`.
@@ -185,6 +194,41 @@ pub async fn get_mailbox(
     let mailbox_id: AgentMailboxId = parse_id(&id)?;
     let mailbox = auth.workspace.agent_mail().get_mailbox(mailbox_id).await?;
     Ok(Json(AgentMailboxDto::from(mailbox)))
+}
+
+/// Returns a read-only liveness and unread inbox digest snapshot for an owned agent mailbox
+/// without mutating delivery states or heartbeat timestamps (`GET /v1/agent-mail/mailboxes/{id}/status`).
+#[utoipa::path(
+    get,
+    path = "/v1/agent-mail/mailboxes/{id}/status",
+    tag = "Agent Mail",
+    params(
+        ("id" = String, Path, description = "Agent mailbox ID (amx_...)"),
+        AgentMailboxStatusQuery
+    ),
+    responses(
+        (status = 200, description = "Owned mailbox liveness and unread inbox summary digest", body = AgentResumeDigestDto),
+        (status = 403, description = "Missing agent_mail:read capability or mailbox not owned", body = crate::problem::ProblemDetails),
+        (status = 404, description = "Mailbox not found", body = crate::problem::ProblemDetails)
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn get_agent_mailbox_status(
+    auth: AuthContext,
+    Path(id): Path<String>,
+    Query(query): Query<AgentMailboxStatusQuery>,
+) -> Result<Json<AgentResumeDigestDto>, ApiError> {
+    let mailbox_id: AgentMailboxId = parse_id(&id)?;
+    let recent_limit = query
+        .recent_limit
+        .unwrap_or(DEFAULT_RESUME_RECENT_LIMIT)
+        .clamp(1, 50);
+    let digest = auth
+        .workspace
+        .agent_mail()
+        .mailbox_status(mailbox_id, recent_limit)
+        .await?;
+    Ok(Json(AgentResumeDigestDto::from(digest)))
 }
 
 /// Resumes a dormant or active mailbox and returns its unread digest (`POST /v1/agent-mail/mailboxes/{id}/resume`).
@@ -437,7 +481,8 @@ pub async fn remove_channel_member(
     request_body = SendAgentMessageRequest,
     responses(
         (status = 201, description = "Agent message queued for recipients", body = SendAgentMessageResponseDto),
-        (status = 400, description = "Invalid message payload or recipient selector", body = crate::problem::ProblemDetails),
+        (status = 200, description = "Idempotent replay of previously sent agent message", body = SendAgentMessageResponseDto),
+        (status = 400, description = "Invalid message payload, Idempotency-Key header, or recipient selector", body = crate::problem::ProblemDetails),
         (status = 403, description = "Missing agent_mail:send capability or sender mailbox not owned", body = crate::problem::ProblemDetails),
         (status = 404, description = "Sender, recipient, channel, or parent message not found", body = crate::problem::ProblemDetails),
         (status = 410, description = "Sender, direct recipient, or channel is archived", body = crate::problem::ProblemDetails)
@@ -447,8 +492,15 @@ pub async fn remove_channel_member(
 pub async fn send_message(
     auth: AuthContext,
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<SendAgentMessageRequest>,
 ) -> Result<(StatusCode, Json<SendAgentMessageResponseDto>), ApiError> {
+    let header_idempotency_key = extract_idempotency_key(&headers)?;
+    let idempotency_key = req
+        .idempotency_key
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or(header_idempotency_key);
     let sender_mailbox_id: AgentMailboxId = parse_id(&req.sender_mailbox_id)?;
     let channel_id: Option<AgentChannelId> = parse_optional_id(req.channel_id.as_deref())?;
     let thread_id: Option<AgentThreadId> = parse_optional_id(req.thread_id.as_deref())?;
@@ -483,7 +535,7 @@ pub async fn send_message(
         parts: req.parts.into_iter().map(Into::into).collect(),
         task_id,
         correlation_id: req.correlation_id,
-        idempotency_key: req.idempotency_key,
+        idempotency_key,
         requires_ack: req.requires_ack,
         ack_deadline_at: req.ack_deadline_at,
         expires_at: req.expires_at,
@@ -492,10 +544,43 @@ pub async fn send_message(
 
     let result = auth.workspace.agent_mail().send_message(input).await?;
     state.flush_outbox_events().await;
-    Ok((
-        StatusCode::CREATED,
-        Json(SendAgentMessageResponseDto::from(result)),
-    ))
+    let status = if result.idempotent_replay {
+        StatusCode::OK
+    } else {
+        StatusCode::CREATED
+    };
+    Ok((status, Json(SendAgentMessageResponseDto::from(result))))
+}
+
+const MAX_IDEMPOTENCY_KEY_LEN: usize = 128;
+
+fn extract_idempotency_key(headers: &HeaderMap) -> Result<Option<String>, ApiError> {
+    let Some(raw_val) = headers.get("idempotency-key") else {
+        return Ok(None);
+    };
+    let text = raw_val.to_str().map_err(|_| {
+        ApiError::bad_request(
+            "request.invalid_idempotency_key",
+            "Idempotency-Key header must be valid ASCII/UTF-8",
+        )
+    })?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_IDEMPOTENCY_KEY_LEN {
+        return Err(ApiError::bad_request(
+            "request.invalid_idempotency_key",
+            format!("Idempotency-Key must be between 1 and {MAX_IDEMPOTENCY_KEY_LEN} characters"),
+        ));
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    {
+        return Err(ApiError::bad_request(
+            "request.invalid_idempotency_key",
+            "Idempotency-Key may contain only ASCII letters, digits, '-', '_', '.', and ':'",
+        ));
+    }
+    Ok(Some(trimmed.to_owned()))
 }
 
 /// Polls an owned agent mailbox inbox (`GET /v1/agent-mail/mailboxes/{id}/inbox`).

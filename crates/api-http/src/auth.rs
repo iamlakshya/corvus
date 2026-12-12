@@ -36,6 +36,24 @@ pub struct AuthContext {
 }
 
 impl AuthContext {
+    /// Returns the caller's two-layer workspace effective permissions (`L1 Instance ∩ L4 Principal`).
+    #[must_use]
+    pub fn workspace_capabilities(&self) -> PermissionSet {
+        self.workspace.engine().instance_policy().resolve() & self.principal.policy.resolve()
+    }
+
+    /// Returns `true` iff both L1 (instance policy) and L4 (principal policy) permit all bits in `required`.
+    #[must_use]
+    pub fn has_workspace_capability(&self, required: PermissionSet) -> bool {
+        self.workspace_capabilities().contains(required)
+    }
+
+    /// Returns `true` iff `L1 Instance ∩ L4 Principal` permits at least one bit in `any_of`.
+    #[must_use]
+    pub fn has_any_workspace_capability(&self, any_of: PermissionSet) -> bool {
+        self.workspace_capabilities().intersects(any_of)
+    }
+
     /// Verifies that both L1 (instance policy) and L4 (principal policy) permit `required`.
     pub fn require_workspace_capability(&self, required: PermissionSet) -> Result<(), ApiError> {
         let cap_name = required

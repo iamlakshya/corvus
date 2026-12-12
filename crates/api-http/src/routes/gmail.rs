@@ -7,17 +7,29 @@ use axum::extract::{Path, Query, State};
 use chrono::Utc;
 use core_model::{AccountId, PermissionSet, ProtocolKind, ResourceDomain};
 use drivers_cloud_mail::{
-    GMAIL_API_BASE_URL, GOOGLE_OAUTH_REVOKE_URL, GOOGLE_OAUTH_TOKEN_URL, GmailOAuthCredentials,
-    GmailWatchRequest, GoogleAuthCodeExchange, LabelFilterBehavior, PubSubMessage,
-    PubSubPushEnvelope, activate_gmail_driver, build_gmail_driver_for_account,
+    DEFAULT_GMAIL_SCOPES, GMAIL_API_BASE_URL, GMAIL_TOKEN_AUDIENCE, GOOGLE_OAUTH_AUTH_URL,
+    GOOGLE_OAUTH_REVOKE_URL, GOOGLE_OAUTH_TOKEN_URL, GmailConfig, GmailOAuthCredentials,
+    GmailRestDriver, GmailWatchRequest, GoogleAuthCodeExchange, GoogleOAuthStart, HttpTransport,
+    LabelFilterBehavior, PubSubMessage, PubSubPushEnvelope, VaultBackedGoogleTokenBackend,
+    activate_gmail_driver, build_gmail_driver_for_account, decode_pubsub_notification,
     dispatch_pubsub_wakeup, exchange_google_auth_code, gmail_scopes_to_grant_ceiling,
     prepare_google_oauth_start, refresh_google_access_token, revoke_google_token,
     unseal_gmail_credentials, upsert_gmail_binding,
 };
 use engine::{DriverCtx, SyncSupervisor};
+use runtime_net::{
+    AuthorizationUrlParams, IpPolicy, TokenBroker, build_authorization_url_with_policy,
+    generate_oauth_state, generate_pkce_s256,
+};
 use serde::Deserialize;
 use tracing::warn;
+use url::Url;
 use utoipa::IntoParams;
+
+const GOOGLE_AUTH_HOSTS: &[&str] = &["accounts.google.com"];
+const GOOGLE_TOKEN_HOSTS: &[&str] = &["oauth2.googleapis.com", "www.googleapis.com"];
+const GOOGLE_GMAIL_API_HOSTS: &[&str] = &["gmail.googleapis.com"];
+const PUBSUB_PUSH_PERMS: PermissionSet = PermissionSet::ADMIN.union(PermissionSet::WEBHOOKS_MANAGE);
 
 use crate::auth::AuthContext;
 use crate::dto::{
@@ -51,17 +63,42 @@ pub struct GmailDisconnectQuery {
 )]
 pub async fn google_oauth_start(
     auth: AuthContext,
+    State(state): State<AppState>,
     Json(req): Json<GoogleOAuthStartRequest>,
 ) -> Result<Json<GoogleOAuthStartResponse>, ApiError> {
     auth.require_admin()?;
-    let start = prepare_google_oauth_start(
-        &req.client_id,
-        &req.redirect_uri,
-        &req.scopes,
-        req.login_hint.as_deref(),
-        req.authorization_endpoint.as_deref(),
-    )
-    .map_err(|err| ApiError::bad_request("gmail.invalid_oauth_start", err.to_string()))?;
+    let custom_auth_endpoint = req
+        .authorization_endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let start = if matches!(state.gmail_http_transport, HttpTransport::RuntimeSsrf) {
+        if let Some(endpoint) = custom_auth_endpoint {
+            validate_google_https_endpoint(
+                endpoint,
+                GOOGLE_AUTH_HOSTS,
+                state.engine.runtime().policy(),
+                "authorization_endpoint",
+            )?;
+        }
+        prepare_google_oauth_start(
+            &req.client_id,
+            &req.redirect_uri,
+            &req.scopes,
+            req.login_hint.as_deref(),
+            custom_auth_endpoint,
+        )
+        .map_err(|err| ApiError::bad_request("gmail.invalid_oauth_start", err.to_string()))?
+    } else {
+        prepare_test_google_oauth_start(
+            &req.client_id,
+            &req.redirect_uri,
+            &req.scopes,
+            req.login_hint.as_deref(),
+            custom_auth_endpoint,
+        )?
+    };
     Ok(Json(GoogleOAuthStartResponse::from(start)))
 }
 
@@ -120,6 +157,27 @@ pub async fn gmail_connect(
         .filter(|s| !s.is_empty())
         .unwrap_or("me")
         .to_owned();
+
+    // P0-5: Validate token_endpoint and api_base_url strictly under RuntimeSsrf BEFORE any
+    // network call or credential/binding persistence, regardless of verify/sync_now flags.
+    if matches!(state.gmail_http_transport, HttpTransport::RuntimeSsrf) {
+        let policy = state.engine.runtime().policy();
+        validate_google_https_endpoint(
+            &token_endpoint,
+            GOOGLE_TOKEN_HOSTS,
+            policy,
+            "token_endpoint",
+        )?;
+        validate_google_https_endpoint(
+            &api_base_url,
+            GOOGLE_GMAIL_API_HOSTS,
+            policy,
+            "api_base_url",
+        )?;
+    } else {
+        parse_http_endpoint(&token_endpoint, "token_endpoint")?;
+        parse_http_endpoint(&api_base_url, "api_base_url")?;
+    }
 
     let auth_code = req
         .auth_code
@@ -221,6 +279,50 @@ pub async fn gmail_connect(
         }
     };
 
+    let should_verify = req.verify.unwrap_or(true);
+    let mut email_address = None;
+    let mut history_id = None;
+    // P1-6: Verify profile connectivity using an ephemeral driver BEFORE persisting any
+    // binding, mutating account.grant_ceiling, or registering a live driver on the engine.
+    if should_verify {
+        let verify_backend = Arc::new(VaultBackedGoogleTokenBackend::new(
+            acc_id,
+            state.engine.storage().clone(),
+            Arc::clone(state.engine.runtime()),
+            state.gmail_http_transport.clone(),
+        ));
+        let verify_broker = Arc::new(TokenBroker::with_refresh_skew(
+            verify_backend,
+            chrono::Duration::zero(),
+        ));
+        let account_key = acc_id.to_string();
+        if let Some(grant) = initial_grant.clone() {
+            verify_broker
+                .seed_token(&account_key, GMAIL_TOKEN_AUDIENCE, grant)
+                .await;
+        }
+        let verify_cfg = GmailConfig::new(account_key)
+            .with_base_url(&api_base_url)
+            .with_user_id(&user_id);
+        let verify_driver = match &state.gmail_http_transport {
+            HttpTransport::RuntimeSsrf => GmailRestDriver::new(verify_cfg, verify_broker),
+            HttpTransport::Custom(client) => {
+                GmailRestDriver::with_http_client(verify_cfg, verify_broker, client.clone())
+            }
+        }
+        .map_err(core_model::CorvusError::from)?;
+
+        let ctx = DriverCtx::new(acc_id, Arc::clone(state.engine.runtime()));
+        let profile = verify_driver
+            .fetch_profile(&ctx)
+            .await
+            .map_err(core_model::CorvusError::from)?;
+        if !profile.email_address.is_empty() {
+            email_address = Some(profile.email_address);
+        }
+        history_id = Some(profile.history_id);
+    }
+
     let creds = GmailOAuthCredentials {
         client_id: client_id.to_owned(),
         client_secret: req
@@ -239,9 +341,8 @@ pub async fn gmail_connect(
         upsert_gmail_binding(state.engine.storage(), acc_id, &api_base_url, &creds).await?;
 
     account.provider_hint = Some("gmail".to_owned());
-    if !granted_scopes.is_empty() {
-        account.grant_ceiling = gmail_scopes_to_grant_ceiling(&granted_scopes);
-    }
+    // Fail-closed: always update grant_ceiling from granted_scopes (empty -> PermissionSet::empty()).
+    account.grant_ceiling = gmail_scopes_to_grant_ceiling(&granted_scopes);
     account.updated_at = Utc::now();
     state
         .engine
@@ -250,7 +351,7 @@ pub async fn gmail_connect(
         .upsert_account(&account)
         .await?;
 
-    let driver = activate_gmail_driver(
+    let _driver = activate_gmail_driver(
         &state.engine,
         acc_id,
         &binding.endpoint_url,
@@ -260,21 +361,6 @@ pub async fn gmail_connect(
     )
     .await
     .map_err(core_model::CorvusError::from)?;
-
-    let should_verify = req.verify.unwrap_or(true);
-    let mut email_address = None;
-    let mut history_id = None;
-    if should_verify {
-        let ctx = DriverCtx::new(acc_id, Arc::clone(state.engine.runtime()));
-        let profile = driver
-            .fetch_profile(&ctx)
-            .await
-            .map_err(core_model::CorvusError::from)?;
-        if !profile.email_address.is_empty() {
-            email_address = Some(profile.email_address);
-        }
-        history_id = Some(profile.history_id);
-    }
 
     let should_sync = req.sync_now.unwrap_or(true);
     let initial_sync = if should_sync {
@@ -414,8 +500,16 @@ pub async fn sync_account_mail(
     Path(acc): Path<String>,
 ) -> Result<Json<SyncOutcomeDto>, ApiError> {
     let acc_id: AccountId = parse_id(&acc)?;
-    let _mail = auth.workspace.mail(acc_id).await?;
-    auth.require_workspace_capability(PermissionSet::MAIL_READ)?;
+    // P1-6: Enforce full 4-layer effective permissions (L1 Instance ∩ L2 Account ∩ L3 Grant ∩ L4 Principal).
+    let (_, effective) = auth.workspace.resolve_account_permissions(acc_id).await?;
+    if let Err(layer) = effective.require(PermissionSet::MAIL_READ) {
+        return Err(ApiError::forbidden(
+            "policy.mail_read_denied",
+            format!("account '{acc_id}' sync requires effective mail:read capability"),
+            Some(layer),
+            Some("mail:read".to_owned()),
+        ));
+    }
 
     let supervisor = SyncSupervisor::new(
         state.engine.storage().clone(),
@@ -512,8 +606,8 @@ pub async fn gmail_watch(
     request_body = GmailPubSubPushRequest,
     responses(
         (status = 200, description = "Pub/Sub wakeup accepted and queued for SyncSupervisor", body = GmailPubSubAckResponse),
-        (status = 400, description = "Malformed Pub/Sub push payload", body = crate::problem::ProblemDetails),
-        (status = 403, description = "Missing events:read capability", body = crate::problem::ProblemDetails),
+        (status = 400, description = "Malformed Pub/Sub push payload or mismatched emailAddress", body = crate::problem::ProblemDetails),
+        (status = 403, description = "Missing webhooks:manage or admin capability", body = crate::problem::ProblemDetails),
         (status = 404, description = "Account not found", body = crate::problem::ProblemDetails)
     ),
     security(("bearer_auth" = []))
@@ -524,9 +618,9 @@ pub async fn gmail_pubsub_push(
     Path(acc): Path<String>,
     Json(req): Json<GmailPubSubPushRequest>,
 ) -> Result<Json<GmailPubSubAckResponse>, ApiError> {
-    auth.require_workspace_capability(PermissionSet::EVENTS_READ)?;
+    auth.require_any_workspace_capability(PUBSUB_PUSH_PERMS, PermissionSet::WEBHOOKS_MANAGE)?;
     let acc_id: AccountId = parse_id(&acc)?;
-    let _ = auth.workspace.accounts().get_account(acc_id).await?;
+    let account = auth.workspace.accounts().get_account(acc_id).await?;
 
     let envelope = PubSubPushEnvelope {
         message: PubSubMessage {
@@ -536,6 +630,23 @@ pub async fn gmail_pubsub_push(
         },
         subscription: req.subscription,
     };
+
+    let notif = decode_pubsub_notification(&envelope).map_err(core_model::CorvusError::from)?;
+    let expected_email = account.primary_email.trim();
+    if !expected_email.is_empty()
+        && !notif
+            .email_address
+            .trim()
+            .eq_ignore_ascii_case(expected_email)
+    {
+        return Err(ApiError::bad_request(
+            "gmail.pubsub_email_mismatch",
+            format!(
+                "Pub/Sub notification emailAddress '{}' does not match account primary email",
+                notif.email_address
+            ),
+        ));
+    }
 
     let supervisor = SyncSupervisor::new(
         state.engine.storage().clone(),
@@ -552,4 +663,138 @@ pub async fn gmail_pubsub_push(
         history_id: trigger.history_id,
         wakeup_seq,
     }))
+}
+
+fn validate_google_https_endpoint(
+    raw: &str,
+    allowed_hosts: &[&str],
+    policy: &IpPolicy,
+    field: &str,
+) -> Result<(), ApiError> {
+    let parsed = Url::parse(raw).map_err(|err| {
+        ApiError::bad_request(
+            "gmail.invalid_endpoint",
+            format!("invalid {field} URL: {err}"),
+        )
+    })?;
+    if parsed.scheme() != "https" {
+        return Err(ApiError::bad_request(
+            "gmail.https_required",
+            format!("{field} must use https:// scheme"),
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(ApiError::bad_request(
+            "gmail.invalid_endpoint",
+            format!("{field} must not contain embedded credentials"),
+        ));
+    }
+    let host = parsed
+        .host_str()
+        .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+        .ok_or_else(|| {
+            ApiError::bad_request(
+                "gmail.invalid_endpoint",
+                format!("{field} must specify a host"),
+            )
+        })?;
+    if !allowed_hosts.iter().any(|&allowed| host == allowed) {
+        return Err(ApiError::bad_request(
+            "gmail.disallowed_endpoint_host",
+            format!(
+                "{field} host '{host}' is not an official Google endpoint (expected one of: {})",
+                allowed_hosts.join(", ")
+            ),
+        ));
+    }
+    policy.verify_url(&parsed).map_err(|err| {
+        ApiError::bad_request(
+            "gmail.ssrf_blocked",
+            format!("{field} rejected by SSRF policy: {err}"),
+        )
+    })?;
+    Ok(())
+}
+
+fn parse_http_endpoint(raw: &str, field: &str) -> Result<(), ApiError> {
+    let parsed = Url::parse(raw).map_err(|err| {
+        ApiError::bad_request(
+            "gmail.invalid_endpoint",
+            format!("invalid {field} URL: {err}"),
+        )
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err(ApiError::bad_request(
+            "gmail.invalid_endpoint",
+            format!("{field} must be a valid http(s) URL with a host"),
+        ));
+    }
+    Ok(())
+}
+
+fn prepare_test_google_oauth_start(
+    client_id: &str,
+    redirect_uri: &str,
+    scopes: &[String],
+    login_hint: Option<&str>,
+    authorization_endpoint: Option<&str>,
+) -> Result<GoogleOAuthStart, ApiError> {
+    let client_id = client_id.trim();
+    if client_id.is_empty() {
+        return Err(ApiError::bad_request(
+            "gmail.invalid_oauth_start",
+            "Google OAuth client_id must not be empty",
+        ));
+    }
+    let redirect_uri = redirect_uri.trim();
+    if redirect_uri.is_empty() {
+        return Err(ApiError::bad_request(
+            "gmail.invalid_oauth_start",
+            "Google OAuth redirect_uri must not be empty",
+        ));
+    }
+    let effective_scopes: Vec<String> = if scopes.is_empty() {
+        DEFAULT_GMAIL_SCOPES
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect()
+    } else {
+        scopes
+            .iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+    let scope_refs: Vec<&str> = effective_scopes.iter().map(String::as_str).collect();
+    let pkce = generate_pkce_s256();
+    let state = generate_oauth_state();
+    let endpoint = authorization_endpoint.unwrap_or(GOOGLE_OAUTH_AUTH_URL);
+
+    let url = build_authorization_url_with_policy(
+        &AuthorizationUrlParams {
+            authorization_endpoint: endpoint,
+            client_id,
+            redirect_uri,
+            scopes: &scope_refs,
+            state: &state,
+            nonce: None,
+            pkce_challenge: &pkce.challenge,
+            login_hint: login_hint.map(str::trim).filter(|s| !s.is_empty()),
+            prompt: Some("consent"),
+            include_granted_scopes: Some(true),
+            access_type: Some("offline"),
+        },
+        true,
+    )
+    .map_err(|err| ApiError::bad_request("gmail.invalid_oauth_start", err.to_string()))?;
+
+    Ok(GoogleOAuthStart {
+        authorization_url: url.to_string(),
+        state,
+        code_verifier: pkce.verifier,
+        code_challenge: pkce.challenge,
+        code_challenge_method: pkce.method.to_owned(),
+        scopes: effective_scopes,
+        redirect_uri: redirect_uri.to_owned(),
+    })
 }

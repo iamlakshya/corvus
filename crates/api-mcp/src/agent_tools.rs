@@ -10,6 +10,7 @@ use core_model::{
     AgentChannelId, AgentDeliveryId, AgentMailboxId, AgentMailboxStatus, AgentMessageId,
     AgentMessagePart, AgentTaskId, AgentThreadId, CorvusError, PermissionSet,
 };
+use engine::agent_mail::normalize_channel_slug;
 use engine::{
     CreateChannelInput, DEFAULT_RESUME_RECENT_LIMIT, EnableMailboxInput, ScopedWorkspace,
     SendAgentMessageInput,
@@ -19,14 +20,17 @@ use rmcp::model::CallToolResult;
 use serde_json::{Value, json};
 use storage_core::{AgentInboxFilter, AgentMailboxFilter};
 
+use crate::agent_a2a::{
+    TOOL_AGENT_A2A_DISCOVER, TOOL_AGENT_A2A_SEND, handle_a2a_discover, handle_a2a_send,
+};
 use crate::agent_schemas::{
     AgentMailAckArgs, AgentMailInboxArgs, AgentMailNackArgs, AgentMailReadThreadArgs,
     AgentMailSendArgs, ChannelCreateArgs, ChannelJoinArgs, MailboxEnableArgs, MailboxIdentityArgs,
     MailboxPeersArgs, MailboxStatusArgs,
 };
 use crate::spotlighting::{
-    ResponseSpotlighter, spotlight_agent_delivery, spotlight_agent_inbox_item,
-    spotlight_agent_message,
+    ResponseSpotlighter, spotlight_agent_channel, spotlight_agent_delivery,
+    spotlight_agent_inbox_item, spotlight_agent_mailbox_peer, spotlight_agent_message,
 };
 use crate::tools::{
     corvus_err_to_mcp, json_tool_result, parse_args, parse_prefixed_id, spotlighted_tool_result,
@@ -59,12 +63,13 @@ pub(crate) fn allows_agent_tool(workspace_permissions: PermissionSet, tool_name:
         TOOL_AGENT_MAILBOX_PEERS => {
             ws.intersects(PermissionSet::AGENT_MAIL_DISCOVER | PermissionSet::AGENT_MAIL_READ)
         }
+        TOOL_AGENT_A2A_DISCOVER => ws.contains(PermissionSet::AGENT_MAIL_DISCOVER),
         TOOL_AGENT_MAILBOX_STATUS
         | TOOL_AGENT_MAIL_INBOX
         | TOOL_AGENT_MAIL_READ_THREAD
         | TOOL_AGENT_MAIL_ACK
         | TOOL_AGENT_MAIL_NACK => ws.contains(PermissionSet::AGENT_MAIL_READ),
-        TOOL_AGENT_MAIL_SEND => ws.contains(PermissionSet::AGENT_MAIL_SEND),
+        TOOL_AGENT_MAIL_SEND | TOOL_AGENT_A2A_SEND => ws.contains(PermissionSet::AGENT_MAIL_SEND),
         _ => false,
     }
 }
@@ -88,6 +93,8 @@ pub(crate) async fn invoke_agent_tool(
         TOOL_AGENT_MAIL_NACK => handle_mail_nack(workspace, args).await,
         TOOL_AGENT_CHANNEL_CREATE => handle_channel_create(workspace, args).await,
         TOOL_AGENT_CHANNEL_JOIN => handle_channel_join(workspace, args).await,
+        TOOL_AGENT_A2A_DISCOVER => handle_a2a_discover(workspace, args).await,
+        TOOL_AGENT_A2A_SEND => handle_a2a_send(workspace, args).await,
         other => Err(McpError::invalid_params(
             format!("unknown agent mail MCP tool '{other}'"),
             None,
@@ -147,49 +154,40 @@ async fn handle_mailbox_status(
     let req: MailboxStatusArgs = parse_args(args)?;
     let mailbox_id = resolve_mailbox_id(workspace, &req.identity).await?;
 
-    // Enforce active principal, AGENT_MAIL_READ, and mailbox ownership (with audit logging on denial)
-    // without mutating delivery state.
-    let mut probe = AgentInboxFilter::for_mailbox(mailbox_id);
-    probe.limit = 1;
-    let _ = workspace
-        .agent_mail()
-        .poll_inbox_with_options(mailbox_id, probe, false)
-        .await
-        .map_err(corvus_err_to_mcp)?;
-
-    let mailbox = workspace
-        .agent_mail()
-        .get_mailbox(mailbox_id)
-        .await
-        .map_err(corvus_err_to_mcp)?;
-
-    let now = Utc::now();
     let recent_limit = req
         .recent_limit
         .unwrap_or(DEFAULT_RESUME_RECENT_LIMIT)
         .min(50);
-    let (unread_count, pending_ack_count, overdue_ack_count, interrupt_count, recent_unread) =
-        workspace
-            .storage()
-            .agent_mail
-            .summarize_inbox(mailbox_id, now, recent_limit)
-            .await
-            .map_err(|err| corvus_err_to_mcp(CorvusError::from(err)))?;
+    let digest = workspace
+        .agent_mail()
+        .mailbox_status(mailbox_id, recent_limit)
+        .await
+        .map_err(corvus_err_to_mcp)?;
 
+    let now = Utc::now();
     let mut spotlight = ResponseSpotlighter::new();
-    let spotlighted_recent: Vec<Value> = recent_unread
+    let mailbox_json = if digest.mailbox.owner_principal_id != workspace.principal().id {
+        spotlight_agent_mailbox_peer(&mut spotlight, &digest.mailbox)
+    } else {
+        serde_json::to_value(&digest.mailbox).map_err(|err| {
+            McpError::internal_error(format!("failed to serialize agent mailbox: {err}"), None)
+        })?
+    };
+    let spotlighted_recent: Vec<Value> = digest
+        .recent_unread
         .iter()
         .map(|item| spotlight_agent_inbox_item(&mut spotlight, item))
         .collect();
 
+    let liveness = digest.mailbox.liveness_at(now);
     spotlighted_tool_result(
         json!({
-            "mailbox": mailbox,
-            "liveness": mailbox.liveness_at(now),
-            "unread_count": unread_count,
-            "pending_ack_count": pending_ack_count,
-            "overdue_ack_count": overdue_ack_count,
-            "interrupt_count": interrupt_count,
+            "mailbox": mailbox_json,
+            "liveness": liveness,
+            "unread_count": digest.unread_count,
+            "pending_ack_count": digest.pending_ack_count,
+            "overdue_ack_count": digest.overdue_ack_count,
+            "interrupt_count": digest.interrupt_count,
             "recent_unread": spotlighted_recent,
         }),
         spotlight.metadata(),
@@ -274,21 +272,29 @@ async fn handle_mailbox_peers(
     };
 
     let now = Utc::now();
+    let mut spotlight = ResponseSpotlighter::new();
     let peers_json: Vec<Value> = peers
-        .into_iter()
+        .iter()
         .map(|peer| {
             let liveness = peer.liveness_at(now);
             json!({
-                "mailbox": peer,
+                "mailbox": spotlight_agent_mailbox_peer(&mut spotlight, peer),
                 "liveness": liveness,
             })
         })
         .collect();
+    let channels_json: Vec<Value> = channels
+        .iter()
+        .map(|chan| spotlight_agent_channel(&mut spotlight, chan))
+        .collect();
 
-    json_tool_result(&json!({
-        "peers": peers_json,
-        "channels": channels,
-    }))
+    spotlighted_tool_result(
+        json!({
+            "peers": peers_json,
+            "channels": channels_json,
+        }),
+        spotlight.metadata(),
+    )
 }
 
 // -----------------------------------------------------------------------------
@@ -507,6 +513,7 @@ async fn handle_mail_ack(
 ) -> Result<CallToolResult, McpError> {
     let req: AgentMailAckArgs = parse_args(args)?;
     let delivery_id: AgentDeliveryId = parse_prefixed_id("delivery_id", &req.delivery_id)?;
+    verify_delivery_matches_identity(workspace, delivery_id, &req.identity).await?;
 
     let delivery = workspace
         .agent_mail()
@@ -523,6 +530,7 @@ async fn handle_mail_nack(
 ) -> Result<CallToolResult, McpError> {
     let req: AgentMailNackArgs = parse_args(args)?;
     let delivery_id: AgentDeliveryId = parse_prefixed_id("delivery_id", &req.delivery_id)?;
+    verify_delivery_matches_identity(workspace, delivery_id, &req.identity).await?;
 
     let delivery = workspace
         .agent_mail()
@@ -531,6 +539,40 @@ async fn handle_mail_nack(
         .map_err(corvus_err_to_mcp)?;
 
     json_tool_result(&json!({ "delivery": delivery }))
+}
+
+async fn verify_delivery_matches_identity(
+    workspace: &ScopedWorkspace,
+    delivery_id: AgentDeliveryId,
+    identity: &MailboxIdentityArgs,
+) -> Result<(), McpError> {
+    let Some(expected_mailbox_id) = resolve_optional_mailbox_id(workspace, identity).await? else {
+        return Ok(());
+    };
+    let delivery = workspace
+        .storage()
+        .agent_mail
+        .get_delivery(delivery_id)
+        .await
+        .map_err(|err| corvus_err_to_mcp(CorvusError::from(err)))?
+        .ok_or_else(|| {
+            corvus_err_to_mcp(CorvusError::NotFound {
+                resource: "agent_delivery",
+                id: delivery_id.to_string(),
+            })
+        })?;
+    if delivery.recipient_mailbox_id != expected_mailbox_id {
+        return Err(McpError::invalid_request(
+            format!(
+                "policy.agent_delivery_mailbox_mismatch: delivery '{delivery_id}' belongs to a different recipient mailbox than '{expected_mailbox_id}'"
+            ),
+            Some(json!({
+                "code": "policy.agent_delivery_mailbox_mismatch",
+                "status": 403,
+            })),
+        ));
+    }
+    Ok(())
 }
 
 // -----------------------------------------------------------------------------
@@ -582,7 +624,12 @@ async fn handle_channel_join(
         .await
         .map_err(corvus_err_to_mcp)?;
 
-    json_tool_result(&json!({ "channel": channel }))
+    let mut spotlight = ResponseSpotlighter::new();
+    let spotlighted_channel = spotlight_agent_channel(&mut spotlight, &channel);
+    spotlighted_tool_result(
+        json!({ "channel": spotlighted_channel }),
+        spotlight.metadata(),
+    )
 }
 
 // -----------------------------------------------------------------------------
@@ -694,12 +741,19 @@ async fn resolve_channel_id(
         (None, None) => None,
     };
 
-    let resolved_slug = match (from_channel_slug, explicit_slug) {
-        (Some(a), Some(b))
-            if !a
-                .trim_start_matches('#')
-                .eq_ignore_ascii_case(b.trim_start_matches('#')) =>
-        {
+    let normalized_from = from_channel_slug
+        .as_deref()
+        .map(normalize_channel_slug)
+        .transpose()
+        .map_err(corvus_err_to_mcp)?;
+    let normalized_explicit = explicit_slug
+        .as_deref()
+        .map(normalize_channel_slug)
+        .transpose()
+        .map_err(corvus_err_to_mcp)?;
+
+    let resolved_slug = match (normalized_from, normalized_explicit) {
+        (Some(a), Some(b)) if a != b => {
             return Err(McpError::invalid_params(
                 format!("conflicting channel '{a}' and channel_slug '{b}'"),
                 None,
@@ -710,18 +764,7 @@ async fn resolve_channel_id(
         (None, None) => None,
     };
 
-    let by_slug = if let Some(raw_slug) = resolved_slug {
-        let slug = raw_slug
-            .trim()
-            .strip_prefix('#')
-            .unwrap_or(raw_slug.trim())
-            .to_ascii_lowercase();
-        if slug.is_empty() {
-            return Err(McpError::invalid_params(
-                "channel slug must not be empty",
-                None,
-            ));
-        }
+    let by_slug = if let Some(slug) = resolved_slug {
         let chan = workspace
             .storage()
             .agent_mail

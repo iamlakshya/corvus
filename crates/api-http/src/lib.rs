@@ -30,7 +30,9 @@ use tower_http::trace::TraceLayer;
 use utoipa_scalar::{Scalar, Servable};
 
 pub use auth::{AuthContext, BEARER_TOKEN_PREFIX, generate_bearer_token, hash_bearer_token};
-pub use openapi::{ApiDoc, openapi_json_pretty, openapi_spec};
+pub use openapi::{
+    AgentMailApiDoc, ApiDoc, agent_mail_openapi_spec, openapi_json_pretty, openapi_spec,
+};
 pub use problem::{
     ApiError, PROBLEM_JSON_CONTENT_TYPE, PROBLEM_TYPE_PREFIX, ProblemDetails, parse_id,
 };

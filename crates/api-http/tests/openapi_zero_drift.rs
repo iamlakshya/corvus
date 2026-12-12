@@ -60,6 +60,7 @@ fn openapi_spec_covers_all_required_v1_paths_and_security_scheme() {
     let required_paths = [
         "/healthz",
         "/readyz",
+        "/llms.txt",
         "/v1/capabilities",
         "/v1/policy",
         "/v1/accounts",
@@ -104,8 +105,10 @@ fn openapi_spec_covers_all_required_v1_paths_and_security_scheme() {
         "/v1/webhooks/{id}/rotate-secret",
         "/v1/events/stream",
         "/v1/ws",
+        "/v1/agent-mail/openapi.json",
         "/v1/agent-mail/mailboxes",
         "/v1/agent-mail/mailboxes/{id}",
+        "/v1/agent-mail/mailboxes/{id}/status",
         "/v1/agent-mail/mailboxes/{id}/resume",
         "/v1/agent-mail/mailboxes/{id}/deactivate",
         "/v1/agent-mail/mailboxes/{id}/archive",
@@ -119,11 +122,17 @@ fn openapi_spec_covers_all_required_v1_paths_and_security_scheme() {
         "/v1/agent-mail/deliveries/{id}/read",
         "/v1/agent-mail/deliveries/{id}/ack",
         "/v1/agent-mail/deliveries/{id}/nack",
+        "/v1/agent-mail/events/stream",
+        "/v1/agent-mail/a2a/discover",
+        "/v1/agent-mail/a2a/send",
         "/.well-known/agent-card.json",
         "/a2a/agents/{handle}/.well-known/agent-card.json",
         "/a2a/agents/{handle}/message:send",
+        "/a2a/agents/{handle}/message:stream",
+        "/a2a/agents/{handle}/tasks",
         "/a2a/agents/{handle}/tasks/{task_id}",
         "/a2a/agents/{handle}/tasks/{task_id}:cancel",
+        "/a2a/agents/{handle}/tasks/{task_id}:subscribe",
     ];
 
     for p in required_paths {
@@ -137,4 +146,73 @@ fn openapi_spec_covers_all_required_v1_paths_and_security_scheme() {
 #[test]
 fn axum_router_registers_all_v1_and_a2a_routes_without_conflict() {
     let _router = api_http::routes::api_routes();
+}
+
+fn collect_schema_refs(val: &serde_json::Value, out: &mut Vec<String>) {
+    match val {
+        serde_json::Value::Object(map) => {
+            if let Some(r) = map.get("$ref").and_then(serde_json::Value::as_str) {
+                out.push(r.to_owned());
+            }
+            for v in map.values() {
+                collect_schema_refs(v, out);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for v in items {
+                collect_schema_refs(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn scoped_agent_mail_openapi_contains_only_agent_mail_and_a2a_with_valid_refs() {
+    let scoped = api_http::agent_mail_openapi_spec();
+    let json = serde_json::to_value(&scoped).expect("serialize scoped agent mail OpenAPI spec");
+    assert_eq!(json["openapi"], "3.1.0");
+    assert!(json["components"]["securitySchemes"]["bearer_auth"].is_object());
+
+    let paths = json["paths"].as_object().expect("paths object");
+    assert!(paths.contains_key("/v1/agent-mail/mailboxes/{id}/status"));
+    assert!(paths.contains_key("/v1/agent-mail/messages"));
+    assert!(paths.contains_key("/.well-known/agent-card.json"));
+    assert!(paths.contains_key("/a2a/agents/{handle}/message:send"));
+
+    for path in paths.keys() {
+        assert!(
+            path.starts_with("/v1/agent-mail/")
+                || path.starts_with("/a2a/")
+                || path == "/.well-known/agent-card.json",
+            "unexpected non-agent-mail path '{path}' in scoped OpenAPI spec"
+        );
+    }
+
+    let schemas = json["components"]["schemas"]
+        .as_object()
+        .expect("schemas object");
+    assert!(!schemas.contains_key("AccountDto"));
+    assert!(!schemas.contains_key("MessageDto"));
+    assert!(!schemas.contains_key("GmailConnectRequest"));
+
+    let mut refs = Vec::new();
+    collect_schema_refs(&json, &mut refs);
+    assert!(!refs.is_empty());
+    for r in refs {
+        let name = r
+            .strip_prefix("#/components/schemas/")
+            .unwrap_or_else(|| panic!("unexpected $ref format: {r}"));
+        assert!(
+            schemas.contains_key(name),
+            "dangling $ref '{r}' in scoped Agent Mail OpenAPI spec"
+        );
+    }
+
+    let compact_len = serde_json::to_string(&scoped).unwrap().len();
+    let full_len = serde_json::to_string(&openapi_spec()).unwrap().len();
+    assert!(
+        compact_len < full_len / 2,
+        "expected scoped OpenAPI ({compact_len} bytes) to be much smaller than full spec ({full_len} bytes)"
+    );
 }
