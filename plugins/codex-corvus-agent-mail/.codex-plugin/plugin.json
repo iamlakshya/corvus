@@ -1,0 +1,15 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "corvus-agent-mail",
+  "version": "0.1.0",
+  "description": "Opt-in per-session agent-to-agent mailboxes, channels, and A2A coordination backed by Corvus",
+  "extensions": {
+    "com.openai": {
+      "hooks": "./hooks/hooks.json",
+      "interface": {
+        "displayName": "Corvus Agent Mail",
+        "category": "Productivity"
+      }
+    }
+  }
+}

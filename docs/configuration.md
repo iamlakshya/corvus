@@ -10,7 +10,7 @@ All runtime configuration is supplied through environment variables. Native `cor
 | --- | --- | --- |
 | `CORVUS_BIND_ADDR` | `127.0.0.1:8080` | TCP bind address for the HTTP/SSE/WebSocket server |
 | `CORVUS_DATA_DIR` | `./data` | Base directory for default SQLite DB, local blob CAS, and `vault.key` |
-| `CORVUS_ROLE` | `all` | Process role: `all` (HTTP + worker), `server` (HTTP only), `worker` (background loop only), or `mcp` (standby stub awaiting shutdown) |
+| `CORVUS_ROLE` | `all` | Process role: `all` (HTTP + `/mcp` + worker), `server` (HTTP + `/mcp` only), `worker` (background loop only), or `mcp` (dedicated MCP server over `http` or `stdio`) |
 | `CORVUS_CORS_ORIGINS` | unset (`*`) | Comma-separated allowed CORS origins; invalid entries fail closed rather than widening to `*` |
 | `RUST_LOG` | `info` | `tracing_subscriber` filter directive (for example `info,corvusd=debug`) |
 
@@ -24,7 +24,7 @@ All runtime configuration is supplied through environment variables. Native `cor
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `CORVUS_INITIAL_PRESET` | `standard` | Initial in-memory instance preset: `full`, `standard`, `triage_and_draft`, `triage_only`, `read_only`, or `custom` |
+| `CORVUS_INITIAL_PRESET` | `standard` | Initial in-memory instance preset: `full`, `standard`, `triage_and_draft`, `triage_only`, `read_only`, `agent_mail_only`, or `custom` |
 | `CORVUS_BOOTSTRAP_TOKEN` | unset | Deterministic Bearer token for first-run admin bootstrap (ignored once any principal exists) |
 | `CORVUS_BOOTSTRAP_TOKEN_FILE` | unset | Path to write the first-run bootstrap admin token (`0600` on Unix) whenever bootstrap runs—including when `CORVUS_BOOTSTRAP_TOKEN` is set; setting this suppresses stderr printing |
 | `CORVUS_PRINT_BOOTSTRAP_TOKEN` | `true` when token and token-file are unset, else `false` | Emit auto-generated bootstrap token once to stderr (`1`, `true`, or `yes`) when `CORVUS_BOOTSTRAP_TOKEN_FILE` is not set |
@@ -62,7 +62,17 @@ Master key lookup precedence: `CORVUS_VAULT_KEY_HEX` > `CORVUS_VAULT_KEY_BASE64`
 | Variable | Default | Description |
 | --- | --- | --- |
 | `CORVUS_WORKER_ID` | `corvusd-<uuidv7>` | Worker identifier used for fenced lease claims |
-| `CORVUS_WORKER_INTERVAL_MS` | `2000` (min `100`) | Poll interval in milliseconds for snoozes, reminders, sync ticks, and webhook dispatch (unparseable values fall back to `2000`) |
+| `CORVUS_WORKER_INTERVAL_MS` | `2000` (min `100`) | Poll interval in milliseconds for snoozes, reminders, sync ticks, agent-mail heartbeat/delivery expiry sweeps, and webhook dispatch (unparseable values fall back to `2000`) |
+
+### MCP server (`CORVUS_ROLE=mcp`)
+
+When `CORVUS_ROLE=all` or `server`, Streamable HTTP MCP is automatically mounted at `/mcp` using per-request Bearer authentication. The variables below configure dedicated `CORVUS_ROLE=mcp` processes:
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `CORVUS_MCP_TRANSPORT` | `http` | Transport for `CORVUS_ROLE=mcp`: `http` (serves Streamable HTTP `/mcp` on `CORVUS_BIND_ADDR`) or `stdio` (serves MCP over `stdin`/`stdout`) |
+| `CORVUS_MCP_TOKEN` | unset | Bearer token identifying the single active principal when `CORVUS_MCP_TRANSPORT=stdio` (takes precedence over `CORVUS_MCP_TOKEN_FILE`) |
+| `CORVUS_MCP_TOKEN_FILE` | unset | Path to a file containing a Bearer token for `CORVUS_MCP_TRANSPORT=stdio` when `CORVUS_MCP_TOKEN` is unset |
 
 ## `mailctl` environment variables
 
@@ -92,11 +102,12 @@ Effective permissions are evaluated across four layers (instance, account, provi
 
 | Preset | Included capabilities | Notable exclusions |
 | --- | --- | --- |
-| `full` | All 26 capabilities | None |
-| `standard` (default) | All except `mail:purge`, `sieve:raw`, `admin` | `mail:purge`, `sieve:raw`, `admin` |
-| `triage_and_draft` | All read + `mail:mark`, `mail:move`, `mail:label`, `mail:trash`, `mail:draft:own`, `workflows:write` | `mail:send`, `mail:purge`, `mail:draft:any`, `admin`, PIM/Files/Rules writes |
-| `triage_only` | All read + `mail:mark`, `mail:move`, `mail:label` | `mail:trash`, drafts, `mail:send`, workflows, `admin` |
-| `read_only` | `mail:read`, `calendar:read`, `contacts:read`, `files:read`, `rules:read`, `events:read` | All write, send, and admin capabilities |
+| `full` | All 31 capabilities | None |
+| `standard` (default) | All except `mail:purge`, `sieve:raw`, `admin`, `agent_mail:admin` | `mail:purge`, `sieve:raw`, `admin`, `agent_mail:admin` |
+| `triage_and_draft` | All human-plane read + `mail:mark`, `mail:move`, `mail:label`, `mail:trash`, `mail:draft:own`, `workflows:write` | `mail:send`, `mail:purge`, `mail:draft:any`, `admin`, `agent_mail:*`, PIM/Files/Rules writes |
+| `triage_only` | All human-plane read + `mail:mark`, `mail:move`, `mail:label` | `mail:trash`, drafts, `mail:send`, workflows, `admin`, `agent_mail:*` |
+| `read_only` | `mail:read`, `calendar:read`, `contacts:read`, `files:read`, `rules:read`, `events:read` | All write, send, `agent_mail:*`, and admin capabilities |
+| `agent_mail_only` | `agent_mail:read`, `agent_mail:send`, `agent_mail:manage`, `agent_mail:discover` | All human-plane capabilities (`mail:*`, `calendar:*`, `contacts:*`, `files:*`, `rules:*`, `events:read`), `admin`, `agent_mail:admin` |
 | `custom` | Empty baseline (specify everything via `allow_extra`) | All unless listed in `allow_extra` |
 
 Valid capability names for `--allow-extra`, `--forbid`, and `PolicyLayerDto`:
@@ -105,6 +116,7 @@ Valid capability names for `--allow-extra`, `--forbid`, and `PolicyLayerDto`:
 - **Calendar, contacts, files:** `calendar:read`, `calendar:write`, `contacts:read`, `contacts:write`, `files:read`, `files:write`, `files:share`
 - **Rules, workflows, AI:** `rules:read`, `rules:write`, `sieve:raw`, `workflows:write`, `ai:use`
 - **Events, webhooks, admin:** `events:read`, `webhooks:manage`, `webhooks:write:context`, `admin`
+- **Agent Mail:** `agent_mail:read`, `agent_mail:send`, `agent_mail:manage`, `agent_mail:discover`, `agent_mail:admin`
 
 `SendMode` is configured per principal (`autonomous`, `approval_queue`, or `disabled`) and applies when the caller also has `mail:send`:
 

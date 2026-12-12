@@ -1,0 +1,13 @@
+{
+  "name": "corvus-agent-mail",
+  "author": {
+    "name": "Corvus",
+    "url": "https://github.com/iamlakshya/corvus"
+  },
+  "homepage": "https://github.com/iamlakshya/corvus",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/iamlakshya/corvus"
+  },
+  "disabled": false
+}

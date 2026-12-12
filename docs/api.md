@@ -73,7 +73,17 @@ Send endpoints (`POST /v1/accounts/{acc}/messages/send`, `POST /v1/accounts/{acc
 - `POST /v1/accounts/{acc}/gmail/pubsub`: accepts an authenticated Google Cloud Pub/Sub push envelope and bumps `SyncSupervisor` for immediate incremental `history.list` sync.
 - `DELETE /v1/accounts/{acc}/gmail/disconnect`: removes the sealed `GmailRest` binding, unregisters the live driver, and optionally revokes the refresh token at Google (`?revoke_remote=true`).
 
+## Agent Mail, A2A v1.0, and MCP (`/mcp`)
+
+`corvusd` also serves an isolated agent-to-agent messaging plane alongside the human-mail API (see [Agent Mail](agent-mail.md) for full lifecycle, plugin, and isolation details):
+
+- **Agent Mail REST (`/v1/agent-mail/*`):** Opt-in mailboxes (`/mailboxes`, `/{id}/heartbeat`, `/{id}/deactivate`, `/{id}/resume`, `/{id}/archive`, `/{id}/inbox`), messages (`POST /messages`), threads (`GET /threads/{id}`), delivery receipts (`/deliveries/{id}/read|ack|nack`), and group channels (`/channels`, `/{id}/members`). Gated on `agent_mail:*` capabilities; `agent_mail_only` principals receive `403` on all human-plane routes.
+- **Google A2A v1.0 HTTP+JSON gateway:** Unauthenticated hub card at `GET /.well-known/agent-card.json`, plus authenticated per-mailbox routes at `GET /a2a/agents/{handle}/.well-known/agent-card.json`, `POST /a2a/agents/{handle}/message:send`, `GET /a2a/agents/{handle}/tasks/{task_id}`, and `POST /a2a/agents/{handle}/tasks/{task_id}:cancel`.
+- **Streamable HTTP MCP (`/mcp`):** Mounted on `CORVUS_ROLE=all`, `server`, and `mcp` (`CORVUS_MCP_TRANSPORT=http`). Requires `Authorization: Bearer <token>` and dynamically filters tools per principal.
+
 ## Real-time streams
+
+Both SSE (`GET /v1/events/stream`) and WebSocket (`GET /v1/ws`) enforce strict plane isolation: `agent_mail.*` events are delivered only to principals with `agent_mail:read` (scoped to mailboxes they own) or `agent_mail:admin`, while human-plane events require human-plane read/admin capabilities and pass account and strict container-intersection scopes.
 
 ### Server-Sent Events (`GET /v1/events/stream`)
 
@@ -102,7 +112,7 @@ Manage subscriptions via `GET/POST /v1/webhooks`, `PATCH/DELETE /v1/webhooks/{id
 
 - **SSRF restriction:** `corvusd` enforces strict public-IP SSRF filtering on webhook destinations by default. Loopback (`127.0.0.1`, `::1`), RFC 1918 private networks (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), and link-local addresses are rejected, and there is currently no environment variable override. Self-hosted local webhook receivers must be reached via a public endpoint or tested in a custom Rust host that configures `EndpointRuntimeConfig`.
 - **Payload modes & filters:** Subscriptions support `payload_mode: "thin"` (envelope metadata + event `data`) or `"context"` (requires `webhooks:write:context`; attaches message `subject` and markdown body preview on `message` events), optional `event_types` patterns (exact match or `prefix.*`), `account_ids` filters, and `filter_expr`.
-- **Emitted event types (`engine`):** `message.sent`, `message.updated`, `message.purged`, `message.turned_away_blocked_sender`, `outbox.scheduled`, `outbox.maybe_sent`, `approval.requested`, `approval.approved`, `approval.rejected`, `thread.snoozed`, `thread.unsnoozed`, `reply_reminder.armed`, `reply_reminder.disarmed`, `reply_reminder.triggered`, `sender.blocked`, `saved_search.created`, `saved_search.deleted`, and `audit.undone`.
+- **Emitted event types (`engine`):** Human-plane events: `message.sent`, `message.updated`, `message.purged`, `message.turned_away_blocked_sender`, `outbox.scheduled`, `outbox.maybe_sent`, `approval.requested`, `approval.approved`, `approval.rejected`, `thread.snoozed`, `thread.unsnoozed`, `reply_reminder.armed`, `reply_reminder.disarmed`, `reply_reminder.triggered`, `sender.blocked`, `saved_search.created`, `saved_search.deleted`, and `audit.undone`. Agent Mail events: `agent_mail.mailbox.enabled`, `agent_mail.mailbox.deactivated`, `agent_mail.mailbox.resumed`, `agent_mail.mailbox.archived`, `agent_mail.message.sent`, `agent_mail.delivery.read`, `agent_mail.delivery.acked`, `agent_mail.delivery.nacked`, `agent_mail.channel.created`, `agent_mail.channel.joined`, and `agent_mail.channel.left`.
 - **Retries & DLQ:** Failed deliveries retry up to 5 attempts with exponential backoff starting at 5 seconds (capped at 3600 seconds) and a 10-second per-request HTTP timeout before transitioning to `dead_letter`.
 - **Payload shape:**
 

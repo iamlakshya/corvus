@@ -6,25 +6,27 @@ Corvus is organized as a 22-crate Rust 2024 workspace (`#![forbid(unsafe_code)]`
 
 ```mermaid
 flowchart TB
-    CLI["mailctl CLI"] --> HTTP["api-http (Axum REST, Scalar, SSE, WS, Webhooks)"]
+    CLI["mailctl CLI & Runtime Plugins"]
 
     subgraph Daemon["corvusd binary (wired today)"]
-        HTTP --> Engine["engine (ScopedWorkspace, GuardrailGate, workflows)"]
+        HTTP["api-http (Axum REST, A2A v1.0, Scalar, SSE, WS, Webhooks)"] --> Engine["engine (ScopedWorkspace, GuardrailGate, workflows, Agent Mail)"]
+        MCP["api-mcp (rmcp Streamable HTTP /mcp & stdio)"] --> Engine
         Worker["WorkerLoop"] --> Engine
         Engine --> Gmail["drivers-cloud-mail (Gmail REST v1 + Google OAuth 2.0)"]
-        Engine --> StoreCore["storage-core (10 async traits)"]
+        Engine --> StoreCore["storage-core (11 async traits)"]
         StoreCore --> SQLite["storage-sqlite"]
         StoreCore --> PG["storage-postgres"]
         SQLite & PG --> CAS["blob-cas + KeyringVault"]
     end
 
+    CLI --> HTTP
+    CLI --> MCP
+
     subgraph Libs["Workspace library crates (embeddable, not yet wired into corvusd)"]
-        MCP["api-mcp (rmcp stdio & /mcp)"]
         Drivers["drivers-mail · drivers-jmap · Microsoft Graph"]
         Domains["calendar · contacts · files · rules · ai-translate · migration-snapshots"]
     end
 
-    MCP -. uses .-> Engine
     Drivers -. implements traits in .-> Engine
     Domains -. uses .-> Engine
 ```
@@ -81,10 +83,11 @@ let router = build_router(AppState::new(engine.clone()));
 | [`storage-conformance`](../crates/storage-conformance) | Shared storage conformance test suite | Test suite |
 | [`storage-sqlite`](../crates/storage-sqlite) | SQLite adapter (WAL, FTS5, chunked cosine RRF, atomic leases) | Yes (`sqlite://`) |
 | [`storage-postgres`](../crates/storage-postgres) | PostgreSQL 17 / Neon adapter (`pgvector`, `lz4`, `SKIP LOCKED`, `LISTEN/NOTIFY`) | Yes (`postgres://`) |
-| [`engine`](../crates/engine) | `ScopedWorkspace`, `VerifiedOutbound`, driver traits, threading, workflows, hybrid search | Yes |
-| [`api-http`](../crates/api-http) | Axum OpenAPI 3.1 REST, Scalar `/docs`, SSE, WebSockets, Standard Webhooks v1 | Yes |
-| [`corvusd`](../crates/corvusd) | Daemon binary wiring storage, CAS, vault, HTTP API, and background worker loop | Binary |
-| [`mailctl`](../crates/mailctl) | Operator CLI (`--jq`, JSON/table/YAML output, shell completions, PKCE OAuth helper) | Binary |
+| [`engine`](../crates/engine) | `ScopedWorkspace`, `VerifiedOutbound`, Agent Mail service, driver traits, threading, workflows, hybrid search | Yes |
+| [`api-http`](../crates/api-http) | Axum OpenAPI 3.1 REST, Agent Mail & A2A v1.0 gateway, Scalar `/docs`, SSE, WebSockets, Standard Webhooks v1 | Yes |
+| [`api-mcp`](../crates/api-mcp) | `rmcp` Streamable HTTP (`/mcp`) and stdio MCP server with RBAC filtering, Agent Mail tools, and spotlighting | Yes |
+| [`corvusd`](../crates/corvusd) | Daemon binary wiring storage, CAS, vault, HTTP API, MCP server, and background worker loop | Binary |
+| [`mailctl`](../crates/mailctl) | Operator CLI (`--jq`, JSON/table/YAML output, agent-mail hooks/plugins/reconcile, shell completions, PKCE OAuth helper) | Binary |
 | [`drivers-mail`](../crates/drivers-mail) | IMAP4rev2/rev1, SMTP, HTTP MTA relays, POP3, local archive | Library only |
 | [`drivers-jmap`](../crates/drivers-jmap) | JMAP RFC 8620/8621 driver | Library only |
 | [`drivers-cloud-mail`](../crates/drivers-cloud-mail) | Gmail REST v1 (+ Google OAuth 2.0) and Microsoft Graph Mail drivers | Gmail wired; Graph library only |
@@ -93,5 +96,4 @@ let router = build_router(AppState::new(engine.clone()));
 | [`contacts-engine`](../crates/contacts-engine) | vCard 2.1–4.0 diff patcher, CardDAV/Google/Graph/JMAP drivers, ETag merge | Library only |
 | [`files-engine`](../crates/files-engine) | WebDAV, JMAP `FileNode`, `uncertain` WAL reconciler, attachment virtual drive | Library only |
 | [`ai-translate`](../crates/ai-translate) | DOM-safe translation, streaming OpenAI-compatible client, translation verification checks, routing | Library only |
-| [`api-mcp`](../crates/api-mcp) | Embeddable `rmcp` stdio and `/mcp` Axum router with RBAC filtering and spotlighting | Library only |
 | [`migration-snapshots`](../crates/migration-snapshots) | Foreign mail/account importers (`mboxrd`, Maildir, Thunderbird, K-9, `.emlx`) and snapshots | Library only |

@@ -1,0 +1,62 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear|compact|fork",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "mailctl agent-hook --runtime codex --event SessionStart",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": ".*agent_mail.*|.*agent_channel.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "mailctl agent-hook --runtime codex --event PreToolUse",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": ".*agent_mail.*|.*agent_channel.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "mailctl agent-hook --runtime codex --event PostToolUse",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "mailctl agent-hook --runtime codex --event Stop",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "mailctl agent-hook --runtime codex --event SessionEnd",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

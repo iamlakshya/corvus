@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 
+use crate::agent_cli::{AgentCommand, AgentHookArgs, AgentReconcileArgs, PluginCommand};
 use crate::format::OutputFormat;
 
 /// Corvus operator & automation CLI (`mailctl`).
@@ -101,6 +102,22 @@ pub enum Command {
     Events {
         #[command(subcommand)]
         action: EventsCommand,
+    },
+    /// Manage opt-in Agent Mail mailboxes, messages, deliveries, and channels.
+    Agent {
+        #[command(subcommand)]
+        action: AgentCommand,
+    },
+    /// Cross-runtime lifecycle hook router invoked by Antigravity, Claude Code, and Codex CLI.
+    #[command(name = "agent-hook")]
+    AgentHook(AgentHookArgs),
+    /// Reconcile local agent session bindings and archive mailboxes whose sessions were deleted.
+    #[command(name = "agent-reconcile")]
+    AgentReconcile(AgentReconcileArgs),
+    /// Install Corvus Agent Mail plugins for Antigravity, Claude Code, and Codex CLI.
+    Plugin {
+        #[command(subcommand)]
+        action: PluginCommand,
     },
     /// Generate dynamic shell completion scripts (`bash`, `zsh`, `fish`, `powershell`, `elvish`).
     Completion {

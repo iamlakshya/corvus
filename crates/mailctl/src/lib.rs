@@ -4,15 +4,20 @@
 //!
 //! Strictly database-agnostic: talks exclusively to the `corvusd` HTTP/SSE API.
 
+mod agent;
+pub mod agent_cli;
+pub mod agent_hook;
+pub mod agent_sessions;
 pub mod cli;
 pub mod client;
 pub mod format;
 mod gmail;
 pub mod jq;
 pub mod oauth;
+pub mod plugin_install;
 
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use clap::CommandFactory;
@@ -23,6 +28,16 @@ use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::net::TcpListener;
 
+pub use agent_cli::{
+    AgentChannelCommand, AgentCommand, AgentEnableArgs, AgentHookArgs, AgentHookEvent,
+    AgentReconcileArgs, AgentRuntimeArg, AgentSendArgs, PluginCommand, PluginScope, PluginTarget,
+};
+pub use agent_hook::{
+    BoundSession, default_sessions_path, format_context_injection, format_resume_digest_summary,
+    load_session_store, remove_bound_session_by_key, remove_bound_session_by_mailbox_id,
+    run_agent_hook_with_input, run_agent_reconcile, save_session_store, session_binding_key,
+    upsert_bound_session,
+};
 pub use cli::{
     AccountsCommand, ApprovalsCommand, AuthCommand, Cli, Command, DraftCommand, EventsCommand,
     GmailCommand, MailCommand, OAuthMode, PolicyCommand, SendArgs, TriageAction, WebhooksCommand,
@@ -79,12 +94,28 @@ pub async fn run_cli(cli: Cli, out: &mut dyn Write) -> Result<u8, CliError> {
         jq,
         command,
     } = cli;
+    let explicit_creds_file = credentials_file.clone();
     let creds_path = credentials_file.unwrap_or_else(default_credentials_path);
 
     if let Command::Completion { shell } = command {
         let mut cmd = Cli::command();
         generate(shell, &mut cmd, "mailctl", out);
         return Ok(EXIT_OK);
+    }
+
+    if let Command::AgentHook(args) = command {
+        let sessions_path =
+            resolve_sessions_path(args.sessions_file.clone(), explicit_creds_file.as_deref());
+        return agent_hook::run_agent_hook(
+            args,
+            &sessions_path,
+            &creds_path,
+            url.as_deref(),
+            token.as_deref(),
+            token_file.as_deref(),
+            out,
+        )
+        .await;
     }
 
     let value = match command {
@@ -100,6 +131,19 @@ pub async fn run_cli(cli: Cli, out: &mut dyn Write) -> Result<u8, CliError> {
             )
             .await?
         }
+        Command::Plugin { action } => {
+            let saved_url = load_credentials(&creds_path)
+                .ok()
+                .flatten()
+                .and_then(|c| c.server_url)
+                .filter(|u| !u.is_empty());
+            let default_url = resolve_server_url(
+                url.as_deref(),
+                non_empty_env("CORVUS_URL").as_deref(),
+                saved_url.as_deref(),
+            );
+            plugin_install::handle_plugin(action, &default_url)?
+        }
         command => {
             let (resolved_url, resolved_token) = resolve_connection(
                 url.as_deref(),
@@ -107,7 +151,7 @@ pub async fn run_cli(cli: Cli, out: &mut dyn Write) -> Result<u8, CliError> {
                 token_file.as_deref(),
                 &creds_path,
             )?;
-            let client = CorvusClient::new(resolved_url, resolved_token)?;
+            let client = CorvusClient::new(resolved_url.clone(), resolved_token)?;
 
             if let Command::Events {
                 action:
@@ -131,7 +175,8 @@ pub async fn run_cli(cli: Cli, out: &mut dyn Write) -> Result<u8, CliError> {
                 return Ok(EXIT_OK);
             }
 
-            dispatch_command(command, &client).await?
+            let sessions_path = resolve_sessions_path(None, explicit_creds_file.as_deref());
+            dispatch_command(command, &client, &resolved_url, &sessions_path).await?
         }
     };
     let projected = match jq.as_deref() {
@@ -149,7 +194,12 @@ pub async fn run_cli(cli: Cli, out: &mut dyn Write) -> Result<u8, CliError> {
     }
 }
 
-async fn dispatch_command(command: Command, client: &CorvusClient) -> Result<Value, CliError> {
+async fn dispatch_command(
+    command: Command,
+    client: &CorvusClient,
+    server_url: &str,
+    sessions_path: &Path,
+) -> Result<Value, CliError> {
     match command {
         Command::Auth {
             action: AuthCommand::Whoami,
@@ -190,7 +240,20 @@ async fn dispatch_command(command: Command, client: &CorvusClient) -> Result<Val
         Command::Mail { action } => Ok(handle_mail(action, client).await?),
         Command::Approvals { action } => Ok(handle_approvals(action, client).await?),
         Command::Webhooks { action } => Ok(handle_webhooks(action, client).await?),
-        Command::Events { .. } | Command::Completion { .. } => Ok(Value::Null),
+        Command::Agent { action } => {
+            agent::handle_agent(action, client, server_url, sessions_path).await
+        }
+        Command::AgentReconcile(args) => {
+            let effective_path = args
+                .sessions_file
+                .clone()
+                .unwrap_or_else(|| sessions_path.to_path_buf());
+            agent_hook::run_agent_reconcile(args, client, &effective_path).await
+        }
+        Command::AgentHook(_)
+        | Command::Plugin { .. }
+        | Command::Events { .. }
+        | Command::Completion { .. } => Ok(Value::Null),
     }
 }
 
@@ -643,7 +706,7 @@ async fn handle_webhooks(
     }
 }
 
-fn build_path_with_query(path: &str, params: &[(&str, Option<&str>)]) -> String {
+pub(crate) fn build_path_with_query(path: &str, params: &[(&str, Option<&str>)]) -> String {
     let mut ser = url::form_urlencoded::Serializer::new(String::new());
     let mut has_any = false;
     for &(key, val) in params {
@@ -700,7 +763,7 @@ fn resolve_token(
     Ok(saved_token.map(str::to_owned))
 }
 
-fn resolve_connection(
+pub(crate) fn resolve_connection(
     cli_url: Option<&str>,
     cli_token: Option<&str>,
     cli_token_file: Option<&Path>,
@@ -719,6 +782,19 @@ fn resolve_connection(
         saved.as_ref().and_then(|c| c.bearer_token.as_deref()),
     )?;
     Ok((url, token))
+}
+
+fn resolve_sessions_path(explicit: Option<PathBuf>, creds_file: Option<&Path>) -> PathBuf {
+    if let Some(p) = explicit {
+        return p;
+    }
+    if let Some(creds) = creds_file
+        && let Some(parent) = creds.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        return parent.join("agent-sessions.json");
+    }
+    agent_hook::default_sessions_path()
 }
 
 #[cfg(test)]

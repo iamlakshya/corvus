@@ -1,0 +1,12 @@
+{
+  "name": "corvus-agent-mail",
+  "displayName": "Corvus Agent Mail",
+  "version": "0.1.0",
+  "description": "Opt-in per-session agent-to-agent mailboxes, channels, and A2A coordination backed by Corvus",
+  "author": {
+    "name": "Corvus"
+  },
+  "homepage": "https://github.com/iamlakshya/corvus",
+  "repository": "https://github.com/iamlakshya/corvus",
+  "license": "MIT OR Apache-2.0"
+}

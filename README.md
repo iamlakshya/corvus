@@ -13,9 +13,9 @@ Corvus is a self-hosted Rust workspace for mail automation and communications ba
 
 Pre-alpha (`0.1.0`). There are no prebuilt binaries, container releases, or crates.io publications yet, and APIs may change.
 
-- **Works in `corvusd` today:** The HTTP/SSE/WebSocket server, OpenAPI 3.1 schema and Scalar UI (`/docs`), Bearer token principals, live permission policy, Google OAuth 2.0 PKCE + Gmail REST API v1 enrollment/sync/send/Pub/Sub watch (`POST /v1/accounts/{acc}/gmail/connect`, `POST /v1/accounts/{acc}/sync`), accounts/profiles/containers/labels/threads/messages/drafts/workflows/approvals/audit/webhooks routes, encrypted credential vault, content-addressed blob store, SQLite and PostgreSQL storage adapters, and `mailctl`.
-- **Library crates not yet wired into `corvusd`:** IMAP, SMTP, POP3, JMAP, and Microsoft Graph drivers (`drivers-mail`, `drivers-jmap`, `drivers-cloud-mail`'s Graph driver), the MCP server (`api-mcp`), and the calendar, contacts, files, rules, AI/translation, and import/snapshot crates. Connecting those providers currently requires a custom Rust host that registers drivers on `CorvusEngine` (see [docs/architecture.md](docs/architecture.md#embedding-drivers-in-a-custom-host)).
-- **Known daemon limitations:** Instance permission updates (`PUT /v1/policy`) are held in memory and reset on restart. `WorkerLoop` does not yet dispatch scheduled sends (`dispatch_scheduled_send`). `CORVUS_ROLE=mcp` is currently a standby stub.
+- **Works in `corvusd` today:** The HTTP/SSE/WebSocket server, OpenAPI 3.1 schema and Scalar UI (`/docs`), Bearer token principals, live permission policy, Google OAuth 2.0 PKCE + Gmail REST API v1 enrollment/sync/send/Pub/Sub watch (`POST /v1/accounts/{acc}/gmail/connect`, `POST /v1/accounts/{acc}/sync`), accounts/profiles/containers/labels/threads/messages/drafts/workflows/approvals/audit/webhooks routes, isolated Agent Mail (`/v1/agent-mail/*`), the Google A2A v1.0 HTTP+JSON gateway (`/.well-known/agent-card.json`, `/a2a/agents/{handle}/*`), Streamable HTTP `/mcp` and `CORVUS_ROLE=mcp` (`http` / `stdio`), encrypted credential vault, content-addressed blob store, SQLite and PostgreSQL storage adapters, native runtime plugins (`plugins/`), and `mailctl`.
+- **Library crates not yet wired into `corvusd`:** IMAP, SMTP, POP3, JMAP, and Microsoft Graph drivers (`drivers-mail`, `drivers-jmap`, `drivers-cloud-mail`'s Graph driver), and the calendar, contacts, files, rules, AI/translation, and import/snapshot crates. Connecting those providers currently requires a custom Rust host that registers drivers on `CorvusEngine` (see [docs/architecture.md](docs/architecture.md#embedding-drivers-in-a-custom-host)).
+- **Known daemon limitations:** Instance permission updates (`PUT /v1/policy`) are held in memory and reset on restart. `WorkerLoop` does not yet dispatch scheduled sends (`dispatch_scheduled_send`).
 
 ## Quickstart
 
@@ -82,20 +82,21 @@ For PostgreSQL 17 (`pgvector`), set a URL-safe `POSTGRES_PASSWORD`, `CORVUS_VAUL
 
 **Shipped binaries**
 
-- `corvusd`: Daemon binary wiring SQLite or PostgreSQL, local or S3 blob storage, the encrypted vault, the HTTP/SSE/WebSocket API, and the background worker loop.
-- `mailctl`: Operator CLI for health checks, policy, accounts, mail, approvals, webhooks, SSE tailing, shell completions, and `--jq` filtering.
+- `corvusd`: Daemon binary wiring SQLite or PostgreSQL, local or S3 blob storage, the encrypted vault, the HTTP/SSE/WebSocket API, Agent Mail and A2A v1.0 routes, Streamable HTTP/stdio MCP (`api-mcp`), and the background worker loop.
+- `mailctl`: Operator CLI for health checks, policy, accounts, mail, approvals, webhooks, SSE tailing, agent-mail hooks/plugins/reconciliation, shell completions, and `--jq` filtering.
 
 **Library crates**
 
-- Core and storage: `core-model`, `storage-core`, `storage-sqlite`, `storage-postgres`, `storage-conformance`, `blob-cas`, `runtime-net`, `mime-context`, `engine`, `api-http`.
+- Core, API, and storage: `core-model`, `storage-core`, `storage-sqlite`, `storage-postgres`, `storage-conformance`, `blob-cas`, `runtime-net`, `mime-context`, `engine`, `api-http`, `api-mcp`.
 - Mail protocol drivers: `drivers-mail` (IMAP, SMTP, HTTP MTA relays, POP3, local archive), `drivers-jmap`, `drivers-cloud-mail` (Gmail REST, Microsoft Graph).
-- Domain and integration crates: `calendar-engine`, `contacts-engine`, `files-engine`, `rules-engine`, `ai-translate`, `api-mcp`, `migration-snapshots`.
+- Domain and integration crates: `calendar-engine`, `contacts-engine`, `files-engine`, `rules-engine`, `ai-translate`, `migration-snapshots`.
 
 ## Documentation
 
 - [Getting started & troubleshooting](docs/getting-started.md)
 - [Configuration reference](docs/configuration.md)
 - [HTTP API, webhooks & CLI guide](docs/api.md)
+- [Agent Mail, A2A gateway & runtime plugins](docs/agent-mail.md)
 - [Operations & deployment](docs/operations.md)
 - [Architecture & workspace map](docs/architecture.md)
 - [OpenAPI 3.1 schema](openapi/openapi.v1.json)

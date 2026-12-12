@@ -100,6 +100,15 @@ pub struct CorvusClient {
 impl CorvusClient {
     /// Creates a new client targeting `base_url` with an optional Bearer token.
     pub fn new(base_url: impl Into<String>, token: Option<String>) -> Result<Self, ApiClientError> {
+        Self::with_timeout(base_url, token, Duration::from_secs(30))
+    }
+
+    /// Creates a new client targeting `base_url` with an optional Bearer token and custom request timeout.
+    pub fn with_timeout(
+        base_url: impl Into<String>,
+        token: Option<String>,
+        timeout: Duration,
+    ) -> Result<Self, ApiClientError> {
         let raw_base = base_url.into();
         let parsed = runtime_net::http_util::parse_http_base_url(raw_base.trim())
             .map_err(|e| ApiClientError::InvalidInput(e.to_string()))?;
@@ -111,7 +120,7 @@ impl CorvusClient {
             })
             .transpose()?;
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
+            .timeout(timeout)
             .build()
             .map_err(map_reqwest_err)?;
         let base = parsed.as_str().trim_end_matches('/').to_owned();
@@ -120,6 +129,12 @@ impl CorvusClient {
             auth_header,
             http,
         })
+    }
+
+    /// Returns the normalized base URL configured on this client.
+    #[must_use]
+    pub fn base_url(&self) -> &str {
+        &self.base_url
     }
 
     /// Sends an HTTP request with optional JSON body and optional `Idempotency-Key` header.

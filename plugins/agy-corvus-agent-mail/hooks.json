@@ -1,0 +1,50 @@
+{
+  "corvus-agent-mail": {
+    "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "mailctl agent-hook --runtime agy --event SessionStart",
+        "timeout": 10
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "mailctl agent-hook --runtime agy --event PreInvocation",
+        "timeout": 10
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": ".*agent_mail.*|.*agent_channel.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "mailctl agent-hook --runtime agy --event PreToolUse",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": ".*agent_mail.*|.*agent_channel.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "mailctl agent-hook --runtime agy --event PostToolUse",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "mailctl agent-hook --runtime agy --event Stop",
+        "timeout": 10
+      }
+    ]
+  }
+}
