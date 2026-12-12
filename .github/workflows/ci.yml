@@ -64,7 +64,9 @@ jobs:
           shared-key: ci
 
       - name: Install cargo-deny & cargo-nextest
-        uses: taiki-e/install-action@cargo-deny,nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny,nextest
 
       - name: Format & dependency policy
         run: |
