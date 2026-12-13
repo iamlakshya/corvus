@@ -3,7 +3,9 @@
 # ---------------------------------------------------------------------------
 # Stage 1: Multi-crate Rust release builder (corvusd + mailctl)
 # ---------------------------------------------------------------------------
-FROM rust:1.95-bookworm AS builder
+FROM rust:1-bookworm AS builder
+
+ARG TARGETARCH
 
 WORKDIR /src
 
@@ -12,13 +14,16 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends pkg-config cmake perl clang \
     && rm -rf /var/lib/apt/lists/*
 
-# Copy workspace manifests first for deterministic dependency layer caching.
-COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+# Copy workspace manifests, crates, and embedded plugin assets.
+# Note: `rust-toolchain.toml` is intentionally omitted so rustup uses the base image's
+# preinstalled stable toolchain instead of downloading another toolchain at build time.
+COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
+COPY plugins ./plugins
 
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/target \
-    cargo build --release --locked --bin corvusd --bin mailctl \
+RUN --mount=type=cache,id=corvus-cargo-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=corvus-target-${TARGETARCH},target=/src/target \
+    cargo build --release --locked -p corvusd -p mailctl --bin corvusd --bin mailctl \
     && mkdir -p /out \
     && cp /src/target/release/corvusd /out/corvusd \
     && cp /src/target/release/mailctl /out/mailctl \

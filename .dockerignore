@@ -1,0 +1,16 @@
+# Keep Docker build contexts lean and deterministic.
+# Note: `plugins/` MUST remain included because `mailctl` embeds SKILL.md via `include_str!`.
+.git
+.github
+target
+docs
+deploy
+openapi
+scripts
+*.md
+!plugins/**/*.md
+LICENSE-*
+.gitignore
+clippy.toml
+deny.toml
+rust-toolchain.toml

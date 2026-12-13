@@ -67,7 +67,7 @@ services:
     security_opt:
       - no-new-privileges:true
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-corvus} -d ${POSTGRES_DB:-corvus}"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 5432 -U ${POSTGRES_USER:-corvus} -d ${POSTGRES_DB:-corvus}"]
       interval: 5s
       timeout: 5s
       retries: 10
