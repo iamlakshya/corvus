@@ -2,13 +2,13 @@
 
 ## Supported Versions
 
-Corvus is currently pre-alpha (`0.1.0`) with no tagged releases. Security fixes are applied directly to `main`.
+Corvus is currently pre-alpha (`0.1.x`). Security fixes are applied to `main` and cut in the latest `0.1.x` release.
 
 ## Reporting a Vulnerability
 
 Please do not disclose security vulnerabilities in public issues or pull requests.
 
-When this repository is public, use GitHub's Private Vulnerability Reporting (`Security` -> `Advisories` -> `Report a vulnerability`). While the repository is private (or if Private Vulnerability Reporting is disabled), report vulnerabilities directly to the repository owner rather than posting details in a public issue.
+Use GitHub's Private Vulnerability Reporting (`Security` -> `Advisories` -> `Report a vulnerability`) to submit reports privately to the maintainers.
 
 Include:
 

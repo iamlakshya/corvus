@@ -4,15 +4,16 @@ name: corvus
 # Corvus Docker Compose (requires Docker Compose v2.24+)
 #
 # Profiles:
-#   1. Single-container SQLite:
-#        docker compose -f deploy/compose.yaml --profile sqlite up -d --build
+#   1. Single-container SQLite (pulls prebuilt GHCR image; add `--build` to build locally):
+#        docker compose -f deploy/compose.yaml --profile sqlite up -d
 #   2. PostgreSQL 17 + pgvector (API server + dedicated worker):
-#        docker compose -f deploy/compose.yaml --profile postgres up -d --build
+#        docker compose -f deploy/compose.yaml --profile postgres up -d
 # ---------------------------------------------------------------------------
 
 services:
   corvus-sqlite:
     profiles: ["sqlite"]
+    image: ${CORVUS_IMAGE:-ghcr.io/iamlakshya/corvus:0.1}
     build:
       context: ..
       dockerfile: deploy/Dockerfile
@@ -74,6 +75,7 @@ services:
 
   corvus-server:
     profiles: ["postgres"]
+    image: ${CORVUS_IMAGE:-ghcr.io/iamlakshya/corvus:0.1}
     build:
       context: ..
       dockerfile: deploy/Dockerfile
@@ -116,6 +118,7 @@ services:
 
   corvus-worker:
     profiles: ["postgres"]
+    image: ${CORVUS_IMAGE:-ghcr.io/iamlakshya/corvus:0.1}
     build:
       context: ..
       dockerfile: deploy/Dockerfile

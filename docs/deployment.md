@@ -23,8 +23,10 @@ chmod 600 deploy/.env
 
 ### Option A — Single-Container SQLite (`--profile sqlite`)
 
+Pull and start the prebuilt multi-arch image (`ghcr.io/iamlakshya/corvus:0.1`; append `--build` to build from local source):
+
 ```bash
-docker compose -f deploy/compose.yaml --profile sqlite up -d --build
+docker compose -f deploy/compose.yaml --profile sqlite up -d
 ```
 
 Capture the one-time bootstrap admin token, store it in your secret manager, and remove the file from `/data`:
@@ -43,10 +45,10 @@ Edit `deploy/.env` first:
 1. Set `POSTGRES_PASSWORD` to a strong **URL-safe** secret (avoid `@`, `:`, `/`, `#`, `%`, `?` because [`deploy/compose.yaml`](../deploy/compose.yaml) interpolates it directly into `DATABASE_URL`).
 2. Generate and set a shared vault key: `CORVUS_VAULT_KEY_HEX=$(openssl rand -hex 32)`.
 
-Start PostgreSQL 17, `corvus-server`, and `corvus-worker`:
+Start PostgreSQL 17, `corvus-server`, and `corvus-worker` (append `--build` to build from local source instead of pulling `ghcr.io/iamlakshya/corvus:0.1`):
 
 ```bash
-docker compose -f deploy/compose.yaml --profile postgres up -d --build
+docker compose -f deploy/compose.yaml --profile postgres up -d
 ```
 
 Capture and delete the bootstrap token from `corvus-server`:

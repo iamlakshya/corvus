@@ -4,6 +4,8 @@ All notable changes to Corvus are documented here. Format follows [Keep a Change
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-13
+
 ### Added
 
 - **Workspace foundation (`0.1.0`):** Rust 2024 workspace enforcing `#![forbid(unsafe_code)]`, denied `unwrap_used`/`expect_used`, and dual MIT / Apache-2.0 licensing.
@@ -16,3 +18,7 @@ All notable changes to Corvus are documented here. Format follows [Keep a Change
 - **Operator & agent CLI (`mailctl`):** Full command suite across `auth`, `status`, `policy`, `accounts`, `gmail`, `mail`, `approvals`, `webhooks`, `events`, `agent`, `agent-hook`, `agent-reconcile`, `plugin`, `mcp`, and `completion`, with JSON/table/YAML rendering, pure-Rust `--jq` filtering, `--spotlight` prompt-injection framing, and semantic exit codes `0..6`.
 - **Security hardening:** 4-layer permission intersection + `ResourceScope` + `L5 GuardrailGate` (`VerifiedOutbound<T>`), per-output 128-bit CSPRNG spotlighting (`NonceSpotlighter` in `core-model`, wired into `mailctl agent`, `mailctl agent-hook`, and `/mcp`), and 4-stage SSRF-hardened `EndpointRuntime`.
 - **Standalone library crates:** IMAP/SMTP/MTA/POP3/local archive (`drivers-mail`), JMAP (`drivers-jmap`), Microsoft Graph (`drivers-cloud-mail`), calendars (`calendar-engine`), contacts (`contacts-engine`), files (`files-engine`), rules/Sieve/OOO/cloud links (`rules-engine`), translation/AI (`ai-translate`), and importers/snapshots (`migration-snapshots`).
+- **Release distribution:** Prebuilt release archives (`x86_64` / `aarch64` Linux and macOS) with SHA-256 checksums, CycloneDX SBOMs, and native multi-arch container images (`ghcr.io/iamlakshya/corvus`).
+
+[Unreleased]: https://github.com/iamlakshya/corvus/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/iamlakshya/corvus/releases/tag/v0.1.0

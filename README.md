@@ -3,6 +3,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/iamlakshya/corvus/releases"><img src="https://img.shields.io/github/v/release/iamlakshya/corvus?style=flat-square&color=18181b" alt="Release" /></a>
   <a href="https://github.com/iamlakshya/corvus/actions/workflows/ci.yml"><img src="https://github.com/iamlakshya/corvus/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="LICENSE-APACHE"><img src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-18181b?style=flat-square" alt="MIT OR Apache-2.0" /></a>
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/rust-1.95%2B-18181b?style=flat-square" alt="Rust 1.95+" /></a>
@@ -55,14 +56,21 @@ flowchart LR
 
 Try Corvus locally in under a minute — **no Gmail OAuth app or external accounts required**.
 
-**Prerequisites:** Rust `1.95+` (or Docker Compose `v2.24+`). Unix (Linux or macOS) is recommended for `0600` file permissions on vault keys and saved tokens.
+**Prerequisites:** Grab a prebuilt archive from [GitHub Releases](https://github.com/iamlakshya/corvus/releases) (Linux/macOS `x86_64` & `arm64`), pull the multi-arch container (`ghcr.io/iamlakshya/corvus:latest`), or build from source with Rust `1.95+`. Unix (Linux or macOS) is recommended for `0600` file permissions on vault keys and saved tokens.
 
-### 1. Build and start `corvusd`
+### 1. Install and start `corvusd`
 
 ```bash
+# Option A: Build from source
 cargo build --release -p corvusd -p mailctl
 export PATH="$PWD/target/release:$PATH"
 corvusd
+
+# Option B: Prebuilt release archive (see https://github.com/iamlakshya/corvus/releases)
+# Extract `corvusd` and `mailctl` onto your PATH, then run `corvusd`.
+
+# Option C: Multi-arch container image (linux/amd64, linux/arm64)
+# docker run --rm -p 127.0.0.1:8080:8080 -v corvus_data:/data ghcr.io/iamlakshya/corvus:latest
 ```
 
 On first boot with an empty database, `corvusd` creates `./data/corvus.db` (SQLite), `./data/blobs/`, and `./data/vault.key` (`0600`), binds `127.0.0.1:8080`, and prints the one-time bootstrap Bearer token to stderr:
@@ -165,7 +173,7 @@ Corvus is **pre-alpha (`0.1.0`)**. Core gateway, Gmail, Agent Mail, and A2A feat
 | Calendar, Contacts, Files, Rules/Sieve, AI Translate, Snapshots | **Library crate** | Standalone workspace crates not yet mounted on `corvusd` HTTP routes |
 
 **Known pre-alpha limitations:**
-- No prebuilt binaries, container images, or crates.io releases yet (`0.1.0`; APIs may change).
+- Pre-alpha (`0.1.0`): APIs may still change before `1.0`. Crates.io packages are not published yet; install via [GitHub Releases](https://github.com/iamlakshya/corvus/releases), `ghcr.io/iamlakshya/corvus`, or source.
 - Live instance policy updates (`PUT /v1/policy`) are held in memory and reset to `CORVUS_INITIAL_PRESET` on restart; `WorkerLoop` does not yet dispatch delayed/scheduled sends (`dispatch_scheduled_send`).
 
 ## Documentation

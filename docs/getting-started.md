@@ -8,10 +8,10 @@ This tutorial takes you from a clean checkout to working examples on **both** Co
 
 Want Docker Compose, PostgreSQL 17, or a Linux VPS with TLS instead of a local build? Head straight to [Deployment & Operations](deployment.md).
 
-## 1. Prerequisites and Build
+## 1. Install `corvusd` and `mailctl`
 
-- **Rust `1.95+`** (`Cargo.toml` sets `rust-version = "1.95"`).
-- **Unix (Linux or macOS)** is recommended so newly created `vault.key` and `credentials.json` files receive `0600` permissions automatically.
+- **Prebuilt binaries:** Download the `corvus-v0.1.0-<target>.tar.gz` archive (Linux or macOS, `x86_64` / `arm64`) and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/iamlakshya/corvus/releases), extract `corvusd` and `mailctl` onto your `PATH`, and skip to step 2.
+- **Build from source:** Requires **Rust `1.95+`** (`Cargo.toml` sets `rust-version = "1.95"`). **Unix (Linux or macOS)** is recommended so newly created `vault.key` and `credentials.json` files receive `0600` permissions automatically.
 
 Build both binaries in release mode (or install `mailctl` globally onto your `PATH`):
 
