@@ -32,6 +32,7 @@ pub use compose::{
     AutomaticCopies, PreflightInput, ReplyMailRequest, SendMailOutcome, SendMailRequest,
     SendOptions,
 };
+pub use dispatch::{ScheduledSendReport, process_due_scheduled_sends};
 pub use drafts::{DraftInput, DraftPatch};
 pub use transfers::TransferRequest;
 pub use triage::{MarkAllReadReceipt, MarkAllReadScope, TriageReceipt};

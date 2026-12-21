@@ -43,8 +43,9 @@ pub use guardrails::{
 };
 pub use mail::{
     AutomaticCopies, DraftInput, DraftPatch, MarkAllReadReceipt, MarkAllReadScope, PreflightInput,
-    ReplyMailRequest, ScopedMail, SendMailOutcome, SendMailRequest, SendOptions, ThreadContext,
-    ThreadContextTurn, TransferRequest, TriageReceipt,
+    ReplyMailRequest, ScheduledSendReport, ScopedMail, SendMailOutcome, SendMailRequest,
+    SendOptions, ThreadContext, ThreadContextTurn, TransferRequest, TriageReceipt,
+    process_due_scheduled_sends,
 };
 pub use search::{
     CompiledServerPlan, CorvusResult, CreateSavedSearchInput, DiagnosticSeverity,

@@ -1,21 +1,38 @@
 //! Outbound transmission, Undo-Send / Send-Later scheduling, JMAP `HOLDFOR`
 //! handling, `Sent` container filing, and post-dot `MaybeSent` crash recovery.
 
+use std::sync::Arc;
+
 use bytes::Bytes;
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use core_model::{
-    AccountId, AuditId, CorvusError, DraftId, Keyword, PermissionSet, StandardContainerRole,
+    AccountId, AuditId, CorvusError, DraftId, Keyword, MessageId, PermissionSet,
+    ReplyReminderState, SnoozeState, StandardContainerRole, ThreadId,
 };
 use serde::{Deserialize, Serialize};
 use storage_core::{
-    AutomationKind, AutomationState, LocatorKind, ScheduledAutomation, StorageBundle,
+    AutomationKind, AutomationState, LocatorKind, MessageListFilter, ScheduledAutomation,
+    StorageBundle,
 };
+use tracing::warn;
 use uuid::Uuid;
 
+use crate::audit::emit_outbox_event;
 use crate::drivers::{DriverCtx, DriverError, MailDriver, RawMimePayload, SentCopyPolicy};
 use crate::guardrails::{GuardrailGate, VerifiedOutbound, sha256_hex};
 use crate::mail::ScopedMail;
 use crate::mail::compose::SendMailOutcome;
+use crate::workflows::reminders::is_human_reply;
+use crate::workspace::CorvusEngine;
+
+/// Default lease TTL in seconds used when claiming due scheduled send automations.
+const SCHEDULED_SEND_LEASE_TTL_SECS: u64 = 120;
+
+/// Base exponential retry backoff for retryable scheduled send failures (30 seconds).
+const RETRY_BACKOFF_BASE_SECS: i64 = 30;
+
+/// Upper bound on scheduled send retry backoff (15 minutes).
+const RETRY_BACKOFF_MAX_SECS: i64 = 15 * 60;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ScheduledSendPayload {
@@ -24,6 +41,23 @@ pub(crate) struct ScheduledSendPayload {
     pub stamp_auto_submitted: bool,
     pub draft_id: Option<DraftId>,
     pub idempotency_key: Option<String>,
+    #[serde(default)]
+    pub cancel_if_replied: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<ThreadId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled_at: Option<DateTime<Utc>>,
+}
+
+/// Counters emitted by [`process_due_scheduled_sends`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScheduledSendReport {
+    pub claimed: usize,
+    pub dispatched: usize,
+    pub cancelled_on_reply: usize,
+    pub maybe_sent: usize,
+    pub retried: usize,
+    pub failed: usize,
 }
 
 impl ScopedMail {
@@ -377,4 +411,438 @@ pub(crate) async fn append_to_sent_container(
         .append_raw_message(ctx, &remote_container_id, raw_mime, &[Keyword::Seen])
         .await?;
     Ok(true)
+}
+
+/// Claims and processes due Undo-Send / Send-Later [`ScheduledAutomation`] jobs,
+/// honoring reply-aware cancellation (`cancel_if_replied`), CAS SHA-256 integrity,
+/// [`GuardrailGate`] witness minting, bounded exponential retry backoff,
+/// permanent rejection handling, and post-dot `MaybeSent` safety.
+///
+/// Any non-send automations returned by [`storage_core::WorkflowAndLeaseStore::claim_due_automations`]
+/// (such as `UnsnoozeThread` or `FireReplyReminder` mirror rows) are cleanly retired if
+/// their underlying workflow record is already finished or released back to `Pending`
+/// without consuming retry attempts.
+pub async fn process_due_scheduled_sends(
+    engine: &CorvusEngine,
+    worker_id: &str,
+    now: DateTime<Utc>,
+    limit: u32,
+) -> Result<ScheduledSendReport, CorvusError> {
+    if limit == 0 {
+        return Ok(ScheduledSendReport::default());
+    }
+
+    let storage = engine.storage();
+    let jobs = storage
+        .workflows
+        .claim_due_automations(worker_id, now, SCHEDULED_SEND_LEASE_TTL_SECS, limit)
+        .await?;
+
+    let mut report = ScheduledSendReport::default();
+    for job in jobs {
+        let Some(claim_token) = job.claim_token.clone() else {
+            continue;
+        };
+
+        if !matches!(
+            job.kind,
+            AutomationKind::SendMessage | AutomationKind::SendDraft
+        ) {
+            handle_non_send_automation(storage, job, &claim_token, now).await?;
+            continue;
+        }
+
+        report.claimed += 1;
+
+        let payload: ScheduledSendPayload = match serde_json::from_value(job.payload_json.clone()) {
+            Ok(p) => p,
+            Err(err) => {
+                let detail = format!("invalid scheduled send payload: {err}");
+                fail_permanent_and_emit(storage, &job, &claim_token, None, &detail, now).await?;
+                report.failed += 1;
+                continue;
+            }
+        };
+
+        if payload.cancel_if_replied
+            && let Some(thread_id) = payload.thread_id
+        {
+            let scheduled_at = payload.scheduled_at.unwrap_or(job.created_at);
+            if let Some(reply_message_id) =
+                find_cancelling_human_reply(storage, job.account_id, thread_id, scheduled_at)
+                    .await?
+            {
+                if cancel_claimed_automation(storage, &job, &claim_token, now).await? {
+                    emit_outbox_event(
+                        storage,
+                        Some(job.account_id),
+                        "outbox.cancelled_on_reply",
+                        "automation",
+                        &job.id,
+                        serde_json::json!({
+                            "automation_id": job.id,
+                            "thread_id": thread_id,
+                            "reply_message_id": reply_message_id,
+                            "draft_id": payload.draft_id,
+                        }),
+                        now,
+                    )
+                    .await?;
+                    report.cancelled_on_reply += 1;
+                }
+                continue;
+            }
+        }
+
+        let Some(raw_bytes) = storage.blobs.get_bytes(&payload.blob_sha256).await? else {
+            let detail = format!("scheduled send blob '{}' not found", payload.blob_sha256);
+            fail_permanent_and_emit(storage, &job, &claim_token, None, &detail, now).await?;
+            report.failed += 1;
+            continue;
+        };
+        if sha256_hex(&raw_bytes) != payload.blob_sha256 {
+            let detail = "scheduled send blob digest does not match payload record";
+            fail_permanent_and_emit(storage, &job, &claim_token, None, detail, now).await?;
+            report.failed += 1;
+            continue;
+        }
+
+        let raw_mime: RawMimePayload = match serde_json::from_slice(&raw_bytes) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                let detail = format!("corrupted scheduled send blob: {err}");
+                fail_permanent_and_emit(storage, &job, &claim_token, None, &detail, now).await?;
+                report.failed += 1;
+                continue;
+            }
+        };
+
+        let message_id = raw_mime.message_id.clone();
+        let raw_mime_copy = raw_mime.raw_mime.clone();
+        let sent_copy_policy = raw_mime.sent_copy_policy;
+
+        let Some(driver) = engine.drivers().mail_driver(job.account_id) else {
+            let detail = format!("mail_driver '{}' not registered", job.account_id);
+            fail_permanent_and_emit(storage, &job, &claim_token, Some(&message_id), &detail, now)
+                .await?;
+            report.failed += 1;
+            continue;
+        };
+
+        let witness = match GuardrailGate::mint_scheduled_mail_outbound(
+            storage,
+            job.account_id,
+            payload.audit_id,
+            raw_mime,
+            payload.stamp_auto_submitted,
+        )
+        .await
+        {
+            Ok(w) => w,
+            Err(err) => {
+                fail_permanent_and_emit(
+                    storage,
+                    &job,
+                    &claim_token,
+                    Some(&message_id),
+                    &err.to_string(),
+                    now,
+                )
+                .await?;
+                report.failed += 1;
+                continue;
+            }
+        };
+
+        let ctx = DriverCtx::new(job.account_id, Arc::clone(engine.runtime()));
+        match driver.send_raw(&ctx, witness).await {
+            Ok(res) => {
+                if !res.sent_copy_filed
+                    && sent_copy_policy == SentCopyPolicy::AppendToSent
+                    && !driver.capabilities().submission_auto_files_sent
+                    && let Err(err) = append_to_sent_container(
+                        storage,
+                        driver.as_ref(),
+                        &ctx,
+                        job.account_id,
+                        raw_mime_copy,
+                    )
+                    .await
+                {
+                    warn!(
+                        automation_id = %job.id,
+                        account_id = %job.account_id,
+                        %err,
+                        "scheduled send transmitted but filing Sent copy failed"
+                    );
+                }
+
+                if let Some(did) = payload.draft_id {
+                    let _ = storage.mail.delete_draft(did).await;
+                }
+
+                let _ = storage
+                    .workflows
+                    .complete_automation(&job.id, &claim_token)
+                    .await?;
+                emit_outbox_event(
+                    storage,
+                    Some(job.account_id),
+                    "message.sent",
+                    "message",
+                    &message_id,
+                    serde_json::json!({
+                        "message_id": message_id,
+                        "audit_id": payload.audit_id,
+                        "automation_id": job.id,
+                    }),
+                    now,
+                )
+                .await?;
+                report.dispatched += 1;
+            }
+            Err(DriverError::AmbiguousSend { reason }) => {
+                let _ = storage
+                    .workflows
+                    .mark_automation_maybe_sent(&job.id, &claim_token, &reason)
+                    .await?;
+                emit_outbox_event(
+                    storage,
+                    Some(job.account_id),
+                    "outbox.maybe_sent",
+                    "automation",
+                    &job.id,
+                    serde_json::json!({
+                        "automation_id": job.id,
+                        "message_id": message_id,
+                        "reason": reason,
+                        "audit_id": payload.audit_id,
+                    }),
+                    now,
+                )
+                .await?;
+                report.maybe_sent += 1;
+            }
+            Err(err) if err.is_retryable() || matches!(err, DriverError::AuthRequired { .. }) => {
+                if job.attempt < job.max_attempts {
+                    let backoff_secs = compute_retry_backoff_secs(job.attempt, &err);
+                    let retry_at = now + Duration::seconds(backoff_secs);
+                    let _ = storage
+                        .workflows
+                        .fail_automation(&job.id, &claim_token, &err.to_string(), Some(retry_at))
+                        .await?;
+                    report.retried += 1;
+                } else {
+                    fail_permanent_and_emit(
+                        storage,
+                        &job,
+                        &claim_token,
+                        Some(&message_id),
+                        &err.to_string(),
+                        now,
+                    )
+                    .await?;
+                    report.failed += 1;
+                }
+            }
+            Err(err) => {
+                fail_permanent_and_emit(
+                    storage,
+                    &job,
+                    &claim_token,
+                    Some(&message_id),
+                    &err.to_string(),
+                    now,
+                )
+                .await?;
+                report.failed += 1;
+            }
+        }
+    }
+
+    Ok(report)
+}
+
+async fn handle_non_send_automation(
+    storage: &StorageBundle,
+    job: ScheduledAutomation,
+    claim_token: &str,
+    now: DateTime<Utc>,
+) -> Result<(), CorvusError> {
+    match job.kind {
+        AutomationKind::UnsnoozeThread => {
+            if let Some(snooze_id) = job
+                .payload_json
+                .get("snooze_id")
+                .and_then(serde_json::Value::as_str)
+            {
+                let still_active = storage
+                    .workflows
+                    .get_snooze(snooze_id)
+                    .await?
+                    .is_some_and(|s| s.state == SnoozeState::Active);
+                if !still_active {
+                    let _ = storage
+                        .workflows
+                        .complete_automation(&job.id, claim_token)
+                        .await?;
+                    return Ok(());
+                }
+            }
+            restore_automation_to_pending(storage, job, now).await
+        }
+        AutomationKind::FireReplyReminder => {
+            if let Some(reminder_id) = job
+                .payload_json
+                .get("reminder_id")
+                .and_then(serde_json::Value::as_str)
+            {
+                let still_armed = storage
+                    .workflows
+                    .get_reply_reminder(reminder_id)
+                    .await?
+                    .is_some_and(|r| r.state == ReplyReminderState::Armed);
+                if !still_armed {
+                    let _ = storage
+                        .workflows
+                        .complete_automation(&job.id, claim_token)
+                        .await?;
+                    return Ok(());
+                }
+            }
+            restore_automation_to_pending(storage, job, now).await
+        }
+        _ => restore_automation_to_pending(storage, job, now).await,
+    }
+}
+
+async fn restore_automation_to_pending(
+    storage: &StorageBundle,
+    mut job: ScheduledAutomation,
+    now: DateTime<Utc>,
+) -> Result<(), CorvusError> {
+    job.state = AutomationState::Pending;
+    job.attempt = job.attempt.saturating_sub(1);
+    job.claim_token = None;
+    job.claim_expires_at = None;
+    job.updated_at = now;
+    storage.workflows.enqueue_automation(&job).await?;
+    Ok(())
+}
+
+async fn find_cancelling_human_reply(
+    storage: &StorageBundle,
+    account_id: AccountId,
+    thread_id: ThreadId,
+    scheduled_at: DateTime<Utc>,
+) -> Result<Option<MessageId>, CorvusError> {
+    let self_email = storage
+        .accounts
+        .get_account(account_id)
+        .await?
+        .map(|acc| acc.primary_email.trim().to_ascii_lowercase());
+
+    let mut cursor = None;
+    for _ in 0..10 {
+        let page = storage
+            .mail
+            .list_messages(&MessageListFilter {
+                account_ids: vec![account_id],
+                thread_id: Some(thread_id),
+                include_virtual: true,
+                limit: 500,
+                cursor: cursor.clone(),
+                ..MessageListFilter::default()
+            })
+            .await?;
+
+        for msg in page.items {
+            if msg.received_at <= scheduled_at || !is_human_reply(&msg) {
+                continue;
+            }
+            let is_self_sent = self_email.as_deref().is_some_and(|self_addr| {
+                !msg.from.is_empty()
+                    && msg
+                        .from
+                        .iter()
+                        .all(|addr| addr.address.trim().to_ascii_lowercase() == self_addr)
+            });
+            if !is_self_sent {
+                return Ok(Some(msg.id));
+            }
+        }
+
+        if page.next_cursor.is_none() {
+            break;
+        }
+        cursor = page.next_cursor;
+    }
+
+    Ok(None)
+}
+
+async fn cancel_claimed_automation(
+    storage: &StorageBundle,
+    job: &ScheduledAutomation,
+    claim_token: &str,
+    now: DateTime<Utc>,
+) -> Result<bool, CorvusError> {
+    if storage.workflows.cancel_automation(&job.id).await? {
+        return Ok(true);
+    }
+    if let Some(mut current) = storage.workflows.get_automation(&job.id).await?
+        && current.state == AutomationState::Claimed
+        && current.claim_token.as_deref() == Some(claim_token)
+    {
+        current.state = AutomationState::Cancelled;
+        current.claim_token = None;
+        current.claim_expires_at = None;
+        current.updated_at = now;
+        storage.workflows.enqueue_automation(&current).await?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn compute_retry_backoff_secs(attempt: u32, err: &DriverError) -> i64 {
+    let shift = attempt.saturating_sub(1).min(10);
+    let exp_secs = RETRY_BACKOFF_BASE_SECS.saturating_mul(1i64 << shift);
+    let retry_after_secs = match err {
+        DriverError::RateLimited {
+            retry_after_secs: Some(secs),
+            ..
+        } => i64::try_from(*secs).unwrap_or(RETRY_BACKOFF_MAX_SECS),
+        _ => 0,
+    };
+    exp_secs.max(retry_after_secs).min(RETRY_BACKOFF_MAX_SECS)
+}
+
+async fn fail_permanent_and_emit(
+    storage: &StorageBundle,
+    job: &ScheduledAutomation,
+    claim_token: &str,
+    message_id: Option<&str>,
+    error: &str,
+    now: DateTime<Utc>,
+) -> Result<(), CorvusError> {
+    let _ = storage
+        .workflows
+        .fail_automation(&job.id, claim_token, error, None)
+        .await?;
+    emit_outbox_event(
+        storage,
+        Some(job.account_id),
+        "outbox.failed",
+        "automation",
+        &job.id,
+        serde_json::json!({
+            "automation_id": job.id,
+            "message_id": message_id,
+            "error": error,
+            "attempt": job.attempt,
+            "max_attempts": job.max_attempts,
+        }),
+        now,
+    )
+    .await
 }

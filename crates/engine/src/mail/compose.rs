@@ -7,7 +7,7 @@ use bytes::Bytes;
 use chrono::{DateTime, Duration, Utc};
 use core_model::{
     AccountId, ActorKind, ApprovalRequest, AuditId, AutoReplySafety, CorvusError, DraftId,
-    EmailAddress, Message, MessageId, SenderIdentity, hex_encode,
+    EmailAddress, Message, MessageId, SenderIdentity, ThreadId, hex_encode,
 };
 use mime_context::inbound::EmailAddress as MimeEmailAddress;
 use mime_context::outbound::{
@@ -50,6 +50,10 @@ pub struct SendOptions {
     pub send_at: Option<DateTime<Utc>>,
     pub override_auto_reply_block: bool,
     pub importance: Importance,
+    /// When `true` and the send is scheduled on a thread, automatically cancel the
+    /// pending send if another human replies in that thread before dispatch.
+    #[serde(default)]
+    pub cancel_if_replied: bool,
 }
 
 impl Default for SendOptions {
@@ -60,6 +64,7 @@ impl Default for SendOptions {
             send_at: None,
             override_auto_reply_block: false,
             importance: Importance::Normal,
+            cancel_if_replied: false,
         }
     }
 }
@@ -252,8 +257,10 @@ impl ScopedMail {
             .unwrap_or(0);
         let delay_secs = send_later_secs.max(requested_undo_secs);
 
+        let cancel_if_replied = req.options.cancel_if_replied;
         let use_server_hold = delay_secs > 0
             && req.options.send_at.is_none()
+            && !cancel_if_replied
             && driver_caps.as_ref().is_some_and(|c| {
                 c.supports_server_held_send
                     && c.quirks
@@ -315,7 +322,7 @@ impl ScopedMail {
             OutboundDecision::Verified(verified) => {
                 if delay_secs > 0 && !use_server_hold {
                     let result = self
-                        .enqueue_local_scheduled_send(verified, delay_secs)
+                        .enqueue_local_scheduled_send(verified, delay_secs, cancel_if_replied)
                         .await;
                     if result.is_err() {
                         self.fail_idempotency_if_present(idempotency_key.as_deref())
@@ -336,6 +343,7 @@ impl ScopedMail {
         &self,
         verified: VerifiedOutbound<OutboundSubmission>,
         delay_secs: u32,
+        cancel_if_replied: bool,
     ) -> Result<SendMailOutcome, CorvusError> {
         let audit_id = verified.audit_id();
         let stamp_auto_submitted = verified.stamp_auto_submitted();
@@ -351,6 +359,17 @@ impl ScopedMail {
                 detail: format!("failed to serialize scheduled send payload: {e}"),
             })?;
         let storage = self.engine.storage();
+        let mut thread_id = submission
+            .raw_mime
+            .thread_hint
+            .as_deref()
+            .and_then(|hint| hint.parse::<ThreadId>().ok());
+        if thread_id.is_none()
+            && let Some(draft_id) = submission.draft_id
+            && let Some(draft) = storage.mail.get_draft(draft_id).await?
+        {
+            thread_id = draft.thread_id;
+        }
         let blob = storage.blobs.put_bytes(Bytes::from(encoded)).await?;
         let automation_id = format!("aut_{}", Uuid::now_v7());
         let job = ScheduledAutomation {
@@ -369,6 +388,9 @@ impl ScopedMail {
                 stamp_auto_submitted,
                 draft_id: submission.draft_id,
                 idempotency_key: submission.idempotency_key.clone(),
+                cancel_if_replied,
+                thread_id,
+                scheduled_at: Some(now),
             })
             .map_err(|e| CorvusError::Internal {
                 detail: format!("failed to encode automation payload: {e}"),
@@ -575,6 +597,8 @@ fn canonical_send_payload_sha256(
     if let Some(at) = req.options.send_at {
         hash_field(&mut hasher, b"at", at.to_rfc3339().as_bytes());
     }
+    hasher.update(b"cir");
+    hasher.update([u8::from(req.options.cancel_if_replied)]);
 
     hex_encode(&hasher.finalize())
 }

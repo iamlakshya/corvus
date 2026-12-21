@@ -8,6 +8,7 @@
 
 pub mod bootstrap;
 pub mod config;
+pub mod demo;
 pub mod storage;
 pub mod worker;
 
@@ -31,6 +32,10 @@ pub use bootstrap::{BootstrapAdmin, ensure_bootstrap_admin, write_bootstrap_toke
 pub use config::{
     CasBackendConfig, ConfigError, CorvusConfig, CorvusRole, DatabaseKind, McpTransport,
 };
+pub use demo::{
+    DEMO_VAULT_KEY_HEX, DemoSandboxDir, DemoSeedSummary, build_demo_config, format_demo_banner,
+    print_demo_banner, seed_demo_workspace,
+};
 pub use storage::{OpenedStorage, StorageInitError, open_storage};
 pub use worker::{WorkerLoop, WorkerTickReport};
 
@@ -43,6 +48,8 @@ pub enum CorvusdError {
     StorageInit(#[from] StorageInitError),
     #[error("storage error: {0}")]
     Storage(#[from] storage_core::StorageError),
+    #[error("engine error: {0}")]
+    Engine(#[from] core_model::CorvusError),
     #[error("network runtime initialization failed: {0}")]
     RuntimeNet(#[from] runtime_net::NetError),
     #[error("HTTP server I/O error: {0}")]

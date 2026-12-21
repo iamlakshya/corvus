@@ -1,6 +1,6 @@
 //! Background worker loop driving `SyncSupervisor`, `wake_due_snoozes`,
-//! `check_due_reminders`, `sweep_agent_mail_maintenance`, and `WebhookDispatcher`
-//! with graceful cancellation.
+//! `check_due_reminders`, `process_due_scheduled_sends`,
+//! `sweep_agent_mail_maintenance`, and `WebhookDispatcher` with graceful cancellation.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,8 +10,8 @@ use api_http::{EventBroadcaster, WebhookDispatcher, WebhookDispatcherConfig};
 use chrono::Utc;
 use core_model::AccountStatus;
 use engine::{
-    CorvusEngine, SyncSupervisor, check_due_reminders, sweep_agent_mail_maintenance,
-    wake_due_snoozes,
+    CorvusEngine, SyncSupervisor, check_due_reminders, process_due_scheduled_sends,
+    sweep_agent_mail_maintenance, wake_due_snoozes,
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
@@ -21,6 +21,11 @@ use tracing::{debug, warn};
 pub struct WorkerTickReport {
     pub snoozes_woken: usize,
     pub reminders_triggered: usize,
+    pub scheduled_sends_dispatched: usize,
+    pub scheduled_sends_cancelled_on_reply: usize,
+    pub scheduled_sends_maybe_sent: usize,
+    pub scheduled_sends_retried: usize,
+    pub scheduled_sends_failed: usize,
     pub accounts_synced: usize,
     pub agent_heartbeats_expired: u64,
     pub agent_deliveries_expired: u64,
@@ -76,8 +81,8 @@ impl WorkerLoop {
         self
     }
 
-    /// Executes one full deterministic worker tick (snoozes -> reminders -> sync -> agent-mail
-    /// maintenance -> webhooks).
+    /// Executes one full deterministic worker tick (snoozes -> reminders -> scheduled sends
+    /// -> sync -> agent-mail maintenance -> webhooks).
     pub async fn tick_once(&self) -> WorkerTickReport {
         let now = Utc::now();
         let mut report = WorkerTickReport::default();
@@ -90,6 +95,17 @@ impl WorkerLoop {
         match check_due_reminders(&self.engine, now, 100).await {
             Ok(fired) => report.reminders_triggered = fired.len(),
             Err(err) => warn!(%err, "worker check_due_reminders failed"),
+        }
+
+        match process_due_scheduled_sends(&self.engine, &self.worker_id, now, 50).await {
+            Ok(sends) => {
+                report.scheduled_sends_dispatched = sends.dispatched;
+                report.scheduled_sends_cancelled_on_reply = sends.cancelled_on_reply;
+                report.scheduled_sends_maybe_sent = sends.maybe_sent;
+                report.scheduled_sends_retried = sends.retried;
+                report.scheduled_sends_failed = sends.failed;
+            }
+            Err(err) => warn!(%err, "worker process_due_scheduled_sends failed"),
         }
 
         match self.engine.storage().accounts.list_accounts(None).await {
