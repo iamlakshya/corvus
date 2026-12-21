@@ -3,7 +3,7 @@
 # ---------------------------------------------------------------------------
 # Stage 1: Multi-crate Rust release builder (corvusd + mailctl)
 # ---------------------------------------------------------------------------
-FROM rust:1-bookworm AS builder
+FROM rust:1.100.1-bookworm AS builder
 
 ARG TARGETARCH
 
