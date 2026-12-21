@@ -191,6 +191,18 @@ pub(crate) async fn handle_accounts(
             let path = format!("/v1/accounts/{}/sync", encode_path_segment(&id));
             client.request_json(Method::POST, &path, None, None).await
         }
+        AccountsCommand::Discover {
+            email,
+            offline_only,
+        } => {
+            let body = json!({
+                "email": email,
+                "offline_only": offline_only,
+            });
+            client
+                .request_json(Method::POST, "/v1/providers/discover", Some(&body), None)
+                .await
+        }
     }
 }
 
@@ -246,13 +258,16 @@ pub(crate) async fn handle_mail(
                 .into_iter()
                 .map(|a| json!({ "address": a }))
                 .collect();
-            let body = json!({
+            let mut body = json!({
                 "to": to,
                 "cc": cc,
                 "subject": args.subject,
                 "body_markdown": args.body,
                 "undo_send_secs": args.undo_send_secs,
             });
+            if args.cancel_if_replied {
+                body["cancel_if_replied"] = json!(true);
+            }
             let path = format!(
                 "/v1/accounts/{}/messages/send",
                 encode_path_segment(&args.account)
@@ -272,11 +287,15 @@ pub(crate) async fn handle_mail(
             body,
             reply_all,
             idempotency_key,
+            cancel_if_replied,
         } => {
-            let payload = json!({
+            let mut payload = json!({
                 "reply_all": reply_all,
                 "body_markdown": body,
             });
+            if cancel_if_replied {
+                payload["cancel_if_replied"] = json!(true);
+            }
             let path = format!(
                 "/v1/accounts/{}/messages/{}/reply",
                 encode_path_segment(&account),
@@ -380,7 +399,12 @@ async fn handle_draft(
             account,
             draft_id,
             idempotency_key,
+            cancel_if_replied,
         } => {
+            let mut payload = json!({});
+            if cancel_if_replied {
+                payload["cancel_if_replied"] = json!(true);
+            }
             let path = format!(
                 "/v1/accounts/{}/drafts/{}/send",
                 encode_path_segment(&account),
@@ -390,7 +414,7 @@ async fn handle_draft(
                 .request_json(
                     Method::POST,
                     &path,
-                    Some(&json!({})),
+                    Some(&payload),
                     idempotency_key.as_deref(),
                 )
                 .await

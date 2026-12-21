@@ -268,6 +268,14 @@ pub enum AccountsCommand {
     Sync {
         id: String,
     },
+    /// Discover recommended mail protocol and server endpoints for an email address (`POST /v1/providers/discover`).
+    Discover {
+        /// Email address to probe (e.g. `alice@gmail.com`).
+        email: String,
+        /// Only consult the built-in offline well-known provider table (zero DNS/HTTP probes).
+        #[arg(long)]
+        offline_only: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -394,6 +402,9 @@ pub enum MailCommand {
         reply_all: bool,
         #[arg(long)]
         idempotency_key: Option<String>,
+        /// Automatically cancel a scheduled reply if another reply arrives in the thread before dispatch.
+        #[arg(long)]
+        cancel_if_replied: bool,
     },
     /// Create, list, update, delete, or send drafts.
     Draft {
@@ -428,6 +439,9 @@ pub struct SendArgs {
     pub idempotency_key: Option<String>,
     #[arg(long)]
     pub undo_send_secs: Option<u32>,
+    /// Automatically cancel a scheduled send if a reply arrives on the thread before dispatch.
+    #[arg(long)]
+    pub cancel_if_replied: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -466,6 +480,9 @@ pub enum DraftCommand {
         draft_id: String,
         #[arg(long)]
         idempotency_key: Option<String>,
+        /// Automatically cancel a scheduled send if a reply arrives on the thread before dispatch.
+        #[arg(long)]
+        cancel_if_replied: bool,
     },
 }
 

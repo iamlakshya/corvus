@@ -16,6 +16,7 @@ base64 = "0.22"
 chrono.workspace = true
 core-model.workspace = true
 drivers-cloud-mail.workspace = true
+drivers-mail.workspace = true
 engine.workspace = true
 futures = "0.3"
 hmac = "0.12"
@@ -37,3 +38,7 @@ url = "2"
 utoipa = { version = "5", features = ["axum_extras", "chrono", "uuid"] }
 utoipa-scalar = { version = "0.3", features = ["axum"] }
 uuid.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+bytes.workspace = true

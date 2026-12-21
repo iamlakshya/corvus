@@ -6,6 +6,7 @@ pub mod admin;
 pub mod agent_mail;
 pub mod gmail;
 pub mod mail;
+pub mod providers;
 pub mod workflows;
 
 pub use a2a::*;
@@ -13,6 +14,7 @@ pub use admin::*;
 pub use agent_mail::*;
 pub use gmail::*;
 pub use mail::*;
+pub use providers::*;
 pub use workflows::*;
 
 use core_model::{PermissionPreset, PermissionSet, PolicyLayer};

@@ -10,7 +10,13 @@ Want Docker Compose, PostgreSQL 17, or a Linux VPS with TLS instead of a local b
 
 ## 1. Install `corvusd` and `mailctl`
 
-- **Prebuilt binaries:** Download the `corvus-v0.1.0-<target>.tar.gz` archive (Linux or macOS, `x86_64` / `arm64`) and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/iamlakshya/corvus/releases), extract `corvusd` and `mailctl` onto your `PATH`, and skip to step 2.
+- **One-line verified installer (Linux/macOS `x86_64` & `arm64`):** Downloads the release archive and verifies `SHA256SUMS.txt` automatically, installing `corvusd` and `mailctl` into `~/.local/bin` (override with `--bin-dir` or `--version`):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/iamlakshya/corvus/main/scripts/install.sh | sh
+```
+
+- **Prebuilt binaries:** Download the `corvus-<version>-<target>.tar.gz` archive and `SHA256SUMS.txt` directly from [GitHub Releases](https://github.com/iamlakshya/corvus/releases), extract `corvusd` and `mailctl` onto your `PATH`, and skip to step 2.
 - **Build from source:** Requires **Rust `1.95+`** (`Cargo.toml` sets `rust-version = "1.95"`). **Unix (Linux or macOS)** is recommended so newly created `vault.key` and `credentials.json` files receive `0600` permissions automatically.
 
 Build both binaries in release mode (or install `mailctl` globally onto your `PATH`):
@@ -25,7 +31,10 @@ cargo install --path crates/mailctl
 
 ## 2. First Boot and Authentication
 
-Start `corvusd` in terminal 1:
+> [!TIP]
+> **5-second zero-setup demo:** Run `corvusd --demo` to boot an ephemeral SQLite sandbox pre-seeded with sample human mail, a pending AI triage approval, and an isolated Agent Mail swarm (ready to inspect immediately via `/docs` or `mailctl` and cleaned up automatically on shutdown).
+
+Start a persistent `corvusd` instance in terminal 1:
 
 ```bash
 corvusd

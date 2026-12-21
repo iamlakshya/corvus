@@ -1,6 +1,6 @@
 # Architecture
 
-Corvus is a 22-crate Rust 2024 workspace built for headless mail automation and isolated agent-to-agent messaging.
+Corvus is a 23-crate Rust 2024 workspace built for headless mail automation and isolated agent-to-agent messaging.
 
 ## Workspace Design Principles
 
@@ -61,7 +61,7 @@ Every authenticated request entering `api-http` or `api-mcp` resolves a `Princip
 
 1. **Human Mail Plane (`L1 ∩ L2 ∩ L3 ∩ L4`):** `ScopedWorkspace` verifies human-plane capability bits (returning a uniform `403 policy.human_plane_denied` for `agent_mail_only` callers before touching storage), enforces account and fail-closed container scopes, and routes outbound sends through `GuardrailGate` to mint a single-use `VerifiedOutbound<T>` witness before invoking a registered mail driver.
 2. **Agent Mail Plane (`L1 ∩ L4`):** `ScopedAgentMail` handles opt-in mailboxes, `#channels`, delivery receipts (`ack`/`nack`), `agent_blobs` ownership, and Google A2A v1.0 task projections with zero access to human accounts, vault OAuth credentials, or mail drivers.
-3. **Outbox & Real-Time Fan-out:** State mutations commit domain records, append-only audit rows, and monotonic `OutboxEvent` rows together. An outbox bridge (SQLite in-process broadcast or PostgreSQL `LISTEN corvus_events`) fans events into `EventBroadcaster` for SSE and WebSocket subscribers, while `WorkerLoop` dispatches Standard Webhooks v1 deliveries, wakes snoozes/reminders, runs fenced mail syncs, and sweeps expired Agent Mail heartbeats and deliveries.
+3. **Outbox & Real-Time Fan-out:** State mutations commit domain records, append-only audit rows, and monotonic `OutboxEvent` rows together. An outbox bridge (SQLite in-process broadcast or PostgreSQL `LISTEN corvus_events`) fans events into `EventBroadcaster` for SSE and WebSocket subscribers, while `WorkerLoop` dispatches Standard Webhooks v1 deliveries, wakes snoozes/reminders, dispatches due scheduled sends (`process_due_scheduled_sends`, including reply-aware `cancel_if_replied`), runs fenced mail syncs (auto-resetting expired cursors on `DriverError::CursorExpired`), and sweeps expired Agent Mail heartbeats and deliveries.
 
 For full details, see [Permissions & Guardrails](permissions.md), [Agent Mail Guide](agent-mail.md), and [Security Architecture](security.md).
 
@@ -73,7 +73,7 @@ All persistence in `engine`, `api-http`, and `api-mcp` goes through **`storage_c
 
 - `AccountAndPrincipalStore` · `MailStore` · `SearchAndVectorStore` · `CalendarStore` · `ContactsStore` · `FilesStore` · `WorkflowAndLeaseStore` · `EventOutboxStore` · `SecretVaultStore` · `BlobCasStore` · `AgentMailboxStore`
 
-**20 of the 22 workspace crates** have **zero `sqlx` dependency**—`sqlx` is used exclusively inside `storage-sqlite` and `storage-postgres`. Only `corvusd` links both storage adapters in production to select the backend at runtime from `DATABASE_URL` (plus test-only `storage-sqlite` dev-dependencies in `api-mcp` and `migration-snapshots`).
+**21 of the 23 workspace crates** have **zero `sqlx` dependency**—`sqlx` is used exclusively inside `storage-sqlite` and `storage-postgres`. Only `corvusd` links both storage adapters in production to select the backend at runtime from `DATABASE_URL` (plus test-only `storage-sqlite` dev-dependencies in `api-mcp`, `driver-conformance`, and `migration-snapshots`).
 
 | Adapter | Selection (`DATABASE_URL`) | Backend Highlights |
 | :--- | :--- | :--- |
@@ -86,7 +86,7 @@ Both adapters are verified for identical behavior against the shared `storage-co
 
 ## Embedding Drivers in a Custom Host
 
-`corvusd` restores persisted `GmailRest` accounts automatically on startup and exposes `/v1/accounts/{acc}/gmail/connect` for runtime enrollment. To wire additional providers (`drivers-mail` IMAP/SMTP/POP3, `drivers-jmap`, Microsoft Graph) or drive delayed/scheduled sends (`ScopedMail::dispatch_scheduled_send`), build a small Rust host binary that constructs `CorvusEngine`, registers drivers per `AccountId`, and mounts `api_http::build_router(...)`:
+`corvusd` restores persisted `GmailRest` accounts automatically on startup and exposes `/v1/accounts/{acc}/gmail/connect` for runtime enrollment. To wire additional providers (`drivers-mail` IMAP/SMTP/POP3, `drivers-jmap`, Microsoft Graph), build a small Rust host binary that constructs `CorvusEngine`, registers drivers per `AccountId`, and mounts `api_http::build_router(...)`:
 
 ```rust,ignore
 use std::sync::Arc;
@@ -115,14 +115,11 @@ let engine = CorvusEngine::with_instance_policy(
     PolicyLayer::from_preset(PermissionPreset::Standard),
 );
 let router = build_router(AppState::new(engine.clone()));
-
-// 4. If using delayed/scheduled sends, also drive ScopedMail::dispatch_scheduled_send
-//    from your background scheduler; corvusd's WorkerLoop does not invoke it yet.
 ```
 
 ---
 
-## Workspace Crate Map (22 Crates)
+## Workspace Crate Map (23 Crates)
 
 ### Runtime Binaries
 
@@ -152,8 +149,9 @@ let router = build_router(AppState::new(engine.clone()));
 | Crate | Role | Wired in `corvusd` |
 | :--- | :--- | :--- |
 | [`drivers-cloud-mail`](../crates/drivers-cloud-mail) | Gmail REST v1 (+ host-pinned Google OAuth 2.0) and Microsoft Graph Mail drivers | Gmail wired; Graph library only |
-| [`drivers-mail`](../crates/drivers-mail) | IMAP4rev2/rev1, SMTP, HTTP MTA relays, POP3, local archive | Library only |
+| [`drivers-mail`](../crates/drivers-mail) | IMAP4rev2/rev1, SMTP, HTTP MTA relays, POP3, local archive, and clean-room provider autodiscovery (`discover`) | Provider discovery wired; mail drivers library only |
 | [`drivers-jmap`](../crates/drivers-jmap) | JMAP RFC 8620 / 8621 driver | Library only |
+| [`driver-conformance`](../crates/driver-conformance) | Protocol-neutral `MailDriver` conformance test suite verifying Gmail, Microsoft Graph, JMAP, and IMAP/SMTP drivers | Test suite |
 
 ### Domain & Integration Library Crates
 

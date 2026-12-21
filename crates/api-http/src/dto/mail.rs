@@ -560,6 +560,9 @@ pub struct SendMessageRequest {
     pub send_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub override_auto_reply_block: bool,
+    /// When `true` and the send is scheduled on a thread, automatically cancel the pending send if a reply arrives before dispatch.
+    #[serde(default)]
+    pub cancel_if_replied: bool,
 }
 
 /// Request payload for `POST /v1/accounts/{acc}/messages/{id}/reply`.
@@ -586,6 +589,9 @@ pub struct ReplyMessageRequest {
     pub send_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub override_auto_reply_block: bool,
+    /// When `true` and the reply is scheduled, automatically cancel the pending send if another reply arrives in the thread before dispatch.
+    #[serde(default)]
+    pub cancel_if_replied: bool,
 }
 
 /// Optional options for `POST /v1/accounts/{acc}/drafts/{id}/send`.
@@ -597,6 +603,9 @@ pub struct SendDraftRequest {
     pub send_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub override_auto_reply_block: bool,
+    /// When `true` and the draft send is scheduled on a thread, automatically cancel the pending send if a reply arrives before dispatch.
+    #[serde(default)]
+    pub cancel_if_replied: bool,
 }
 
 /// Unified outbound send outcome across immediate, server-held, scheduled, approval, and ambiguous states.

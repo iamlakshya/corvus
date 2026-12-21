@@ -72,6 +72,31 @@ async fn start_mock_server(expected_token: &str) -> String {
             }),
         )
         .route(
+            "/v1/providers/discover",
+            post(|Json(body): Json<Value>| async move {
+                let email = body["email"].as_str().unwrap_or_default().to_owned();
+                let offline_only = body["offline_only"].as_bool().unwrap_or(false);
+                let domain = email.split_once('@').map_or("", |(_, d)| d).to_owned();
+                let recommended = if domain.eq_ignore_ascii_case("fastmail.com") {
+                    "jmap"
+                } else {
+                    "gmail_rest"
+                };
+                Json(json!({
+                    "email": email,
+                    "domain": domain,
+                    "provider_id": if recommended == "jmap" { "fastmail" } else { "gmail" },
+                    "display_name": if recommended == "jmap" { "Fastmail" } else { "Gmail" },
+                    "recommended_protocol": recommended,
+                    "supported_protocols": [recommended, "imap_smtp"],
+                    "endpoints": [],
+                    "auth_methods": ["oauth2"],
+                    "source": "well_known_table",
+                    "offline_only_seen": offline_only
+                }))
+            }),
+        )
+        .route(
             "/v1/accounts/{acc}/messages/send",
             post(|headers: HeaderMap, Json(body): Json<Value>| async move {
                 let idem = headers
@@ -81,7 +106,38 @@ async fn start_mock_server(expected_token: &str) -> String {
                 Json(json!({
                     "status": "sent",
                     "subject": body["subject"],
-                    "idempotency_key_seen": idem
+                    "idempotency_key_seen": idem,
+                    "cancel_if_replied_seen": body.get("cancel_if_replied").cloned().unwrap_or(Value::Null)
+                }))
+            }),
+        )
+        .route(
+            "/v1/accounts/{acc}/messages/{id}/reply",
+            post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+                let idem = headers
+                    .get("idempotency-key")
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToOwned::to_owned);
+                Json(json!({
+                    "status": "sent",
+                    "reply_all": body["reply_all"],
+                    "body_markdown": body["body_markdown"],
+                    "idempotency_key_seen": idem,
+                    "cancel_if_replied_seen": body.get("cancel_if_replied").cloned().unwrap_or(Value::Null)
+                }))
+            }),
+        )
+        .route(
+            "/v1/accounts/{acc}/drafts/{id}/send",
+            post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+                let idem = headers
+                    .get("idempotency-key")
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToOwned::to_owned);
+                Json(json!({
+                    "status": "sent",
+                    "idempotency_key_seen": idem,
+                    "cancel_if_replied_seen": body.get("cancel_if_replied").cloned().unwrap_or(Value::Null)
                 }))
             }),
         )
@@ -523,4 +579,192 @@ async fn auth_set_token_validates_and_recovers_from_corrupt_stored_credentials()
     assert_eq!(run_cli(fix_cli, &mut out).await.unwrap(), EXIT_OK);
     let saved: Value = serde_json::from_slice(&out).unwrap();
     assert_eq!(saved["saved"], true);
+}
+
+#[tokio::test]
+async fn mailctl_accounts_discover_and_cancel_if_replied_payloads() {
+    let base_url = start_mock_server("cvk_secret_test").await;
+
+    // 1. `mailctl accounts discover <email> --offline-only` sends offline_only=true.
+    let cli_discover_offline = Cli::try_parse_from([
+        "mailctl",
+        "--url",
+        &base_url,
+        "--token",
+        "cvk_secret_test",
+        "accounts",
+        "discover",
+        "alice@gmail.com",
+        "--offline-only",
+    ])
+    .unwrap();
+    let mut buf = Vec::new();
+    assert_eq!(
+        run_cli(cli_discover_offline, &mut buf).await.unwrap(),
+        EXIT_OK
+    );
+    let disc_offline: Value = serde_json::from_slice(&buf).unwrap();
+    assert_eq!(disc_offline["email"], "alice@gmail.com");
+    assert_eq!(disc_offline["recommended_protocol"], "gmail_rest");
+    assert_eq!(disc_offline["offline_only_seen"], true);
+
+    // 2. `mailctl accounts discover <email>` defaults offline_only=false.
+    let cli_discover_online = Cli::try_parse_from([
+        "mailctl",
+        "--url",
+        &base_url,
+        "--token",
+        "cvk_secret_test",
+        "accounts",
+        "discover",
+        "bob@fastmail.com",
+    ])
+    .unwrap();
+    let mut buf = Vec::new();
+    assert_eq!(
+        run_cli(cli_discover_online, &mut buf).await.unwrap(),
+        EXIT_OK
+    );
+    let disc_online: Value = serde_json::from_slice(&buf).unwrap();
+    assert_eq!(disc_online["email"], "bob@fastmail.com");
+    assert_eq!(disc_online["recommended_protocol"], "jmap");
+    assert_eq!(disc_online["offline_only_seen"], false);
+
+    // 3. `mailctl mail send --cancel-if-replied` sets cancel_if_replied=true (omitted otherwise).
+    let cli_send_default = Cli::try_parse_from([
+        "mailctl",
+        "--url",
+        &base_url,
+        "--token",
+        "cvk_secret_test",
+        "mail",
+        "send",
+        "--account",
+        "acc_1",
+        "--to",
+        "bob@example.com",
+        "--subject",
+        "Default",
+        "--body",
+        "Hello",
+    ])
+    .unwrap();
+    let mut buf = Vec::new();
+    assert_eq!(run_cli(cli_send_default, &mut buf).await.unwrap(), EXIT_OK);
+    let send_default: Value = serde_json::from_slice(&buf).unwrap();
+    assert!(send_default["cancel_if_replied_seen"].is_null());
+
+    let cli_send_cancel = Cli::try_parse_from([
+        "mailctl",
+        "--url",
+        &base_url,
+        "--token",
+        "cvk_secret_test",
+        "mail",
+        "send",
+        "--account",
+        "acc_1",
+        "--to",
+        "bob@example.com",
+        "--subject",
+        "Follow-up",
+        "--body",
+        "Ping",
+        "--cancel-if-replied",
+    ])
+    .unwrap();
+    let mut buf = Vec::new();
+    assert_eq!(run_cli(cli_send_cancel, &mut buf).await.unwrap(), EXIT_OK);
+    let send_cancel: Value = serde_json::from_slice(&buf).unwrap();
+    assert_eq!(send_cancel["cancel_if_replied_seen"], true);
+
+    // 4. `mailctl mail reply --cancel-if-replied` sets cancel_if_replied=true (omitted otherwise).
+    let cli_reply_default = Cli::try_parse_from([
+        "mailctl",
+        "--url",
+        &base_url,
+        "--token",
+        "cvk_secret_test",
+        "mail",
+        "reply",
+        "--account",
+        "acc_1",
+        "msg_1",
+        "--body",
+        "Thanks!",
+    ])
+    .unwrap();
+    let mut buf = Vec::new();
+    assert_eq!(run_cli(cli_reply_default, &mut buf).await.unwrap(), EXIT_OK);
+    let reply_default: Value = serde_json::from_slice(&buf).unwrap();
+    assert!(reply_default["cancel_if_replied_seen"].is_null());
+
+    let cli_reply_cancel = Cli::try_parse_from([
+        "mailctl",
+        "--url",
+        &base_url,
+        "--token",
+        "cvk_secret_test",
+        "mail",
+        "reply",
+        "--account",
+        "acc_1",
+        "msg_1",
+        "--body",
+        "Nudge",
+        "--reply-all",
+        "--idempotency-key",
+        "idem-reply-1",
+        "--cancel-if-replied",
+    ])
+    .unwrap();
+    let mut buf = Vec::new();
+    assert_eq!(run_cli(cli_reply_cancel, &mut buf).await.unwrap(), EXIT_OK);
+    let reply_cancel: Value = serde_json::from_slice(&buf).unwrap();
+    assert_eq!(reply_cancel["reply_all"], true);
+    assert_eq!(reply_cancel["idempotency_key_seen"], "idem-reply-1");
+    assert_eq!(reply_cancel["cancel_if_replied_seen"], true);
+
+    // 5. `mailctl mail draft send --cancel-if-replied` sets cancel_if_replied=true (omitted otherwise).
+    let cli_draft_default = Cli::try_parse_from([
+        "mailctl",
+        "--url",
+        &base_url,
+        "--token",
+        "cvk_secret_test",
+        "mail",
+        "draft",
+        "send",
+        "--account",
+        "acc_1",
+        "dft_1",
+    ])
+    .unwrap();
+    let mut buf = Vec::new();
+    assert_eq!(run_cli(cli_draft_default, &mut buf).await.unwrap(), EXIT_OK);
+    let draft_default: Value = serde_json::from_slice(&buf).unwrap();
+    assert!(draft_default["cancel_if_replied_seen"].is_null());
+
+    let cli_draft_cancel = Cli::try_parse_from([
+        "mailctl",
+        "--url",
+        &base_url,
+        "--token",
+        "cvk_secret_test",
+        "mail",
+        "draft",
+        "send",
+        "--account",
+        "acc_1",
+        "dft_1",
+        "--idempotency-key",
+        "idem-draft-1",
+        "--cancel-if-replied",
+    ])
+    .unwrap();
+    let mut buf = Vec::new();
+    assert_eq!(run_cli(cli_draft_cancel, &mut buf).await.unwrap(), EXIT_OK);
+    let draft_cancel: Value = serde_json::from_slice(&buf).unwrap();
+    assert_eq!(draft_cancel["idempotency_key_seen"], "idem-draft-1");
+    assert_eq!(draft_cancel["cancel_if_replied_seen"], true);
 }

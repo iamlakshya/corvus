@@ -4,6 +4,20 @@ All notable changes to Corvus are documented here. Format follows [Keep a Change
 
 ## [Unreleased]
 
+### Added
+
+- **Demo mode & CLI flags (`corvusd`):** Added `corvusd --demo` to boot an ephemeral SQLite sandbox pre-seeded with sample human mail, a pending AI triage approval, and an isolated Agent Mail swarm (cleaned up on shutdown), plus `corvusd --version` and `corvusd --help`.
+- **Scheduled-send dispatch & reply-aware cancellation:** Wired `WorkerLoop` to dispatch due scheduled sends (`process_due_scheduled_sends`) and exposed `cancel_if_replied` on `POST /v1/accounts/{acc}/messages/send`, `POST /v1/accounts/{acc}/messages/{id}/reply`, `POST /v1/accounts/{acc}/drafts/{id}/send`, and `mailctl` (`--cancel-if-replied`) to cancel pending scheduled sends automatically when a reply arrives on the thread first.
+- **Clean-room provider autodiscovery:** Added `POST /v1/providers/discover` (`admin`-gated, SSRF-safe via `EndpointRuntime`, with `offline_only` zero-network mode) and `mailctl accounts discover <email> [--offline-only]` backed by `drivers-mail` (well-known provider table, DNS MX suffix mapping, RFC 8620 `/.well-known/jmap`, domain autoconfig XML, and Mozilla ISPDB).
+- **Driver error taxonomy & automatic cursor reset:** Added `DriverError::Rejected` and `DriverError::CursorExpired`, with `SyncSupervisor` automatically clearing expired sync checkpoints and recovering cleanly on the next baseline pass.
+- **Driver conformance suite (`driver-conformance`):** Added the 23rd workspace crate verifying Gmail, Microsoft Graph, JMAP, and IMAP/SMTP `MailDriver` implementations against shared protocol-neutral behavioral invariants.
+- **Optional zero-API-key local CLI AI backend (`ai-translate`):** Added `LocalCliAiBackend` supporting local `claude` and `codex` CLI invocations with bounded timeouts and CSPRNG prompt spotlighting.
+- **Release installer & disk maintenance scripts:** Added `scripts/install.sh` (SHA-256 verified GitHub Releases installer for Linux/macOS) and `scripts/disk_clean.py` (dry-run-by-default Cargo cache and stale worktree cleaner).
+
+### Changed
+
+- **Build & CI toolchain configuration:** Configured `[profile.dev]` and `[profile.release]` with `debug = "line-tables-only"` to preserve file:line backtraces while reducing local `target/` disk footprint, and pinned CI and Docker builds to Rust `1.100.1`.
+
 ## [0.1.0] - 2026-12-13
 
 ### Added

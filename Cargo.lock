@@ -164,11 +164,14 @@ dependencies = [
 name = "api-http"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "axum",
  "base64 0.22.1",
+ "bytes",
  "chrono",
  "core-model",
  "drivers-cloud-mail",
+ "drivers-mail",
  "engine",
  "futures",
  "hmac 0.12.1",
@@ -1249,6 +1252,30 @@ name = "dotenvy"
 version = "0.15.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1aaf95b3e5c8f23aa320147307562d361db0ae0d51242340f558153b4eb2439b"
+
+[[package]]
+name = "driver-conformance"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "blob-cas",
+ "bytes",
+ "chrono",
+ "core-model",
+ "drivers-cloud-mail",
+ "drivers-jmap",
+ "drivers-mail",
+ "engine",
+ "object_store",
+ "reqwest 0.12.28",
+ "runtime-net",
+ "serde_json",
+ "storage-core",
+ "storage-sqlite",
+ "tokio",
+ "uuid",
+]
 
 [[package]]
 name = "drivers-cloud-mail"

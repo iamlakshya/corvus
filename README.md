@@ -61,16 +61,23 @@ Try Corvus locally in under a minute — **no Gmail OAuth app or external accoun
 ### 1. Install and start `corvusd`
 
 ```bash
-# Option A: Build from source
+# Option A: Verified release installer (Linux/macOS x86_64 & arm64 -> ~/.local/bin)
+curl -fsSL https://raw.githubusercontent.com/iamlakshya/corvus/main/scripts/install.sh | sh
+
+# Option B: Build from source
 cargo build --release -p corvusd -p mailctl
 export PATH="$PWD/target/release:$PATH"
-corvusd
-
-# Option B: Prebuilt release archive (see https://github.com/iamlakshya/corvus/releases)
-# Extract `corvusd` and `mailctl` onto your PATH, then run `corvusd`.
 
 # Option C: Multi-arch container image (linux/amd64, linux/arm64)
 # docker run --rm -p 127.0.0.1:8080:8080 -v corvus_data:/data ghcr.io/iamlakshya/corvus:latest
+```
+
+Want a 5-second tour with zero setup? Run `corvusd --demo` to boot an ephemeral SQLite sandbox pre-seeded with sample human mail, a pending AI triage approval, and an isolated Agent Mail swarm (automatically cleaned up on shutdown).
+
+For a persistent local instance, run `corvusd`:
+
+```bash
+corvusd
 ```
 
 On first boot with an empty database, `corvusd` creates `./data/corvus.db` (SQLite), `./data/blobs/`, and `./data/vault.key` (`0600`), binds `127.0.0.1:8080`, and prints the one-time bootstrap Bearer token to stderr:
@@ -174,7 +181,7 @@ Corvus is **pre-alpha (`0.1.0`)**. Core gateway, Gmail, Agent Mail, and A2A feat
 
 **Known pre-alpha limitations:**
 - Pre-alpha (`0.1.0`): APIs may still change before `1.0`. Crates.io packages are not published yet; install via [GitHub Releases](https://github.com/iamlakshya/corvus/releases), `ghcr.io/iamlakshya/corvus`, or source.
-- Live instance policy updates (`PUT /v1/policy`) are held in memory and reset to `CORVUS_INITIAL_PRESET` on restart; `WorkerLoop` does not yet dispatch delayed/scheduled sends (`dispatch_scheduled_send`).
+- Live instance policy updates (`PUT /v1/policy`) are held in memory and reset to `CORVUS_INITIAL_PRESET` on restart.
 
 ## Documentation
 
@@ -189,7 +196,7 @@ Choose your path:
 | Configure environment variables for `corvusd`, `mailctl`, or Compose | [Configuration Reference](docs/configuration.md) |
 | Deploy with Docker Compose, PostgreSQL 17, systemd, Caddy TLS, & backups | [Deployment & Operations](docs/deployment.md) |
 | Audit plane isolation, CSPRNG spotlighting, SSRF, & vault crypto | [Security Architecture](docs/security.md) |
-| Explore the 22-crate Rust workspace or embed unwired protocol drivers | [Architecture](docs/architecture.md) |
+| Explore the 23-crate Rust workspace or embed unwired protocol drivers | [Architecture](docs/architecture.md) |
 | Browse all docs, ADRs, glossary, and the OpenAPI 3.1 schema | [Documentation Index](docs/README.md) |
 
 ## Contributing, Security & License

@@ -65,6 +65,7 @@ fn openapi_spec_covers_all_required_v1_paths_and_security_scheme() {
         "/v1/policy",
         "/v1/accounts",
         "/v1/accounts/{id}",
+        "/v1/providers/discover",
         "/v1/profiles",
         "/v1/principals",
         "/v1/principals/{id}/revoke",

@@ -5993,6 +5993,83 @@
         ]
       }
     },
+    "/v1/providers/discover": {
+      "post": {
+        "tags": [
+          "Providers"
+        ],
+        "summary": "Discovers recommended mail protocol, TLS endpoints, and authentication hints for an email address.",
+        "description": "Requires effective `admin` capability across L1 instance and L4 principal policy layers so\nnon-admin and `agent_mail_only` tokens can never trigger outbound DNS/HTTPS discovery probes.",
+        "operationId": "discover_mail_provider",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProviderDiscoverRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Discovered mail provider endpoints and protocol recommendations",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProviderDiscoveryDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid email address or malformed/blocked upstream discovery response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Admin capability required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No mail provider configuration discovered for the given domain",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Upstream discovery probe failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
     "/v1/providers/google/oauth/start": {
       "post": {
         "tags": [
@@ -8433,6 +8510,58 @@
           }
         }
       },
+      "DiscoveredEndpointDto": {
+        "type": "object",
+        "description": "Single discovered mail protocol endpoint returned inside [`ProviderDiscoveryDto`].",
+        "required": [
+          "protocol",
+          "host",
+          "port",
+          "tls",
+          "auth_methods"
+        ],
+        "properties": {
+          "auth_methods": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Recommended authentication methods (`\"oauth2\"`, `\"password\"`, `\"app_password\"`, `\"bridge_password\"`)."
+          },
+          "host": {
+            "type": "string",
+            "description": "Server hostname."
+          },
+          "port": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Server port number.",
+            "minimum": 0
+          },
+          "protocol": {
+            "type": "string",
+            "description": "Wire protocol identifier (`\"gmail_rest\"`, `\"graph_rest\"`, `\"jmap\"`, `\"imap\"`, `\"smtp\"`, `\"pop3\"`)."
+          },
+          "tls": {
+            "type": "string",
+            "description": "Transport security mode (`\"implicit_tls\"` or `\"start_tls\"`)."
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional HTTPS base or session discovery URL (for REST/JMAP endpoints)."
+          },
+          "username_hint": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional username template or normalized email hint."
+          }
+        }
+      },
       "DraftDto": {
         "type": "object",
         "description": "Draft wire representation.",
@@ -9838,6 +9967,92 @@
           }
         }
       },
+      "ProviderDiscoverRequest": {
+        "type": "object",
+        "description": "Request payload for `POST /v1/providers/discover`.",
+        "required": [
+          "email"
+        ],
+        "properties": {
+          "email": {
+            "type": "string",
+            "description": "Email address to discover mail provider settings for (e.g. `alice@gmail.com`)."
+          },
+          "offline_only": {
+            "type": "boolean",
+            "description": "When `true`, consult only the built-in offline well-known provider table (zero DNS or HTTP probes)."
+          }
+        }
+      },
+      "ProviderDiscoveryDto": {
+        "type": "object",
+        "description": "Complete clean-room provider autodiscovery output returned by `POST /v1/providers/discover`.",
+        "required": [
+          "email",
+          "domain",
+          "provider_id",
+          "display_name",
+          "recommended_protocol",
+          "supported_protocols",
+          "endpoints",
+          "auth_methods",
+          "source"
+        ],
+        "properties": {
+          "auth_methods": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Recommended authentication methods (`\"oauth2\"`, `\"password\"`, `\"app_password\"`, `\"bridge_password\"`)."
+          },
+          "display_name": {
+            "type": "string",
+            "description": "Human-readable provider display name."
+          },
+          "domain": {
+            "type": "string",
+            "description": "Normalized DNS domain extracted from `email`."
+          },
+          "email": {
+            "type": "string",
+            "description": "Normalized email address (`local@lowercase-domain`)."
+          },
+          "endpoints": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DiscoveredEndpointDto"
+            },
+            "description": "Concrete TLS/STARTTLS mail endpoints (RFC 8314 compliant)."
+          },
+          "provider_id": {
+            "type": "string",
+            "description": "Stable provider identifier (e.g. `\"gmail\"`, `\"google_workspace\"`, `\"microsoft_365\"`, `\"fastmail\"`)."
+          },
+          "recommended_protocol": {
+            "type": "string",
+            "description": "Recommended primary protocol (`\"gmail_rest\"`, `\"graph_rest\"`, `\"jmap\"`, or `\"imap_smtp\"`)."
+          },
+          "setup_hint": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional operator onboarding hint (for example Proton Mail Bridge instructions)."
+          },
+          "source": {
+            "type": "string",
+            "description": "Discovery stage that matched (`\"well_known_table\"`, `\"mx_record\"`, `\"jmap_well_known\"`, `\"domain_autoconfig\"`, `\"mozilla_ispdb\"`)."
+          },
+          "supported_protocols": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "All supported protocols discovered for this provider."
+          }
+        }
+      },
       "PurgeReceiptDto": {
         "type": "object",
         "description": "Receipt returned by irreversible `DELETE .../messages/{id}/purge`.",
@@ -9911,6 +10126,10 @@
           },
           "body_markdown": {
             "type": "string"
+          },
+          "cancel_if_replied": {
+            "type": "boolean",
+            "description": "When `true` and the reply is scheduled, automatically cancel the pending send if another reply arrives in the thread before dispatch."
           },
           "extra_cc": {
             "type": "array",
@@ -10179,6 +10398,10 @@
         "type": "object",
         "description": "Optional options for `POST /v1/accounts/{acc}/drafts/{id}/send`.",
         "properties": {
+          "cancel_if_replied": {
+            "type": "boolean",
+            "description": "When `true` and the draft send is scheduled on a thread, automatically cancel the pending send if a reply arrives before dispatch."
+          },
           "override_auto_reply_block": {
             "type": "boolean"
           },
@@ -10222,6 +10445,10 @@
           },
           "body_markdown": {
             "type": "string"
+          },
+          "cancel_if_replied": {
+            "type": "boolean",
+            "description": "When `true` and the send is scheduled on a thread, automatically cancel the pending send if a reply arrives before dispatch."
           },
           "cc": {
             "type": "array",
@@ -10851,6 +11078,10 @@
     {
       "name": "Accounts",
       "description": "Connected account management and on-demand sync"
+    },
+    {
+      "name": "Providers",
+      "description": "Clean-room mail provider autodiscovery across well-known providers, DNS MX, JMAP, and ISPDB"
     },
     {
       "name": "Gmail",

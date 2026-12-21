@@ -88,7 +88,7 @@ Every route below requires human-plane capabilities (or `admin`). Principals wit
 | Group | Endpoints |
 | :--- | :--- |
 | **System & Policy** | `GET /v1/capabilities`, `GET/PUT /v1/policy` |
-| **Accounts, Profiles & Principals** | `GET/POST /v1/accounts`, `GET/DELETE /v1/accounts/{id}`, `GET/POST /v1/profiles`, `GET/POST /v1/principals`, `POST /v1/principals/{id}/revoke` |
+| **Accounts, Profiles & Principals** | `GET/POST /v1/accounts`, `GET/DELETE /v1/accounts/{id}`, `POST /v1/providers/discover`, `GET/POST /v1/profiles`, `GET/POST /v1/principals`, `POST /v1/principals/{id}/revoke` |
 | **Containers & Labels** | `GET/POST /v1/accounts/{acc}/containers`, `GET/POST /v1/accounts/{acc}/labels`, `DELETE /v1/accounts/{acc}/labels/{id}` |
 | **Threads & Messages** | `GET /v1/accounts/{acc}/threads`, `GET /v1/accounts/{acc}/threads/{id}`, `GET /v1/accounts/{acc}/threads/{id}/context`, `GET /v1/accounts/{acc}/messages`, `GET /v1/accounts/{acc}/messages/{id}` |
 | **Triage (7-day undoable)** | `POST /v1/accounts/{acc}/messages/{id}/{read,star,archive,trash,spam,labels,containers}`, `POST /v1/accounts/{acc}/messages/mark-all-read`, `DELETE /v1/accounts/{acc}/messages/{id}/purge` *(irreversible, requires `mail:purge`)* |
@@ -129,8 +129,13 @@ curl -fsS -X POST "$CORVUS_URL/v1/accounts/$ACCOUNT_ID/messages/send" \
   -d '{
     "to": [{"name": "Bob", "address": "bob@example.com"}],
     "subject": "Weekly status update",
-    "body_markdown": "Hi Bob,\n\nAll checks are green for release."
+    "body_markdown": "Hi Bob,\n\nAll checks are green for release.",
+    "cancel_if_replied": false
   }'
+
+# Scheduled sends (`send_at` or `undo_send_secs`) on send, reply, and draft-send routes
+# also accept `"cancel_if_replied": true` so `WorkerLoop` cancels dispatch automatically
+# if another reply arrives in the thread before `run_at`.
 
 # If the caller uses SendMode::ApprovalQueue, the response returns:
 # {"status": "approval_required", "approval_id": "apr_..."}
@@ -140,6 +145,19 @@ curl -fsS -X POST "$CORVUS_URL/v1/approvals/$APPROVAL_ID/approve" \
   -H "Content-Type: application/json" \
   -d '{"review_note": "Approved for external send"}'
 ```
+
+---
+
+### Mail Provider Autodiscovery
+
+`POST /v1/providers/discover` resolves an email address into recommended protocol (`gmail_rest`, `graph_rest`, `jmap`, or `imap_smtp`), TLS/STARTTLS endpoints, and authentication hints (`oauth2`, `password`, `app_password`, `bridge_password`).
+
+| Method & Path | Required Capability | Purpose |
+| :--- | :--- | :--- |
+| `POST /v1/providers/discover` | `admin` | Discovers mail provider settings via well-known table, DNS MX suffix matching, RFC 8620 `/.well-known/jmap`, domain autoconfig XML, and Mozilla ISPDB (through SSRF-safe `EndpointRuntime`) |
+
+- **Request body:** `{"email": "alice@gmail.com", "offline_only": false}` (`offline_only` defaults to `false`; setting `offline_only: true` consults only the built-in well-known table with zero DNS or HTTP probes).
+- **Status codes:** `200 OK` (`ProviderDiscoveryDto`), `400 Bad Request` on invalid email or malformed/SSRF-blocked upstream discovery data, `403 Forbidden` for non-admin or `agent_mail_only` tokens, and `404 Not Found` when no provider configuration is found (including unknown domains with `offline_only: true`).
 
 ---
 
@@ -318,9 +336,9 @@ def verify_webhook(
 | `auth` | `login`, `set-token`, `whoami` | PKCE OAuth helper, persist `0600` Bearer token, inspect caller identity & capabilities |
 | `status` *(alias `health`)* | — | Probe `/healthz`, `/readyz`, and (when authenticated) `/v1/capabilities` |
 | `policy` | `get`, `set` | Inspect or live-reconfigure L1 instance policy (`--preset`, `--allow-extra`, `--forbid`) |
-| `accounts` | `list`, `get`, `create`, `delete`, `sync` | Manage connected accounts and trigger immediate delta sync |
+| `accounts` | `list`, `get`, `create`, `delete`, `sync`, `discover` | Manage connected accounts, trigger immediate delta sync, and discover provider settings (`accounts discover <email> [--offline-only]`) |
 | `gmail` | `auth-url`, `connect`, `disconnect`, `watch` | Configure Google OAuth 2.0 PKCE, Gmail REST v1 bindings, and Pub/Sub watches |
-| `mail` | `list`, `read`, `context`, `send`, `reply`, `draft` (`list`/`create`/`update`/`delete`/`send`), `triage`, `undo` | Read, compose, draft, triage (`read`/`unread`/`star`/`unstar`/`archive`/`trash`/`spam`/`purge`), and undo 7-day mail actions |
+| `mail` | `list`, `read`, `context`, `send`, `reply`, `draft` (`list`/`create`/`update`/`delete`/`send`), `triage`, `undo` | Read, compose, draft, triage (`read`/`unread`/`star`/`unstar`/`archive`/`trash`/`spam`/`purge`), and undo 7-day mail actions (`send`, `reply`, and `draft send` accept `--cancel-if-replied`) |
 | `approvals` | `list`, `approve`, `reject` | Inspect and review headless outbound send approval requests |
 | `webhooks` | `list`, `create`, `delete`, `rotate-secret` | Manage Standard Webhooks v1 subscriptions (pass destination via `--target-url`) |
 | `events` | `watch` | Tail real-time SSE events from `GET /v1/events/stream` (`--after-seq`, `--account`, `--event-types`, `--max-events`) |

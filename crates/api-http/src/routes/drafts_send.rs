@@ -248,6 +248,7 @@ pub async fn send_message(
                 undo_send_secs: req.undo_send_secs,
                 send_at: req.send_at,
                 override_auto_reply_block: req.override_auto_reply_block,
+                cancel_if_replied: req.cancel_if_replied,
                 ..SendOptions::default()
             },
         })
@@ -303,6 +304,7 @@ pub async fn reply_to_message(
                     undo_send_secs: req.undo_send_secs,
                     send_at: req.send_at,
                     override_auto_reply_block: req.override_auto_reply_block,
+                    cancel_if_replied: req.cancel_if_replied,
                     ..SendOptions::default()
                 },
             },
@@ -350,6 +352,7 @@ pub async fn send_draft(
                 undo_send_secs: body.undo_send_secs,
                 send_at: body.send_at,
                 override_auto_reply_block: body.override_auto_reply_block,
+                cancel_if_replied: body.cancel_if_replied,
                 ..SendOptions::default()
             },
         )
