@@ -43,6 +43,8 @@ pub(crate) enum NonSuccessDisposition {
     RateLimited { detail: String },
     /// Provider-specific special non-error outcome (e.g. Graph `410 Gone` / `syncStateNotFound`).
     DeltaSyncExpired { detail: String },
+    /// Permanent non-auth policy or validation rejection (never retryable).
+    Rejected { detail: String },
     /// Ordinary HTTP error with extracted provider message.
     Error { detail: String },
 }
@@ -52,6 +54,7 @@ impl NonSuccessDisposition {
         match self {
             Self::RateLimited { detail }
             | Self::DeltaSyncExpired { detail }
+            | Self::Rejected { detail }
             | Self::Error { detail } => detail,
         }
     }
@@ -220,6 +223,9 @@ impl<B: TokenRefreshBackend> CloudAuthClient<B> {
                         retry_after_secs: Some(rate_limit_retry_after_secs(decision.base_delay)),
                     });
                 }
+                NonSuccessDisposition::Rejected { detail } => {
+                    return Err(DriverError::Rejected { detail });
+                }
                 NonSuccessDisposition::Error { detail } => {
                     if status.is_server_error() {
                         breaker.record_failure();
@@ -347,9 +353,19 @@ impl<B: TokenRefreshBackend> CloudAuthClient<B> {
                         retry_after_secs: Some(rate_limit_retry_after_secs(decision.base_delay)),
                     })
                 }
+                NonSuccessDisposition::Rejected { detail } => Err(DriverError::Rejected { detail }),
                 NonSuccessDisposition::Error { detail }
                 | NonSuccessDisposition::DeltaSyncExpired { detail } => {
-                    Err(map_common_http_status(status, detail, "message", "send"))
+                    if matches!(
+                        status,
+                        StatusCode::BAD_REQUEST
+                            | StatusCode::UNPROCESSABLE_ENTITY
+                            | StatusCode::PAYLOAD_TOO_LARGE
+                    ) {
+                        Err(DriverError::Rejected { detail })
+                    } else {
+                        Err(map_common_http_status(status, detail, "message", "send"))
+                    }
                 }
             };
         }

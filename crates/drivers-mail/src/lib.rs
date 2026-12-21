@@ -20,6 +20,7 @@
 //!
 //! Zero SQL/database-driver imports (`sqlx`/`rusqlite` forbidden).
 
+pub mod discover;
 pub mod imap;
 pub mod local_archive;
 mod local_archive_helpers;
@@ -29,6 +30,12 @@ pub mod quirks;
 pub mod smtp;
 pub mod transport;
 
+pub use discover::{
+    AuthMethodHint, DefaultDiscoveryTransport, DiscoveredEndpoint, DiscoverySource,
+    DiscoveryTransport, MAX_DISCOVERY_RESPONSE_BYTES, ProviderDiscovery, RecommendedProtocol,
+    StaticDiscoveryTransport, TlsMode, discover_provider, discover_well_known,
+    parse_discovery_email, parse_ispdb_xml,
+};
 pub use imap::ImapSmtpMailDriver;
 pub use imap::idle::{DEFAULT_IDLE_RENEWAL_SECS, IdleConfig, IdleEvent, run_idle_loop};
 pub use imap::protocol::{AppendResult, ImapAuth, ImapEndpointConfig, ImapSession};

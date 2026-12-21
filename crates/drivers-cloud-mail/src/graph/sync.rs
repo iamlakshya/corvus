@@ -543,7 +543,9 @@ pub async fn sync_single_folder_delta<B: TokenRefreshBackend>(
             .await?
         {
             GraphRequestOutcome::Ok(page) => page,
-            GraphRequestOutcome::DeltaSyncExpired { detail } if !retried_full_resync => {
+            GraphRequestOutcome::DeltaSyncExpired { detail }
+                if !retried_full_resync && !client.config().propagate_cursor_expired =>
+            {
                 warn!(
                     folder_id = %folder_id,
                     %detail,
@@ -559,9 +561,9 @@ pub async fn sync_single_folder_delta<B: TokenRefreshBackend>(
                 continue;
             }
             GraphRequestOutcome::DeltaSyncExpired { detail } => {
-                return Err(DriverError::PreconditionFailed {
+                return Err(DriverError::CursorExpired {
                     detail: format!(
-                        "Graph delta resync failed repeatedly for folder '{folder_id}': {detail}"
+                        "Graph delta cursor expired for folder '{folder_id}': {detail}"
                     ),
                 });
             }

@@ -34,6 +34,7 @@ pub struct SyncPassOutcome {
     pub final_checkpoint: Option<String>,
     pub processed_wakeup_seq: u64,
     pub pending_wakeup_seq: u64,
+    pub cursor_reset: bool,
 }
 
 /// Fenced multi-worker sync coordinator guaranteeing zero dropped mid-sync wakeups.
@@ -168,6 +169,7 @@ impl SyncSupervisor {
         let lease_epoch = lease.lease_epoch;
         let mut passes_executed = 0u32;
         let mut fenced_out = false;
+        let mut cursor_reset = false;
         let mut final_checkpoint = self
             .storage
             .workflows
@@ -178,7 +180,55 @@ impl SyncSupervisor {
         let loop_result: Result<(), CorvusError> = async {
             loop {
                 let target_seq = lease.pending_wakeup_seq;
-                let batch = sync_pass(lease_epoch, final_checkpoint.clone()).await?;
+                let batch = match sync_pass(lease_epoch, final_checkpoint.clone()).await {
+                    Ok(batch) => batch,
+                    Err(CorvusError::Conflict { ref code, .. })
+                        if code == "driver.cursor_expired"
+                            && final_checkpoint.is_some()
+                            && !cursor_reset =>
+                    {
+                        // Verify lease fencing BEFORE clearing the stored delta cursor so a
+                        // superseded worker can never wipe a newer worker's checkpoint.
+                        let Some(pre_reset) = self
+                            .storage
+                            .workflows
+                            .renew_sync_lease(
+                                account_id,
+                                domain,
+                                &self.holder_id,
+                                lease_epoch,
+                                Utc::now(),
+                                self.lease_ttl_secs,
+                            )
+                            .await?
+                        else {
+                            warn!(
+                                %account_id,
+                                ?domain,
+                                lease_epoch,
+                                "sync lease epoch fenced out before cursor reset"
+                            );
+                            fenced_out = true;
+                            break;
+                        };
+                        lease = pre_reset;
+
+                        warn!(
+                            %account_id,
+                            ?domain,
+                            lease_epoch,
+                            "upstream sync cursor expired; clearing stale delta checkpoint for full resync"
+                        );
+                        self.storage
+                            .workflows
+                            .delete_sync_checkpoint(account_id, domain, "delta")
+                            .await?;
+                        final_checkpoint = None;
+                        cursor_reset = true;
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                };
                 passes_executed = passes_executed.saturating_add(1);
 
                 // Verify fencing token BEFORE persisting any checkpoint so a stalled
@@ -306,6 +356,7 @@ impl SyncSupervisor {
             final_checkpoint,
             processed_wakeup_seq: lease.processed_wakeup_seq,
             pending_wakeup_seq: lease.pending_wakeup_seq,
+            cursor_reset,
         }))
     }
 }

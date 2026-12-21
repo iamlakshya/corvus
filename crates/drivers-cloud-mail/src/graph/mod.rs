@@ -109,6 +109,12 @@ pub struct GraphConfig {
     pub simple_send_limit_bytes: usize,
     /// Maximum `@odata.nextLink` pages followed within a single folder or delta pass.
     pub max_pagination_pages: usize,
+    /// When `true`, `sync_delta` propagates Graph `410 Gone` / `syncStateNotFound` errors
+    /// directly as [`DriverError::CursorExpired`] so callers such as [`engine::SyncSupervisor`]
+    /// can clear the persisted checkpoint explicitly; when `false` (default), each folder
+    /// transparently retries once from a fresh delta URL and only surfaces `CursorExpired` if
+    /// the reset also fails.
+    pub propagate_cursor_expired: bool,
 }
 
 impl GraphConfig {
@@ -124,6 +130,7 @@ impl GraphConfig {
             delta_page_size: 50,
             simple_send_limit_bytes: GRAPH_SIMPLE_SEND_LIMIT_BYTES,
             max_pagination_pages: DEFAULT_MAX_PAGINATION_PAGES,
+            propagate_cursor_expired: false,
         }
     }
 
@@ -173,6 +180,14 @@ impl GraphConfig {
     #[must_use]
     pub const fn with_max_pagination_pages(mut self, max_pages: usize) -> Self {
         self.max_pagination_pages = if max_pages == 0 { 1 } else { max_pages };
+        self
+    }
+
+    /// Configures whether expired Graph delta tokens (`410 Gone` / `syncStateNotFound`)
+    /// propagate directly as [`DriverError::CursorExpired`] instead of retrying internally.
+    #[must_use]
+    pub const fn with_propagate_cursor_expired(mut self, propagate: bool) -> Self {
+        self.propagate_cursor_expired = propagate;
         self
     }
 }

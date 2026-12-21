@@ -556,7 +556,10 @@ impl ImapSession {
     }
 
     /// Moves UIDs to `dest_mailbox`, using RFC 6851 `UID MOVE` when supported or falling back
-    /// to `UID COPY` + `UID STORE +FLAGS.SILENT (\Deleted)` + `UID EXPUNGE`/`EXPUNGE`.
+    /// to `UID COPY` + `UID STORE +FLAGS.SILENT (\Deleted)` + RFC 4315 `UID EXPUNGE`.
+    ///
+    /// Refuses with [`DriverError::Rejected`] when neither `MOVE` nor `UIDPLUS` is available,
+    /// ensuring a bare `EXPUNGE` can never purge unrelated `\Deleted` messages.
     pub async fn uid_move(
         &mut self,
         uid_set: &str,
@@ -569,6 +572,15 @@ impl ImapSession {
                 .run_simple_command(&format!("UID MOVE {uid_set} {dest}"))
                 .await?;
             return Ok(parse_copyuid_first_dest(&tagged).map(|(_, uid)| uid));
+        }
+
+        if !self.quirks.supports_uidplus {
+            return Err(DriverError::Rejected {
+                detail: format!(
+                    "IMAP server supports neither MOVE (RFC 6851) nor UIDPLUS (RFC 4315); \
+                     refusing unsafe bare EXPUNGE while moving UID {uid_set} to '{dest_mailbox}'"
+                ),
+            });
         }
 
         let (_, copy_tagged) = self
@@ -594,14 +606,21 @@ impl ImapSession {
         Ok(parse_copyuid_first_dest(&tagged).map(|(_, uid)| uid))
     }
 
-    /// Permanently expunges deleted UIDs (`UID EXPUNGE` with `UIDPLUS`, else `EXPUNGE`).
+    /// Permanently expunges deleted UIDs via RFC 4315 `UID EXPUNGE`.
+    ///
+    /// Refuses with [`DriverError::Rejected`] when `UIDPLUS` is not advertised rather than
+    /// issuing a bare `EXPUNGE` that could delete unrelated `\Deleted` messages.
     pub async fn uid_expunge(&mut self, uid_set: &str) -> DriverResult<()> {
         validate_imap_uid_set(uid_set)?;
-        let cmd = if self.quirks.supports_uidplus {
-            format!("UID EXPUNGE {uid_set}")
-        } else {
-            "EXPUNGE".to_owned()
-        };
+        if !self.quirks.supports_uidplus {
+            return Err(DriverError::Rejected {
+                detail: format!(
+                    "IMAP server does not advertise UIDPLUS (RFC 4315); \
+                     refusing unsafe bare EXPUNGE for UID {uid_set}"
+                ),
+            });
+        }
+        let cmd = format!("UID EXPUNGE {uid_set}");
         let _ = self.run_simple_command(&cmd).await?;
         Ok(())
     }
@@ -779,6 +798,14 @@ fn map_imap_no_error(msg: &str) -> DriverError {
         DriverError::NotFound {
             resource: "mailbox_or_message",
             id: msg.to_owned(),
+        }
+    } else if lower.contains("uidvalidity")
+        || lower.contains("sync state")
+        || lower.contains("invalid modseq")
+        || lower.contains("expired")
+    {
+        DriverError::CursorExpired {
+            detail: format!("IMAP sync cursor expired: {msg}"),
         }
     } else if lower.contains("overquota") || lower.contains("rate") || lower.contains("throttl") {
         DriverError::RateLimited {

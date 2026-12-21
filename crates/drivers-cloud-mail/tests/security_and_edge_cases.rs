@@ -719,12 +719,16 @@ async fn graph_pagination_cycle_cap_folder_cycle_and_delta_coalescing() {
     assert_eq!(coalesced.upserted_ids, vec!["imm_2"]);
     assert_eq!(coalesced.removed_ids, vec!["imm_1"]);
 
-    // 5. Repeated 410 Gone terminates cleanly with PreconditionFailed.
+    // 5. Repeated 410 Gone terminates cleanly with CursorExpired.
     let gone_err = driver
         .sync_folder_delta(&ctx, "fld_410_loop", None)
         .await
         .unwrap_err();
-    assert!(matches!(gone_err, DriverError::PreconditionFailed { .. }));
+    assert!(
+        matches!(gone_err, DriverError::CursorExpired { .. }),
+        "expected DriverError::CursorExpired on repeated 410 Gone, got {gone_err:?}"
+    );
+    assert!(!gone_err.is_retryable());
 }
 
 #[test]

@@ -277,7 +277,7 @@ impl<B: TokenRefreshBackend> GraphClient<B> {
         match self.execute_raw_checked(ctx, request, false).await? {
             GraphRequestOutcome::Ok(bytes) => Ok(bytes),
             GraphRequestOutcome::DeltaSyncExpired { detail } => {
-                Err(DriverError::PreconditionFailed { detail })
+                Err(DriverError::CursorExpired { detail })
             }
         }
     }
@@ -341,6 +341,25 @@ fn is_delta_expired_code(code: Option<&str>) -> bool {
     )
 }
 
+fn is_graph_policy_rejection(status: StatusCode, code: Option<&str>) -> bool {
+    if status != StatusCode::FORBIDDEN {
+        return false;
+    }
+    matches!(
+        code.map(str::to_ascii_lowercase).as_deref(),
+        Some(
+            "errorsendasdenied"
+                | "errormessagesizeexceeded"
+                | "errorblockedsender"
+                | "errorsubmissionquotaexceeded"
+                | "errormailrecipientnotfound"
+                | "errorinvalidrecipients"
+                | "errorrecipientnotfound"
+                | "errorquotaexceeded"
+        )
+    )
+}
+
 fn classify_graph_error(
     status: StatusCode,
     body: &[u8],
@@ -361,6 +380,10 @@ fn classify_graph_error(
 
     if status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::SERVICE_UNAVAILABLE {
         return NonSuccessDisposition::RateLimited { detail };
+    }
+
+    if is_graph_policy_rejection(status, code.as_deref()) {
+        return NonSuccessDisposition::Rejected { detail };
     }
 
     NonSuccessDisposition::Error { detail }

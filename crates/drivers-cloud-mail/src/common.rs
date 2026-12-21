@@ -282,9 +282,8 @@ pub fn map_common_http_status(
             id: resource_id.to_owned(),
         },
         StatusCode::CONFLICT => DriverError::Conflict { detail },
-        StatusCode::PRECONDITION_FAILED | StatusCode::GONE => {
-            DriverError::PreconditionFailed { detail }
-        }
+        StatusCode::PRECONDITION_FAILED => DriverError::PreconditionFailed { detail },
+        StatusCode::GONE => DriverError::CursorExpired { detail },
         StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => {
             DriverError::InvalidInput { detail }
         }

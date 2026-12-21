@@ -611,8 +611,8 @@ fn map_smtp_error_reply(reply: &SmtpReply) -> DriverError {
                 }
             }
         }
-        500..=599 => DriverError::InvalidInput {
-            detail: format!("SMTP permanent error: {}", reply.summary()),
+        500..=599 => DriverError::Rejected {
+            detail: format!("SMTP permanent rejection: {}", reply.summary()),
         },
         _ => DriverError::Transient {
             detail: format!("unexpected SMTP reply: {}", reply.summary()),

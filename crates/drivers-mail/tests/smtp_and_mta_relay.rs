@@ -206,7 +206,11 @@ async fn smtp_crash_safe_data_dot_sent_fence_distinguishes_mid_data_vs_post_dot(
     )
     .await;
     let err_rej = reject_relay.send_raw(&ctx, w_rej).await.unwrap_err();
-    assert!(matches!(err_rej, DriverError::InvalidInput { .. }));
+    assert!(
+        matches!(err_rej, DriverError::Rejected { .. }),
+        "expected DriverError::Rejected for SMTP 550, got {err_rej:?}"
+    );
+    assert!(!err_rej.is_retryable());
 
     // 4. End-to-end CorvusEngine + ScopedMail -> post-dot crash transitions to MaybeSent!
     let imap_server = MockImapServer::start(MockImapState::default()).await;

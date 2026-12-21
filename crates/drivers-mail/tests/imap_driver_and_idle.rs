@@ -533,3 +533,97 @@ async fn imap_smtp_send_raw_respects_client_append_vs_implicit_server_copy() {
         "ImplicitServerCopy must not duplicate-APPEND to Sent"
     );
 }
+
+#[tokio::test]
+async fn imap_refuses_bare_expunge_when_move_and_uidplus_are_unavailable() {
+    let mut state = MockImapState {
+        greeting: "* OK Minimal RFC 3501 server ready".to_owned(),
+        capabilities: vec!["IMAP4rev1".to_owned()],
+        id_response: None,
+        ..MockImapState::default()
+    };
+    state
+        .mailboxes
+        .get_mut("INBOX")
+        .unwrap()
+        .messages
+        .push(MockImapMessage {
+            uid: 77,
+            modseq: 1,
+            flags: vec!["\\Seen".to_owned()],
+            raw_mime: b"Subject: Protected\r\n\r\nDo not bare-expunge unrelated mail\r\n".to_vec(),
+            bodystructure: None,
+            parts: BTreeMap::new(),
+            gm_msgid: None,
+            gm_thrid: None,
+        });
+
+    let server = MockImapServer::start(state).await;
+    let driver = ImapSmtpMailDriver::with_connector(
+        plain_imap_config(
+            server.port,
+            ImapAuth::Password {
+                username: "alice".to_owned(),
+                password: "secret".to_owned(),
+            },
+        ),
+        None,
+        direct_connector(),
+    );
+    let ctx = make_ctx(AccountId::new_v7());
+
+    // 1. Move (remove INBOX + add Archive) MUST return DriverError::Rejected without COPY/STORE/EXPUNGE.
+    let move_err = driver
+        .mutate_message(
+            &ctx,
+            "INBOX/1001:77",
+            &MessageMutation {
+                add_remote_containers: vec!["Archive".to_owned()],
+                remove_remote_containers: vec!["INBOX".to_owned()],
+                add_keywords: Vec::new(),
+                remove_keywords: Vec::new(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(move_err, engine::DriverError::Rejected { .. }),
+        "expected DriverError::Rejected when MOVE and UIDPLUS are absent, got {move_err:?}"
+    );
+    assert!(!move_err.is_retryable());
+
+    // 2. purge_message MUST also return DriverError::Rejected without flagging \Deleted or EXPUNGE.
+    let purge_err = driver
+        .purge_message(&ctx, "INBOX::1001::77")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(purge_err, engine::DriverError::Rejected { .. }),
+        "expected DriverError::Rejected on purge without UIDPLUS, got {purge_err:?}"
+    );
+    assert!(!purge_err.is_retryable());
+
+    // Verify zero bare EXPUNGE, zero UID COPY, and zero \Deleted flags were transmitted!
+    let st = server.state.lock().unwrap();
+    assert!(
+        !st.commands
+            .iter()
+            .any(|c| c.to_ascii_uppercase().contains("EXPUNGE")),
+        "bare EXPUNGE must never be issued: {:?}",
+        st.commands
+    );
+    assert!(
+        !st.commands
+            .iter()
+            .any(|c| c.to_ascii_uppercase().contains("COPY")),
+        "partial UID COPY must not run before rejecting move: {:?}",
+        st.commands
+    );
+    assert!(
+        !st.mailboxes["INBOX"].messages[0]
+            .flags
+            .iter()
+            .any(|f| f.eq_ignore_ascii_case("\\Deleted")),
+        "message must not be left flagged \\Deleted after rejection"
+    );
+}

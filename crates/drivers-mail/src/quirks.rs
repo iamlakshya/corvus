@@ -242,7 +242,7 @@ impl DetectedQuirkProfile {
             profile_name: self.vendor.profile_name().to_owned(),
             max_concurrent_connections: self.max_concurrent_connections,
             supports_move: self.supports_move,
-            supports_expunge: true,
+            supports_expunge: self.supports_uidplus,
             delegated_shared_mailbox,
             max_message_size_bytes: self.max_message_size_bytes,
             max_held_send_secs: None,

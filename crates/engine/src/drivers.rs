@@ -59,6 +59,16 @@ pub enum DriverError {
     #[error("invalid driver input: {detail}")]
     InvalidInput { detail: String },
 
+    /// Permanent upstream refusal (e.g., SMTP 5xx policy/recipient rejection, missing
+    /// mandatory extension such as MOVE/UIDPLUS). Callers MUST NOT auto-retry.
+    #[error("upstream permanently rejected operation: {detail}")]
+    Rejected { detail: String },
+
+    /// Upstream sync checkpoint/historyId/deltaLink/UIDVALIDITY has expired or rolled
+    /// over; callers should clear the stored cursor and run a full resync.
+    #[error("upstream sync cursor expired; full resync required: {detail}")]
+    CursorExpired { detail: String },
+
     /// Transport dropped after transmitting outbound message data (e.g. post-dot SMTP timeout)
     /// so delivery status is ambiguous. Callers MUST transition to `AutomationState::MaybeSent`
     /// and never silently retry.
@@ -71,6 +81,22 @@ pub enum DriverError {
 
 /// Convenience result alias for driver trait methods.
 pub type DriverResult<T> = Result<T, DriverError>;
+
+impl DriverError {
+    /// Returns `true` when retrying the operation later with backoff may succeed.
+    ///
+    /// Permanent refusals (`Rejected`, `InvalidInput`, `NotSupported`, `NotFound`),
+    /// ambiguous post-dot sends (`AmbiguousSend`), and expired cursors (`CursorExpired`,
+    /// which require resetting the checkpoint rather than retrying the same cursor)
+    /// return `false`.
+    #[must_use]
+    pub const fn is_retryable(&self) -> bool {
+        matches!(
+            self,
+            Self::Transient { .. } | Self::RateLimited { .. } | Self::Transport { .. }
+        )
+    }
+}
 
 impl From<runtime_net::NetError> for DriverError {
     fn from(err: runtime_net::NetError) -> Self {
@@ -129,12 +155,16 @@ impl From<DriverError> for CorvusError {
                 code: "driver.precondition_failed".to_owned(),
                 detail,
             },
-            DriverError::InvalidInput { detail } | DriverError::NotSupported { detail } => {
-                Self::Validation {
-                    code: "driver.unsupported_or_invalid".to_owned(),
-                    detail,
-                }
-            }
+            DriverError::InvalidInput { detail }
+            | DriverError::NotSupported { detail }
+            | DriverError::Rejected { detail } => Self::Validation {
+                code: "driver.unsupported_or_invalid".to_owned(),
+                detail,
+            },
+            DriverError::CursorExpired { detail } => Self::Conflict {
+                code: "driver.cursor_expired".to_owned(),
+                detail,
+            },
             DriverError::AuthRequired { detail } => Self::Internal {
                 detail: format!("reauthorization required: {detail}"),
             },

@@ -814,3 +814,57 @@ async fn gmail_append_purge_and_complex_search_translation() {
         "(subject:\"monthly report\" OR filename:invoice.pdf) after:2026/01/01 before:2026/12/31 larger:5M category:updates"
     );
 }
+
+#[tokio::test]
+async fn gmail_propagates_cursor_expired_on_404_and_rejected_on_permanent_send_errors() {
+    let server = MockHttpServer::start(|req| match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/users/me/history") => MockResponse::json(
+            404,
+            serde_json::json!({ "error": { "code": 404, "message": "startHistoryId expired" } }),
+        ),
+        ("POST", "/users/me/messages/send") => MockResponse::json(
+            403,
+            serde_json::json!({
+                "error": {
+                    "code": 403,
+                    "status": "FAILED_PRECONDITION",
+                    "message": "Mail service not enabled for sending",
+                    "errors": [{ "reason": "mailServiceNotEnabled" }]
+                }
+            }),
+        ),
+        _ => MockResponse::empty(404),
+    })
+    .await;
+
+    let (_oauth, broker) = make_token_broker("gmail");
+    let config = GmailConfig::new("acc-cursor-exp")
+        .with_base_url(server.base_url())
+        .with_propagate_cursor_expired(true);
+    let driver = GmailRestDriver::with_http_client(config, broker, make_http_client()).unwrap();
+    let ctx = make_driver_ctx();
+
+    let err = driver.sync_delta(&ctx, Some("100")).await.unwrap_err();
+    assert!(
+        matches!(err, DriverError::CursorExpired { .. }),
+        "expected CursorExpired on Gmail history 404, got {err:?}"
+    );
+    assert!(!err.is_retryable());
+
+    let (engine, _storage, account, principal) =
+        make_engine_with_driver(Arc::new(driver) as Arc<dyn MailDriver>).await;
+    let mail = engine.scope(&principal).mail(account.id).await.unwrap();
+    let send_err = mail
+        .send_message(SendMailRequest {
+            to: vec![EmailAddress::new("bob@example.com")],
+            subject: "Policy blocked".to_owned(),
+            body_markdown: "Hello".to_owned(),
+            ..SendMailRequest::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(send_err, core_model::CorvusError::Validation { .. }),
+        "expected non-retryable validation/rejected error, got {send_err:?}"
+    );
+}

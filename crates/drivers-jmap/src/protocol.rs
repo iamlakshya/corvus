@@ -294,8 +294,15 @@ pub fn map_method_error(method: &str, err: &JmapMethodError) -> DriverError {
             resource: "jmap_account",
             id: format!("{method}: {desc}"),
         },
-        "accountReadOnly" | "forbidden" => DriverError::AuthRequired {
-            detail: format!("{method} forbidden ({}): {desc}", err.error_type),
+        "cannotCalculateChanges" => DriverError::CursorExpired {
+            detail: format!("{method} cannot calculate changes: {desc}"),
+        },
+        "accountReadOnly" => DriverError::AuthRequired {
+            detail: format!("{method} read-only ({}): {desc}", err.error_type),
+        },
+        "forbidden" | "invalidArguments" | "requestTooLarge" | "tooLarge" | "maxRecipients"
+        | "invalidEmail" => DriverError::Rejected {
+            detail: format!("{method} rejected ({}): {desc}", err.error_type),
         },
         "accountNotSupportedByMethod" | "unknownMethod" | "unknownCapability" => {
             DriverError::NotSupported {
@@ -305,11 +312,9 @@ pub fn map_method_error(method: &str, err: &JmapMethodError) -> DriverError {
         "stateMismatch" => DriverError::PreconditionFailed {
             detail: format!("{method} state mismatch: {desc}"),
         },
-        "invalidArguments" | "invalidResultReference" | "requestTooLarge" | "tooLarge" => {
-            DriverError::InvalidInput {
-                detail: format!("{method} invalid ({}): {desc}", err.error_type),
-            }
-        }
+        "invalidResultReference" => DriverError::InvalidInput {
+            detail: format!("{method} invalid ({}): {desc}", err.error_type),
+        },
         "rateLimit" => DriverError::RateLimited {
             detail: format!("{method} rate limited: {desc}"),
             retry_after_secs: Some(60),
@@ -329,8 +334,12 @@ pub fn map_set_error(resource: &'static str, id: &str, err: &SetError) -> Driver
             resource,
             id: id.to_owned(),
         },
+        "accountReadOnly" => DriverError::AuthRequired {
+            detail: format!("{resource} '{id}' read-only ({}): {desc}", err.error_type),
+        },
         "forbidden" | "forbiddenFrom" | "forbiddenMailFrom" | "forbiddenToSend"
-        | "accountReadOnly" => DriverError::AuthRequired {
+        | "invalidArguments" | "invalidEmail" | "invalidRecipients" | "maxRecipients"
+        | "tooLarge" | "overQuota" => DriverError::Rejected {
             detail: format!("{resource} '{id}' rejected ({}): {desc}", err.error_type),
         },
         "alreadyExists" | "mailboxHasChild" | "mailboxHasEmail" => DriverError::Conflict {
@@ -343,8 +352,7 @@ pub fn map_set_error(resource: &'static str, id: &str, err: &SetError) -> Driver
             detail: format!("{resource} '{id}' rate limited: {desc}"),
             retry_after_secs: Some(60),
         },
-        "invalidProperties" | "invalidEmail" | "invalidRecipients" | "maxRecipients"
-        | "tooLarge" | "blobNotFound" | "overQuota" => DriverError::InvalidInput {
+        "invalidProperties" | "blobNotFound" => DriverError::InvalidInput {
             detail: format!("{resource} '{id}' invalid ({}): {desc}", err.error_type),
         },
         _ => DriverError::Transient {
@@ -401,5 +409,56 @@ mod tests {
     fn json_pointer_escaping_handles_tilde_and_slash() {
         assert_eq!(escape_json_pointer_segment("a/b~c"), "a~1b~0c");
         assert_eq!(escape_json_pointer_segment("$seen"), "$seen");
+    }
+
+    #[test]
+    fn maps_cursor_expired_and_permanent_jmap_rejections() {
+        let expired = map_method_error(
+            "Email/changes",
+            &JmapMethodError {
+                error_type: "cannotCalculateChanges".to_owned(),
+                description: Some("state too old".to_owned()),
+                limit: None,
+            },
+        );
+        assert!(matches!(expired, DriverError::CursorExpired { .. }));
+        assert!(!expired.is_retryable());
+
+        for err_type in [
+            "forbidden",
+            "invalidArguments",
+            "tooLarge",
+            "maxRecipients",
+            "invalidEmail",
+        ] {
+            let method_err = map_method_error(
+                "EmailSubmission/set",
+                &JmapMethodError {
+                    error_type: err_type.to_owned(),
+                    description: Some("permanent refusal".to_owned()),
+                    limit: None,
+                },
+            );
+            assert!(
+                matches!(method_err, DriverError::Rejected { .. }),
+                "expected Rejected for method error {err_type}, got {method_err:?}"
+            );
+            assert!(!method_err.is_retryable());
+
+            let set_err = map_set_error(
+                "email_submission",
+                "sub0",
+                &SetError {
+                    error_type: err_type.to_owned(),
+                    description: Some("permanent refusal".to_owned()),
+                    properties: None,
+                },
+            );
+            assert!(
+                matches!(set_err, DriverError::Rejected { .. }),
+                "expected Rejected for set error {err_type}, got {set_err:?}"
+            );
+            assert!(!set_err.is_retryable());
+        }
     }
 }

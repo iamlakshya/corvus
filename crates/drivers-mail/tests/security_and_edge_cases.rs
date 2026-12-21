@@ -241,12 +241,23 @@ fn xoauth2_and_imap_protocol_injection_defenses_block_all_vectors() {
     let deep = format!("{}{}", "(".repeat(80), ")".repeat(80));
     assert!(parse_bodystructure(&deep).is_none());
 
-    // Locator with `::` inside mailbox name parses accurately; uid=0 is rejected.
+    // Locator with `::` inside mailbox name and `<mailbox>/<uidvalidity>:<uid>` both round-trip; uid=0 is rejected.
     let loc = ImapMessageLocator::parse("Work::2026::1001::42").unwrap();
     assert_eq!(loc.mailbox, "Work::2026");
     assert_eq!(loc.uid_validity, 1001);
     assert_eq!(loc.uid, 42);
+    assert_eq!(ImapMessageLocator::parse(&loc.to_remote_id()).unwrap(), loc);
+    let slash_loc = ImapMessageLocator::parse("Work/2026/1001:42").unwrap();
+    assert_eq!(slash_loc.mailbox, "Work/2026");
+    assert_eq!(slash_loc.uid_validity, 1001);
+    assert_eq!(slash_loc.uid, 42);
+    assert_eq!(slash_loc.to_composite_slash_id(), "Work/2026/1001:42");
+    assert_eq!(
+        ImapMessageLocator::parse(&slash_loc.to_composite_slash_id()).unwrap(),
+        slash_loc
+    );
     assert!(ImapMessageLocator::parse("INBOX::1001::0").is_err());
+    assert!(ImapMessageLocator::parse("INBOX/1001:0").is_err());
 }
 
 #[tokio::test]
@@ -382,12 +393,16 @@ async fn imap_rejects_flag_injection_preauth_downgrade_and_uidvalidity_mismatch(
         });
     }
 
-    // Stale-epoch purge_message MUST fail closed with PreconditionFailed!
+    // Stale-epoch purge_message MUST fail closed with CursorExpired!
     let stale_err = driver
         .purge_message(&ctx, "INBOX::1001::1")
         .await
         .unwrap_err();
-    assert!(matches!(stale_err, DriverError::PreconditionFailed { .. }));
+    assert!(
+        matches!(stale_err, DriverError::CursorExpired { .. }),
+        "expected DriverError::CursorExpired on UIDVALIDITY mismatch, got {stale_err:?}"
+    );
+    assert!(!stale_err.is_retryable());
 
     // Delta sync MUST notify sink of vanished UID 10 from old epoch 1001 and resync UID 1!
     let batch2 = driver

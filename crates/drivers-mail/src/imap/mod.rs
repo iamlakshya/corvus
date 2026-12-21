@@ -147,7 +147,7 @@ impl ImapSmtpMailDriver {
             && selected.uid_validity > 0
             && selected.uid_validity != loc.uid_validity
         {
-            return Err(DriverError::PreconditionFailed {
+            return Err(DriverError::CursorExpired {
                 detail: format!(
                     "IMAP UIDVALIDITY changed for '{}' (expected {}, server has {}); resync required",
                     loc.mailbox, loc.uid_validity, selected.uid_validity
@@ -398,6 +398,20 @@ impl MailDriver for ImapSmtpMailDriver {
             .any(|c| c == &loc.mailbox);
 
         if removing_source && !mutation.add_remote_containers.is_empty() {
+            let needs_move = mutation
+                .add_remote_containers
+                .first()
+                .is_some_and(|dest| dest != &loc.mailbox);
+            if needs_move && !session.quirks.supports_move && !session.quirks.supports_uidplus {
+                let _ = session.logout().await;
+                return Err(DriverError::Rejected {
+                    detail: format!(
+                        "IMAP server supports neither MOVE (RFC 6851) nor UIDPLUS (RFC 4315); \
+                         refusing unsafe bare EXPUNGE while moving UID {} out of '{}'",
+                        loc.uid, loc.mailbox
+                    ),
+                });
+            }
             // Move to the first destination container; copy to any additional destinations first.
             for extra in mutation.add_remote_containers.iter().skip(1) {
                 if extra != &loc.mailbox {
@@ -410,6 +424,16 @@ impl MailDriver for ImapSmtpMailDriver {
                 let _ = session.uid_move(&uid_str, primary_dest).await?;
             }
         } else {
+            if removing_source && !session.quirks.supports_uidplus {
+                let _ = session.logout().await;
+                return Err(DriverError::Rejected {
+                    detail: format!(
+                        "IMAP server does not advertise UIDPLUS (RFC 4315); \
+                         refusing unsafe bare EXPUNGE while removing UID {} from '{}'",
+                        loc.uid, loc.mailbox
+                    ),
+                });
+            }
             for dest in &mutation.add_remote_containers {
                 if dest != &loc.mailbox {
                     let _ = session.uid_copy(&uid_str, dest).await?;
@@ -455,6 +479,16 @@ impl MailDriver for ImapSmtpMailDriver {
         let loc = ImapMessageLocator::parse(remote_id)?;
         let mut session = self.open_session(ctx).await?;
         Self::select_verified_locator(&mut session, &loc).await?;
+        if !session.quirks.supports_uidplus {
+            let _ = session.logout().await;
+            return Err(DriverError::Rejected {
+                detail: format!(
+                    "IMAP server does not advertise UIDPLUS (RFC 4315); \
+                     refusing unsafe bare EXPUNGE when purging UID {} in '{}'",
+                    loc.uid, loc.mailbox
+                ),
+            });
+        }
         let uid_str = loc.uid.to_string();
         session
             .uid_store_flags(&uid_str, "+FLAGS.SILENT", &["\\Deleted".to_owned()])
@@ -480,8 +514,11 @@ impl MailDriver for ImapSmtpMailDriver {
 
         if let Some(old_id) = existing_remote_id
             && let Ok(old_loc) = ImapMessageLocator::parse(old_id)
+            && session.quirks.supports_uidplus
+            && Self::select_verified_locator(&mut session, &old_loc)
+                .await
+                .is_ok()
         {
-            let _ = session.select_mailbox(&old_loc.mailbox, None).await?;
             let uid_str = old_loc.uid.to_string();
             let _ = session
                 .uid_store_flags(&uid_str, "+FLAGS.SILENT", &["\\Deleted".to_owned()])

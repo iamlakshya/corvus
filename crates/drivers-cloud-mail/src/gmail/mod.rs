@@ -121,6 +121,11 @@ pub struct GmailConfig {
     pub max_results_per_page: u32,
     /// Maximum pagination pages followed within a single incremental history sync pass.
     pub max_pagination_pages: usize,
+    /// When `true`, `sync_delta` propagates Gmail `404` expired-history errors directly as
+    /// [`DriverError::CursorExpired`] so callers such as [`engine::SyncSupervisor`] can reset
+    /// the stored checkpoint explicitly; when `false` (default), `sync_delta` transparently
+    /// falls back to full reconciliation in-place.
+    pub propagate_cursor_expired: bool,
 }
 
 impl GmailConfig {
@@ -139,6 +144,7 @@ impl GmailConfig {
             retry_policy: RetryPolicy::default(),
             max_results_per_page: 100,
             max_pagination_pages: DEFAULT_MAX_PAGINATION_PAGES,
+            propagate_cursor_expired: false,
         }
     }
 
@@ -194,6 +200,14 @@ impl GmailConfig {
     #[must_use]
     pub const fn with_max_pagination_pages(mut self, max_pages: usize) -> Self {
         self.max_pagination_pages = if max_pages == 0 { 1 } else { max_pages };
+        self
+    }
+
+    /// Configures whether expired `startHistoryId` (`404`) responses propagate directly as
+    /// [`DriverError::CursorExpired`] instead of falling back to full reconciliation internally.
+    #[must_use]
+    pub const fn with_propagate_cursor_expired(mut self, propagate: bool) -> Self {
+        self.propagate_cursor_expired = propagate;
         self
     }
 }

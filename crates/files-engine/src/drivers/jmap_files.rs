@@ -267,6 +267,9 @@ impl JmapFilesDriver {
                         destroyed: parsed.destroyed,
                     });
                 }
+                Err(DriverError::CursorExpired { .. }) => {
+                    // Fall through to full resync below.
+                }
                 Err(DriverError::InvalidInput { ref detail })
                 | Err(DriverError::Conflict { ref detail })
                 | Err(DriverError::Transient { ref detail })

@@ -244,7 +244,7 @@ impl<B: TokenRefreshBackend> GmailClient<B> {
         {
             IdempotentOutcome::Ok(bytes) => Ok(bytes),
             IdempotentOutcome::DeltaSyncExpired { detail } => {
-                Err(DriverError::PreconditionFailed { detail })
+                Err(DriverError::CursorExpired { detail })
             }
         }
     }
@@ -311,11 +311,44 @@ pub fn is_gmail_rate_limit(status: StatusCode, body: &[u8]) -> bool {
     })
 }
 
+/// Returns `true` when Gmail returned a permanent non-auth `403` policy rejection
+/// (distinct from OAuth scope/token auth failures and rate-limit quota errors).
+#[must_use]
+pub fn is_gmail_policy_rejection(status: StatusCode, body: &[u8]) -> bool {
+    if status != StatusCode::FORBIDDEN {
+        return false;
+    }
+    let Ok(env) = serde_json::from_slice::<GoogleErrorEnvelope>(body) else {
+        return false;
+    };
+    let Some(err) = env.error else {
+        return false;
+    };
+    if err.status.as_deref() == Some("FAILED_PRECONDITION") {
+        return true;
+    }
+    err.errors.iter().any(|item| {
+        matches!(
+            item.reason.as_deref(),
+            Some(
+                "failedPrecondition"
+                    | "mailServiceNotEnabled"
+                    | "sendingBlocked"
+                    | "messageTooLarge"
+                    | "policyViolation"
+                    | "rejected"
+            )
+        )
+    })
+}
+
 fn classify_gmail_error(status: StatusCode, body: &[u8]) -> NonSuccessDisposition {
     let detail = extract_google_error_message(body)
         .unwrap_or_else(|| format!("Gmail API returned HTTP {status}"));
     if is_gmail_rate_limit(status, body) {
         NonSuccessDisposition::RateLimited { detail }
+    } else if is_gmail_policy_rejection(status, body) {
+        NonSuccessDisposition::Rejected { detail }
     } else {
         NonSuccessDisposition::Error { detail }
     }

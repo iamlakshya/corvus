@@ -15,7 +15,8 @@ use serde::{Deserialize, Serialize};
 use crate::imap::parse::ImapMailboxInfo;
 use crate::imap::protocol::ImapSession;
 
-/// Parsed remote locator for an IMAP message (`<mailbox>::<uidvalidity>::<uid>`).
+/// Parsed remote locator for an IMAP message (`<mailbox>::<uidvalidity>::<uid>`
+/// or `<mailbox>/<uidvalidity>:<uid>`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImapMessageLocator {
     pub mailbox: String,
@@ -24,44 +25,33 @@ pub struct ImapMessageLocator {
 }
 
 impl ImapMessageLocator {
-    /// Formats this locator into a canonical `remote_id` string.
+    /// Formats this locator into a canonical `remote_id` string (`<mailbox>::<uidvalidity>::<uid>`).
     #[must_use]
     pub fn to_remote_id(&self) -> String {
         format!("{}::{}::{}", self.mailbox, self.uid_validity, self.uid)
     }
 
-    /// Parses `<mailbox>::<uidvalidity>::<uid>` (splitting from the right so mailbox names
-    /// containing `::` remain intact), or a bare numeric UID defaulting to `INBOX`.
+    /// Formats this locator into compact composite form (`<mailbox>/<uidvalidity>:<uid>`).
+    #[must_use]
+    pub fn to_composite_slash_id(&self) -> String {
+        format!("{}/{}:{}", self.mailbox, self.uid_validity, self.uid)
+    }
+
+    /// Parses `<mailbox>::<uidvalidity>::<uid>`, `<mailbox>/<uidvalidity>:<uid>`
+    /// (splitting from the right so nested mailbox names remain intact), or a bare
+    /// numeric UID defaulting to `INBOX`.
     pub fn parse(raw: &str) -> DriverResult<Self> {
         let trimmed = raw.trim();
         if let Some((prefix, uid_str)) = trimmed.rsplit_once("::")
             && let Some((mailbox, uv_str)) = prefix.rsplit_once("::")
         {
-            if mailbox.is_empty() {
-                return Err(DriverError::InvalidInput {
-                    detail: format!("empty IMAP mailbox in remote_id '{raw}'"),
-                });
-            }
-            let uid_validity = uv_str
-                .parse::<u32>()
-                .map_err(|_| DriverError::InvalidInput {
-                    detail: format!("invalid IMAP UIDVALIDITY in remote_id '{raw}'"),
-                })?;
-            let uid = uid_str
-                .parse::<u32>()
-                .map_err(|_| DriverError::InvalidInput {
-                    detail: format!("invalid IMAP UID in remote_id '{raw}'"),
-                })?;
-            if uid == 0 {
-                return Err(DriverError::InvalidInput {
-                    detail: format!("IMAP UID must be non-zero in remote_id '{raw}'"),
-                });
-            }
-            return Ok(Self {
-                mailbox: mailbox.to_owned(),
-                uid_validity,
-                uid,
-            });
+            return Self::from_parts(raw, mailbox, uv_str, uid_str);
+        }
+
+        if let Some((prefix, uid_str)) = trimmed.rsplit_once(':')
+            && let Some((mailbox, uv_str)) = prefix.rsplit_once('/')
+        {
+            return Self::from_parts(raw, mailbox, uv_str, uid_str);
         }
 
         if let Ok(uid) = trimmed.parse::<u32>()
@@ -76,8 +66,36 @@ impl ImapMessageLocator {
 
         Err(DriverError::InvalidInput {
             detail: format!(
-                "invalid IMAP remote_id '{raw}'; expected '<mailbox>::<uidvalidity>::<uid>'"
+                "invalid IMAP remote_id '{raw}'; expected '<mailbox>::<uidvalidity>::<uid>' or '<mailbox>/<uidvalidity>:<uid>'"
             ),
+        })
+    }
+
+    fn from_parts(raw: &str, mailbox: &str, uv_str: &str, uid_str: &str) -> DriverResult<Self> {
+        if mailbox.is_empty() {
+            return Err(DriverError::InvalidInput {
+                detail: format!("empty IMAP mailbox in remote_id '{raw}'"),
+            });
+        }
+        let uid_validity = uv_str
+            .parse::<u32>()
+            .map_err(|_| DriverError::InvalidInput {
+                detail: format!("invalid IMAP UIDVALIDITY in remote_id '{raw}'"),
+            })?;
+        let uid = uid_str
+            .parse::<u32>()
+            .map_err(|_| DriverError::InvalidInput {
+                detail: format!("invalid IMAP UID in remote_id '{raw}'"),
+            })?;
+        if uid == 0 {
+            return Err(DriverError::InvalidInput {
+                detail: format!("IMAP UID must be non-zero in remote_id '{raw}'"),
+            });
+        }
+        Ok(Self {
+            mailbox: mailbox.to_owned(),
+            uid_validity,
+            uid,
         })
     }
 }

@@ -527,22 +527,12 @@ async fn run_incremental_history<B: TokenRefreshBackend>(
         }
 
         let url = client.user_url("history", &query)?;
-        let page = match client
-            .request_json::<GmailHistoryListResponse>(
-                ctx,
-                GmailRequest::new(
-                    Method::GET,
-                    &url,
-                    GmailQuotaCost::HISTORY_LIST,
-                    "history",
-                    &cursor.history_id,
-                )
-                .background(true),
-            )
-            .await
-        {
+        let page = match fetch_history_page(client, ctx, &url, &cursor.history_id).await {
             Ok(page) => page,
-            Err(DriverError::NotFound { .. }) => {
+            Err(err @ DriverError::CursorExpired { .. }) => {
+                if client.config().propagate_cursor_expired {
+                    return Err(err);
+                }
                 warn!(
                     expired_history_id = %cursor.history_id,
                     "Gmail history.list returned 404 (expired startHistoryId); resetting to full reconciliation"
@@ -622,6 +612,38 @@ async fn run_incremental_history<B: TokenRefreshBackend>(
         upserted_count,
         deleted_count,
     })
+}
+
+/// Fetches a single `users.history.list` page, classifying HTTP `404` (expired `startHistoryId`)
+/// as [`DriverError::CursorExpired`].
+async fn fetch_history_page<B: TokenRefreshBackend>(
+    client: &GmailClient<B>,
+    ctx: &DriverCtx,
+    url: &url::Url,
+    start_history_id: &str,
+) -> DriverResult<GmailHistoryListResponse> {
+    match client
+        .request_json::<GmailHistoryListResponse>(
+            ctx,
+            GmailRequest::new(
+                Method::GET,
+                url,
+                GmailQuotaCost::HISTORY_LIST,
+                "history",
+                start_history_id,
+            )
+            .background(true),
+        )
+        .await
+    {
+        Ok(page) => Ok(page),
+        Err(DriverError::NotFound { .. }) => Err(DriverError::CursorExpired {
+            detail: format!(
+                "Gmail history.list returned 404 for expired startHistoryId '{start_history_id}'"
+            ),
+        }),
+        Err(err) => Err(err),
+    }
 }
 
 async fn fetch_or_ingest_message<B: TokenRefreshBackend>(
