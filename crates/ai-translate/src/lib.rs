@@ -16,8 +16,10 @@ use thiserror::Error;
 
 pub use ai::{
     AiAssistant, AiClientConfig, ChatCompletionRequest, ChatHttpTransport, ChatMessage, ChatRole,
-    ChatStreamChunk, DraftReplyRequest, DraftReplyResult, HallucinationReport, InboxRouter,
-    InboxTier, MAX_AI_RESPONSE_BYTES, OpenAiChatClient, RoutingDecision, RoutingInput,
+    ChatStreamChunk, DEFAULT_LOCAL_CLI_TIMEOUT, DraftReplyRequest, DraftReplyResult,
+    HallucinationReport, InboxRouter, InboxTier, LocalCliAiBackend, LocalCliConfig, LocalCliOutput,
+    LocalCliStatus, LocalCliTask, LocalCliTool, MAX_AI_RESPONSE_BYTES, MAX_LOCAL_CLI_TIMEOUT,
+    MIN_LOCAL_CLI_TIMEOUT, OpenAiChatClient, PROBE_STATUS_TIMEOUT, RoutingDecision, RoutingInput,
     RuntimeNetChatTransport, SpotlightedText, SummarizeThreadRequest, SummaryResult,
     check_hallucinations, classify_deterministic, spotlight_untrusted_text,
     strip_fabricated_entities,

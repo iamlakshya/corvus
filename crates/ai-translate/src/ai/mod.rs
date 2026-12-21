@@ -3,6 +3,7 @@
 
 pub mod client;
 pub mod hallucination;
+pub mod local_cli;
 pub mod routing;
 
 use std::sync::Arc;
@@ -21,6 +22,10 @@ pub use client::{
     MAX_AI_RESPONSE_BYTES, OpenAiChatClient, RuntimeNetChatTransport,
 };
 pub use hallucination::{HallucinationReport, check_hallucinations, strip_fabricated_entities};
+pub use local_cli::{
+    DEFAULT_LOCAL_CLI_TIMEOUT, LocalCliAiBackend, LocalCliConfig, LocalCliOutput, LocalCliStatus,
+    LocalCliTask, LocalCliTool, MAX_LOCAL_CLI_TIMEOUT, MIN_LOCAL_CLI_TIMEOUT, PROBE_STATUS_TIMEOUT,
+};
 pub use routing::{InboxRouter, InboxTier, RoutingDecision, RoutingInput, classify_deterministic};
 
 /// Untrusted email content wrapped in per-invocation 128-bit CSPRNG spotlighting delimiters.
