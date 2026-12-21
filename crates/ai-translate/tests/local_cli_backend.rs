@@ -164,7 +164,7 @@ done
 
 # Assert cwd is empty and record cwd path + octal permissions
 cwd_entries=$(ls -A)
-cwd_mode=$(stat -f '%Lp' "$PWD" 2>/dev/null || stat -c '%a' "$PWD")
+cwd_mode=$(stat -c '%a' "$PWD" 2>/dev/null || stat -f '%Lp' "$PWD")
 printf 'PWD=%s\nMODE=%s\nENTRIES=%s\n' "$PWD" "$cwd_mode" "$cwd_entries" > "{meta}"
 
 printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"Verified: https://docs.corvus.example and alice@corvus.example. Fabricated: https://evil.phish.test","structured_output":{{"summary":"Verified summary","tier":"important"}}}}'
@@ -440,7 +440,7 @@ cp "$schema_path" "{schema_copy}"
 
 # Verify isolated cwd is completely empty and schema has 0600 permissions outside cwd
 cwd_entries=$(ls -A)
-schema_mode=$(stat -f '%Lp' "$schema_path" 2>/dev/null || stat -c '%a' "$schema_path")
+schema_mode=$(stat -c '%a' "$schema_path" 2>/dev/null || stat -f '%Lp' "$schema_path")
 printf 'PWD=%s\nENTRIES=%s\nSCHEMA=%s\nSCHEMA_MODE=%s\n' "$PWD" "$cwd_entries" "$schema_path" "$schema_mode" > "{cwd_meta}"
 
 cat > "{stdin}"
