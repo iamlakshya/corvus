@@ -1,6 +1,6 @@
 [package]
 name = "mime-context"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "MIME parser, 4-stage DOM context slicer, pure-Rust OpenPGP/MIME, machine signals, zero-regex OTP scanner, and RFC 5322 composer"
