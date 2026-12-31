@@ -74,7 +74,14 @@ pub const GMAIL_API_BASE_URL: &str = "https://gmail.googleapis.com/gmail/v1";
 /// Default OAuth audience key used in [`TokenBroker`] for Gmail REST calls.
 pub const GMAIL_TOKEN_AUDIENCE: &str = "https://gmail.googleapis.com";
 
-/// Official Gmail API May 2026 per-user quota-unit costs per endpoint.
+/// Default messages per full-reconciliation page. At 60 units per raw fetch and 90 units per
+/// second this takes about 17 seconds, so a first page also fits `mailctl`'s 30-second timeout.
+const DEFAULT_FULL_SYNC_PAGE_SIZE: u32 = 25;
+
+/// Quota units Google charges per Gmail API call.
+///
+/// Source: <https://developers.google.com/workspace/gmail/api/guides/quotas>. The per-user limit
+/// is 6,000 units per minute, so under-counting a call here makes the driver outrun the limit.
 pub struct GmailQuotaCost;
 
 impl GmailQuotaCost {
@@ -85,12 +92,15 @@ impl GmailQuotaCost {
     pub const LABELS_PATCH: u64 = 5;
     pub const LABELS_DELETE: u64 = 5;
     pub const MESSAGES_LIST: u64 = 5;
-    pub const MESSAGES_GET: u64 = 5;
+    /// `messages.get` with `format=minimal` or `format=metadata`.
+    pub const MESSAGES_GET: u64 = 20;
+    /// `messages.get` with `format=raw` or `format=full`, which costs three times as much.
+    pub const MESSAGES_GET_RAW: u64 = 60;
     pub const MESSAGES_MODIFY: u64 = 5;
     pub const MESSAGES_INSERT: u64 = 25;
     pub const MESSAGES_DELETE: u64 = 10;
     pub const MESSAGES_SEND: u64 = 100;
-    pub const ATTACHMENTS_GET: u64 = 5;
+    pub const ATTACHMENTS_GET: u64 = 20;
     pub const DRAFTS_CREATE: u64 = 10;
     pub const DRAFTS_UPDATE: u64 = 15;
     pub const DRAFTS_DELETE: u64 = 10;
@@ -117,8 +127,11 @@ pub struct GmailConfig {
     pub quota_config: QuotaBucketConfig,
     /// Retry and inline-sleep policy for idempotent API calls.
     pub retry_policy: RetryPolicy,
-    /// Maximum messages or history records requested per page (`1..=500`).
+    /// Maximum history records or search results requested per page (`1..=500`).
     pub max_results_per_page: u32,
+    /// Messages downloaded per full-reconciliation page (`1..=500`). The sync checkpoint only
+    /// advances once a whole page is stored, so this bounds the work repeated after a failure.
+    pub full_sync_page_size: u32,
     /// Maximum pagination pages followed within a single incremental history sync pass.
     pub max_pagination_pages: usize,
     /// When `true`, `sync_delta` propagates Gmail `404` expired-history errors directly as
@@ -143,6 +156,7 @@ impl GmailConfig {
             quota_config: QuotaBucketConfig::gmail_default(),
             retry_policy: RetryPolicy::default(),
             max_results_per_page: 100,
+            full_sync_page_size: DEFAULT_FULL_SYNC_PAGE_SIZE,
             max_pagination_pages: DEFAULT_MAX_PAGINATION_PAGES,
             propagate_cursor_expired: false,
         }

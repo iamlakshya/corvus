@@ -271,7 +271,7 @@ async fn gmail_history_list_draft_churn_coalescing_and_vanished_404_tolerance() 
     assert_eq!(next.mode, GmailSyncMode::Incremental);
     assert_eq!(next.history_id, "2050");
 
-    // Quota units: 1 history.list (2) + 2 messages.get (10) = 12 units total.
+    // Quota units: 1 history.list (2) + 2 messages.get (40) = 42 units total.
     assert_eq!(
         driver.quota_units_consumed(),
         GmailQuotaCost::HISTORY_LIST + GmailQuotaCost::MESSAGES_GET * 2
@@ -325,7 +325,7 @@ async fn gmail_expired_history_404_triggers_full_reconciliation_cursor_reset() {
     assert_eq!(cursor.mode, GmailSyncMode::Incremental);
     assert!(cursor.reset_from_expired_history);
 
-    // Quota: history.list (2) + getProfile (1) + messages.list (5) + 2*messages.get (10) = 18.
+    // Quota: history.list (2) + getProfile (1) + messages.list (5) + 2*messages.get (40) = 48.
     assert_eq!(
         driver.quota_units_consumed(),
         GmailQuotaCost::HISTORY_LIST

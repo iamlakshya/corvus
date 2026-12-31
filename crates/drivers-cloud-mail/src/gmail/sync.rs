@@ -430,7 +430,7 @@ async fn run_full_reconcile<B: TokenRefreshBackend>(
         }
     };
 
-    let max_results = client.config().max_results_per_page.to_string();
+    let max_results = client.config().full_sync_page_size.to_string();
     let mut query: Vec<(&str, &str)> = vec![("maxResults", &max_results)];
     if let Some(ref token) = page_token
         && !token.trim().is_empty()
@@ -692,7 +692,7 @@ async fn fetch_message_metadata_tolerant<B: TokenRefreshBackend>(
     }
 }
 
-/// Fetches a raw RFC 5322 message via `messages.get?format=raw` (5 quota units).
+/// Fetches a raw RFC 5322 message via `messages.get?format=raw` (60 quota units).
 pub async fn fetch_raw_message<B: TokenRefreshBackend>(
     client: &GmailClient<B>,
     ctx: &DriverCtx,
@@ -707,7 +707,7 @@ pub async fn fetch_raw_message<B: TokenRefreshBackend>(
             GmailRequest::new(
                 Method::GET,
                 &url,
-                GmailQuotaCost::MESSAGES_GET,
+                GmailQuotaCost::MESSAGES_GET_RAW,
                 "message",
                 msg_id,
             ),
@@ -721,7 +721,7 @@ pub async fn fetch_raw_message<B: TokenRefreshBackend>(
     Ok(Bytes::from(decoded))
 }
 
-/// Fetches a Gmail message attachment part via `messages.attachments.get` (5 quota units).
+/// Fetches a Gmail message attachment part via `messages.attachments.get` (20 quota units).
 pub async fn fetch_attachment_stream<B: TokenRefreshBackend>(
     client: &GmailClient<B>,
     ctx: &DriverCtx,

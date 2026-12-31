@@ -41,7 +41,10 @@ pub struct QuotaBucketConfig {
 }
 
 impl QuotaBucketConfig {
-    /// Gmail May 2026 quota profile: 90 units/sec refill, 600 burst, 120 reserved for foreground.
+    /// Gmail quota profile: 90 units/sec refill, 600 burst, 120 reserved for foreground.
+    ///
+    /// A full burst plus 60 seconds of refill is exactly Google's limit of 6,000 units per
+    /// minute per user, so raising either value lets the driver exceed it.
     #[must_use]
     pub const fn gmail_default() -> Self {
         Self {

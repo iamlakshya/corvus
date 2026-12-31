@@ -18,6 +18,13 @@ All notable changes to Corvus are documented here. Format follows [Keep a Change
 
 - **Build & CI toolchain configuration:** Configured `[profile.dev]` and `[profile.release]` with `debug = "line-tables-only"` to preserve file:line backtraces while reducing local `target/` disk footprint, and pinned CI and Docker builds to Rust `1.100.1`.
 
+### Fixed
+
+- **Gmail imports no longer exceed Google's quota:** Raw message and attachment downloads were counted at 5 quota units instead of the 60 and 20 Google charges, so importing any mailbox of about 100 messages or more was throttled and restarted from the beginning of the page. Imports now stay within 6,000 units per minute, which is about 90 messages per minute.
+- **Slow syncs save their progress:** `SyncSupervisor` renews its lease while a pass is running, so a pass longer than 60 seconds no longer loses its checkpoint. Gmail imports also save progress every 25 messages instead of every 100.
+- **Background sync no longer blocks other work:** `corvusd` runs mail sync separately from scheduled sends, reminders, and webhooks, waits as long as the provider asks after a rate limit, and stops a running sync promptly on shutdown.
+- **`gmail connect` and `POST /v1/accounts/{acc}/sync` return after one page:** The background worker imports the rest, so a large mailbox no longer runs past the `mailctl` timeout.
+
 ## [0.1.0] - 2026-12-13
 
 ### Added

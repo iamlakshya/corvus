@@ -8,11 +8,13 @@
 
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::Utc;
 use core_model::{AccountId, CorvusError, ResourceDomain};
 use runtime_net::EndpointRuntime;
 use storage_core::{StorageBundle, SyncCheckpoint};
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::drivers::{DriverCtx, DriverRegistry, SyncBatch};
@@ -46,6 +48,7 @@ pub struct SyncSupervisor {
     holder_id: String,
     lease_ttl_secs: u64,
     max_passes_per_lease: u32,
+    cancel: CancellationToken,
 }
 
 impl SyncSupervisor {
@@ -63,7 +66,15 @@ impl SyncSupervisor {
             holder_id: holder_id.into(),
             lease_ttl_secs: DEFAULT_SYNC_LEASE_TTL_SECS,
             max_passes_per_lease: DEFAULT_MAX_PASSES_PER_LEASE,
+            cancel: CancellationToken::new(),
         }
+    }
+
+    /// Stops in-flight driver calls when `cancel` fires, so shutdown need not wait for a page.
+    #[must_use]
+    pub fn with_cancellation(mut self, cancel: CancellationToken) -> Self {
+        self.cancel = cancel;
+        self
     }
 
     #[must_use]
@@ -113,7 +124,8 @@ impl SyncSupervisor {
             ResourceDomain::Mail,
             move |_epoch, checkpoint| {
                 let driver = Arc::clone(&driver);
-                let ctx = DriverCtx::new(account_id, Arc::clone(&runtime));
+                let ctx =
+                    DriverCtx::with_cancel(account_id, Arc::clone(&runtime), self.cancel.clone());
                 async move {
                     driver
                         .sync_delta(&ctx, checkpoint.as_deref())
@@ -180,7 +192,15 @@ impl SyncSupervisor {
         let loop_result: Result<(), CorvusError> = async {
             loop {
                 let target_seq = lease.pending_wakeup_seq;
-                let batch = match sync_pass(lease_epoch, final_checkpoint.clone()).await {
+                let pass = sync_pass(lease_epoch, final_checkpoint.clone());
+                let Some(pass_result) = self
+                    .run_pass_holding_lease(account_id, domain, lease_epoch, pass)
+                    .await
+                else {
+                    fenced_out = true;
+                    break;
+                };
+                let batch = match pass_result {
                     Ok(batch) => batch,
                     Err(CorvusError::Conflict { ref code, .. })
                         if code == "driver.cursor_expired"
@@ -358,5 +378,59 @@ impl SyncSupervisor {
             pending_wakeup_seq: lease.pending_wakeup_seq,
             cursor_reset,
         }))
+    }
+
+    /// Runs one sync pass while renewing its lease every third of the TTL, so a pass slowed by
+    /// provider quotas or large messages keeps the lease until its checkpoint is saved.
+    ///
+    /// Returns `None`, abandoning the pass, if the lease was lost to another worker.
+    async fn run_pass_holding_lease<Fut>(
+        &self,
+        account_id: AccountId,
+        domain: ResourceDomain,
+        lease_epoch: u64,
+        pass: Fut,
+    ) -> Option<Result<SyncBatch, CorvusError>>
+    where
+        Fut: Future<Output = Result<SyncBatch, CorvusError>>,
+    {
+        let renew_every = Duration::from_secs(self.lease_ttl_secs) / 3;
+        let hold_lease = async {
+            loop {
+                tokio::time::sleep(renew_every).await;
+                let renewed = self
+                    .storage
+                    .workflows
+                    .renew_sync_lease(
+                        account_id,
+                        domain,
+                        &self.holder_id,
+                        lease_epoch,
+                        Utc::now(),
+                        self.lease_ttl_secs,
+                    )
+                    .await;
+                match renewed {
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        warn!(
+                            %account_id,
+                            ?domain,
+                            lease_epoch,
+                            "sync lease lost mid-pass; abandoning pass"
+                        );
+                        return;
+                    }
+                    // The next renewal or the fenced checkpoint commit settles ownership.
+                    Err(err) => warn!(%account_id, %err, "sync lease renewal failed; will retry"),
+                }
+            }
+        };
+
+        tokio::select! {
+            biased;
+            result = pass => Some(result),
+            () = hold_lease => None,
+        }
     }
 }

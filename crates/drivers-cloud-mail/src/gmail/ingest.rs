@@ -138,7 +138,7 @@ pub(crate) async fn ingest_gmail_message<B: TokenRefreshBackend>(
             GmailRequest::new(
                 Method::GET,
                 &url,
-                GmailQuotaCost::MESSAGES_GET,
+                GmailQuotaCost::MESSAGES_GET_RAW,
                 "message",
                 msg_id,
             )

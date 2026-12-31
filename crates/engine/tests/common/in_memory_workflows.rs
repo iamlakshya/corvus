@@ -297,6 +297,7 @@ impl WorkflowAndLeaseStore for InMemoryStorage {
         if let Some(lease) = st.leases.get_mut(&(account_id, domain))
             && lease.holder_id == holder_id
             && lease.lease_epoch == lease_epoch
+            && lease.expires_at > now
         {
             lease.expires_at = now + Duration::seconds(ttl_secs as i64);
             return Ok(Some(lease.clone()));

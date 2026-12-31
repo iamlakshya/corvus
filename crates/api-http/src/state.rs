@@ -172,6 +172,9 @@ impl AppState {
     }
 
     /// Constructs a fenced [`SyncSupervisor`] bound to this state's storage, drivers, and runtime.
+    ///
+    /// Limited to one pass because the HTTP caller is waiting; the background worker continues
+    /// any remaining pages.
     #[must_use]
     pub fn sync_supervisor(&self, tag: impl Into<String>) -> SyncSupervisor {
         SyncSupervisor::new(
@@ -180,5 +183,6 @@ impl AppState {
             Arc::clone(self.engine.runtime()),
             tag.into(),
         )
+        .with_max_passes_per_lease(1)
     }
 }

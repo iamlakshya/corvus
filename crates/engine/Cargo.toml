@@ -23,7 +23,7 @@ serde_json.workspace = true
 sha2 = "0.10"
 storage-core = { path = "../storage-core", version = "0.1.0" }
 thiserror.workspace = true
-tokio = { version = "1", features = ["io-util", "rt", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "rt", "sync", "time"] }
 tokio-util = "0.7"
 tracing = "0.1"
 url = "2"

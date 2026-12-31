@@ -1,20 +1,29 @@
 //! Background worker loop driving `SyncSupervisor`, `wake_due_snoozes`,
 //! `check_due_reminders`, `process_due_scheduled_sends`,
 //! `sweep_agent_mail_maintenance`, and `WebhookDispatcher` with graceful cancellation.
+//!
+//! Mail sync runs in its own loop because provider quotas can stretch an import over hours,
+//! which must not hold up scheduled sends, reminders, or webhooks.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use api_http::{EventBroadcaster, WebhookDispatcher, WebhookDispatcherConfig};
 use chrono::Utc;
-use core_model::AccountStatus;
+use core_model::{AccountId, AccountStatus, CorvusError};
 use engine::{
     CorvusEngine, SyncSupervisor, check_due_reminders, process_due_scheduled_sends,
     sweep_agent_mail_maintenance, wake_due_snoozes,
 };
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
+
+/// Wait before retrying a rate-limited account when the provider names no delay.
+const DEFAULT_RATE_LIMIT_WAIT_SECS: u64 = 60;
 
 /// Counters emitted by a single [`WorkerLoop::tick_once`] pass.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -44,6 +53,7 @@ pub struct WorkerLoop {
     worker_id: String,
     interval: Duration,
     last_webhook_event_seq: AtomicU64,
+    rate_limited_until: Mutex<HashMap<AccountId, Instant>>,
 }
 
 impl WorkerLoop {
@@ -61,7 +71,9 @@ impl WorkerLoop {
             Arc::clone(engine.drivers()),
             Arc::clone(engine.runtime()),
             worker_id.clone(),
-        );
+        )
+        // One page per account per turn, so a long import does not starve other accounts.
+        .with_max_passes_per_lease(1);
         let webhooks = WebhookDispatcher::new(engine.clone(), WebhookDispatcherConfig::default());
         Self {
             engine,
@@ -71,6 +83,7 @@ impl WorkerLoop {
             worker_id,
             interval,
             last_webhook_event_seq: AtomicU64::new(0),
+            rate_limited_until: Mutex::new(HashMap::new()),
         }
     }
 
@@ -84,8 +97,17 @@ impl WorkerLoop {
     /// Executes one full deterministic worker tick (snoozes -> reminders -> scheduled sends
     /// -> sync -> agent-mail maintenance -> webhooks).
     pub async fn tick_once(&self) -> WorkerTickReport {
-        let now = Utc::now();
         let mut report = WorkerTickReport::default();
+        self.run_due_workflows(&mut report).await;
+        report.accounts_synced = self
+            .sync_accounts(&self.supervisor, &CancellationToken::new())
+            .await;
+        self.run_maintenance_and_webhooks(&mut report).await;
+        report
+    }
+
+    async fn run_due_workflows(&self, report: &mut WorkerTickReport) {
+        let now = Utc::now();
 
         match wake_due_snoozes(&self.engine, now, 100).await {
             Ok(woken) => report.snoozes_woken = woken.len(),
@@ -107,26 +129,70 @@ impl WorkerLoop {
             }
             Err(err) => warn!(%err, "worker process_due_scheduled_sends failed"),
         }
+    }
 
-        match self.engine.storage().accounts.list_accounts(None).await {
-            Ok(accounts) => {
-                for acc in accounts {
-                    if acc.status != AccountStatus::Active
-                        || self.engine.drivers().mail_driver(acc.id).is_none()
+    /// Runs one sync turn for each active account and returns how many synced. Stops early once
+    /// `cancel` fires.
+    async fn sync_accounts(
+        &self,
+        supervisor: &SyncSupervisor,
+        cancel: &CancellationToken,
+    ) -> usize {
+        let accounts = match self.engine.storage().accounts.list_accounts(None).await {
+            Ok(accounts) => accounts,
+            Err(err) => {
+                warn!(%err, "worker list_accounts failed");
+                return 0;
+            }
+        };
+
+        let mut synced = 0;
+        for acc in accounts {
+            if cancel.is_cancelled() {
+                break;
+            }
+            if acc.status != AccountStatus::Active
+                || self.engine.drivers().mail_driver(acc.id).is_none()
+                || self.is_rate_limited(acc.id)
+            {
+                continue;
+            }
+            match supervisor.sync_mail_account(acc.id).await {
+                Ok(Some(_)) => synced += 1,
+                Ok(None) => {}
+                Err(_) if cancel.is_cancelled() => break,
+                Err(err) => {
+                    if let CorvusError::RateLimited {
+                        retry_after_secs, ..
+                    } = &err
                     {
-                        continue;
+                        let wait = retry_after_secs.unwrap_or(DEFAULT_RATE_LIMIT_WAIT_SECS);
+                        self.pause_account(acc.id, Duration::from_secs(wait));
                     }
-                    match self.supervisor.sync_mail_account(acc.id).await {
-                        Ok(Some(_)) => report.accounts_synced += 1,
-                        Ok(None) => {}
-                        Err(err) => {
-                            warn!(account_id = %acc.id, %err, "worker sync_mail_account failed")
-                        }
-                    }
+                    warn!(account_id = %acc.id, %err, "worker sync_mail_account failed");
                 }
             }
-            Err(err) => warn!(%err, "worker list_accounts failed"),
         }
+        synced
+    }
+
+    fn is_rate_limited(&self, account_id: AccountId) -> bool {
+        self.rate_limited_until
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&account_id)
+            .is_some_and(|until| Instant::now() < *until)
+    }
+
+    fn pause_account(&self, account_id: AccountId, wait: Duration) {
+        self.rate_limited_until
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(account_id, Instant::now() + wait);
+    }
+
+    async fn run_maintenance_and_webhooks(&self, report: &mut WorkerTickReport) {
+        let now = Utc::now();
 
         match sweep_agent_mail_maintenance(self.engine.storage(), now).await {
             Ok((heartbeats_expired, deliveries_expired)) => {
@@ -175,25 +241,37 @@ impl WorkerLoop {
             }
             Err(err) => warn!(%err, "worker process_due_deliveries failed"),
         }
-
-        report
     }
 
-    /// Runs the worker loop until `cancel` is triggered.
+    /// Runs mail sync and all other background work in separate loops until `cancel` fires.
     pub async fn run_until_cancelled(self: Arc<Self>, cancel: CancellationToken) {
-        let mut ticker = tokio::time::interval(self.interval);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let supervisor = self.supervisor.clone().with_cancellation(cancel.clone());
+        tokio::join!(
+            repeat_until_cancelled(self.interval, &cancel, || async {
+                self.sync_accounts(&supervisor, &cancel).await;
+            }),
+            repeat_until_cancelled(self.interval, &cancel, || async {
+                let mut report = WorkerTickReport::default();
+                self.run_due_workflows(&mut report).await;
+                self.run_maintenance_and_webhooks(&mut report).await;
+            }),
+        );
+        debug!(worker_id = %self.worker_id, "background worker shut down");
+    }
+}
 
-        loop {
-            tokio::select! {
-                _ = cancel.cancelled() => {
-                    debug!(worker_id = %self.worker_id, "background worker shutting down");
-                    break;
-                }
-                _ = ticker.tick() => {
-                    let _ = self.tick_once().await;
-                }
-            }
+/// Awaits `work` once per `interval` until `cancel` fires, letting a started run finish.
+async fn repeat_until_cancelled<F, Fut>(interval: Duration, cancel: &CancellationToken, work: F)
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = ()>,
+{
+    let mut ticker = tokio::time::interval(interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            () = cancel.cancelled() => break,
+            _ = ticker.tick() => work().await,
         }
     }
 }

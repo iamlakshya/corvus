@@ -170,7 +170,7 @@ mailctl gmail auth-url \
 ```
 
 3. Open the returned `authorization_url` in your browser, approve consent, and copy the `code` query parameter from the redirect URL along with the `code_verifier` printed above.
-4. Connect the account so `corvusd` exchanges the code, verifies `users/me/profile`, seals the refresh token in `vault.key`, and runs an initial sync:
+4. Connect the account so `corvusd` exchanges the code, verifies `users/me/profile`, seals the refresh token in `vault.key`, and syncs the first page. The background worker imports the rest at about 90 messages per minute, just under Google's quota:
 
 ```bash
 mailctl gmail connect "$ACCOUNT_ID" \
