@@ -25,6 +25,10 @@ All notable changes to Corvus are documented here. Format follows [Keep a Change
 - **Background sync no longer blocks other work:** `corvusd` runs mail sync separately from scheduled sends, reminders, and webhooks, waits as long as the provider asks after a rate limit, and stops a running sync promptly on shutdown.
 - **`gmail connect` and `POST /v1/accounts/{acc}/sync` return after one page:** The background worker imports the rest, so a large mailbox no longer runs past the `mailctl` timeout.
 
+### Security
+
+- **HTML sanitizer update:** Updated `ammonia` to 4.2.8 for RUSTSEC-2026-0716. Corvus was not affected because it never allows the `math` or `set` tags.
+
 ## [0.1.0] - 2026-12-13
 
 ### Added
