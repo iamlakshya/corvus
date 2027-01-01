@@ -13,6 +13,10 @@ All notable changes to Corvus are documented here. Format follows [Keep a Change
 
 - **Gmail push notifications start a sync:** `POST /v1/accounts/{acc}/gmail/pubsub` recorded a wakeup that no worker acted on. Workers now sync the account within `CORVUS_WORKER_INTERVAL_MS`, including when another process records the wakeup.
 
+### Security
+
+- **HTML sanitizer update:** Updated `ammonia` to 4.2.9 for RUSTSEC-2026-0756. Corvus was not affected because it never enables `filter_style_properties`.
+
 ### Documentation
 
 - Corrected the README, which listed Pub/Sub as wired. Corvus will receive Gmail notifications by Pub/Sub pull, and HTTP push is deferred ([ADR 0004](docs/adr/0004-gmail-change-notifications-by-pubsub-pull.md)).
