@@ -304,3 +304,52 @@ fn drops_uppercase_css_0din_bypass_and_handles_utf8_img_src_and_nested_interleav
             .any(|s| s.kind == SegmentKind::Signature)
     );
 }
+
+#[test]
+fn display_html_keeps_formatting_but_not_overlays_or_scripts() {
+    let html = concat!(
+        "<html><head><style>p{color:red}</style></head><body>",
+        "<table role=\"presentation\" width=\"600\" bgcolor=\"#eeeeee\"><tr>",
+        "<td style=\"padding:8px;color:#333;position:fixed;z-index:9\">",
+        "<font color=\"#0a0\">Invoice</font>",
+        "</td></tr></table>",
+        "<div style=\"background:url(javascript:alert(1))\" onclick=\"alert(1)\">Total</div>",
+        "<script>alert(1)</script>",
+        "</body></html>"
+    );
+
+    let sliced = slice_email_context(Some(html), None, &CidRewriter::Keep);
+    let display = sliced.sanitized_html.unwrap();
+
+    for kept in [
+        "<table",
+        "width=\"600\"",
+        "bgcolor=\"#eeeeee\"",
+        "padding:8px",
+        "color:#333",
+        "<font color=\"#0a0\">",
+        "Total",
+    ] {
+        assert!(display.contains(kept), "missing {kept} in {display}");
+    }
+    for dropped in [
+        "position",
+        "z-index",
+        "javascript",
+        "onclick",
+        "alert",
+        "<style",
+    ] {
+        assert!(!display.contains(dropped), "kept {dropped} in {display}");
+    }
+    assert!(!sliced.latest_markdown.contains("<table"));
+}
+
+#[test]
+fn display_html_survives_deeply_nested_css() {
+    let css = format!("color:{}red{}", "a(".repeat(100), ")".repeat(100));
+    let html = format!("<p style=\"{css}\">Hello</p>");
+
+    let sliced = slice_email_context(Some(&html), None, &CidRewriter::Keep);
+    assert!(sliced.sanitized_html.unwrap().contains("Hello"));
+}

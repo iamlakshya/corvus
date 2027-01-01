@@ -846,6 +846,67 @@
         ]
       }
     },
+    "/v1/accounts/{acc}/attachments/{id}": {
+      "get": {
+        "tags": [
+          "Mail"
+        ],
+        "summary": "Downloads an attachment of a message or draft.",
+        "operationId": "download_attachment",
+        "parameters": [
+          {
+            "name": "acc",
+            "in": "path",
+            "description": "Account ID (acc_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Attachment ID (att_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "File data",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer",
+                    "format": "int32",
+                    "minimum": 0
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Attachment not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
     "/v1/accounts/{acc}/blocked-senders": {
       "get": {
         "tags": [
@@ -1395,6 +1456,234 @@
           },
           "409": {
             "description": "Concurrent ownership CAS conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/accounts/{acc}/drafts/{id}/attachments": {
+      "get": {
+        "tags": [
+          "Drafts & Send"
+        ],
+        "summary": "Lists the files attached to a draft.",
+        "operationId": "list_draft_attachments",
+        "parameters": [
+          {
+            "name": "acc",
+            "in": "path",
+            "description": "Account ID (acc_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Draft ID (dft_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Attached files",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/AttachmentDto"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Draft not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "Drafts & Send"
+        ],
+        "summary": "Attaches the request body as a file to a draft. It goes out when the draft is sent.",
+        "operationId": "add_draft_attachment",
+        "parameters": [
+          {
+            "name": "acc",
+            "in": "path",
+            "description": "Account ID (acc_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Draft ID (dft_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "filename",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "File data, with the file's own type in `Content-Type`. All files on one draft may total 15 MiB.",
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "File attached",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AttachmentDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing mail:draft capability",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Draft not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "File larger than the limit"
+          },
+          "422": {
+            "description": "Invalid name or type, or too much data on this draft",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/accounts/{acc}/drafts/{id}/attachments/{attachment_id}": {
+      "delete": {
+        "tags": [
+          "Drafts & Send"
+        ],
+        "summary": "Removes a file from a draft.",
+        "operationId": "remove_draft_attachment",
+        "parameters": [
+          {
+            "name": "acc",
+            "in": "path",
+            "description": "Account ID (acc_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Draft ID (dft_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "attachment_id",
+            "in": "path",
+            "description": "Attachment ID (att_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "File removed"
+          },
+          "403": {
+            "description": "Missing mail:draft capability",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Draft or attachment not found",
             "content": {
               "application/json": {
                 "schema": {
@@ -2418,6 +2707,62 @@
           },
           "403": {
             "description": "Missing mail:move capability",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/accounts/{acc}/messages/{id}/content": {
+      "get": {
+        "tags": [
+          "Mail"
+        ],
+        "summary": "Returns the full body of a message and lists its attachments.",
+        "operationId": "get_message_content",
+        "parameters": [
+          {
+            "name": "acc",
+            "in": "path",
+            "description": "Account ID (acc_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Message ID (msg_...)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Message body and attachment list",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MessageContentDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Message not found",
             "content": {
               "application/json": {
                 "schema": {
@@ -6126,6 +6471,97 @@
         ]
       }
     },
+    "/v1/search": {
+      "get": {
+        "tags": [
+          "Mail"
+        ],
+        "summary": "Searches stored mail.",
+        "operationId": "search_mail",
+        "parameters": [
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Words to find, with Gmail-style filters such as `from:`, `has:attachment`, and `before:`.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "account_id",
+            "in": "query",
+            "description": "Searches one account instead of every account the caller can read.",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "include_spam_trash",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Most results to return (default 50, maximum 200).",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Matching messages, best first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SearchResultsDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing mail:read capability",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid query",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
     "/v1/webhooks": {
       "get": {
         "tags": [
@@ -7895,6 +8331,46 @@
           }
         }
       },
+      "AttachmentDto": {
+        "type": "object",
+        "description": "Metadata of a file attached to a message or draft.",
+        "required": [
+          "id",
+          "mime_type",
+          "size_bytes",
+          "inline"
+        ],
+        "properties": {
+          "content_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Matches `cid:` image URLs in the message HTML."
+          },
+          "filename": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "inline": {
+            "type": "boolean",
+            "description": "The message body shows this file itself, usually as an image."
+          },
+          "mime_type": {
+            "type": "string"
+          },
+          "size_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
       "AuditEntryDto": {
         "type": "object",
         "description": "Append-only audit log entry wire representation.",
@@ -9364,6 +9840,36 @@
           }
         }
       },
+      "MessageContentDto": {
+        "type": "object",
+        "description": "Full body of a message, for display.",
+        "required": [
+          "message_id",
+          "text",
+          "attachments"
+        ],
+        "properties": {
+          "attachments": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AttachmentDto"
+            }
+          },
+          "html": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Sanitized HTML with its formatting. Absent for plain-text mail. Remote images are kept, so\ndisplay it where you control whether they load."
+          },
+          "message_id": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          }
+        }
+      },
       "MessageDto": {
         "type": "object",
         "description": "Canonical mail message wire representation.",
@@ -10257,6 +10763,76 @@
             "type": "array",
             "items": {
               "type": "string"
+            }
+          }
+        }
+      },
+      "SearchHitDto": {
+        "type": "object",
+        "description": "One message matching a search.",
+        "required": [
+          "message_id",
+          "account_id",
+          "thread_id",
+          "snippet",
+          "highlights",
+          "from",
+          "received_at"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "string"
+          },
+          "from": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EmailAddressDto"
+            }
+          },
+          "highlights": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Query words found in the message."
+          },
+          "message_id": {
+            "type": "string"
+          },
+          "received_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "snippet": {
+            "type": "string"
+          },
+          "subject": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "thread_id": {
+            "type": "string"
+          }
+        }
+      },
+      "SearchResultsDto": {
+        "type": "object",
+        "description": "Search results, best match first.",
+        "required": [
+          "items",
+          "has_more"
+        ],
+        "properties": {
+          "has_more": {
+            "type": "boolean",
+            "description": "More messages match than `limit` allowed. Narrow the query or raise the limit."
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SearchHitDto"
             }
           }
         }

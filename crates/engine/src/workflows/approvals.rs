@@ -15,6 +15,7 @@ use crate::audit::{AuditRecord, append_audit, emit_outbox_event, ensure_active_p
 use crate::drivers::{DriverCtx, DriverError, SendResult, SentCopyPolicy};
 use crate::guardrails::{GuardrailGate, PendingApprovalPayload, policy_denied_error, sha256_hex};
 use crate::mail::dispatch::{append_to_sent_container, park_new_maybe_sent_automation};
+use crate::mail::drafts::discard_sent_draft;
 use crate::workspace::{CorvusEngine, filter_visible_page};
 
 /// Outcome returned when an operator approves a queued outbound send.
@@ -264,7 +265,7 @@ impl ScopedApprovals {
             .await?;
 
         if let Some(draft_id) = pending.draft_id {
-            let _ = self.engine.storage().mail.delete_draft(draft_id).await;
+            discard_sent_draft(&self.engine, approval.account_id, draft_id).await;
         }
 
         approval.status = ApprovalStatus::Dispatched;

@@ -233,6 +233,16 @@ pub async fn run_search_suite(bundle: &StorageBundle) {
     );
     assert!(!after_remove_vec.iter().any(|h| h.message_id == msg_both));
 
+    must(
+        bundle.mail.delete_message(msg_lex_strong).await,
+        "delete_message",
+    );
+    let after_delete = must(
+        bundle.search.search_lexical(&lex_query, 10).await,
+        "search_lexical after message deletion",
+    );
+    assert!(!after_delete.iter().any(|h| h.message_id == msg_lex_strong));
+
     // 5. SavedSearch CRUD
     let now = ts(1_735_006_000);
     let profile_id = ProfileId::new_v7();

@@ -4,8 +4,26 @@ All notable changes to Corvus are documented here. Format follows [Keep a Change
 
 ## [Unreleased]
 
+### Added
+
+- **Everything a mail app needs to read and answer mail:**
+  - `GET /v1/search` searches every account the caller can read, with Gmail-style filters.
+  - `GET /v1/accounts/{acc}/messages/{id}/content` returns the full message with its formatting and attachment list.
+  - `GET /v1/accounts/{acc}/attachments/{id}` downloads an attachment.
+  - `/v1/accounts/{acc}/drafts/{id}/attachments` lists, adds, and removes files that go out with a draft, up to 15 MiB in total.
+
+### Fixed
+
+- **Changes made in Gmail no longer duplicate mail, and deletions now reach Corvus:** Corvus could not find its own copy of a Gmail message again, so every read, star, or label change added a second copy, and deleted mail stayed. An interrupted import now also continues without duplicates or missing attachments.
+- **Synced mail is searchable:** Gmail sync never added mail to the search index, so search, including the MCP tool, found nothing. Mail imported by an earlier version becomes searchable once it changes in Gmail or is imported again.
+- **Sent drafts leave Gmail's Drafts folder:** Corvus deleted only its own copy of a draft after sending it.
+- **Drafts are sent with their attachments** instead of silently without them.
+- **Search reports when more messages match** than the limit allows.
+
 ### Changed
 
+- **Stored email keeps its formatting:** Sanitized HTML now keeps layout tables, colours, and safe inline CSS. Mail imported by an earlier version stays plain until it changes in Gmail or is imported again.
+- **Queued mail takes about a third of the space**, so sends with attachments need less memory.
 - **Accounts that are up to date sync every 30 seconds by default instead of every 60:** Set `CORVUS_MAIL_SYNC_INTERVAL_SECS` to change it.
 
 ## [0.1.2] - 2027-01-01

@@ -20,7 +20,7 @@ use core_model::{
 };
 use engine::{
     DriverCtx, DriverError, DriverResult, ThreadResolutionInput, ThreadResolver,
-    normalize_rfc_message_id, normalize_thread_subject,
+    normalize_rfc_message_id, normalize_thread_subject, store_message_body,
 };
 use mime_context::dom_scrub::CidRewriter;
 use mime_context::dom_slicer::{SegmentKind, slice_email_context};
@@ -161,11 +161,19 @@ pub(crate) async fn ingest_gmail_message<B: TokenRefreshBackend>(
     let parsed = parse_mime_tolerant(&envelope.id, &raw_bytes);
     let headers = extract_headers(&envelope, parsed.as_ref());
 
-    let existing_msg = load_existing_message(storage, ctx.account_id, &envelope.id).await?;
+    let known_id = find_message_id(storage, ctx.account_id, &envelope.id).await?;
+    let canonical_id = known_id.unwrap_or_else(MessageId::new_v7);
+    let existing_msg = match known_id {
+        Some(id) => storage
+            .mail
+            .get_message(id)
+            .await
+            .map_err(|err| DriverError::Transient {
+                detail: format!("failed to load existing message: {err}"),
+            })?,
+        None => None,
+    };
     let is_new = existing_msg.is_none();
-    let canonical_id = existing_msg
-        .as_ref()
-        .map_or_else(MessageId::new_v7, |m| m.id);
     let next_version = existing_msg
         .as_ref()
         .map_or(1, |m| m.version.saturating_add(1));
@@ -209,26 +217,8 @@ pub(crate) async fn ingest_gmail_message<B: TokenRefreshBackend>(
         existing_signals,
     );
 
-    storage
-        .mail
-        .upsert_message(&message)
-        .await
-        .map_err(|err| DriverError::Transient {
-            detail: format!("failed to persist Gmail message '{}': {err}", envelope.id),
-        })?;
-
-    if let Some(ref parsed_email) = parsed {
-        persist_body_and_attachments(
-            storage,
-            ctx.account_id,
-            canonical_id,
-            &envelope.id,
-            parsed_email,
-            is_new,
-        )
-        .await?;
-    }
-
+    // Saved before the message, so a retry after an interrupted import updates this copy instead
+    // of adding a second one.
     storage
         .mail
         .upsert_locator(&LocatorRecord {
@@ -244,6 +234,18 @@ pub(crate) async fn ingest_gmail_message<B: TokenRefreshBackend>(
         .map_err(|err| DriverError::Transient {
             detail: format!("failed to persist Gmail message locator: {err}"),
         })?;
+
+    storage
+        .mail
+        .upsert_message(&message)
+        .await
+        .map_err(|err| DriverError::Transient {
+            detail: format!("failed to persist Gmail message '{}': {err}", envelope.id),
+        })?;
+
+    if let Some(ref parsed_email) = parsed {
+        persist_body_and_attachments(storage, &message, &envelope.id, parsed_email).await?;
+    }
 
     let event_type = if is_new {
         "message.received"
@@ -270,18 +272,7 @@ pub(crate) async fn delete_gmail_message(
     account_id: AccountId,
     remote_id: &str,
 ) -> DriverResult<Option<ThreadId>> {
-    let Some(loc) = storage
-        .mail
-        .resolve_entity_by_remote_locator(account_id, LocatorKind::Message, remote_id, None)
-        .await
-        .map_err(|err| DriverError::Transient {
-            detail: format!("failed to look up deleted Gmail locator: {err}"),
-        })?
-    else {
-        return Ok(None);
-    };
-
-    let Ok(msg_id) = loc.entity_id.parse::<MessageId>() else {
+    let Some(msg_id) = find_message_id(storage, account_id, remote_id).await? else {
         return Ok(None);
     };
 
@@ -299,7 +290,7 @@ pub(crate) async fn delete_gmail_message(
     }
     if let Err(err) = storage
         .mail
-        .delete_locator(account_id, LocatorKind::Message, &loc.entity_id)
+        .delete_locator(account_id, LocatorKind::Message, &msg_id.to_string())
         .await
     {
         warn!(account_id = %account_id, message_id = %msg_id, %err, "failed to delete Gmail message locator");
@@ -386,32 +377,19 @@ fn extract_headers(
     }
 }
 
-async fn load_existing_message(
+async fn find_message_id(
     storage: &StorageBundle,
     account_id: AccountId,
     gmail_id: &str,
-) -> DriverResult<Option<Message>> {
-    let existing_locator = storage
+) -> DriverResult<Option<MessageId>> {
+    let locator = storage
         .mail
         .resolve_entity_by_remote_locator(account_id, LocatorKind::Message, gmail_id, None)
         .await
         .map_err(|err| DriverError::Transient {
             detail: format!("failed to look up message locator: {err}"),
         })?;
-
-    match existing_locator
-        .as_ref()
-        .and_then(|loc| loc.entity_id.parse::<MessageId>().ok())
-    {
-        Some(id) => storage
-            .mail
-            .get_message(id)
-            .await
-            .map_err(|err| DriverError::Transient {
-                detail: format!("failed to load existing message: {err}"),
-            }),
-        None => Ok(None),
-    }
+    Ok(locator.and_then(|loc| loc.entity_id.parse().ok()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -512,11 +490,9 @@ fn convert_addrs(items: &[mime_context::inbound::EmailAddress]) -> Vec<EmailAddr
 
 async fn persist_body_and_attachments(
     storage: &StorageBundle,
-    account_id: AccountId,
-    canonical_id: MessageId,
+    message: &Message,
     gmail_id: &str,
     parsed: &ParsedMimeMessage,
-    is_new: bool,
 ) -> DriverResult<()> {
     let sliced = slice_email_context(
         parsed.html_body.as_deref(),
@@ -524,7 +500,7 @@ async fn persist_body_and_attachments(
         &CidRewriter::default(),
     );
     let body = MessageBody {
-        message_id: canonical_id,
+        message_id: message.id,
         latest_markdown: sliced.latest_markdown,
         latest_text: sliced.latest_text,
         segments: sliced
@@ -540,19 +516,23 @@ async fn persist_body_and_attachments(
         clean_fallback_used: sliced.clean_fallback_used,
         projection_version: 1,
     };
-    storage
-        .mail
-        .upsert_message_body(&body)
+    store_message_body(storage, message, &body)
         .await
         .map_err(|err| DriverError::Transient {
             detail: format!("failed to persist Gmail message body '{gmail_id}': {err}"),
         })?;
 
-    if !is_new {
-        return Ok(());
-    }
-
-    for att in parsed.attachments.iter().chain(&parsed.inline_assets) {
+    // A message's files never change, so skip the stored ones. An interrupted import resumes here.
+    let stored = storage
+        .mail
+        .list_attachments_for_message(message.id)
+        .await
+        .map_err(|err| DriverError::Transient {
+            detail: format!("failed to list Gmail attachments of '{gmail_id}': {err}"),
+        })?
+        .len();
+    let files = parsed.attachments.iter().chain(&parsed.inline_assets);
+    for att in files.skip(stored) {
         let blob = storage
             .blobs
             .put_bytes(Bytes::from(att.bytes.clone()))
@@ -563,9 +543,9 @@ async fn persist_body_and_attachments(
         let is_inline = att.disposition == AttachmentDisposition::Inline;
         let meta = AttachmentMeta {
             id: AttachmentId::new_v7(),
-            message_id: Some(canonical_id),
+            message_id: Some(message.id),
             draft_id: None,
-            account_id,
+            account_id: message.account_id,
             blob_sha256: Some(blob.sha256),
             filename: att.filename.clone(),
             mime_type: att.mime_type.clone(),

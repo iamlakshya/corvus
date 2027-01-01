@@ -258,7 +258,6 @@ async fn postgres_end_to_end_all_ten_ports_skip_locked_and_listen_notify() {
             subject: "Re: Benchmark".to_owned(),
             body_markdown: "Looks fast!".to_owned(),
             body_html: None,
-            attachment_ids: Vec::new(),
             created_at: now,
             updated_at: now,
         })

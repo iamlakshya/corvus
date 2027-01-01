@@ -317,7 +317,9 @@ impl MailStore for InMemoryStorage {
     }
 
     async fn delete_draft(&self, id: DraftId) -> StorageResult<bool> {
-        Ok(self.state.lock().unwrap().drafts.remove(&id).is_some())
+        let mut st = self.state.lock().unwrap();
+        st.attachments.retain(|_, a| a.draft_id != Some(id));
+        Ok(st.drafts.remove(&id).is_some())
     }
 
     async fn compare_and_swap_draft_owner(
@@ -377,6 +379,10 @@ impl MailStore for InMemoryStorage {
             .filter(|a| a.draft_id == Some(draft_id))
             .cloned()
             .collect())
+    }
+
+    async fn delete_attachment_meta(&self, id: AttachmentId) -> StorageResult<bool> {
+        Ok(self.state.lock().unwrap().attachments.remove(&id).is_some())
     }
 
     async fn upsert_transfer_job(&self, job: &TransferJob) -> StorageResult<()> {

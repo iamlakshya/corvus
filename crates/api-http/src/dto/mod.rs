@@ -4,6 +4,7 @@
 pub mod a2a;
 pub mod admin;
 pub mod agent_mail;
+pub mod content;
 pub mod gmail;
 pub mod mail;
 pub mod providers;
@@ -12,6 +13,7 @@ pub mod workflows;
 pub use a2a::*;
 pub use admin::*;
 pub use agent_mail::*;
+pub use content::*;
 pub use gmail::*;
 pub use mail::*;
 pub use providers::*;

@@ -41,6 +41,7 @@ pub struct ContentSegment {
 pub struct SlicedContext {
     pub latest_markdown: String,
     pub latest_text: String,
+    /// The whole email, safe to display with its formatting.
     pub sanitized_html: Option<String>,
     pub segments: Vec<ContentSegment>,
     pub clean_fallback_used: bool,
@@ -92,13 +93,10 @@ fn slice_html_context(
     }
 
     let scrubbed = scrub_mso_and_preheaders(raw_html);
-    let document = Html::parse_document(&scrubbed);
+    let mut document = Html::parse_document(&scrubbed);
+    let hidden_elements_dropped = remove_hidden_elements(&mut document);
+    let root_node = body_element(&document);
     let mut state = WalkState::default();
-    let root_node = document
-        .root_element()
-        .child_elements()
-        .find(|el| el.value().name().eq_ignore_ascii_case("body"))
-        .unwrap_or_else(|| document.root_element());
 
     walk_blocks(
         root_node,
@@ -109,8 +107,8 @@ fn slice_html_context(
     );
 
     let sanitizer = build_html_sanitizer(cid_rewriter);
+    let sanitized_html = Some(sanitizer.clean(&root_node.inner_html()).to_string());
     let converter = HtmlToMarkdown::new();
-    let mut sanitized_chunks: Vec<String> = Vec::with_capacity(state.blocks.len());
     let mut raw_segments: Vec<(RawBlockKind, String)> = Vec::new();
     for block in state.blocks {
         let safe_chunk = sanitizer.clean(&block.html).to_string();
@@ -118,14 +116,10 @@ fn slice_html_context(
             .convert(&safe_chunk)
             .unwrap_or_else(|_| linear_strip_html_tags(&safe_chunk));
         let trimmed = normalize_markdown_whitespace(&md);
-        if !safe_chunk.trim().is_empty() {
-            sanitized_chunks.push(safe_chunk);
-        }
         if !trimmed.is_empty() {
             raw_segments.push((block.kind, trimmed));
         }
     }
-    let sanitized_html = Some(sanitized_chunks.join("\n"));
 
     let merged = merge_adjacent_raw_segments(raw_segments);
     let mut segments = classify_segments(merged);
@@ -141,8 +135,37 @@ fn slice_html_context(
         segments,
         clean_fallback_used,
         dos_fallback_used: false,
-        hidden_elements_dropped: state.hidden_dropped,
+        hidden_elements_dropped,
     }
+}
+
+fn body_element(document: &Html) -> ElementRef<'_> {
+    document
+        .root_element()
+        .child_elements()
+        .find(|el| el.value().name().eq_ignore_ascii_case("body"))
+        .unwrap_or_else(|| document.root_element())
+}
+
+/// Detaches body elements a reader never sees, such as hidden text and tracking pixels, and
+/// returns how many there were.
+fn remove_hidden_elements(document: &mut Html) -> usize {
+    let mut hidden = Vec::new();
+    let mut pending = vec![*body_element(document)];
+    while let Some(node) = pending.pop() {
+        for child in node.children() {
+            match child.value() {
+                Node::Element(elem) if should_drop_hidden_element(elem) => hidden.push(child.id()),
+                _ => pending.push(child),
+            }
+        }
+    }
+    for id in &hidden {
+        if let Some(mut node) = document.tree.get_mut(*id) {
+            node.detach();
+        }
+    }
+    hidden.len()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -162,7 +185,6 @@ struct RawBlock {
 #[derive(Default)]
 struct WalkState {
     blocks: Vec<RawBlock>,
-    hidden_dropped: usize,
     reply_buf: String,
     saw_outlook_divider: bool,
 }
@@ -186,8 +208,7 @@ impl WalkState {
     }
 
     fn render_and_push(&mut self, el: ElementRef<'_>, kind: RawBlockKind) {
-        let rendered = render_clean_subtree(el, &mut self.hidden_dropped);
-        self.push_block(kind, rendered);
+        self.push_block(kind, render_subtree(el));
     }
 }
 
@@ -220,10 +241,6 @@ fn walk_blocks(el: ElementRef<'_>, state: &mut WalkState, mode: WalkMode) {
                 let Some(child_ref) = ElementRef::wrap(child) else {
                     continue;
                 };
-                if should_drop_hidden_element(elem) {
-                    state.hidden_dropped += 1;
-                    continue;
-                }
                 if interleaved && is_quote_attribution(elem) {
                     continue;
                 }
@@ -265,7 +282,7 @@ fn walk_blocks(el: ElementRef<'_>, state: &mut WalkState, mode: WalkMode) {
                     }
                 }
 
-                let rendered = render_clean_subtree(child_ref, &mut state.hidden_dropped);
+                let rendered = render_subtree(child_ref);
                 if !rendered.trim().is_empty() {
                     if in_quote {
                         state.push_block(RawBlockKind::Quote, rendered);
@@ -306,10 +323,7 @@ fn inspect_interleaved_children(container: ElementRef<'_>) -> (bool, bool) {
                 let Some(child_ref) = ElementRef::wrap(child) else {
                     continue;
                 };
-                if should_drop_hidden_element(elem)
-                    || is_quote_attribution(elem)
-                    || is_signature_element(elem)
-                {
+                if is_quote_attribution(elem) || is_signature_element(elem) {
                     continue;
                 }
                 if elem.name().eq_ignore_ascii_case("blockquote") || is_quote_wrapper(elem) {
@@ -369,22 +383,17 @@ fn subtree_has_quote_or_signature(el: ElementRef<'_>) -> bool {
     false
 }
 
-fn render_clean_subtree(el: ElementRef<'_>, hidden_dropped: &mut usize) -> String {
+fn render_subtree(el: ElementRef<'_>) -> String {
     let mut out = String::new();
-    write_clean_subtree(el, &mut out, hidden_dropped);
+    write_subtree(el, &mut out);
     out
 }
 
-fn write_clean_subtree(el: ElementRef<'_>, out: &mut String, hidden_dropped: &mut usize) {
+fn write_subtree(el: ElementRef<'_>, out: &mut String) {
     let elem = el.value();
-    if should_drop_hidden_element(elem) {
-        *hidden_dropped += 1;
-        return;
-    }
-
     let tag = elem.name().to_ascii_lowercase();
     if tag == "table" && is_layout_table(el, elem) {
-        write_unwrapped_layout_table_html(el, out, hidden_dropped);
+        write_unwrapped_layout_table_html(el, out);
         return;
     }
 
@@ -393,19 +402,19 @@ fn write_clean_subtree(el: ElementRef<'_>, out: &mut String, hidden_dropped: &mu
         return;
     }
 
-    write_children_html(el, out, hidden_dropped);
+    write_children_html(el, out);
     out.push_str("</");
     out.push_str(&tag);
     out.push('>');
 }
 
-fn write_children_html(el: ElementRef<'_>, out: &mut String, hidden_dropped: &mut usize) {
+fn write_children_html(el: ElementRef<'_>, out: &mut String) {
     for child in el.children() {
         match child.value() {
             Node::Text(t) => out.push_str(&escape_html(t.text.as_ref())),
             Node::Element(_) => {
                 if let Some(child_ref) = ElementRef::wrap(child) {
-                    write_clean_subtree(child_ref, out, hidden_dropped);
+                    write_subtree(child_ref, out);
                 }
             }
             _ => {}
@@ -428,22 +437,14 @@ fn write_opening_tag(out: &mut String, tag: &str, elem: &Element) {
     out.push('>');
 }
 
-fn write_unwrapped_layout_table_html(
-    table: ElementRef<'_>,
-    out: &mut String,
-    hidden_dropped: &mut usize,
-) {
+fn write_unwrapped_layout_table_html(table: ElementRef<'_>, out: &mut String) {
     for child in table.child_elements() {
         let tag = child.value().name().to_ascii_lowercase();
-        if should_drop_hidden_element(child.value()) {
-            *hidden_dropped += 1;
-            continue;
-        }
         if matches!(tag.as_str(), "tbody" | "thead" | "tfoot" | "tr") {
-            write_unwrapped_layout_table_html(child, out, hidden_dropped);
+            write_unwrapped_layout_table_html(child, out);
         } else if tag == "td" || tag == "th" {
             let mut cell_inner = String::new();
-            write_children_html(child, &mut cell_inner, hidden_dropped);
+            write_children_html(child, &mut cell_inner);
             if !cell_inner.trim().is_empty() {
                 out.push_str("<div>");
                 out.push_str(&cell_inner);

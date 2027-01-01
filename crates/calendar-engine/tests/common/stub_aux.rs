@@ -145,6 +145,9 @@ impl MailStore for StubAux {
     async fn list_attachments_for_draft(&self, _id: DraftId) -> StorageResult<Vec<AttachmentMeta>> {
         Ok(Vec::new())
     }
+    async fn delete_attachment_meta(&self, _: AttachmentId) -> StorageResult<bool> {
+        Ok(false)
+    }
     async fn upsert_transfer_job(&self, _j: &TransferJob) -> StorageResult<()> {
         Ok(())
     }

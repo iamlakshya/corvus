@@ -67,7 +67,7 @@ Use these exact canonical strings in `allow_extra`, `forbid`, `grant_ceiling`, a
 
 | Capability | Permits |
 | :--- | :--- |
-| `mail:read` | List and read messages, threads, thread contexts, labels/containers, and attachments |
+| `mail:read` | Search, list, and read messages, threads, thread contexts, labels/containers, and attachments |
 | `mail:mark` | Mark messages read/unread and starred/unstarred |
 | `mail:move` | Move and archive messages between containers |
 | `mail:label` | Add or remove labels on messages |

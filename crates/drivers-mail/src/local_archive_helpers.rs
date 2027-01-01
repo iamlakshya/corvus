@@ -268,7 +268,6 @@ pub(crate) fn build_draft_record(
         subject: parsed.and_then(|p| p.subject.clone()).unwrap_or_default(),
         body_markdown: parsed.and_then(|p| p.text_body.clone()).unwrap_or_default(),
         body_html: parsed.and_then(|p| p.html_body.clone()),
-        attachment_ids: Vec::new(),
         created_at: now,
         updated_at: now,
     }

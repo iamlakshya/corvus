@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 axum = { version = "0.8", features = ["ws", "macros"] }
 base64 = "0.22"
+bytes.workspace = true
 chrono.workspace = true
 core-model.workspace = true
 drivers-cloud-mail.workspace = true
@@ -21,6 +22,7 @@ engine.workspace = true
 futures = "0.3"
 hmac = "0.12"
 mime-context.workspace = true
+percent-encoding = "2"
 rand = "0.9"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "json"] }
 runtime-net.workspace = true

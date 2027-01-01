@@ -3,6 +3,7 @@
 //! reversible 7-day triage, draft CAS ownership handoff, outbound send/reply/
 //! preflight/scheduling, and 3-stage cross-account transfers.
 
+pub mod attachments;
 pub mod compose;
 pub mod containers;
 pub mod dispatch;
@@ -28,6 +29,7 @@ use crate::drivers::{DriverCtx, MailDriver};
 use crate::threading::ThreadResolver;
 use crate::workspace::CorvusEngine;
 
+pub use attachments::{AttachmentFile, MAX_DRAFT_ATTACHMENT_BYTES, MessageContent, NewAttachment};
 pub use compose::{
     AutomaticCopies, PreflightInput, ReplyMailRequest, SendMailOutcome, SendMailRequest,
     SendOptions,

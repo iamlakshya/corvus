@@ -153,6 +153,7 @@ pub trait MailStore: Send + Sync {
     async fn upsert_draft(&self, draft: &Draft) -> StorageResult<()>;
     async fn get_draft(&self, id: DraftId) -> StorageResult<Option<Draft>>;
     async fn list_drafts(&self, account_id: AccountId) -> StorageResult<Vec<Draft>>;
+    /// Deletes a draft together with its attachments.
     async fn delete_draft(&self, id: DraftId) -> StorageResult<bool>;
     async fn compare_and_swap_draft_owner(
         &self,
@@ -172,6 +173,8 @@ pub trait MailStore: Send + Sync {
         &self,
         draft_id: DraftId,
     ) -> StorageResult<Vec<AttachmentMeta>>;
+
+    async fn delete_attachment_meta(&self, id: AttachmentId) -> StorageResult<bool>;
 
     async fn upsert_transfer_job(&self, job: &TransferJob) -> StorageResult<()>;
     async fn get_transfer_job(&self, id: TransferId) -> StorageResult<Option<TransferJob>>;
@@ -193,7 +196,8 @@ pub trait MailStore: Send + Sync {
     /// Resolves a canonical entity from its upstream protocol locator.
     ///
     /// Protocols whose `remote_id` is scoped to a container (e.g. IMAP `UID` within
-    /// a mailbox/UIDVALIDITY) pass `secondary_key = Some(...)` to disambiguate.
+    /// a mailbox/UIDVALIDITY) pass `secondary_key = Some(...)` to disambiguate. `None` matches a
+    /// locator whatever its `secondary_key`.
     async fn resolve_entity_by_remote_locator(
         &self,
         account_id: AccountId,

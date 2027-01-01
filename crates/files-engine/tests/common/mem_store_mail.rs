@@ -188,6 +188,9 @@ impl MailStore for TestMemStore {
     ) -> StorageResult<Vec<AttachmentMeta>> {
         Ok(Vec::new())
     }
+    async fn delete_attachment_meta(&self, _: AttachmentId) -> StorageResult<bool> {
+        Ok(false)
+    }
     async fn upsert_transfer_job(&self, _j: &TransferJob) -> StorageResult<()> {
         Ok(())
     }

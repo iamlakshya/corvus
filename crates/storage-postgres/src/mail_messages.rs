@@ -2,8 +2,8 @@
 //! message bodies, and drafts with CAS principal ownership handoff.
 
 use core_model::{
-    AccountId, AttachmentId, ContainerId, Draft, DraftId, Keyword, Message, MessageBody, MessageId,
-    Page, PrincipalId, ThreadId,
+    AccountId, ContainerId, Draft, DraftId, Keyword, Message, MessageBody, MessageId, Page,
+    PrincipalId, ThreadId,
 };
 use sqlx::postgres::PgRow;
 use sqlx::{PgPool, Postgres, QueryBuilder};
@@ -78,7 +78,6 @@ fn row_to_draft(row: &PgRow) -> StorageResult<Draft> {
         subject: r.get("subject")?,
         body_markdown: r.get("body_markdown")?,
         body_html: r.get("body_html")?,
-        attachment_ids: r.id_vec("attachment_ids", AttachmentId::from_uuid)?,
         created_at: r.get("created_at")?,
         updated_at: r.get("updated_at")?,
     })
@@ -289,6 +288,16 @@ pub(crate) async fn delete_message(pool: &PgPool, id: MessageId) -> StorageResul
         .execute(&mut *tx)
         .await
         .map_err(|e| map_sqlx_error(e, "message_body", id.to_string()))?;
+    sqlx::query("DELETE FROM message_search_index WHERE message_id = $1")
+        .bind(id.as_uuid())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_sqlx_error(e, "message_search_index", id.to_string()))?;
+    sqlx::query("DELETE FROM message_embeddings WHERE message_id = $1")
+        .bind(id.as_uuid())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_sqlx_error(e, "message_embedding", id.to_string()))?;
     let res = sqlx::query("DELETE FROM messages WHERE id = $1")
         .bind(id.as_uuid())
         .execute(&mut *tx)
@@ -364,20 +373,15 @@ pub(crate) async fn upsert_draft(pool: &PgPool, draft: &Draft) -> StorageResult<
     let to_json = to_json_value(&draft.to, "draft.to")?;
     let cc_json = to_json_value(&draft.cc, "draft.cc")?;
     let bcc_json = to_json_value(&draft.bcc, "draft.bcc")?;
-    let att_uuids: Vec<Uuid> = draft
-        .attachment_ids
-        .iter()
-        .map(AttachmentId::as_uuid)
-        .collect();
 
     sqlx::query(
         r"
         INSERT INTO drafts (
             id, account_id, thread_id, in_reply_to_message_id, owner_principal,
             version, from_json, to_json, cc_json, bcc_json, subject,
-            body_markdown, body_html, attachment_ids, created_at, updated_at
+            body_markdown, body_html, created_at, updated_at
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
         ON CONFLICT (id) DO UPDATE
         SET account_id = EXCLUDED.account_id,
             thread_id = EXCLUDED.thread_id,
@@ -391,7 +395,6 @@ pub(crate) async fn upsert_draft(pool: &PgPool, draft: &Draft) -> StorageResult<
             subject = EXCLUDED.subject,
             body_markdown = EXCLUDED.body_markdown,
             body_html = EXCLUDED.body_html,
-            attachment_ids = EXCLUDED.attachment_ids,
             updated_at = EXCLUDED.updated_at
         ",
     )
@@ -408,7 +411,6 @@ pub(crate) async fn upsert_draft(pool: &PgPool, draft: &Draft) -> StorageResult<
     .bind(&draft.subject)
     .bind(&draft.body_markdown)
     .bind(&draft.body_html)
-    .bind(&att_uuids)
     .bind(draft.created_at)
     .bind(draft.updated_at)
     .execute(pool)
@@ -422,7 +424,7 @@ pub(crate) async fn get_draft(pool: &PgPool, id: DraftId) -> StorageResult<Optio
         r"
         SELECT id, account_id, thread_id, in_reply_to_message_id, owner_principal,
                version, from_json, to_json, cc_json, bcc_json, subject,
-               body_markdown, body_html, attachment_ids, created_at, updated_at
+               body_markdown, body_html, created_at, updated_at
         FROM drafts
         WHERE id = $1
         ",
@@ -439,7 +441,7 @@ pub(crate) async fn list_drafts(pool: &PgPool, account_id: AccountId) -> Storage
         r"
         SELECT id, account_id, thread_id, in_reply_to_message_id, owner_principal,
                version, from_json, to_json, cc_json, bcc_json, subject,
-               body_markdown, body_html, attachment_ids, created_at, updated_at
+               body_markdown, body_html, created_at, updated_at
         FROM drafts
         WHERE account_id = $1
         ORDER BY updated_at DESC, id DESC
@@ -453,14 +455,24 @@ pub(crate) async fn list_drafts(pool: &PgPool, account_id: AccountId) -> Storage
 }
 
 pub(crate) async fn delete_draft(pool: &PgPool, id: DraftId) -> StorageResult<bool> {
-    crate::delete_by_uuid(
-        pool,
-        "DELETE FROM drafts WHERE id = $1",
-        id.as_uuid(),
-        "draft",
-        id,
-    )
-    .await
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| map_sqlx_error(e, "draft", id.to_string()))?;
+    sqlx::query("DELETE FROM attachments WHERE draft_id = $1")
+        .bind(id.as_uuid())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_sqlx_error(e, "attachment", id.to_string()))?;
+    let res = sqlx::query("DELETE FROM drafts WHERE id = $1")
+        .bind(id.as_uuid())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_sqlx_error(e, "draft", id.to_string()))?;
+    tx.commit()
+        .await
+        .map_err(|e| map_sqlx_error(e, "draft", id.to_string()))?;
+    Ok(res.rows_affected() > 0)
 }
 
 pub(crate) async fn compare_and_swap_draft_owner(

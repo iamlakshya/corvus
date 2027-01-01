@@ -6,7 +6,7 @@ license = "MIT OR Apache-2.0"
 description = "MIME parser, 4-stage DOM context slicer, pure-Rust OpenPGP/MIME, machine signals, zero-regex OTP scanner, and RFC 5322 composer"
 
 [dependencies]
-ammonia = "4"
+ammonia = "4.2.9" # earlier style filters panic on nested CSS (RUSTSEC-2026-0756)
 base64 = "0.23"
 chrono = { version = "0.4", features = ["serde"] }
 core-model.workspace = true

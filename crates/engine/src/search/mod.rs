@@ -10,6 +10,7 @@
 mod ast;
 pub mod embeddings;
 mod enrich;
+mod index;
 mod local_eval;
 mod orchestrator;
 pub mod parser;
@@ -34,6 +35,7 @@ pub use embeddings::{
     MAX_EMBEDDING_RESPONSE_BYTES, MAX_EMBEDDING_RETRIES, MAX_EMBEDDING_TOTAL_INPUTS,
     OpenAiCompatibleConfig, OpenAiCompatibleEmbedder, RuntimeNetEmbeddingTransport, l2_normalize,
 };
+pub use index::store_message_body;
 pub use parser::{
     DiagnosticSeverity, MAX_DEPTH, MAX_QUERY_LEN, MAX_QUERY_TOKENS, ParseDiagnostic,
     ParsedSearchQuery, RichFilterField, RichSearchExpr, parse_byte_size, parse_date_or_duration,
@@ -155,6 +157,7 @@ pub struct SearchResponse {
     pub diagnostics: Vec<ParseDiagnostic>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<PageCursor>,
+    /// More messages match than `limit` allowed. Narrow the query or raise the limit.
     pub has_more: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total_estimate: Option<u64>,

@@ -90,9 +90,9 @@ Every route below requires human-plane capabilities (or `admin`). Principals wit
 | **System & Policy** | `GET /v1/capabilities`, `GET/PUT /v1/policy` |
 | **Accounts, Profiles & Principals** | `GET/POST /v1/accounts`, `GET/DELETE /v1/accounts/{id}`, `POST /v1/providers/discover`, `GET/POST /v1/profiles`, `GET/POST /v1/principals`, `POST /v1/principals/{id}/revoke` |
 | **Containers & Labels** | `GET/POST /v1/accounts/{acc}/containers`, `GET/POST /v1/accounts/{acc}/labels`, `DELETE /v1/accounts/{acc}/labels/{id}` |
-| **Threads & Messages** | `GET /v1/accounts/{acc}/threads`, `GET /v1/accounts/{acc}/threads/{id}`, `GET /v1/accounts/{acc}/threads/{id}/context`, `GET /v1/accounts/{acc}/messages`, `GET /v1/accounts/{acc}/messages/{id}` |
+| **Threads & Messages** | `GET /v1/accounts/{acc}/threads`, `GET /v1/accounts/{acc}/threads/{id}`, `GET /v1/accounts/{acc}/threads/{id}/context`, `GET /v1/accounts/{acc}/messages`, `GET /v1/accounts/{acc}/messages/{id}`, `GET /v1/accounts/{acc}/messages/{id}/content`, `GET /v1/accounts/{acc}/attachments/{id}`, `GET /v1/search` |
 | **Triage (7-day undoable)** | `POST /v1/accounts/{acc}/messages/{id}/{read,star,archive,trash,spam,labels,containers}`, `POST /v1/accounts/{acc}/messages/mark-all-read`, `DELETE /v1/accounts/{acc}/messages/{id}/purge` *(irreversible, requires `mail:purge`)* |
-| **Drafts & Outbound Send** | `GET/POST /v1/accounts/{acc}/drafts`, `GET/PATCH/DELETE /v1/accounts/{acc}/drafts/{id}`, `POST /v1/accounts/{acc}/messages/preflight`, `POST /v1/accounts/{acc}/messages/send`, `POST /v1/accounts/{acc}/messages/{id}/reply`, `POST /v1/accounts/{acc}/drafts/{id}/send` |
+| **Drafts & Outbound Send** | `GET/POST /v1/accounts/{acc}/drafts`, `GET/PATCH/DELETE /v1/accounts/{acc}/drafts/{id}`, `GET/POST /v1/accounts/{acc}/drafts/{id}/attachments`, `DELETE /v1/accounts/{acc}/drafts/{id}/attachments/{attachment_id}`, `POST /v1/accounts/{acc}/messages/preflight`, `POST /v1/accounts/{acc}/messages/send`, `POST /v1/accounts/{acc}/messages/{id}/reply`, `POST /v1/accounts/{acc}/drafts/{id}/send` |
 | **Workflows, Approvals & Audit** | `POST/DELETE /v1/accounts/{acc}/threads/{id}/snooze`, `POST/DELETE /v1/accounts/{acc}/messages/{id}/reminder`, `GET/POST /v1/accounts/{acc}/blocked-senders`, `DELETE /v1/accounts/{acc}/blocked-senders/{address}`, `GET /v1/approvals`, `POST /v1/approvals/{id}/{approve,reject}`, `GET /v1/audit`, `POST /v1/audit/{id}/undo` |
 
 #### Concrete Human Mail `curl` Examples
@@ -146,6 +146,33 @@ curl -fsS -X POST "$CORVUS_URL/v1/approvals/$APPROVAL_ID/approve" \
   -H "Content-Type: application/json" \
   -d '{"review_note": "Approved for external send"}'
 ```
+
+**4. Search, open a message, and answer it with a file, as a mail app would:**
+
+```bash
+# Gmail-style filters work: from:, to:, subject:, has:attachment, is:unread, before:, after:
+curl -fsS -G -H "Authorization: Bearer $CORVUS_TOKEN" "$CORVUS_URL/v1/search" \
+  --data-urlencode "q=invoice from:bob has:attachment"
+
+curl -fsS -H "Authorization: Bearer $CORVUS_TOKEN" \
+  "$CORVUS_URL/v1/accounts/$ACCOUNT_ID/messages/$MESSAGE_ID/content"
+curl -fsS -H "Authorization: Bearer $CORVUS_TOKEN" -o invoice.pdf \
+  "$CORVUS_URL/v1/accounts/$ACCOUNT_ID/attachments/$ATTACHMENT_ID"
+
+# Files belong to a draft. Create one, attach up to 15 MiB in total, then send it.
+curl -fsS -X POST -H "Authorization: Bearer $CORVUS_TOKEN" -H "Content-Type: text/csv" \
+  --data-binary @figures.csv \
+  "$CORVUS_URL/v1/accounts/$ACCOUNT_ID/drafts/$DRAFT_ID/attachments?filename=figures.csv"
+curl -fsS -X POST -H "Authorization: Bearer $CORVUS_TOKEN" \
+  "$CORVUS_URL/v1/accounts/$ACCOUNT_ID/drafts/$DRAFT_ID/send"
+```
+
+To display `html` from `/content` safely:
+
+- Put it in an `<iframe sandbox>`. Corvus removes scripts, tracking pixels, and CSS that could cover your page, but the sandbox still protects you if something gets through.
+- Block remote images with a Content Security Policy until the reader allows them, because loading one tells the sender that the message was opened.
+- Replace each `cid:` image URL with the attachment that has the same `content_id`.
+- Keep the Corvus token on your app's server, not in the browser.
 
 ---
 

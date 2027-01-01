@@ -16,7 +16,7 @@ use engine::search::MAX_DEPTH;
 use engine::{
     CreateSavedSearchInput, DiagnosticSeverity, HashDeterministicEmbedder, MailDriverCapabilities,
     RichFilterField, RichSearchExpr, RunSavedSearchOptions, SearchMode, SearchRequest,
-    parse_byte_size, parse_search_query, parse_search_query_at,
+    parse_byte_size, parse_search_query, parse_search_query_at, store_message_body,
 };
 use storage_core::{LocatorKind, LocatorRecord};
 
@@ -890,4 +890,53 @@ async fn saved_searches_crud_execution_and_tenant_scope_isolation() {
             ],
         })
     );
+}
+
+#[tokio::test]
+async fn search_reports_matches_beyond_the_limit() {
+    let h = build_harness(MailDriverCapabilities::default()).await;
+    for n in 0..3 {
+        let message = make_message(
+            h.account.id,
+            ThreadId::new_v7(),
+            vec![h.inbox_id],
+            "ops@corp.com",
+            &format!("Turbine report {n}"),
+            None,
+            vec![],
+            vec![],
+            Utc::now(),
+        );
+        let body = MessageBody {
+            message_id: message.id,
+            latest_markdown: "All nominal.".to_owned(),
+            latest_text: "All nominal.".to_owned(),
+            segments: Vec::new(),
+            sanitized_html: None,
+            raw_text: None,
+            clean_fallback_used: false,
+            projection_version: 1,
+        };
+        let storage = h.engine.storage();
+        storage.mail.upsert_message(&message).await.unwrap();
+        store_message_body(storage, &message, &body).await.unwrap();
+    }
+    let reader = make_principal(
+        "reader",
+        ActorKind::Human,
+        PermissionPreset::ReadOnly,
+        SendMode::Autonomous,
+    );
+    let workspace = h.engine.scope(&reader);
+
+    for (limit, has_more) in [(2, true), (3, false)] {
+        let request = SearchRequest {
+            query: "turbine".to_owned(),
+            limit,
+            ..SearchRequest::default()
+        };
+        let found = workspace.search().search(request).await.unwrap();
+        assert_eq!(found.hits.len(), limit as usize);
+        assert_eq!(found.has_more, has_more, "limit {limit}");
+    }
 }

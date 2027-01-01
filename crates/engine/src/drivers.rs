@@ -321,9 +321,40 @@ pub enum SentCopyPolicy {
     None,
 }
 
+/// Serializes bytes as Base64, because JSON number arrays take almost four bytes per byte.
+mod base64_bytes {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use bytes::Bytes;
+    use serde::{Deserialize, Deserializer, Serializer, de};
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Encoded {
+        Base64(String),
+        /// Mail queued by versions up to 0.1.2.
+        Numbers(Vec<u8>),
+    }
+
+    pub fn serialize<S: Serializer>(bytes: &Bytes, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&STANDARD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Bytes, D::Error> {
+        match Encoded::deserialize(deserializer)? {
+            Encoded::Base64(text) => STANDARD
+                .decode(text)
+                .map(Bytes::from)
+                .map_err(de::Error::custom),
+            Encoded::Numbers(bytes) => Ok(bytes.into()),
+        }
+    }
+}
+
 /// Outbound raw RFC 5322 MIME payload carried inside [`VerifiedOutbound<RawMimePayload>`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RawMimePayload {
+    #[serde(with = "base64_bytes")]
     pub raw_mime: Bytes,
     pub from: EmailAddress,
     pub envelope_recipients: Vec<String>,
@@ -744,5 +775,40 @@ impl DriverRegistry {
             .unwrap_or_else(PoisonError::into_inner)
             .get(&mta_id)
             .cloned()
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queued_mail_is_compact_and_older_queues_still_load() {
+        let payload = RawMimePayload {
+            raw_mime: Bytes::from(vec![200; 3000]),
+            from: EmailAddress::new("alice@example.com"),
+            envelope_recipients: Vec::new(),
+            message_id: "<1@example.com>".to_owned(),
+            subject: String::new(),
+            in_reply_to: None,
+            references: Vec::new(),
+            thread_hint: None,
+            submission_id: None,
+            hold_for_secs: None,
+            sent_copy_policy: SentCopyPolicy::AppendToSent,
+        };
+        let mut json = serde_json::to_value(&payload).unwrap();
+        assert_eq!(json["raw_mime"].as_str().unwrap().len(), 4000);
+        assert_eq!(
+            serde_json::from_value::<RawMimePayload>(json.clone()).unwrap(),
+            payload
+        );
+
+        json["raw_mime"] = serde_json::json!(payload.raw_mime.to_vec());
+        assert_eq!(
+            serde_json::from_value::<RawMimePayload>(json).unwrap(),
+            payload
+        );
     }
 }

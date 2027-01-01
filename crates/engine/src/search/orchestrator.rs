@@ -16,6 +16,7 @@ use crate::search::enrich::{
     build_embedding_document, extract_indexable_body, filter_and_enrich, format_participants_text,
     load_account_contexts,
 };
+use crate::search::index::index_message_text;
 use crate::search::parser::{
     DiagnosticSeverity, ParseDiagnostic, ParsedSearchQuery, parse_search_query,
 };
@@ -116,15 +117,18 @@ impl ScopedSearch<'_> {
             }
         };
 
-        let hits = filter_and_enrich(
+        let limit = limit as usize;
+        let mut hits = filter_and_enrich(
             self.workspace,
             candidates,
             &parsed,
             &account_contexts,
             request.include_spam_trash,
-            limit as usize,
+            limit + 1,
         )
         .await?;
+        let has_more = hits.len() > limit;
+        hits.truncate(limit);
 
         Ok(SearchResponse {
             total_estimate: Some(hits.len() as u64),
@@ -135,7 +139,7 @@ impl ScopedSearch<'_> {
             degraded_to_lexical,
             diagnostics,
             next_cursor: None,
-            has_more: false,
+            has_more,
         })
     }
 
@@ -280,27 +284,17 @@ impl ScopedSearch<'_> {
         message: &Message,
         body: Option<&MessageBody>,
     ) -> CorvusResult<IndexMessageOutcome> {
-        let subject = message.subject.as_deref().unwrap_or("");
-        let body_text = extract_indexable_body(message, body);
-        let participants_text = format_participants_text(message);
-
-        self.workspace
-            .storage()
-            .search
-            .index_message_lexical(
-                message.account_id,
-                message.id,
-                subject,
-                &body_text,
-                &participants_text,
-            )
-            .await?;
+        index_message_text(self.workspace.storage(), message, body).await?;
 
         let mut embedding_indexed = false;
         let mut embedding_model_id = None;
 
         if let Some(provider) = self.workspace.engine().embedding_provider() {
-            let embed_input = build_embedding_document(subject, &participants_text, &body_text);
+            let embed_input = build_embedding_document(
+                message.subject.as_deref().unwrap_or_default(),
+                &format_participants_text(message),
+                &extract_indexable_body(message, body),
+            );
             if !embed_input.is_empty() {
                 let vectors = provider.embed_batch(&[embed_input]).await?;
                 if let Some(vec) = vectors.first() {

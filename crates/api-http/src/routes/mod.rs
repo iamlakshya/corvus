@@ -5,17 +5,21 @@ pub mod accounts;
 pub mod agent_mail;
 pub mod agent_mail_stream;
 pub mod containers;
+pub mod content;
 pub mod drafts_send;
 pub mod gmail;
 pub mod mail;
 pub mod providers;
+pub mod search;
 pub mod system;
 mod url_policy;
 pub mod webhooks_routes;
 pub mod workflows;
 
 use axum::Router;
+use axum::extract::DefaultBodyLimit;
 use axum::routing::{delete, get, patch, post};
+use engine::MAX_DRAFT_ATTACHMENT_BYTES;
 
 use crate::sse_ws::{events_sse, events_ws};
 use crate::state::AppState;
@@ -99,6 +103,15 @@ pub fn api_routes() -> Router<AppState> {
         .route("/v1/accounts/{acc}/messages", get(mail::list_messages))
         .route("/v1/accounts/{acc}/messages/{id}", get(mail::get_message))
         .route(
+            "/v1/accounts/{acc}/messages/{id}/content",
+            get(content::get_message_content),
+        )
+        .route(
+            "/v1/accounts/{acc}/attachments/{id}",
+            get(content::download_attachment),
+        )
+        .route("/v1/search", get(search::search_mail))
+        .route(
             "/v1/accounts/{acc}/messages/{id}/read",
             post(mail::mark_message_read),
         )
@@ -144,6 +157,16 @@ pub fn api_routes() -> Router<AppState> {
             get(drafts_send::get_draft)
                 .patch(drafts_send::patch_draft)
                 .delete(drafts_send::delete_draft),
+        )
+        .route(
+            "/v1/accounts/{acc}/drafts/{id}/attachments",
+            get(content::list_draft_attachments)
+                .post(content::add_draft_attachment)
+                .layer(DefaultBodyLimit::max(MAX_DRAFT_ATTACHMENT_BYTES)),
+        )
+        .route(
+            "/v1/accounts/{acc}/drafts/{id}/attachments/{attachment_id}",
+            delete(content::remove_draft_attachment),
         )
         .route(
             "/v1/accounts/{acc}/messages/preflight",

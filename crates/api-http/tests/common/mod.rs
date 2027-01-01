@@ -364,6 +364,9 @@ impl MailStore for TestAuthStorage {
     async fn list_attachments_for_draft(&self, _: DraftId) -> StorageResult<Vec<AttachmentMeta>> {
         Ok(Vec::new())
     }
+    async fn delete_attachment_meta(&self, _: AttachmentId) -> StorageResult<bool> {
+        Ok(false)
+    }
     async fn upsert_transfer_job(&self, _: &TransferJob) -> StorageResult<()> {
         Err(unimpl())
     }

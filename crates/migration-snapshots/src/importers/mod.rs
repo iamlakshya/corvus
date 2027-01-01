@@ -13,7 +13,7 @@ use core_model::{
     ContainerId, ContentSegment, ContentSegmentKind, EmailAddress, Keyword, Message, MessageBody,
     MessageId, MessageSignals,
 };
-use engine::{ThreadResolutionInput, ThreadResolver, normalize_rfc_message_id};
+use engine::{ThreadResolutionInput, ThreadResolver, normalize_rfc_message_id, store_message_body};
 use mime_context::dom_slicer::{CidRewriter, SegmentKind, slice_email_context};
 use mime_context::inbound::{
     AttachmentDisposition, EmailAddress as MimeEmailAddress, MAX_RAW_MIME_BYTES, ParsedAttachment,
@@ -259,7 +259,7 @@ pub async fn ingest_raw_message(
     }
 
     storage.mail.upsert_message(&message).await?;
-    storage.mail.upsert_message_body(&body).await?;
+    store_message_body(storage, &message, &body).await?;
 
     // Store all attachments and inline assets in CAS.
     for att in parsed.attachments.into_iter().chain(parsed.inline_assets) {

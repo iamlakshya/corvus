@@ -517,7 +517,6 @@ async fn test_drafts_and_cas_handoff(bundle: &StorageBundle, account_id: Account
         subject: "Draft reply".to_owned(),
         body_markdown: "Working draft".to_owned(),
         body_html: None,
-        attachment_ids: Vec::new(),
         created_at: now,
         updated_at: now,
     };
@@ -579,6 +578,47 @@ async fn test_drafts_and_cas_handoff(bundle: &StorageBundle, account_id: Account
     owned.id
 }
 
+async fn test_attachment_deletion(bundle: &StorageBundle, existing: &AttachmentMeta) {
+    let draft = Draft {
+        id: DraftId::new_v7(),
+        account_id: existing.account_id,
+        thread_id: None,
+        in_reply_to_message_id: None,
+        owner_principal: None,
+        version: 1,
+        from: None,
+        to: Vec::new(),
+        cc: Vec::new(),
+        bcc: Vec::new(),
+        subject: "Two files".to_owned(),
+        body_markdown: String::new(),
+        body_html: None,
+        created_at: ts(1_735_005_000),
+        updated_at: ts(1_735_005_000),
+    };
+    must(bundle.mail.upsert_draft(&draft).await, "upsert draft");
+    let [removed, kept] = [(); 2].map(|()| AttachmentMeta {
+        id: AttachmentId::new_v7(),
+        draft_id: Some(draft.id),
+        ..existing.clone()
+    });
+    for att in [&removed, &kept] {
+        must(bundle.mail.upsert_attachment_meta(att).await, "upsert att");
+    }
+
+    let delete = |id| bundle.mail.delete_attachment_meta(id);
+    assert!(must(delete(removed.id).await, "delete attachment"));
+    assert!(!must(delete(removed.id).await, "delete attachment again"));
+    let listed = bundle.mail.list_attachments_for_draft(draft.id).await;
+    assert_eq!(must(listed, "list after delete"), vec![kept.clone()]);
+
+    must(bundle.mail.delete_draft(draft.id).await, "delete draft");
+    for (id, expected) in [(kept.id, None), (existing.id, Some(existing.clone()))] {
+        let found = bundle.mail.get_attachment_meta(id).await;
+        assert_eq!(must(found, "attachment after draft deletion"), expected);
+    }
+}
+
 async fn test_attachments_transfers_receipts_and_locators(
     bundle: &StorageBundle,
     account_id: AccountId,
@@ -636,8 +676,9 @@ async fn test_attachments_transfers_receipts_and_locators(
             bundle.mail.list_attachments_for_draft(draft_id).await,
             "list_attachments_for_draft"
         ),
-        vec![draft_att]
+        vec![draft_att.clone()]
     );
+    test_attachment_deletion(bundle, &draft_att).await;
 
     // 3-stage TransferJob: Fetch -> Upload -> Remove
     let mut job = TransferJob {
@@ -761,7 +802,7 @@ async fn test_attachments_transfers_receipts_and_locators(
                 .await,
             "resolve locator inbox"
         ),
-        Some(loc_inbox)
+        Some(loc_inbox.clone())
     );
     assert_eq!(
         must(
@@ -785,4 +826,12 @@ async fn test_attachments_transfers_receipts_and_locators(
             .await,
         "delete_locator"
     ));
+    let any_key = bundle
+        .mail
+        .resolve_entity_by_remote_locator(account_id, LocatorKind::Message, "uid:42", None)
+        .await;
+    assert_eq!(
+        must(any_key, "resolve locator without a key"),
+        Some(loc_inbox)
+    );
 }

@@ -1,17 +1,21 @@
 //! Draft CRUD with atomic CAS principal ownership handoff (`compare_and_swap_draft_owner`).
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use chrono::Utc;
 use core_model::{
-    AttachmentId, ContainerId, CorvusError, Draft, DraftId, EmailAddress, MessageId, PermissionSet,
+    AccountId, ContainerId, CorvusError, Draft, DraftId, EmailAddress, MessageId, PermissionSet,
     ThreadId,
 };
 use serde::{Deserialize, Serialize};
 use storage_core::{LocatorKind, LocatorRecord, MessageListFilter};
+use tracing::warn;
 
+use crate::drivers::DriverCtx;
 use crate::mail::ScopedMail;
+use crate::workspace::CorvusEngine;
 
 /// Input for creating a new mutable [`Draft`].
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -25,7 +29,6 @@ pub struct DraftInput {
     pub subject: String,
     pub body_markdown: String,
     pub body_html: Option<String>,
-    pub attachment_ids: Vec<AttachmentId>,
 }
 
 /// Partial update patch for an existing [`Draft`].
@@ -38,7 +41,6 @@ pub struct DraftPatch {
     pub subject: Option<String>,
     pub body_markdown: Option<String>,
     pub body_html: Option<Option<String>>,
-    pub attachment_ids: Option<Vec<AttachmentId>>,
 }
 
 impl ScopedMail {
@@ -90,7 +92,6 @@ impl ScopedMail {
             subject: input.subject,
             body_markdown: input.body_markdown,
             body_html: input.body_html,
-            attachment_ids: input.attachment_ids,
             created_at: now,
             updated_at: now,
         };
@@ -118,6 +119,24 @@ impl ScopedMail {
         )
         .await?;
 
+        self.visible_draft(draft_id).await
+    }
+
+    /// Loads a draft the caller may change, with the permission that allows it.
+    pub(crate) async fn writable_draft(
+        &self,
+        draft_id: DraftId,
+        operation: &str,
+    ) -> Result<(Draft, PermissionSet), CorvusError> {
+        let draft = self.visible_draft(draft_id).await?;
+        let required = self.draft_write_permission(&draft);
+        self.require(required, operation, "draft", Some(&draft_id.to_string()))
+            .await?;
+        Ok((draft, required))
+    }
+
+    /// Loads a draft, reporting one the caller may not see as missing.
+    async fn visible_draft(&self, draft_id: DraftId) -> Result<Draft, CorvusError> {
         let virtual_ids = self.virtual_container_ids().await?;
         let draft = self
             .engine
@@ -167,33 +186,8 @@ impl ScopedMail {
         draft_id: DraftId,
         patch: DraftPatch,
     ) -> Result<Draft, CorvusError> {
-        let virtual_ids = self.virtual_container_ids().await?;
         let mail_store = &self.engine.storage().mail;
-        let mut draft = mail_store
-            .get_draft(draft_id)
-            .await?
-            .filter(|d| d.account_id == self.account.id)
-            .ok_or_else(|| CorvusError::NotFound {
-                resource: "draft",
-                id: draft_id.to_string(),
-            })?;
-
-        if !self.is_draft_visible(&draft, &virtual_ids).await? {
-            return Err(CorvusError::NotFound {
-                resource: "draft",
-                id: draft_id.to_string(),
-            });
-        }
-
-        let required = self.draft_write_permission(&draft);
-
-        self.require(
-            required,
-            "mail.drafts.update",
-            "draft",
-            Some(&draft_id.to_string()),
-        )
-        .await?;
+        let (mut draft, required) = self.writable_draft(draft_id, "mail.drafts.update").await?;
 
         // Always fence on `compare_and_swap_draft_owner` (both for cross-principal handoff
         // and as a self-CAS guard against concurrent takeover by another principal).
@@ -232,9 +226,6 @@ impl ScopedMail {
         if let Some(body_html) = patch.body_html {
             draft.body_html = body_html;
         }
-        if let Some(attachment_ids) = patch.attachment_ids {
-            draft.attachment_ids = attachment_ids;
-        }
         draft.version = draft.version.saturating_add(1);
         draft.updated_at = Utc::now();
 
@@ -253,48 +244,8 @@ impl ScopedMail {
     }
 
     pub async fn delete_draft(&self, draft_id: DraftId) -> Result<bool, CorvusError> {
-        let virtual_ids = self.virtual_container_ids().await?;
-        let mail_store = &self.engine.storage().mail;
-        let draft = mail_store
-            .get_draft(draft_id)
-            .await?
-            .filter(|d| d.account_id == self.account.id)
-            .ok_or_else(|| CorvusError::NotFound {
-                resource: "draft",
-                id: draft_id.to_string(),
-            })?;
-
-        if !self.is_draft_visible(&draft, &virtual_ids).await? {
-            return Err(CorvusError::NotFound {
-                resource: "draft",
-                id: draft_id.to_string(),
-            });
-        }
-
-        let required = self.draft_write_permission(&draft);
-        self.require(
-            required,
-            "mail.drafts.delete",
-            "draft",
-            Some(&draft_id.to_string()),
-        )
-        .await?;
-
-        if let Some(driver) = self.mail_driver()
-            && driver.capabilities().syncs_drafts_to_server
-            && let Some(loc) = mail_store
-                .get_locator_by_entity(self.account.id, LocatorKind::Draft, &draft_id.to_string())
-                .await?
-        {
-            driver
-                .delete_draft(&self.driver_ctx(), &loc.remote_id)
-                .await?;
-            let _ = mail_store
-                .delete_locator(self.account.id, LocatorKind::Draft, &draft_id.to_string())
-                .await;
-        }
-
-        let deleted = mail_store.delete_draft(draft_id).await?;
+        let (_, required) = self.writable_draft(draft_id, "mail.drafts.delete").await?;
+        let deleted = discard_draft(&self.engine, self.account.id, draft_id).await?;
         self.record_allowed_audit(
             "mail.drafts.delete",
             "draft",
@@ -438,5 +389,39 @@ impl ScopedMail {
             })
             .await?;
         Ok(())
+    }
+}
+
+/// Deletes a draft, along with the copy its mail provider keeps.
+async fn discard_draft(
+    engine: &CorvusEngine,
+    account_id: AccountId,
+    draft_id: DraftId,
+) -> Result<bool, CorvusError> {
+    let mail_store = &engine.storage().mail;
+    let entity_id = draft_id.to_string();
+    if let Some(driver) = engine.drivers().mail_driver(account_id)
+        && let Some(copy) = mail_store
+            .get_locator_by_entity(account_id, LocatorKind::Draft, &entity_id)
+            .await?
+    {
+        let ctx = DriverCtx::new(account_id, Arc::clone(engine.runtime()));
+        driver.delete_draft(&ctx, &copy.remote_id).await?;
+        mail_store
+            .delete_locator(account_id, LocatorKind::Draft, &entity_id)
+            .await?;
+    }
+    Ok(mail_store.delete_draft(draft_id).await?)
+}
+
+/// Discards the draft of a message that has gone out. A failure is only logged, because reporting
+/// it as a failed send could make the caller send twice.
+pub(crate) async fn discard_sent_draft(
+    engine: &CorvusEngine,
+    account_id: AccountId,
+    draft_id: DraftId,
+) {
+    if let Err(err) = discard_draft(engine, account_id, draft_id).await {
+        warn!(%account_id, %draft_id, %err, "sent message, but its draft remains");
     }
 }

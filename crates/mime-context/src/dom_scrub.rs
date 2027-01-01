@@ -38,6 +38,57 @@ impl CidRewriter {
     }
 }
 
+/// Inline CSS kept for display. Leaves out anything that can move content over the page around
+/// the email, such as `position` and `z-index`.
+const DISPLAY_CSS_PROPERTIES: [&str; 46] = [
+    "background",
+    "background-color",
+    "border",
+    "border-bottom",
+    "border-collapse",
+    "border-color",
+    "border-left",
+    "border-radius",
+    "border-right",
+    "border-spacing",
+    "border-style",
+    "border-top",
+    "border-width",
+    "clear",
+    "color",
+    "direction",
+    "display",
+    "float",
+    "font",
+    "font-family",
+    "font-size",
+    "font-style",
+    "font-weight",
+    "height",
+    "letter-spacing",
+    "line-height",
+    "list-style-type",
+    "margin",
+    "margin-bottom",
+    "margin-left",
+    "margin-right",
+    "margin-top",
+    "max-width",
+    "min-width",
+    "padding",
+    "padding-bottom",
+    "padding-left",
+    "padding-right",
+    "padding-top",
+    "table-layout",
+    "text-align",
+    "text-decoration",
+    "text-transform",
+    "vertical-align",
+    "white-space",
+    "width",
+];
+
 /// Build a reusable `ammonia` HTML sanitizer configured for untrusted email HTML.
 pub(crate) fn build_html_sanitizer(cid_rewriter: &CidRewriter) -> AmmoniaBuilder<'static> {
     let rewriter = cid_rewriter.clone();
@@ -46,6 +97,17 @@ pub(crate) fn build_html_sanitizer(cid_rewriter: &CidRewriter) -> AmmoniaBuilder
     let mut builder = AmmoniaBuilder::default();
     builder
         .url_schemes(schemes)
+        .add_tags(["font"])
+        .add_tag_attributes("font", ["color", "face", "size"])
+        .add_tag_attributes(
+            "table",
+            ["bgcolor", "border", "cellpadding", "cellspacing", "width"],
+        )
+        .add_tag_attributes("tr", ["bgcolor", "valign"])
+        .add_tag_attributes("td", ["bgcolor", "height", "valign", "width"])
+        .add_tag_attributes("th", ["bgcolor", "height", "valign", "width"])
+        .add_generic_attributes(["style"])
+        .filter_style_properties(HashSet::from(DISPLAY_CSS_PROPERTIES))
         .link_rel(Some("noopener noreferrer nofollow"))
         .attribute_filter(move |element, attribute, value| {
             let trimmed = value.trim();

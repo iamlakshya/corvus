@@ -429,12 +429,7 @@ impl MailStore for SqliteStorage {
     }
 
     async fn delete_draft(&self, id: DraftId) -> StorageResult<bool> {
-        delete_by_key(
-            &self.pool,
-            "DELETE FROM drafts WHERE id = ?1",
-            &id.to_string(),
-        )
-        .await
+        mail_aux::delete_draft(&self.pool, id).await
     }
 
     async fn compare_and_swap_draft_owner(
@@ -472,6 +467,10 @@ impl MailStore for SqliteStorage {
         draft_id: DraftId,
     ) -> StorageResult<Vec<AttachmentMeta>> {
         mail_aux::list_attachments_for_draft(&self.pool, draft_id).await
+    }
+
+    async fn delete_attachment_meta(&self, id: AttachmentId) -> StorageResult<bool> {
+        mail_aux::delete_attachment_meta(&self.pool, id).await
     }
 
     async fn upsert_transfer_job(&self, job: &TransferJob) -> StorageResult<()> {

@@ -438,6 +438,17 @@ pub(crate) async fn list_attachments_for_draft(
     rows.iter().map(row_to_attachment).collect()
 }
 
+pub(crate) async fn delete_attachment_meta(pool: &PgPool, id: AttachmentId) -> StorageResult<bool> {
+    crate::delete_by_uuid(
+        pool,
+        "DELETE FROM attachments WHERE id = $1",
+        id.as_uuid(),
+        "attachment",
+        id,
+    )
+    .await
+}
+
 fn row_to_transfer(row: &PgRow) -> StorageResult<TransferJob> {
     let r = RowReader::new(row, "transfer_job");
     Ok(TransferJob {
@@ -658,7 +669,7 @@ pub(crate) async fn resolve_entity_by_remote_locator(
         WHERE account_id = $1
           AND kind = $2
           AND remote_id = $3
-          AND secondary_key IS NOT DISTINCT FROM $4
+          AND ($4::TEXT IS NULL OR secondary_key = $4)
         LIMIT 1
         ",
     )

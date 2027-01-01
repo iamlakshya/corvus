@@ -20,7 +20,7 @@ use core_model::{
 };
 use engine::{
     CorvusEngine, CreateChannelInput, DraftInput, EnableMailboxInput, SendAgentMessageInput,
-    SendMailOutcome, SendOptions, ThreadResolver, normalize_thread_subject,
+    SendMailOutcome, SendOptions, ThreadResolver, normalize_thread_subject, store_message_body,
 };
 use uuid::Uuid;
 
@@ -651,14 +651,6 @@ async fn persist_demo_message(
         .collect::<String>();
 
     let msg_id = MessageId::new_v7();
-    let participants_text = format!(
-        "{} {} {} {}",
-        spec.from.name.as_deref().unwrap_or(""),
-        spec.from.address,
-        spec.to.name.as_deref().unwrap_or(""),
-        spec.to.address,
-    );
-
     let msg = Message {
         id: msg_id,
         account_id: spec.account_id,
@@ -699,18 +691,7 @@ async fn persist_demo_message(
         clean_fallback_used: false,
         projection_version: 1,
     };
-    storage.mail.upsert_message_body(&body).await?;
-
-    storage
-        .search
-        .index_message_lexical(
-            spec.account_id,
-            msg_id,
-            spec.subject,
-            spec.body_markdown,
-            &participants_text,
-        )
-        .await?;
+    store_message_body(storage, &msg, &body).await?;
 
     Ok(msg)
 }

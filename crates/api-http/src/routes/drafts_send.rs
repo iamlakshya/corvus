@@ -72,7 +72,6 @@ pub async fn create_draft(
             subject: req.subject,
             body_markdown: req.body_markdown,
             body_html: req.body_html,
-            attachment_ids: Vec::new(),
         })
         .await?;
     Ok((StatusCode::CREATED, Json(DraftDto::from(draft))))
@@ -140,7 +139,6 @@ pub async fn patch_draft(
                 subject: req.subject,
                 body_markdown: req.body_markdown,
                 body_html: req.body_html.map(Some),
-                attachment_ids: None,
             },
         )
         .await?;

@@ -15,18 +15,20 @@
 
 mod common;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Form, Json, Router};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD};
+use core_model::{AccountId, ResourceDomain};
 use corvusd::{CorvusDaemon, CorvusRole};
 use drivers_cloud_mail::HttpTransport;
+use engine::MAX_DRAFT_ATTACHMENT_BYTES;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
@@ -39,8 +41,11 @@ struct MockGoogleState {
     auth_code_exchanges: usize,
     refresh_calls: usize,
     sent_raw_payloads: Vec<String>,
+    drafts: BTreeSet<String>,
     watch_topics: Vec<String>,
     incremental_phase: bool,
+    /// Gmail message IDs that `history.list` reports as deleted.
+    deleted_messages: Vec<String>,
     last_refresh_token_seen: Option<String>,
 }
 
@@ -170,9 +175,27 @@ async fn mock_gmail_get_message(
                 "Subject: Welcome to Corvus Gmail\r\n",
                 "Message-ID: <msg1@example.com>\r\n",
                 "Date: Fri, 11 Dec 2026 10:00:00 +0000\r\n",
-                "Content-Type: text/plain; charset=utf-8\r\n",
+                "MIME-Version: 1.0\r\n",
+                "Content-Type: multipart/mixed; boundary=mix\r\n",
                 "\r\n",
-                "Hello Alice from Gmail REST API!\r\n"
+                "--mix\r\n",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                "\r\n",
+                "<p style=\"color:#0a0\">Your turbine invoice</p>",
+                "<script>alert(1)</script><img src=\"cid:logo@example.com\">\r\n",
+                "--mix\r\n",
+                "Content-Type: application/pdf; name=\"invoice.pdf\"\r\n",
+                "Content-Disposition: attachment; filename=\"invoice.pdf\"\r\n",
+                "\r\n",
+                "%PDF-1.7 turbine\r\n",
+                "--mix\r\n",
+                "Content-Type: image/png; name=\"logo.png\"\r\n",
+                "Content-Disposition: inline; filename=\"logo.png\"\r\n",
+                "Content-ID: <logo@example.com>\r\n",
+                "Content-Transfer-Encoding: base64\r\n",
+                "\r\n",
+                "iVBORw0KGgo=\r\n",
+                "--mix--\r\n"
             );
             (
                 StatusCode::OK,
@@ -234,7 +257,17 @@ async fn mock_gmail_history(
         Some("1000")
     );
     let guard = state.lock().unwrap();
-    if guard.incremental_phase {
+    if !guard.deleted_messages.is_empty() {
+        let deleted = guard.deleted_messages.iter();
+        let deleted: Vec<Value> = deleted
+            .map(|id| json!({ "message": { "id": id } }))
+            .collect();
+        let history = json!([{ "id": "1060", "messagesDeleted": deleted }]);
+        (
+            StatusCode::OK,
+            Json(json!({ "historyId": "1060", "history": history })),
+        )
+    } else if guard.incremental_phase {
         (
             StatusCode::OK,
             Json(json!({
@@ -275,6 +308,21 @@ async fn mock_gmail_send(
     )
 }
 
+async fn mock_gmail_create_draft(State(state): State<Arc<Mutex<MockGoogleState>>>) -> Json<Value> {
+    let drafts = &mut state.lock().unwrap().drafts;
+    let id = format!("gm_draft_{}", drafts.len());
+    drafts.insert(id.clone());
+    Json(json!({ "id": id, "message": { "id": "gm_draft_msg" } }))
+}
+
+async fn mock_gmail_delete_draft(
+    State(state): State<Arc<Mutex<MockGoogleState>>>,
+    Path(id): Path<String>,
+) -> StatusCode {
+    state.lock().unwrap().drafts.remove(&id);
+    StatusCode::NO_CONTENT
+}
+
 async fn mock_gmail_watch(
     State(state): State<Arc<Mutex<MockGoogleState>>>,
     headers: HeaderMap,
@@ -309,6 +357,11 @@ async fn spawn_mock_google_server(state: Arc<Mutex<MockGoogleState>>) -> String 
         .route("/gmail/v1/users/me/labels", get(mock_gmail_labels))
         .route("/gmail/v1/users/me/messages", get(mock_gmail_list_messages))
         .route("/gmail/v1/users/me/messages/send", post(mock_gmail_send))
+        .route("/gmail/v1/users/me/drafts", post(mock_gmail_create_draft))
+        .route(
+            "/gmail/v1/users/me/drafts/{id}",
+            delete(mock_gmail_delete_draft),
+        )
         .route(
             "/gmail/v1/users/me/messages/{id}",
             get(mock_gmail_get_message),
@@ -333,6 +386,280 @@ fn gmail_test_config(dir: &std::path::Path) -> corvusd::CorvusConfig {
         GMAIL_ADMIN_TOKEN,
         "gmail-test-worker",
     )
+}
+
+struct ConnectedMailbox {
+    _dir: tempfile::TempDir,
+    daemon: CorvusDaemon,
+    google: Arc<Mutex<MockGoogleState>>,
+    http: reqwest::Client,
+    account_url: String,
+    account_id: AccountId,
+}
+
+impl ConnectedMailbox {
+    /// Boots Corvus with one Gmail account connected and its mail imported.
+    async fn start() -> Self {
+        let google = Arc::new(Mutex::new(MockGoogleState::default()));
+        let google_base = spawn_mock_google_server(Arc::clone(&google)).await;
+        let dir = tempfile::tempdir().unwrap();
+        let transport = HttpTransport::Custom(reqwest::Client::new());
+        let daemon = CorvusDaemon::init_with_gmail_transport(
+            gmail_test_config(dir.path()),
+            transport.clone(),
+        )
+        .await
+        .unwrap();
+        let base = spawn_router_for_daemon(&daemon, transport).await;
+        let http = reqwest::Client::new();
+
+        let (_, account) = post_json(
+            &http,
+            &format!("{base}/v1/accounts"),
+            GMAIL_ADMIN_TOKEN,
+            json!({ "display_name": "Alice", "primary_email": "alice@gmail.com" }),
+        )
+        .await;
+        let id = account["id"].as_str().unwrap();
+        let account_url = format!("{base}/v1/accounts/{id}");
+        let (status, _) = post_json(
+            &http,
+            &format!("{account_url}/gmail/connect"),
+            GMAIL_ADMIN_TOKEN,
+            json!({
+                "client_id": "test-client-id.apps.googleusercontent.com",
+                "refresh_token": "1//initial_refresh_token",
+                "api_base_url": format!("{google_base}/gmail/v1"),
+                "token_endpoint": format!("{google_base}/oauth2/token"),
+                "sync_now": true
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        Self {
+            _dir: dir,
+            daemon,
+            google,
+            http,
+            account_id: id.parse().unwrap(),
+            account_url,
+        }
+    }
+
+    async fn get(&self, path: &str) -> Value {
+        let url = format!("{}{path}", self.account_url);
+        let (status, body) = get_json(&self.http, &url, GMAIL_ADMIN_TOKEN).await;
+        assert_eq!(status, StatusCode::OK, "GET {path}: {body}");
+        body
+    }
+
+    async fn search(&self, query: &str) -> Value {
+        let base = self.account_url.split("/v1/").next().unwrap();
+        let url = reqwest::Url::parse_with_params(&format!("{base}/v1/search"), [("q", query)]);
+        let (status, body) = get_json(&self.http, url.unwrap().as_str(), GMAIL_ADMIN_TOKEN).await;
+        assert_eq!(status, StatusCode::OK, "search {query}: {body}");
+        body
+    }
+
+    async fn sync(&self) {
+        let url = format!("{}/sync", self.account_url);
+        let (status, body) = post_json(&self.http, &url, GMAIL_ADMIN_TOKEN, json!({})).await;
+        assert_eq!(status, StatusCode::OK, "sync: {body}");
+    }
+
+    async fn attach(&self, draft_id: &str, filename: &str, data: Vec<u8>) -> reqwest::Response {
+        self.http
+            .post(format!(
+                "{}/drafts/{draft_id}/attachments",
+                self.account_url
+            ))
+            .query(&[("filename", filename)])
+            .bearer_auth(GMAIL_ADMIN_TOKEN)
+            .header("content-type", "text/csv; charset=utf-8")
+            .body(data)
+            .send()
+            .await
+            .unwrap()
+    }
+
+    /// The first imported message, found the way a mail app would.
+    async fn invoice_id(&self) -> String {
+        let found = self.search("turbine").await;
+        found["items"][0]["message_id"].as_str().unwrap().to_owned()
+    }
+}
+
+#[tokio::test]
+async fn imported_mail_can_be_searched_displayed_and_downloaded() {
+    let mailbox = ConnectedMailbox::start().await;
+
+    let found = mailbox.search("turbine from:bob has:attachment").await;
+    assert_eq!(found["items"].as_array().unwrap().len(), 1);
+    assert_eq!(found["items"][0]["subject"], "Welcome to Corvus Gmail");
+    assert_eq!(found["has_more"], false);
+    assert_eq!(mailbox.search("zeppelin").await["items"], json!([]));
+
+    let id = mailbox.invoice_id().await;
+    let content = mailbox.get(&format!("/messages/{id}/content")).await;
+    let html = content["html"].as_str().unwrap();
+    assert!(html.contains("color:#0a0"), "{html}");
+    assert!(html.contains("cid:logo@example.com"), "{html}");
+    assert!(!html.contains("script"), "{html}");
+    assert!(content["text"].as_str().unwrap().contains("turbine"));
+
+    let files = content["attachments"].as_array().unwrap();
+    assert_eq!(files.len(), 2);
+    assert_eq!(files[0]["filename"], "invoice.pdf");
+    assert_eq!(files[0]["inline"], false);
+    assert_eq!(files[1]["inline"], true);
+    assert_eq!(files[1]["content_id"], "logo@example.com");
+
+    let pdf = mailbox
+        .http
+        .get(format!(
+            "{}/attachments/{}",
+            mailbox.account_url,
+            files[0]["id"].as_str().unwrap()
+        ))
+        .bearer_auth(GMAIL_ADMIN_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pdf.status(), StatusCode::OK);
+    assert_eq!(pdf.headers()["content-type"], "application/pdf");
+    assert_eq!(
+        pdf.headers()["content-disposition"],
+        "attachment; filename*=UTF-8''invoice%2Epdf"
+    );
+    assert_eq!(pdf.headers()["x-content-type-options"], "nosniff");
+    assert!(pdf.bytes().await.unwrap().starts_with(b"%PDF-1.7 turbine"));
+}
+
+#[tokio::test]
+async fn mail_deleted_in_gmail_disappears() {
+    let mailbox = ConnectedMailbox::start().await;
+    let id = mailbox.invoice_id().await;
+    let deleted = vec!["gm_msg_1".to_owned()];
+    mailbox.google.lock().unwrap().deleted_messages = deleted;
+
+    mailbox.sync().await;
+
+    assert_eq!(mailbox.get("/messages").await["items"], json!([]));
+    assert_eq!(mailbox.search("turbine").await["items"], json!([]));
+    let url = format!("{}/messages/{id}/content", mailbox.account_url);
+    let (status, _) = get_json(&mailbox.http, &url, GMAIL_ADMIN_TOKEN).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn interrupted_import_recovers_missing_attachments() {
+    let mailbox = ConnectedMailbox::start().await;
+    let id = mailbox.invoice_id().await;
+    let path = format!("/messages/{id}/content");
+    let complete = mailbox.get(&path).await["attachments"].clone();
+
+    // Leave the message as if the import had stopped before its last file.
+    let storage = mailbox.daemon.engine.storage();
+    let last = complete[1]["id"].as_str().unwrap().parse().unwrap();
+    assert!(storage.mail.delete_attachment_meta(last).await.unwrap());
+    storage
+        .workflows
+        .delete_sync_checkpoint(mailbox.account_id, ResourceDomain::Mail, "delta")
+        .await
+        .unwrap();
+    mailbox.sync().await;
+
+    let messages = mailbox.get("/messages").await;
+    assert_eq!(messages["items"].as_array().unwrap().len(), 1, "duplicated");
+    let recovered = mailbox.get(&path).await["attachments"].clone();
+    assert_eq!(recovered.as_array().unwrap().len(), 2);
+    assert_eq!(recovered[0], complete[0]);
+    assert_eq!(recovered[1]["filename"], complete[1]["filename"]);
+}
+
+#[tokio::test]
+async fn reply_goes_out_with_the_files_left_on_its_draft() {
+    let mailbox = ConnectedMailbox::start().await;
+    let (_, draft) = post_json(
+        &mailbox.http,
+        &format!("{}/drafts", mailbox.account_url),
+        GMAIL_ADMIN_TOKEN,
+        json!({
+            "in_reply_to_message_id": mailbox.invoice_id().await,
+            "to": [{ "address": "bob@example.com" }],
+            "subject": "Re: invoice",
+            "body_markdown": "Figures attached."
+        }),
+    )
+    .await;
+    let draft_id = draft["id"].as_str().unwrap();
+
+    let kept = mailbox
+        .attach(draft_id, "figures.csv", b"kept,1".to_vec())
+        .await;
+    assert_eq!(kept.status(), StatusCode::CREATED);
+    let kept: Value = kept.json().await.unwrap();
+    assert_eq!(kept["mime_type"], "text/csv");
+    let dropped = mailbox
+        .attach(draft_id, "old.csv", b"dropped,2".to_vec())
+        .await;
+    let dropped: Value = dropped.json().await.unwrap();
+    let removed = mailbox
+        .http
+        .delete(format!(
+            "{}/drafts/{draft_id}/attachments/{}",
+            mailbox.account_url,
+            dropped["id"].as_str().unwrap()
+        ))
+        .bearer_auth(GMAIL_ADMIN_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(removed.status(), StatusCode::NO_CONTENT);
+    let listed = mailbox
+        .get(&format!("/drafts/{draft_id}/attachments"))
+        .await;
+    assert_eq!(listed, json!([kept]));
+
+    let (status, _) = post_json(
+        &mailbox.http,
+        &format!("{}/drafts/{draft_id}/send", mailbox.account_url),
+        GMAIL_ADMIN_TOKEN,
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let raw = mailbox.google.lock().unwrap().sent_raw_payloads[0].clone();
+    let sent = String::from_utf8(URL_SAFE_NO_PAD.decode(raw.trim_end_matches('=')).unwrap());
+    let sent = sent.unwrap();
+    assert!(sent.contains("figures.csv"), "{sent}");
+    assert!(sent.contains("kept,1") || sent.contains(&BASE64_STANDARD.encode("kept,1")));
+    assert!(!sent.contains("old.csv"));
+    let leftover = mailbox.google.lock().unwrap().drafts.clone();
+    assert!(leftover.is_empty(), "Gmail still holds {leftover:?}");
+}
+
+#[tokio::test]
+async fn draft_attachments_stop_at_the_size_limit() {
+    let mailbox = ConnectedMailbox::start().await;
+    let (_, draft) = post_json(
+        &mailbox.http,
+        &format!("{}/drafts", mailbox.account_url),
+        GMAIL_ADMIN_TOKEN,
+        json!({ "subject": "Big files" }),
+    )
+    .await;
+    let draft_id = draft["id"].as_str().unwrap();
+
+    let largest = mailbox
+        .attach(draft_id, "max.csv", vec![b'x'; MAX_DRAFT_ATTACHMENT_BYTES])
+        .await;
+    assert_eq!(largest.status(), StatusCode::CREATED);
+    let over_total = mailbox.attach(draft_id, "more.csv", b"x".to_vec()).await;
+    assert_eq!(over_total.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let problem: Value = over_total.json().await.unwrap();
+    assert_eq!(problem["error_code"], "attachment.too_large");
 }
 
 #[tokio::test]

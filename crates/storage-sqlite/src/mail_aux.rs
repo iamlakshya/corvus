@@ -349,6 +349,51 @@ pub(crate) async fn list_attachments_for_draft(
     .await
 }
 
+pub(crate) async fn delete_attachment_meta(
+    pool: &SqlitePool,
+    id: AttachmentId,
+) -> StorageResult<bool> {
+    let mut tx = begin_immediate(pool).await?;
+    let att_id = id.to_string();
+    sqlx::query("DELETE FROM attachments_fts WHERE attachment_id = ?1")
+        .bind(&att_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+    let res = sqlx::query("DELETE FROM attachments WHERE id = ?1")
+        .bind(&att_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+    tx.commit().await.map_err(map_sqlx)?;
+    Ok(res.rows_affected() > 0)
+}
+
+pub(crate) async fn delete_draft(pool: &SqlitePool, id: DraftId) -> StorageResult<bool> {
+    let mut tx = begin_immediate(pool).await?;
+    let draft_id = id.to_string();
+    sqlx::query(
+        "DELETE FROM attachments_fts
+         WHERE attachment_id IN (SELECT id FROM attachments WHERE draft_id = ?1)",
+    )
+    .bind(&draft_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(map_sqlx)?;
+    sqlx::query("DELETE FROM attachments WHERE draft_id = ?1")
+        .bind(&draft_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+    let res = sqlx::query("DELETE FROM drafts WHERE id = ?1")
+        .bind(&draft_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+    tx.commit().await.map_err(map_sqlx)?;
+    Ok(res.rows_affected() > 0)
+}
+
 pub(crate) async fn upsert_transfer_job(pool: &SqlitePool, job: &TransferJob) -> StorageResult<()> {
     sqlx::query(
         "INSERT INTO transfer_jobs (id, source_account_id, target_account_id, stage, state, updated_at, payload_json)
@@ -473,7 +518,9 @@ pub(crate) async fn resolve_entity_by_remote_locator(
     let row = sqlx::query(
         "SELECT account_id, kind, entity_id, remote_id, secondary_key, etag_or_modseq, updated_at
          FROM locators
-         WHERE account_id = ?1 AND kind = ?2 AND remote_id = ?3 AND secondary_key IS ?4",
+         WHERE account_id = ?1 AND kind = ?2 AND remote_id = ?3
+           AND (?4 IS NULL OR secondary_key = ?4)
+         LIMIT 1",
     )
     .bind(account_id.to_string())
     .bind(enum_tag(&kind)?)

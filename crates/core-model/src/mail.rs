@@ -437,7 +437,6 @@ pub struct Draft {
     pub body_markdown: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub body_html: Option<String>,
-    pub attachment_ids: Vec<AttachmentId>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -627,7 +626,6 @@ mod tests {
             subject: "Draft".to_owned(),
             body_markdown: "Hello".to_owned(),
             body_html: None,
-            attachment_ids: Vec::new(),
             created_at: now,
             updated_at: now,
         };

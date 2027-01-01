@@ -25,6 +25,7 @@ use crate::drivers::{DriverCtx, DriverError, MailDriver, RawMimePayload, SentCop
 use crate::guardrails::{GuardrailGate, VerifiedOutbound, sha256_hex};
 use crate::mail::ScopedMail;
 use crate::mail::compose::SendMailOutcome;
+use crate::mail::drafts::discard_sent_draft;
 use crate::sync_supervisor::SyncSupervisor;
 use crate::workflows::reminders::is_human_reply;
 use crate::workspace::CorvusEngine;
@@ -236,7 +237,7 @@ impl ScopedMail {
                 }
 
                 if let Some(did) = draft_id {
-                    let _ = self.engine.storage().mail.delete_draft(did).await;
+                    discard_sent_draft(&self.engine, self.account.id, did).await;
                 }
 
                 let outcome = if let Some(held_until) = result.held_until {
@@ -594,7 +595,7 @@ pub async fn process_due_scheduled_sends(
                 }
 
                 if let Some(did) = payload.draft_id {
-                    let _ = storage.mail.delete_draft(did).await;
+                    discard_sent_draft(engine, job.account_id, did).await;
                 }
 
                 let _ = storage

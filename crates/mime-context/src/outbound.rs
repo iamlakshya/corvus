@@ -624,7 +624,9 @@ fn validate_message_id(field: &str, raw: &str) -> Result<String, MimeContextErro
     Ok(clean.to_string())
 }
 
-fn is_safe_mime_type(mime_type: &str) -> bool {
+/// Returns `true` if `mime_type` is a plain `type/subtype` that is safe in a header.
+#[must_use]
+pub fn is_safe_mime_type(mime_type: &str) -> bool {
     let trimmed = mime_type.trim();
     let Some((main, sub)) = trimmed.split_once('/') else {
         return false;

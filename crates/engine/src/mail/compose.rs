@@ -511,7 +511,7 @@ impl ScopedMail {
             subject: draft.subject,
             body_markdown: draft.body_markdown,
             body_html: draft.body_html,
-            attachments: Vec::new(),
+            attachments: self.outbound_draft_attachments(draft.id).await?,
             reply_context,
             reply_target_safety,
             draft_id: Some(draft.id),

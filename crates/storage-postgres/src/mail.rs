@@ -503,6 +503,10 @@ impl MailStore for PostgresStorage {
         mail_aux::list_attachments_for_draft(&self.pool, draft_id).await
     }
 
+    async fn delete_attachment_meta(&self, id: AttachmentId) -> StorageResult<bool> {
+        mail_aux::delete_attachment_meta(&self.pool, id).await
+    }
+
     async fn upsert_transfer_job(&self, job: &TransferJob) -> StorageResult<()> {
         mail_aux::upsert_transfer_job(&self.pool, job).await
     }
