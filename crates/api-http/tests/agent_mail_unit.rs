@@ -16,7 +16,7 @@ use core_model::{
 async fn hub_agent_card_handler_returns_valid_a2a_v1_discovery_card() {
     let axum::Json(card) = api_http::routes::a2a::hub_agent_card().await;
     assert_eq!(card.name, "Corvus Agent Mail Hub");
-    assert_eq!(card.version, "0.1.1");
+    assert_eq!(card.version, "0.1.2");
     assert!(card.capabilities.streaming);
     assert!(card.capabilities.push_notifications);
     assert!(card.capabilities.state_transition_history);

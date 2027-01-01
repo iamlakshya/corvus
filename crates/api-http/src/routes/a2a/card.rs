@@ -17,7 +17,7 @@ use crate::problem::ApiError;
 
 const A2A_PROTOCOL_BINDING: &str = "HTTP+JSON";
 const A2A_PROTOCOL_VERSION: &str = "1.0";
-const A2A_HUB_VERSION: &str = "0.1.1";
+const A2A_HUB_VERSION: &str = "0.1.2";
 
 fn default_modes() -> Vec<String> {
     vec!["text/plain".to_owned(), "application/json".to_owned()]
