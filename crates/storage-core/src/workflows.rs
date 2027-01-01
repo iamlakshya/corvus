@@ -217,6 +217,13 @@ pub trait WorkflowAndLeaseStore: Send + Sync {
         lease_epoch: u64,
         processed_seq: u64,
     ) -> StorageResult<bool>;
+    /// Lists accounts with wake-ups that no sync has processed yet.
+    ///
+    /// The default suits in-memory test stores. Persistent adapters MUST override it, or push
+    /// notifications wait for the next scheduled sync.
+    async fn list_pending_wakeups(&self, _domain: ResourceDomain) -> StorageResult<Vec<AccountId>> {
+        Ok(Vec::new())
+    }
 
     // Scheduled automations (send-later, undo-send, snooze, reminders)
     async fn enqueue_automation(&self, job: &ScheduledAutomation) -> StorageResult<()>;

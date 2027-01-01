@@ -4,6 +4,19 @@ All notable changes to Corvus are documented here. Format follows [Keep a Change
 
 ## [Unreleased]
 
+### Changed
+
+- **Accounts that are up to date sync every 60 seconds instead of every 2:** Set `CORVUS_MAIL_SYNC_INTERVAL_SECS` to change it. Imports now run without a break between pages, and a failed sync waits for the next scheduled one.
+- **Reply-aware scheduled sends check for new mail first:** With `cancel_if_replied`, the worker syncs the account just before sending, so a reply that arrived since the last sync still cancels the send.
+
+### Fixed
+
+- **Gmail push notifications start a sync:** `POST /v1/accounts/{acc}/gmail/pubsub` recorded a wakeup that no worker acted on. Workers now sync the account within `CORVUS_WORKER_INTERVAL_MS`, including when another process records the wakeup.
+
+### Documentation
+
+- Corrected the README, which listed Pub/Sub as wired. Corvus will receive Gmail notifications by Pub/Sub pull, and HTTP push is deferred ([ADR 0004](docs/adr/0004-gmail-change-notifications-by-pubsub-pull.md)).
+
 ## [0.1.1] - 2026-12-31
 
 ### Added

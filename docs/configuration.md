@@ -71,7 +71,8 @@ Master key lookup precedence: `CORVUS_VAULT_KEY_HEX` > `CORVUS_VAULT_KEY_BASE64`
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `CORVUS_WORKER_ID` | `corvusd-<uuidv7>` | Worker identifier used for fenced sync and webhook delivery leases |
-| `CORVUS_WORKER_INTERVAL_MS` | `2000` (min `100`) | Poll interval in milliseconds for snoozes, reminders, mail sync ticks, Agent Mail heartbeat/delivery expiry sweeps, and webhook dispatch (unparseable values fall back to `2000`) |
+| `CORVUS_WORKER_INTERVAL_MS` | `2000` (min `100`) | Poll interval in milliseconds for snoozes, reminders, Agent Mail heartbeat/delivery expiry sweeps, webhook dispatch, and checking which mail accounts are due to sync (unparseable values fall back to `2000`) |
+| `CORVUS_MAIL_SYNC_INTERVAL_SECS` | `60` (min `5`, max `86400`) | Seconds between scheduled syncs of a mail account that is up to date. Imports run without a break, and a wakeup such as a Gmail push notification syncs the account sooner (unparseable values fall back to `60`) |
 
 ### Dedicated MCP Server (`CORVUS_ROLE=mcp`)
 

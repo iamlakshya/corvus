@@ -172,7 +172,7 @@ Corvus is **pre-alpha (`0.1.1`)**. Core gateway, Gmail, Agent Mail, and A2A feat
 | Capability | Status in `corvusd` | Details |
 | :--- | :--- | :--- |
 | HTTP / SSE / WebSocket API + OpenAPI 3.1 | **Wired** | Scalar `/docs`, `/openapi.json`, `/llms.txt`, SQLite & PostgreSQL 17 (`pgvector`), local or S3 CAS, AES-256-GCM vault |
-| Gmail (OAuth 2.0 PKCE + REST v1 + Pub/Sub) | **Wired** | `mailctl gmail auth-url` / `connect` / `watch`, incremental sync, send, and automatic restore on restart |
+| Gmail (OAuth 2.0 PKCE + REST v1) | **Wired** | `mailctl gmail auth-url` / `connect`, incremental sync every 60 seconds, send, and automatic restore on restart. Instant updates through Pub/Sub are planned ([ADR 0004](docs/adr/0004-gmail-change-notifications-by-pubsub-pull.md)) |
 | Permissions, Approval Queue, Guardrails & Webhooks | **Wired** | 4-layer policy, `SendMode`, Standard Webhooks v1, SSRF protection, CSPRNG spotlighting |
 | Agent Mail + Google A2A v1.0 + Zero-MCP Plugins | **Wired** | Mailboxes, `#channels`, `ack`/`nack`, dedicated SSE, inbound/outbound A2A v1.0, AGY/Claude/Codex plugins |
 | Optional MCP (`/mcp` Streamable HTTP & `stdio`) | **Wired (opt-in)** | Co-hosted at `/mcp`, standalone `CORVUS_ROLE=mcp`, or `mailctl plugin install --with-legacy-mcp` |

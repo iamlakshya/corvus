@@ -339,6 +339,7 @@ mod tests {
             bootstrap_token_file: None,
             print_bootstrap_token: false,
             worker_interval: Duration::from_secs(60),
+            mail_sync_interval: Duration::from_secs(60),
             worker_id: "test-worker".to_string(),
             cors_allowed_origins: Vec::new(),
             mcp_transport: McpTransport::Http,

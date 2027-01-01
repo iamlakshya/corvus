@@ -1,4 +1,4 @@
-//! `WorkerLoop` behaviour when a provider makes mail sync slow or refuses it.
+//! When `WorkerLoop` syncs each account, and how it copes with a slow or refusing provider.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -32,6 +32,8 @@ enum Provider {
     /// Sync runs until the worker cancels it, like a long quota-paced import.
     Slow,
     RateLimited,
+    /// Has this many pages to import, then reports itself up to date.
+    Pages(u32),
 }
 
 struct ProviderDriver {
@@ -52,8 +54,13 @@ impl MailDriver for ProviderDriver {
     }
 
     async fn sync_delta(&self, ctx: &DriverCtx, _: Option<&str>) -> DriverResult<SyncBatch> {
-        self.sync_calls.fetch_add(1, Ordering::SeqCst);
+        let call = self.sync_calls.fetch_add(1, Ordering::SeqCst) + 1;
         match self.provider {
+            Provider::Pages(pages) => Ok(SyncBatch {
+                next_checkpoint: Some(format!("page-{call}")),
+                has_more: call < pages,
+                ..SyncBatch::default()
+            }),
             Provider::Slow => {
                 ctx.cancel.cancelled().await;
                 ctx.check_cancelled()?;
@@ -152,7 +159,44 @@ struct Fixture {
     _dir: TempDir,
 }
 
+impl Fixture {
+    fn sync_calls(&self) -> u32 {
+        self.driver.sync_calls.load(Ordering::SeqCst)
+    }
+
+    async fn wait_for_sync_calls(&self, calls: u32) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while self.sync_calls() < calls {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("expected {calls} syncs, saw {}", self.sync_calls()));
+    }
+
+    async fn push_notification(&self) {
+        self.daemon
+            .engine
+            .storage()
+            .workflows
+            .bump_wakeup_seq(self.account_id, ResourceDomain::Mail)
+            .await
+            .unwrap();
+    }
+}
+
+const TICK: Duration = Duration::from_millis(50);
+const HOUR: Duration = Duration::from_secs(3600);
+
 async fn worker_syncing_from(provider: Provider) -> Fixture {
+    worker_with_intervals(provider, TICK, HOUR).await
+}
+
+async fn worker_with_intervals(
+    provider: Provider,
+    tick: Duration,
+    mail_sync_interval: Duration,
+) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let daemon = CorvusDaemon::init(base_config(
         dir.path(),
@@ -191,12 +235,15 @@ async fn worker_syncing_from(provider: Provider) -> Fixture {
             ..AccountDrivers::default()
         },
     );
-    let worker = Arc::new(WorkerLoop::new(
-        daemon.engine.clone(),
-        Arc::new(EventBroadcaster::default()),
-        "sync-worker",
-        Duration::from_millis(50),
-    ));
+    let worker = Arc::new(
+        WorkerLoop::new(
+            daemon.engine.clone(),
+            Arc::new(EventBroadcaster::default()),
+            "sync-worker",
+            tick,
+        )
+        .with_mail_sync_interval(mail_sync_interval),
+    );
     Fixture {
         daemon,
         driver,
@@ -212,13 +259,7 @@ async fn slow_sync_does_not_hold_up_other_work_or_shutdown() {
     let storage = f.daemon.engine.storage();
     let cancel = CancellationToken::new();
     let running = tokio::spawn(Arc::clone(&f.worker).run_until_cancelled(cancel.clone()));
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while f.driver.sync_calls.load(Ordering::SeqCst) == 0 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("sync starts");
+    f.wait_for_sync_calls(1).await;
 
     // A mailbox that goes stale while the sync is still running.
     let admin = &f.daemon.bootstrap_admin.as_ref().unwrap().principal;
@@ -249,7 +290,7 @@ async fn slow_sync_does_not_hold_up_other_work_or_shutdown() {
     })
     .await
     .expect("maintenance runs while a sync is in progress");
-    assert_eq!(f.driver.sync_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(f.sync_calls(), 1);
 
     cancel.cancel();
     tokio::time::timeout(Duration::from_secs(5), running)
@@ -274,7 +315,51 @@ async fn slow_sync_does_not_hold_up_other_work_or_shutdown() {
 async fn rate_limited_account_is_left_alone_until_the_provider_allows_retry() {
     let f = worker_syncing_from(Provider::RateLimited).await;
     for _ in 0..3 {
+        f.push_notification().await;
         assert_eq!(f.worker.tick_once().await.accounts_synced, 0);
     }
-    assert_eq!(f.driver.sync_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(f.sync_calls(), 1);
+}
+
+#[tokio::test]
+async fn import_runs_without_waiting_for_the_next_tick() {
+    let f = worker_with_intervals(Provider::Pages(5), HOUR, HOUR).await;
+    let cancel = CancellationToken::new();
+    let running = tokio::spawn(Arc::clone(&f.worker).run_until_cancelled(cancel.clone()));
+
+    f.wait_for_sync_calls(5).await;
+
+    cancel.cancel();
+    running.await.unwrap();
+}
+
+#[tokio::test]
+async fn up_to_date_account_syncs_on_notification_instead_of_every_tick() {
+    let f = worker_syncing_from(Provider::Pages(1)).await;
+    let cancel = CancellationToken::new();
+    let running = tokio::spawn(Arc::clone(&f.worker).run_until_cancelled(cancel.clone()));
+    f.wait_for_sync_calls(1).await;
+
+    tokio::time::sleep(TICK * 10).await;
+    assert_eq!(f.sync_calls(), 1, "no polling between scheduled syncs");
+
+    f.push_notification().await;
+    f.wait_for_sync_calls(2).await;
+    tokio::time::sleep(TICK * 10).await;
+    assert_eq!(f.sync_calls(), 2, "one notification causes one sync");
+
+    cancel.cancel();
+    running.await.unwrap();
+}
+
+#[tokio::test]
+async fn up_to_date_account_still_syncs_on_schedule_without_notifications() {
+    let f = worker_with_intervals(Provider::Pages(1), TICK, TICK * 2).await;
+    let cancel = CancellationToken::new();
+    let running = tokio::spawn(Arc::clone(&f.worker).run_until_cancelled(cancel.clone()));
+
+    f.wait_for_sync_calls(3).await;
+
+    cancel.cancel();
+    running.await.unwrap();
 }

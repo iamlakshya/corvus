@@ -11,6 +11,8 @@ use blob_cas::S3CasConfig;
 use core_model::{PermissionPreset, PolicyLayer};
 use thiserror::Error;
 
+use crate::worker::DEFAULT_MAIL_SYNC_INTERVAL;
+
 /// Execution role selected via `CORVUS_ROLE=all|server|worker|mcp`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CorvusRole {
@@ -123,6 +125,9 @@ pub struct CorvusConfig {
     pub print_bootstrap_token: bool,
     /// Background worker poll interval.
     pub worker_interval: Duration,
+    /// Time between scheduled syncs of a mail account that is up to date
+    /// (`CORVUS_MAIL_SYNC_INTERVAL_SECS`).
+    pub mail_sync_interval: Duration,
     /// Unique worker node identifier for fenced leases & delivery claims.
     pub worker_id: String,
     /// Allowed CORS origins (`*` when empty).
@@ -160,6 +165,7 @@ impl fmt::Debug for CorvusConfig {
             .field("bootstrap_token_file", &self.bootstrap_token_file)
             .field("print_bootstrap_token", &self.print_bootstrap_token)
             .field("worker_interval", &self.worker_interval)
+            .field("mail_sync_interval", &self.mail_sync_interval)
             .field("worker_id", &self.worker_id)
             .field("cors_allowed_origins", &self.cors_allowed_origins)
             .field("mcp_transport", &self.mcp_transport)
@@ -255,6 +261,12 @@ impl CorvusConfig {
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(2_000)
             .max(100);
+        let mail_sync_interval = env::var("CORVUS_MAIL_SYNC_INTERVAL_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map_or(DEFAULT_MAIL_SYNC_INTERVAL, |secs| {
+                Duration::from_secs(secs.clamp(5, 86_400))
+            });
 
         let worker_id = env::var("CORVUS_WORKER_ID")
             .unwrap_or_else(|_| format!("corvusd-{}", uuid::Uuid::now_v7()));
@@ -305,6 +317,7 @@ impl CorvusConfig {
             bootstrap_token_file,
             print_bootstrap_token,
             worker_interval: Duration::from_millis(worker_interval_ms),
+            mail_sync_interval,
             worker_id,
             cors_allowed_origins,
             mcp_transport,

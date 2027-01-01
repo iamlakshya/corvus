@@ -3,9 +3,11 @@
 //! `sweep_agent_mail_maintenance`, and `WebhookDispatcher` with graceful cancellation.
 //!
 //! Mail sync runs in its own loop because provider quotas can stretch an import over hours,
-//! which must not hold up scheduled sends, reminders, or webhooks.
+//! which must not hold up scheduled sends, reminders, or webhooks. Imports run without a break.
+//! After that, each account syncs on a wakeup (a push notification) or on a slower timer that
+//! catches anything a notification missed.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -13,7 +15,7 @@ use std::time::Duration;
 
 use api_http::{EventBroadcaster, WebhookDispatcher, WebhookDispatcherConfig};
 use chrono::Utc;
-use core_model::{AccountId, AccountStatus, CorvusError};
+use core_model::{AccountId, AccountStatus, CorvusError, ResourceDomain};
 use engine::{
     CorvusEngine, SyncSupervisor, check_due_reminders, process_due_scheduled_sends,
     sweep_agent_mail_maintenance, wake_due_snoozes,
@@ -22,8 +24,28 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
+/// Default time between scheduled syncs of an account that is up to date.
+pub const DEFAULT_MAIL_SYNC_INTERVAL: Duration = Duration::from_secs(60);
+
 /// Wait before retrying a rate-limited account when the provider names no delay.
 const DEFAULT_RATE_LIMIT_WAIT_SECS: u64 = 60;
+
+/// When an account may sync again.
+#[derive(Debug, Clone, Copy)]
+struct NextSync {
+    at: Instant,
+    /// Whether a wakeup may bring the sync forward. Not after a failure, or a wakeup that keeps
+    /// failing would retry on every tick.
+    wakeable: bool,
+}
+
+/// Result of giving each due account one sync turn.
+#[derive(Debug, Default)]
+struct SyncRound {
+    synced: usize,
+    /// At least one account has more to fetch right away.
+    more_to_fetch: bool,
+}
 
 /// Counters emitted by a single [`WorkerLoop::tick_once`] pass.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -52,8 +74,10 @@ pub struct WorkerLoop {
     broadcaster: Arc<EventBroadcaster>,
     worker_id: String,
     interval: Duration,
+    mail_sync_interval: Duration,
     last_webhook_event_seq: AtomicU64,
-    rate_limited_until: Mutex<HashMap<AccountId, Instant>>,
+    /// Accounts missing from the map are due now.
+    next_syncs: Mutex<HashMap<AccountId, NextSync>>,
 }
 
 impl WorkerLoop {
@@ -82,9 +106,17 @@ impl WorkerLoop {
             broadcaster,
             worker_id,
             interval,
+            mail_sync_interval: DEFAULT_MAIL_SYNC_INTERVAL,
             last_webhook_event_seq: AtomicU64::new(0),
-            rate_limited_until: Mutex::new(HashMap::new()),
+            next_syncs: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Sets the time between scheduled syncs of an account that is up to date.
+    #[must_use]
+    pub const fn with_mail_sync_interval(mut self, interval: Duration) -> Self {
+        self.mail_sync_interval = interval;
+        self
     }
 
     /// Replaces the [`WebhookDispatcher`] (e.g. with custom backoff or test HTTP client).
@@ -100,8 +132,9 @@ impl WorkerLoop {
         let mut report = WorkerTickReport::default();
         self.run_due_workflows(&mut report).await;
         report.accounts_synced = self
-            .sync_accounts(&self.supervisor, &CancellationToken::new())
-            .await;
+            .sync_due_accounts(&self.supervisor, &CancellationToken::new())
+            .await
+            .synced;
         self.run_maintenance_and_webhooks(&mut report).await;
         report
     }
@@ -131,64 +164,88 @@ impl WorkerLoop {
         }
     }
 
-    /// Runs one sync turn for each active account and returns how many synced. Stops early once
-    /// `cancel` fires.
-    async fn sync_accounts(
+    /// Runs one sync turn for each active account that is due. Stops early once `cancel` fires.
+    async fn sync_due_accounts(
         &self,
         supervisor: &SyncSupervisor,
         cancel: &CancellationToken,
-    ) -> usize {
-        let accounts = match self.engine.storage().accounts.list_accounts(None).await {
+    ) -> SyncRound {
+        let mut round = SyncRound::default();
+        let storage = self.engine.storage();
+        let accounts = match storage.accounts.list_accounts(None).await {
             Ok(accounts) => accounts,
             Err(err) => {
                 warn!(%err, "worker list_accounts failed");
-                return 0;
+                return round;
+            }
+        };
+        let woken: HashSet<AccountId> = match storage
+            .workflows
+            .list_pending_wakeups(ResourceDomain::Mail)
+            .await
+        {
+            Ok(ids) => ids.into_iter().collect(),
+            Err(err) => {
+                warn!(%err, "worker list_pending_wakeups failed");
+                HashSet::new()
             }
         };
 
-        let mut synced = 0;
         for acc in accounts {
             if cancel.is_cancelled() {
                 break;
             }
             if acc.status != AccountStatus::Active
                 || self.engine.drivers().mail_driver(acc.id).is_none()
-                || self.is_rate_limited(acc.id)
+                || !self.is_sync_due(acc.id, woken.contains(&acc.id))
             {
                 continue;
             }
             match supervisor.sync_mail_account(acc.id).await {
-                Ok(Some(_)) => synced += 1,
+                Ok(Some(outcome)) => {
+                    round.synced += 1;
+                    round.more_to_fetch |= outcome.has_more;
+                    let wait = if outcome.has_more {
+                        Duration::ZERO
+                    } else {
+                        self.mail_sync_interval
+                    };
+                    self.schedule_next_sync(acc.id, wait, true);
+                }
+                // Another sync holds the lease. The account stays due, so check again next tick.
                 Ok(None) => {}
                 Err(_) if cancel.is_cancelled() => break,
                 Err(err) => {
-                    if let CorvusError::RateLimited {
-                        retry_after_secs, ..
-                    } = &err
-                    {
-                        let wait = retry_after_secs.unwrap_or(DEFAULT_RATE_LIMIT_WAIT_SECS);
-                        self.pause_account(acc.id, Duration::from_secs(wait));
-                    }
+                    let wait = match &err {
+                        CorvusError::RateLimited {
+                            retry_after_secs, ..
+                        } => Duration::from_secs(
+                            retry_after_secs.unwrap_or(DEFAULT_RATE_LIMIT_WAIT_SECS),
+                        ),
+                        _ => self.mail_sync_interval,
+                    };
+                    self.schedule_next_sync(acc.id, wait, false);
                     warn!(account_id = %acc.id, %err, "worker sync_mail_account failed");
                 }
             }
         }
-        synced
+        round
     }
 
-    fn is_rate_limited(&self, account_id: AccountId) -> bool {
-        self.rate_limited_until
+    fn is_sync_due(&self, account_id: AccountId, woken: bool) -> bool {
+        self.next_syncs
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&account_id)
-            .is_some_and(|until| Instant::now() < *until)
+            .is_none_or(|next| Instant::now() >= next.at || (woken && next.wakeable))
     }
 
-    fn pause_account(&self, account_id: AccountId, wait: Duration) {
-        self.rate_limited_until
+    fn schedule_next_sync(&self, account_id: AccountId, wait: Duration, wakeable: bool) {
+        let at = Instant::now() + wait;
+        self.next_syncs
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(account_id, Instant::now() + wait);
+            .insert(account_id, NextSync { at, wakeable });
     }
 
     async fn run_maintenance_and_webhooks(&self, report: &mut WorkerTickReport) {
@@ -248,7 +305,12 @@ impl WorkerLoop {
         let supervisor = self.supervisor.clone().with_cancellation(cancel.clone());
         tokio::join!(
             repeat_until_cancelled(self.interval, &cancel, || async {
-                self.sync_accounts(&supervisor, &cancel).await;
+                while self
+                    .sync_due_accounts(&supervisor, &cancel)
+                    .await
+                    .more_to_fetch
+                    && !cancel.is_cancelled()
+                {}
             }),
             repeat_until_cancelled(self.interval, &cancel, || async {
                 let mut report = WorkerTickReport::default();

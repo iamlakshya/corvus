@@ -131,12 +131,15 @@ impl CorvusDaemon {
         });
 
         let worker_handle = if matches!(self.config.role, CorvusRole::All | CorvusRole::Worker) {
-            let worker = Arc::new(WorkerLoop::new(
-                self.engine.clone(),
-                Arc::clone(&self.broadcaster),
-                self.config.worker_id.clone(),
-                self.config.worker_interval,
-            ));
+            let worker = Arc::new(
+                WorkerLoop::new(
+                    self.engine.clone(),
+                    Arc::clone(&self.broadcaster),
+                    self.config.worker_id.clone(),
+                    self.config.worker_interval,
+                )
+                .with_mail_sync_interval(self.config.mail_sync_interval),
+            );
             let worker_cancel = cancel.clone();
             Some(tokio::spawn(async move {
                 worker.run_until_cancelled(worker_cancel).await;

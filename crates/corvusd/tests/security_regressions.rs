@@ -66,6 +66,7 @@ impl SecHarness {
             bootstrap_token_file: None,
             print_bootstrap_token: false,
             worker_interval: Duration::from_secs(60),
+            mail_sync_interval: Duration::from_secs(60),
             worker_id: "sec-worker".to_owned(),
             cors_allowed_origins: Vec::new(),
             mcp_transport: McpTransport::Http,

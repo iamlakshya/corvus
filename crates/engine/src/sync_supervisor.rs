@@ -37,6 +37,8 @@ pub struct SyncPassOutcome {
     pub processed_wakeup_seq: u64,
     pub pending_wakeup_seq: u64,
     pub cursor_reset: bool,
+    /// The provider had more to fetch when this run stopped, as in a long import.
+    pub has_more: bool,
 }
 
 /// Fenced multi-worker sync coordinator guaranteeing zero dropped mid-sync wakeups.
@@ -182,6 +184,7 @@ impl SyncSupervisor {
         let mut passes_executed = 0u32;
         let mut fenced_out = false;
         let mut cursor_reset = false;
+        let mut has_more = false;
         let mut final_checkpoint = self
             .storage
             .workflows
@@ -250,6 +253,7 @@ impl SyncSupervisor {
                     Err(err) => return Err(err),
                 };
                 passes_executed = passes_executed.saturating_add(1);
+                has_more = batch.has_more;
 
                 // Verify fencing token BEFORE persisting any checkpoint so a stalled
                 // worker whose lease expired can never overwrite a newer worker's cursor.
@@ -331,7 +335,7 @@ impl SyncSupervisor {
                 };
                 lease = renewed;
 
-                let needs_more = lease.has_pending_wakeup() || batch.has_more;
+                let needs_more = lease.has_pending_wakeup() || has_more;
                 if !needs_more || passes_executed >= self.max_passes_per_lease {
                     debug!(
                         %account_id,
@@ -377,6 +381,7 @@ impl SyncSupervisor {
             processed_wakeup_seq: lease.processed_wakeup_seq,
             pending_wakeup_seq: lease.pending_wakeup_seq,
             cursor_reset,
+            has_more,
         }))
     }
 

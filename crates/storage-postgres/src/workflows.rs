@@ -635,6 +635,10 @@ impl WorkflowAndLeaseStore for PostgresStorage {
             .await
     }
 
+    async fn list_pending_wakeups(&self, domain: ResourceDomain) -> StorageResult<Vec<AccountId>> {
+        workflows_leases::list_pending_wakeups(&self.pool, domain).await
+    }
+
     async fn enqueue_automation(&self, job: &ScheduledAutomation) -> StorageResult<()> {
         workflows_leases::enqueue_automation(&self.pool, job).await
     }

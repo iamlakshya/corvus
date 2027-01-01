@@ -1,6 +1,7 @@
 //! Outbound transmission, Undo-Send / Send-Later scheduling, JMAP `HOLDFOR`
 //! handling, `Sent` container filing, and post-dot `MaybeSent` crash recovery.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -14,6 +15,8 @@ use storage_core::{
     AutomationKind, AutomationState, LocatorKind, MessageListFilter, ScheduledAutomation,
     StorageBundle,
 };
+use tokio::time::{Instant, sleep, timeout_at};
+use tokio_util::sync::CancellationToken;
 use tracing::warn;
 use uuid::Uuid;
 
@@ -22,11 +25,19 @@ use crate::drivers::{DriverCtx, DriverError, MailDriver, RawMimePayload, SentCop
 use crate::guardrails::{GuardrailGate, VerifiedOutbound, sha256_hex};
 use crate::mail::ScopedMail;
 use crate::mail::compose::SendMailOutcome;
+use crate::sync_supervisor::SyncSupervisor;
 use crate::workflows::reminders::is_human_reply;
 use crate::workspace::CorvusEngine;
 
 /// Default lease TTL in seconds used when claiming due scheduled send automations.
 const SCHEDULED_SEND_LEASE_TTL_SECS: u64 = 120;
+
+/// Time allowed per batch for fetching new replies before reply-aware sends. Well under
+/// [`SCHEDULED_SEND_LEASE_TTL_SECS`], so claimed sends cannot expire while waiting.
+const REPLY_CHECK_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Wait before a reply check tries again while another worker is syncing the account.
+const REPLY_CHECK_RETRY: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Base exponential retry backoff for retryable scheduled send failures (30 seconds).
 const RETRY_BACKOFF_BASE_SECS: i64 = 30;
@@ -439,6 +450,8 @@ pub async fn process_due_scheduled_sends(
         .await?;
 
     let mut report = ScheduledSendReport::default();
+    let reply_check_deadline = Instant::now() + REPLY_CHECK_BUDGET;
+    let mut reply_checked = HashSet::new();
     for job in jobs {
         let Some(claim_token) = job.claim_token.clone() else {
             continue;
@@ -467,6 +480,9 @@ pub async fn process_due_scheduled_sends(
         if payload.cancel_if_replied
             && let Some(thread_id) = payload.thread_id
         {
+            if reply_checked.insert(job.account_id) {
+                fetch_new_replies(engine, worker_id, job.account_id, reply_check_deadline).await;
+            }
             let scheduled_at = payload.scheduled_at.unwrap_or(job.created_at);
             if let Some(reply_message_id) =
                 find_cancelling_human_reply(storage, job.account_id, thread_id, scheduled_at)
@@ -728,6 +744,48 @@ async fn restore_automation_to_pending(
     job.updated_at = now;
     storage.workflows.enqueue_automation(&job).await?;
     Ok(())
+}
+
+/// Syncs `account_id` so a reply that arrived since the last scheduled sync can cancel a send.
+///
+/// Falls back to the local copy when the provider is unreachable or slow, because a send must not
+/// wait on it indefinitely.
+async fn fetch_new_replies(
+    engine: &CorvusEngine,
+    worker_id: &str,
+    account_id: AccountId,
+    deadline: Instant,
+) {
+    let cancel = CancellationToken::new();
+    let supervisor = SyncSupervisor::new(
+        engine.storage().clone(),
+        Arc::clone(engine.drivers()),
+        Arc::clone(engine.runtime()),
+        format!("{worker_id}-reply-check"),
+    )
+    .with_cancellation(cancel.clone());
+
+    // Runs as a task so that, past the deadline, it still stops cleanly and releases its lease.
+    // Dropping it mid-sync would block the account until the lease expired.
+    let _stop_on_return = cancel.clone().drop_guard();
+    let sync = tokio::spawn(async move {
+        loop {
+            // `None` means another worker is syncing, perhaps from before the reply arrived.
+            let result = supervisor.sync_mail_account(account_id).await;
+            if !matches!(result, Ok(None)) || cancel.is_cancelled() {
+                return result;
+            }
+            sleep(REPLY_CHECK_RETRY).await;
+        }
+    });
+    match timeout_at(deadline, sync).await {
+        Ok(Ok(Ok(_))) => {}
+        Ok(Ok(Err(err))) => {
+            warn!(%account_id, %err, "reply check could not sync; using local copy");
+        }
+        Ok(Err(err)) => warn!(%account_id, %err, "reply check failed; using local copy"),
+        Err(_) => warn!(%account_id, "reply check timed out; using local copy"),
+    }
 }
 
 async fn find_cancelling_human_reply(

@@ -419,6 +419,10 @@ impl WorkflowAndLeaseStore for SqliteStorage {
         leases::ack_wakeup_seq(&self.pool, account_id, domain, lease_epoch, processed_seq).await
     }
 
+    async fn list_pending_wakeups(&self, domain: ResourceDomain) -> StorageResult<Vec<AccountId>> {
+        leases::list_pending_wakeups(&self.pool, domain).await
+    }
+
     async fn enqueue_automation(&self, job: &ScheduledAutomation) -> StorageResult<()> {
         leases::enqueue_automation(&self.pool, job).await
     }

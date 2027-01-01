@@ -303,6 +303,7 @@ async fn test_fenced_sync_leases_and_wakeups(bundle: &StorageBundle, account_id:
     );
     assert_eq!(lease1.lease_epoch, 1);
     assert!(!lease1.has_pending_wakeup());
+    assert!(!has_pending_wakeup(bundle, account_id).await);
 
     // Competing worker cannot steal active lease
     assert_eq!(
@@ -376,6 +377,7 @@ async fn test_fenced_sync_leases_and_wakeups(bundle: &StorageBundle, account_id:
     );
     assert_eq!(seq1, 1);
     assert_eq!(seq2, 2);
+    assert!(has_pending_wakeup(bundle, account_id).await);
 
     // Stale epoch ack rejected; active epoch ack accepted for seq1
     assert!(!must(
@@ -446,6 +448,27 @@ async fn test_fenced_sync_leases_and_wakeups(bundle: &StorageBundle, account_id:
     );
     assert_eq!(lease3.lease_epoch, 3);
     assert_eq!(lease3.pending_wakeup_seq, 2);
+
+    assert!(has_pending_wakeup(bundle, account_id).await);
+    assert!(must(
+        bundle
+            .workflows
+            .ack_wakeup_seq(account_id, ResourceDomain::Mail, lease3.lease_epoch, seq2)
+            .await,
+        "ack seq2"
+    ));
+    assert!(!has_pending_wakeup(bundle, account_id).await);
+}
+
+async fn has_pending_wakeup(bundle: &StorageBundle, account_id: AccountId) -> bool {
+    must(
+        bundle
+            .workflows
+            .list_pending_wakeups(ResourceDomain::Mail)
+            .await,
+        "list_pending_wakeups",
+    )
+    .contains(&account_id)
 }
 
 async fn test_scheduled_automations(bundle: &StorageBundle, account_id: AccountId) {

@@ -30,4 +30,4 @@ url = "2"
 uuid.workspace = true
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "time"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "test-util", "time"] }

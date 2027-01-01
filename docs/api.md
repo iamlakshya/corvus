@@ -135,7 +135,8 @@ curl -fsS -X POST "$CORVUS_URL/v1/accounts/$ACCOUNT_ID/messages/send" \
 
 # Scheduled sends (`send_at` or `undo_send_secs`) on send, reply, and draft-send routes
 # also accept `"cancel_if_replied": true` so `WorkerLoop` cancels dispatch automatically
-# if another reply arrives in the thread before `run_at`.
+# if another reply arrives in the thread before `run_at`. The worker syncs the account just
+# before sending to look for one, and uses its local copy if the provider cannot be reached.
 
 # If the caller uses SendMode::ApprovalQueue, the response returns:
 # {"status": "approval_required", "approval_id": "apr_..."}
@@ -170,8 +171,8 @@ Under default `RuntimeSsrf`, OAuth and Gmail endpoints are pinned to `https://` 
 | `POST /v1/providers/google/oauth/start` | `admin` | Generates an RFC 7636 PKCE `S256` consent URL (`access_type=offline`, `prompt=consent`, default scope `gmail.modify`) |
 | `POST /v1/accounts/{acc}/gmail/connect` | `admin` | Exchanges `auth_code` (or accepts `refresh_token`), verifies `users/me/profile`, seals binding into vault, sets L3 `grant_ceiling`, and optionally syncs the first page (the background worker imports the rest) |
 | `POST /v1/accounts/{acc}/sync` | `mail:read` | Runs one pass of a fenced delta sync (`SyncSupervisor::sync_mail_account`) and flushes outbox events; the background worker continues any remaining pages |
-| `POST /v1/accounts/{acc}/gmail/watch` | `admin` | Registers or renews a Gmail `users.watch` Google Cloud Pub/Sub channel |
-| `POST /v1/accounts/{acc}/gmail/pubsub` | `admin` or `webhooks:manage` | Accepts an authenticated Pub/Sub push envelope and triggers immediate incremental `history.list` sync |
+| `POST /v1/accounts/{acc}/gmail/watch` | `admin` | Registers or renews a Gmail `users.watch` Google Cloud Pub/Sub channel. Google ends it after 7 days, and Corvus does not renew it yet |
+| `POST /v1/accounts/{acc}/gmail/pubsub` | `admin` or `webhooks:manage` | Accepts a Pub/Sub push envelope and wakes the worker to sync the account. Needs a Corvus bearer token, so Pub/Sub cannot call it directly. HTTP push is deferred in favour of pull ([ADR 0004](adr/0004-gmail-change-notifications-by-pubsub-pull.md)) |
 | `DELETE /v1/accounts/{acc}/gmail/disconnect` | `admin` | Removes the sealed `GmailRest` binding, unregisters the live driver, and optionally revokes the refresh token at Google (`?revoke_remote=true`) |
 
 ---

@@ -291,6 +291,24 @@ pub(crate) async fn bump_wakeup_seq(
     i64_to_u64(seq, "sync_lease.pending_wakeup_seq")
 }
 
+pub(crate) async fn list_pending_wakeups(
+    pool: &PgPool,
+    domain: ResourceDomain,
+) -> StorageResult<Vec<AccountId>> {
+    let domain_str = enum_to_str(&domain, "sync_lease.domain")?;
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        r"
+        SELECT account_id FROM sync_leases
+        WHERE domain = $1 AND pending_wakeup_seq > processed_wakeup_seq
+        ",
+    )
+    .bind(&domain_str)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| map_sqlx_error(e, "sync_lease", domain_str))?;
+    Ok(ids.into_iter().map(AccountId::from_uuid).collect())
+}
+
 pub(crate) async fn ack_wakeup_seq(
     pool: &PgPool,
     account_id: AccountId,

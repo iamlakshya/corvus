@@ -208,6 +208,7 @@ impl TestHarness {
             bootstrap_token_file: None,
             print_bootstrap_token: false,
             worker_interval: std::time::Duration::from_secs(60),
+            mail_sync_interval: std::time::Duration::from_secs(60),
             worker_id: "test-worker".to_owned(),
             cors_allowed_origins: Vec::new(),
             mcp_transport: McpTransport::Http,

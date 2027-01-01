@@ -10,13 +10,14 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::{Duration, Utc};
 use core_model::{
-    AccountId, AuditId, Container, ContainerId, ContainerKind, Keyword, SearchQueryAst,
+    AccountId, AuditId, Container, ContainerId, ContainerKind, Keyword, Message, SearchQueryAst,
 };
 use engine::{
     BoxAsyncRead, ContainerCreateInput, ContainerUpdateInput, DraftUploadResult, DriverCtx,
     DriverError, DriverResult, MailDriver, MailDriverCapabilities, MessageMutation, RawMimePayload,
     SendResult, SyncBatch, VerifiedOutbound,
 };
+use storage_core::StorageBundle;
 
 #[derive(Debug, Clone)]
 pub struct RecordedSend {
@@ -37,6 +38,8 @@ struct DriverState {
     recorded_server_searches: Vec<SearchQueryAst>,
     next_send_error: Option<DriverError>,
     sync_calls: u32,
+    next_sync: Option<Result<(StorageBundle, Message), DriverError>>,
+    sync_hangs: bool,
 }
 
 #[derive(Clone)]
@@ -65,6 +68,24 @@ impl RecordingMailDriver {
 
     pub fn fail_next_send_with(&self, err: DriverError) {
         self.state.lock().unwrap().next_send_error = Some(err);
+    }
+
+    /// Stores `message` during the next sync, like new mail waiting at the provider.
+    pub fn deliver_on_next_sync(&self, storage: StorageBundle, message: Message) {
+        self.state.lock().unwrap().next_sync = Some(Ok((storage, message)));
+    }
+
+    pub fn fail_next_sync_with(&self, err: DriverError) {
+        self.state.lock().unwrap().next_sync = Some(Err(err));
+    }
+
+    /// Makes every sync hang until it is cancelled.
+    pub fn hang_syncs(&self) {
+        self.state.lock().unwrap().sync_hangs = true;
+    }
+
+    pub fn sync_calls(&self) -> u32 {
+        self.state.lock().unwrap().sync_calls
     }
 
     pub fn sent_sends(&self) -> Vec<RecordedSend> {
@@ -163,13 +184,26 @@ impl MailDriver for RecordingMailDriver {
 
     async fn sync_delta(
         &self,
-        _ctx: &DriverCtx,
+        ctx: &DriverCtx,
         _checkpoint: Option<&str>,
     ) -> DriverResult<SyncBatch> {
-        let mut st = self.state.lock().unwrap();
-        st.sync_calls += 1;
+        let (sync_calls, next_sync, hangs) = {
+            let mut st = self.state.lock().unwrap();
+            st.sync_calls += 1;
+            (st.sync_calls, st.next_sync.take(), st.sync_hangs)
+        };
+        if hangs {
+            ctx.cancel.cancelled().await;
+            return Err(DriverError::Transient {
+                detail: "sync cancelled".to_owned(),
+            });
+        }
+        if let Some(next_sync) = next_sync {
+            let (storage, message) = next_sync?;
+            storage.mail.upsert_message(&message).await.unwrap();
+        }
         Ok(SyncBatch {
-            next_checkpoint: Some(format!("cp-{}", st.sync_calls)),
+            next_checkpoint: Some(format!("cp-{sync_calls}")),
             has_more: false,
             upserted_count: 1,
             deleted_count: 0,

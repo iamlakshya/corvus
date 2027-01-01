@@ -215,6 +215,21 @@ pub(crate) async fn ack_wakeup_seq(
     Ok(res.rows_affected() > 0)
 }
 
+pub(crate) async fn list_pending_wakeups(
+    pool: &SqlitePool,
+    domain: ResourceDomain,
+) -> StorageResult<Vec<AccountId>> {
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT account_id FROM sync_leases
+         WHERE domain = ?1 AND pending_wakeup_seq > processed_wakeup_seq",
+    )
+    .bind(enum_tag(&domain)?)
+    .fetch_all(pool)
+    .await
+    .map_err(map_sqlx)?;
+    ids.iter().map(|id| parse_id(id)).collect()
+}
+
 pub(crate) async fn enqueue_automation(
     pool: &SqlitePool,
     job: &ScheduledAutomation,
