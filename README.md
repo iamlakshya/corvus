@@ -167,7 +167,7 @@ Unbound sessions make zero network calls and add ~49 tokens/turn of idle skill f
 
 ## What Works Today
 
-Corvus is **pre-alpha (`0.1.2`)**. Core gateway, Gmail, Agent Mail, and A2A features are wired end-to-end in `corvusd`, while additional mail and PIM protocols live in tested library crates.
+Corvus is **pre-alpha (`0.1.3`)**. Core gateway, Gmail, Agent Mail, and A2A features are wired end-to-end in `corvusd`, while additional mail and PIM protocols live in tested library crates.
 
 | Capability | Status in `corvusd` | Details |
 | :--- | :--- | :--- |
@@ -180,7 +180,7 @@ Corvus is **pre-alpha (`0.1.2`)**. Core gateway, Gmail, Agent Mail, and A2A feat
 | Calendar, Contacts, Files, Rules/Sieve, AI Translate, Snapshots | **Library crate** | Standalone workspace crates not yet mounted on `corvusd` HTTP routes |
 
 **Known pre-alpha limitations:**
-- Pre-alpha (`0.1.2`): APIs may still change before `1.0`. Crates.io packages are not published yet; install via [GitHub Releases](https://github.com/iamlakshya/corvus/releases), `ghcr.io/iamlakshya/corvus`, or source.
+- Pre-alpha (`0.1.3`): APIs may still change before `1.0`. Crates.io packages are not published yet; install via [GitHub Releases](https://github.com/iamlakshya/corvus/releases), `ghcr.io/iamlakshya/corvus`, or source.
 - Live instance policy updates (`PUT /v1/policy`) are held in memory and reset to `CORVUS_INITIAL_PRESET` on restart.
 
 ## Documentation
