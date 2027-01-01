@@ -4,6 +4,10 @@ All notable changes to Corvus are documented here. Format follows [Keep a Change
 
 ## [Unreleased]
 
+### Changed
+
+- **Accounts that are up to date sync every 30 seconds by default instead of every 60:** Set `CORVUS_MAIL_SYNC_INTERVAL_SECS` to change it.
+
 ## [0.1.2] - 2027-01-01
 
 ### Changed

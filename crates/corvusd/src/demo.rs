@@ -85,7 +85,7 @@ pub fn build_demo_config(
         bootstrap_token_file: None,
         print_bootstrap_token: false,
         worker_interval: StdDuration::from_secs(2),
-        mail_sync_interval: StdDuration::from_secs(60),
+        mail_sync_interval: crate::worker::DEFAULT_MAIL_SYNC_INTERVAL,
         worker_id: "corvusd-demo-worker".to_owned(),
         cors_allowed_origins: Vec::new(),
         mcp_transport: McpTransport::Http,

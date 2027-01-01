@@ -12,7 +12,7 @@ Until now `corvusd` asked Gmail for changes every 2 seconds per account, and a r
 ## Decision
 
 - **Pull is how Corvus will receive notifications.** The worker will hold an outgoing connection to a Pub/Sub subscription, record a wakeup for the account (`SyncSupervisor::notify_wakeup`), and renew `users.watch` daily, because Google ends a watch after 7 days.
-- **A scheduled sync stays as the safety net**, because Google may delay or drop notifications. It runs every `CORVUS_MAIL_SYNC_INTERVAL_SECS` (60 seconds today). Once pull works, 15 minutes is enough for accounts that receive notifications.
+- **A scheduled sync stays as the safety net**, because Google may delay or drop notifications. It runs every `CORVUS_MAIL_SYNC_INTERVAL_SECS` (30 seconds today). Once pull works, 15 minutes is enough for accounts that receive notifications.
 - **HTTP push is deferred**, not removed. `POST /v1/accounts/{acc}/gmail/pubsub` accepts a push envelope and wakes the sync, but only with a Corvus bearer token.
 
 ## Considered Options

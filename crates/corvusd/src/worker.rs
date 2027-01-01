@@ -25,7 +25,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 /// Default time between scheduled syncs of an account that is up to date.
-pub const DEFAULT_MAIL_SYNC_INTERVAL: Duration = Duration::from_secs(60);
+pub const DEFAULT_MAIL_SYNC_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Wait before retrying a rate-limited account when the provider names no delay.
 const DEFAULT_RATE_LIMIT_WAIT_SECS: u64 = 60;
