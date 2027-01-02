@@ -11,6 +11,13 @@ use crate::guardrails::policy_denied_error;
 use crate::mail::undo::{UndoPayload, execute_undo_payload};
 use crate::workspace::{CorvusEngine, filter_visible_page};
 
+/// Result of [`ScopedAudit::undo_many`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BulkUndoReceipt {
+    pub undone: Vec<AuditEntry>,
+    pub failed: Vec<(AuditId, CorvusError)>,
+}
+
 /// Workspace-scoped handle for querying the audit log and executing 7-day reversible undo.
 #[derive(Clone)]
 pub struct ScopedAudit {
@@ -197,6 +204,25 @@ impl ScopedAudit {
         .await?;
 
         Ok(entry)
+    }
+
+    /// Undoes several entries, newest first, so that changes to the same message unwind in order.
+    /// Fails only if nothing could be undone.
+    pub async fn undo_many(&self, ids: &[AuditId]) -> Result<BulkUndoReceipt, CorvusError> {
+        let mut ids = ids.to_vec();
+        ids.sort_unstable_by(|a, b| b.cmp(a));
+        ids.dedup();
+        let mut receipt = BulkUndoReceipt::default();
+        for id in ids {
+            match self.undo_audit(id).await {
+                Ok(entry) => receipt.undone.push(entry),
+                Err(err) => receipt.failed.push((id, err)),
+            }
+        }
+        match receipt.failed.first() {
+            Some((_, err)) if receipt.undone.is_empty() => Err(err.clone()),
+            _ => Ok(receipt),
+        }
     }
 
     fn is_audit_visible_with_eff(&self, entry: &AuditEntry, eff: PermissionSet) -> bool {

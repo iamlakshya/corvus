@@ -69,6 +69,7 @@ impl From<BackendCapabilities> for BackendCapabilitiesDto {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct AccountCapabilityDto {
     pub account_id: String,
+    /// What this token may do with the account. Hide the buttons for anything missing here.
     pub capabilities: Vec<String>,
     pub send_mode: String,
     pub has_mail_driver: bool,
@@ -120,12 +121,15 @@ pub struct UpdatePolicyRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct AccountDto {
     pub id: String,
+    /// Also the sender name of its mail.
     pub display_name: String,
     pub primary_email: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_hint: Option<String>,
+    /// `active` or `disabled`. For an expired login, see `GET /v1/accounts/{acc}/sync`.
     pub status: String,
     pub policy: PolicyLayerDto,
+    /// What the login at the mail provider allows at most.
     pub grant_ceiling: Vec<String>,
     pub profile_ids: Vec<String>,
     pub created_at: DateTime<Utc>,
@@ -387,6 +391,12 @@ impl std::fmt::Debug for CreatePrincipalResponse {
             .field("bearer_token", &"[REDACTED]")
             .finish()
     }
+}
+
+/// Request payload for `PATCH /v1/accounts/{id}`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct UpdateAccountRequest {
+    pub display_name: String,
 }
 
 fn default_actor_kind() -> String {

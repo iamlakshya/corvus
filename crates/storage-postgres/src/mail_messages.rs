@@ -7,11 +7,11 @@ use core_model::{
 };
 use sqlx::postgres::PgRow;
 use sqlx::{PgPool, Postgres, QueryBuilder};
-use storage_core::{MessageListFilter, StorageResult};
+use storage_core::{ContainerCounts, MessageListFilter, StorageResult};
 use uuid::Uuid;
 
 use crate::{
-    RowReader, decode_time_cursor, encode_time_cursor, map_sqlx_error, paginate_rows,
+    RowReader, decode_time_cursor, encode_time_cursor, i64_to_u64, map_sqlx_error, paginate_rows,
     to_json_value, u32_to_i32, u64_to_i64,
 };
 
@@ -194,6 +194,46 @@ pub(crate) async fn get_message(pool: &PgPool, id: MessageId) -> StorageResult<O
     row.as_ref().map(row_to_message).transpose()
 }
 
+pub(crate) async fn count_messages(pool: &PgPool, account_id: AccountId) -> StorageResult<u64> {
+    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE account_id = $1")
+        .bind(account_id.as_uuid())
+        .fetch_one(pool)
+        .await
+        .map_err(|e| map_sqlx_error(e, "message", "count"))?;
+    i64_to_u64(total, "messages.count")
+}
+
+pub(crate) async fn count_container_messages(
+    pool: &PgPool,
+    account_id: AccountId,
+) -> StorageResult<Vec<ContainerCounts>> {
+    let rows = sqlx::query(
+        r"
+        SELECT cid AS container_id,
+               COUNT(*) AS total,
+               COUNT(*) FILTER (WHERE NOT ('$seen' = ANY(m.keywords))) AS unread
+        FROM messages m, unnest(m.container_ids) AS cid
+        WHERE m.account_id = $1
+        GROUP BY cid
+        ORDER BY cid
+        ",
+    )
+    .bind(account_id.as_uuid())
+    .fetch_all(pool)
+    .await
+    .map_err(|e| map_sqlx_error(e, "message", "count_by_container"))?;
+    rows.iter()
+        .map(|row| {
+            let r = RowReader::new(row, "container_counts");
+            Ok(ContainerCounts {
+                container_id: r.id("container_id", ContainerId::from_uuid)?,
+                total: r.u64_col("total")?,
+                unread: r.u64_col("unread")?,
+            })
+        })
+        .collect()
+}
+
 pub(crate) async fn list_messages(
     pool: &PgPool,
     filter: &MessageListFilter,
@@ -218,10 +258,14 @@ pub(crate) async fn list_messages(
             .push_bind(acc_uuids)
             .push(")");
     }
-    if let Some(cid) = filter.container_id {
-        qb.push(" AND ")
-            .push_bind(cid.as_uuid())
-            .push(" = ANY(m.container_ids)");
+    if !filter.container_ids.is_empty() {
+        let container_uuids: Vec<Uuid> = filter
+            .container_ids
+            .iter()
+            .map(ContainerId::as_uuid)
+            .collect();
+        qb.push(" AND m.container_ids && ")
+            .push_bind(container_uuids);
     }
     if let Some(tid) = filter.thread_id {
         qb.push(" AND m.thread_id = ").push_bind(tid.as_uuid());

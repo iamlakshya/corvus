@@ -192,6 +192,7 @@ Choose your path:
 | Walk through Agent Mail + Gmail + approval-queued AI setup end to end | [Getting Started](docs/getting-started.md) |
 | Set up Antigravity, Claude Code, Codex CLI, `#channels`, or A2A v1.0 | [Agent Mail Guide](docs/agent-mail.md) |
 | Understand presets, 4-layer permissions, scopes, & `approval_queue` | [Permissions & Guardrails](docs/permissions.md) |
+| Build a mail app or UI on top of Corvus | [Build a Mail App](docs/mail-client.md) |
 | Look up HTTP routes, webhooks, SSE/WS frames, or `mailctl` commands | [HTTP API & CLI Reference](docs/api.md) |
 | Configure environment variables for `corvusd`, `mailctl`, or Compose | [Configuration Reference](docs/configuration.md) |
 | Deploy with Docker Compose, PostgreSQL 17, systemd, Caddy TLS, & backups | [Deployment & Operations](docs/deployment.md) |

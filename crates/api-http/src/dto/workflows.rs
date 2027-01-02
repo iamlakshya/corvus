@@ -17,6 +17,7 @@ use crate::problem::{ApiError, policy_layer_name};
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct SnoozeThreadRequest {
     pub snooze_until: DateTime<Utc>,
+    /// Brings the thread back early when someone answers (default `true`).
     #[serde(default = "default_true")]
     pub unsnooze_on_reply: bool,
 }
@@ -33,6 +34,7 @@ pub struct SnoozeDto {
     pub thread_id: String,
     pub snooze_until: DateTime<Utc>,
     pub unsnooze_on_reply: bool,
+    /// `active`, `unsnoozed_due`, `unsnoozed_reply`, or `unsnoozed_manual`.
     pub state: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -73,6 +75,7 @@ pub struct ReplyReminderDto {
     pub message_id: String,
     pub thread_id: String,
     pub remind_at: DateTime<Utc>,
+    /// `armed`, `replied`, `triggered`, or `cancelled`.
     pub state: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -108,6 +111,7 @@ pub struct BlockSenderRequest {
 /// Response returned when blocking a sender (includes 7-day undoable `audit_id`).
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct BlockSenderResponse {
+    /// Undoes the block with `POST /v1/audit/{id}/undo`, for 7 days.
     pub audit_id: String,
     pub address: String,
 }
@@ -166,6 +170,7 @@ impl From<ApprovalRequest> for ApprovalDto {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct ApprovalPageDto {
     pub items: Vec<ApprovalDto>,
+    /// Pass as `cursor` to get the next page. Absent on the last page.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -250,6 +255,7 @@ impl From<AuditEntry> for AuditEntryDto {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct AuditPageDto {
     pub items: Vec<AuditEntryDto>,
+    /// Pass as `cursor` to get the next page. Absent on the last page.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

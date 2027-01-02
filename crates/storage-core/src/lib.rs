@@ -36,7 +36,8 @@ pub use cas_vault::{
 pub use contacts::ContactsStore;
 pub use files::FilesStore;
 pub use mail::{
-    DEFAULT_PAGE_LIMIT, LocatorKind, LocatorRecord, MailStore, MessageListFilter, ThreadListFilter,
+    ContainerCounts, DEFAULT_PAGE_LIMIT, LocatorKind, LocatorRecord, MailStore, MessageListFilter,
+    ThreadListFilter,
 };
 pub use outbox::{
     EventOutboxStore, NewOutboxEvent, OutboxEvent, WebhookDelivery, WebhookDeliveryOutcome,

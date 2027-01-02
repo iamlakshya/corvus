@@ -34,6 +34,9 @@ pub struct DraftInput {
 /// Partial update patch for an existing [`Draft`].
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DraftPatch {
+    /// Refuses the change unless the draft still has this version, so that an edit made somewhere
+    /// else in the meantime is not lost.
+    pub expected_version: Option<u64>,
     pub from: Option<Option<EmailAddress>>,
     pub to: Option<Vec<EmailAddress>>,
     pub cc: Option<Vec<EmailAddress>>,
@@ -80,11 +83,9 @@ impl ScopedMail {
             in_reply_to_message_id: input.in_reply_to_message_id,
             owner_principal: Some(self.principal.id),
             version: 1,
-            from: input.from.or_else(|| {
-                Some(EmailAddress::with_name(
-                    self.account.display_name.clone(),
-                    self.account.primary_email.clone(),
-                ))
+            from: Some(match input.from {
+                Some(from) => from,
+                None => self.default_sender().await?,
             }),
             to: input.to,
             cc: input.cc,
@@ -107,6 +108,7 @@ impl ScopedMail {
             None,
         )
         .await?;
+        self.emit_draft_event("draft.created", draft.id).await?;
         Ok(draft)
     }
 
@@ -188,6 +190,17 @@ impl ScopedMail {
     ) -> Result<Draft, CorvusError> {
         let mail_store = &self.engine.storage().mail;
         let (mut draft, required) = self.writable_draft(draft_id, "mail.drafts.update").await?;
+        if let Some(expected) = patch.expected_version
+            && expected != draft.version
+        {
+            return Err(CorvusError::Conflict {
+                code: "draft.version_conflict".to_owned(),
+                detail: format!(
+                    "draft '{draft_id}' is at version {}, not {expected}; reload it first",
+                    draft.version
+                ),
+            });
+        }
 
         // Always fence on `compare_and_swap_draft_owner` (both for cross-principal handoff
         // and as a self-CAS guard against concurrent takeover by another principal).
@@ -240,6 +253,7 @@ impl ScopedMail {
             None,
         )
         .await?;
+        self.emit_draft_event("draft.updated", draft.id).await?;
         Ok(draft)
     }
 
@@ -254,7 +268,22 @@ impl ScopedMail {
             None,
         )
         .await?;
+        self.emit_draft_event("draft.deleted", draft_id).await?;
         Ok(deleted)
+    }
+
+    async fn emit_draft_event(
+        &self,
+        event_type: &str,
+        draft_id: DraftId,
+    ) -> Result<(), CorvusError> {
+        self.emit_event(
+            event_type,
+            "draft",
+            &draft_id.to_string(),
+            serde_json::json!({ "draft_id": draft_id }),
+        )
+        .await
     }
 
     pub(crate) fn draft_write_permission(&self, draft: &Draft) -> PermissionSet {
@@ -356,12 +385,10 @@ impl ScopedMail {
             .await?
             .map(|l| l.remote_id);
 
-        let from = draft.from.clone().unwrap_or_else(|| {
-            EmailAddress::with_name(
-                self.account.display_name.clone(),
-                self.account.primary_email.clone(),
-            )
-        });
+        let from = match &draft.from {
+            Some(from) => from.clone(),
+            None => self.default_sender().await?,
+        };
         let safe_from = mime_context::sanitize_header_value(&from.address);
         let safe_subject = mime_context::sanitize_header_value(&draft.subject);
         let raw_draft = format!(

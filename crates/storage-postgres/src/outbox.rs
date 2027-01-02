@@ -218,6 +218,14 @@ impl EventOutboxStore for PostgresStorage {
         min_seq.map(|v| i64_to_u64(v, "events.seq")).transpose()
     }
 
+    async fn latest_seq(&self) -> StorageResult<u64> {
+        let max_seq: Option<i64> = sqlx::query_scalar("SELECT MAX(seq) FROM events")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| map_sqlx_error(e, "outbox_event", "latest_seq"))?;
+        max_seq.map_or(Ok(0), |v| i64_to_u64(v, "events.seq"))
+    }
+
     async fn upsert_webhook(&self, webhook: &WebhookSubscription) -> StorageResult<()> {
         let acc_uuids: Vec<Uuid> = webhook.account_ids.iter().map(AccountId::as_uuid).collect();
         let mode = enum_to_str(&webhook.payload_mode, "webhook.payload_mode")?;

@@ -4,12 +4,12 @@ use axum::Json;
 use axum::extract::Path;
 use axum::http::StatusCode;
 use core_model::{AccountId, ContainerId, LabelId};
-use engine::ContainerCreateInput;
+use engine::{ContainerCreateInput, ContainerUpdateInput};
 
 use crate::auth::AuthContext;
 use crate::dto::{
     ContainerDto, CreateContainerRequest, CreateLabelRequest, DeleteResponse, LabelDto,
-    parse_container_role,
+    UpdateContainerRequest, UpdateLabelRequest, parse_container_role,
 };
 use crate::problem::{ApiError, parse_id, parse_optional_id};
 
@@ -71,6 +71,76 @@ pub async fn create_container(
     Ok((StatusCode::CREATED, Json(ContainerDto::from(created))))
 }
 
+/// Renames, recolors, hides, or changes the role of a container. Fields left out stay as they are.
+#[utoipa::path(
+    patch,
+    path = "/v1/accounts/{acc}/containers/{id}",
+    tag = "Containers & Labels",
+    params(
+        ("acc" = String, Path, description = "Account ID (acc_...)"),
+        ("id" = String, Path, description = "Container ID (mbx_...)")
+    ),
+    request_body = UpdateContainerRequest,
+    responses(
+        (status = 200, description = "Container updated", body = ContainerDto),
+        (status = 403, description = "Missing mail:containers:write capability", body = crate::problem::ProblemDetails),
+        (status = 404, description = "Container not found", body = crate::problem::ProblemDetails),
+        (status = 422, description = "Validation failed", body = crate::problem::ProblemDetails)
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn update_container(
+    auth: AuthContext,
+    Path((acc, id)): Path<(String, String)>,
+    Json(req): Json<UpdateContainerRequest>,
+) -> Result<Json<ContainerDto>, ApiError> {
+    let acc_id: AccountId = parse_id(&acc)?;
+    let container_id: ContainerId = parse_id(&id)?;
+    let role = req.role.as_deref().map(parse_container_role).transpose()?;
+    let mail = auth.workspace.mail(acc_id).await?;
+    let container = mail
+        .update_container(
+            container_id,
+            ContainerUpdateInput {
+                name: req.name,
+                role_override: role.map(Some),
+                visible: req.visible,
+                oldest_first: req.oldest_first,
+                color: req.color.map(Some),
+                ..ContainerUpdateInput::default()
+            },
+        )
+        .await?;
+    Ok(Json(container.into()))
+}
+
+/// Deletes a container. Its messages are kept, but leave it.
+#[utoipa::path(
+    delete,
+    path = "/v1/accounts/{acc}/containers/{id}",
+    tag = "Containers & Labels",
+    params(
+        ("acc" = String, Path, description = "Account ID (acc_...)"),
+        ("id" = String, Path, description = "Container ID (mbx_...)")
+    ),
+    responses(
+        (status = 200, description = "Container deleted", body = DeleteResponse),
+        (status = 403, description = "Missing mail:containers:write capability", body = crate::problem::ProblemDetails),
+        (status = 404, description = "Container not found", body = crate::problem::ProblemDetails)
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn delete_container(
+    auth: AuthContext,
+    Path((acc, id)): Path<(String, String)>,
+) -> Result<Json<DeleteResponse>, ApiError> {
+    let acc_id: AccountId = parse_id(&acc)?;
+    let container_id: ContainerId = parse_id(&id)?;
+    let mail = auth.workspace.mail(acc_id).await?;
+    let deleted = mail.delete_container(container_id).await?;
+    Ok(Json(DeleteResponse { deleted, id }))
+}
+
 /// Lists labels for `acc` visible to the caller.
 #[utoipa::path(
     get,
@@ -116,6 +186,36 @@ pub async fn create_label(
     let mail = auth.workspace.mail(acc_id).await?;
     let label = mail.create_label(req.name, req.color, container_id).await?;
     Ok((StatusCode::CREATED, Json(LabelDto::from(label))))
+}
+
+/// Renames or recolors a label. Fields left out stay as they are.
+#[utoipa::path(
+    patch,
+    path = "/v1/accounts/{acc}/labels/{id}",
+    tag = "Containers & Labels",
+    params(
+        ("acc" = String, Path, description = "Account ID (acc_...)"),
+        ("id" = String, Path, description = "Label ID (lbl_...)")
+    ),
+    request_body = UpdateLabelRequest,
+    responses(
+        (status = 200, description = "Label updated", body = LabelDto),
+        (status = 403, description = "Missing mail:label capability", body = crate::problem::ProblemDetails),
+        (status = 404, description = "Label not found", body = crate::problem::ProblemDetails),
+        (status = 422, description = "Validation failed", body = crate::problem::ProblemDetails)
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn update_label(
+    auth: AuthContext,
+    Path((acc, id)): Path<(String, String)>,
+    Json(req): Json<UpdateLabelRequest>,
+) -> Result<Json<LabelDto>, ApiError> {
+    let acc_id: AccountId = parse_id(&acc)?;
+    let label_id: LabelId = parse_id(&id)?;
+    let mail = auth.workspace.mail(acc_id).await?;
+    let label = mail.update_label(label_id, req.name, req.color).await?;
+    Ok(Json(label.into()))
 }
 
 /// Deletes a user label from `acc`.

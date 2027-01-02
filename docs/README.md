@@ -8,6 +8,7 @@
 | Connect Antigravity, Claude Code, Codex CLI, or external A2A agents | [Agent Mail Guide](agent-mail.md) |
 | Configure least-privilege presets, scopes, and `approval_queue` sending | [Permissions & Guardrails](permissions.md) |
 | Deploy on Docker Compose or a Linux VPS with TLS and backups | [Deployment & Operations](deployment.md) |
+| Build a mail app or UI on the HTTP API | [Build a Mail App](mail-client.md) |
 | Look up REST endpoints, webhooks, SSE/WS, `mailctl` flags, or env vars | [HTTP API & CLI Reference](api.md) · [Configuration Reference](configuration.md) |
 | Audit security boundaries or embed Corvus crates in Rust | [Security Architecture](security.md) · [Architecture](architecture.md) |
 
@@ -25,6 +26,7 @@
 
 | Document | Covers |
 | :--- | :--- |
+| [Build a Mail App](mail-client.md) | The HTTP API screen by screen: start-up, sidebar, shared inbox, conversations, bulk actions with undo, search, drafts and undo-send, snoozes, live updates, and sync state |
 | [Agent Mail](agent-mail.md) | Isolated `agent_mail_only` principals, Zero-MCP plugins (AGY, Claude Code, Codex CLI), lifecycle hooks, `agent-reconcile`, handoff & `#channel` recipes, Google A2A v1.0, and optional legacy MCP fallback |
 | [Deployment & Operations](deployment.md) | Docker Compose (SQLite & PostgreSQL 17), Linux VPS (`systemd` + Caddy/nginx TLS with SSE/WS), data layout, backup & restore (`vault.key` order), upgrades, and multi-process scaling |
 

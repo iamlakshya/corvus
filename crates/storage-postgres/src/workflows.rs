@@ -11,8 +11,8 @@ use core_model::{
 };
 use sqlx::postgres::PgRow;
 use storage_core::{
-    ScheduledAutomation, ServerRuleMirror, StorageError, StorageResult, SyncCheckpoint, SyncLease,
-    WorkflowAndLeaseStore,
+    AutomationState, ScheduledAutomation, ServerRuleMirror, StorageError, StorageResult,
+    SyncCheckpoint, SyncLease, WorkflowAndLeaseStore,
 };
 use uuid::Uuid;
 
@@ -645,6 +645,14 @@ impl WorkflowAndLeaseStore for PostgresStorage {
 
     async fn get_automation(&self, id: &str) -> StorageResult<Option<ScheduledAutomation>> {
         workflows_leases::get_automation(&self.pool, id).await
+    }
+
+    async fn list_automations(
+        &self,
+        account_id: AccountId,
+        states: &[AutomationState],
+    ) -> StorageResult<Vec<ScheduledAutomation>> {
+        workflows_leases::list_automations(&self.pool, account_id, states).await
     }
 
     async fn claim_due_automations(

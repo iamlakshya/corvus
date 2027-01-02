@@ -265,7 +265,9 @@ pub fn evaluate_outbound_guardrails(
         });
     }
 
-    if let Some(safety) = &input.reply_target_safety
+    // The loop check is for automatic senders. A person may answer a mailing list.
+    if input.actor_kind != ActorKind::Human
+        && let Some(safety) = &input.reply_target_safety
         && !safety.allowed
         && !(config.allow_auto_reply_override && input.override_auto_reply_block)
     {
@@ -489,7 +491,12 @@ mod tests {
             recommended_reply_target: None,
         });
         input.override_auto_reply_block = true;
+        assert!(
+            evaluate_outbound_guardrails(&cfg, &input).is_ok(),
+            "a person may answer a mailing list"
+        );
 
+        input.actor_kind = ActorKind::AiAgent;
         let err = evaluate_outbound_guardrails(&cfg, &input).unwrap_err();
         assert!(matches!(err, GuardrailViolation::AutoReplyBlocked { .. }));
         let problem = CorvusError::from(err).to_problem_detail();

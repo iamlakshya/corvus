@@ -416,6 +416,19 @@ pub struct Message {
     pub signals: MessageSignals,
 }
 
+impl Message {
+    /// Returns `true` if `address` alone wrote this message.
+    #[must_use]
+    pub fn is_from(&self, address: &str) -> bool {
+        let address = address.trim();
+        !self.from.is_empty()
+            && self
+                .from
+                .iter()
+                .all(|sender| sender.address.trim().eq_ignore_ascii_case(address))
+    }
+}
+
 /// Mutable message-in-progress with stable [`DraftId`] and CAS principal ownership.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Draft {

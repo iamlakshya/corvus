@@ -2,25 +2,25 @@
 //! Blocked Senders) and workspace-scoped headless `ScopedApprovals`.
 
 pub mod approvals;
+pub mod incoming;
 pub mod reminders;
 pub mod snooze;
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
 
 use chrono::{Duration, Utc};
 use core_model::{
-    AuditId, ConnectedAccount, ContainerId, CorvusError, EffectivePermissions, Keyword, Message,
-    MessageId, PermissionSet, Principal, StandardContainerRole,
+    AuditId, ConnectedAccount, ContainerId, CorvusError, EffectivePermissions, Message, MessageId,
+    PermissionSet, Principal,
 };
-use storage_core::{AuditUndoOp, LocatorKind};
+use storage_core::AuditUndoOp;
 
 use crate::audit::{AuditRecord, append_audit, emit_outbox_event, require_capability};
-use crate::drivers::{DriverCtx, MessageMutation};
-use crate::mail::undo::{UNDO_TTL_DAYS, UndoPayload, resolve_remote_container_ids};
+use crate::mail::undo::{UNDO_TTL_DAYS, UndoPayload};
 use crate::workspace::CorvusEngine;
 
 pub use approvals::{ApprovedSendOutcome, ScopedApprovals};
+pub use incoming::{IncomingMailReport, handle_incoming_message};
 pub use reminders::{check_due_reminders, disarm_on_human_reply, is_human_reply};
 pub use snooze::{auto_unsnooze_on_incoming_reply, wake_due_snoozes};
 
@@ -133,16 +133,7 @@ impl ScopedWorkflows {
         .await?;
 
         let normalized = address.trim().to_ascii_lowercase();
-        let valid_email = normalized.split_once('@').is_some_and(|(local, domain)| {
-            !local.is_empty()
-                && !domain.is_empty()
-                && !domain.contains('@')
-                && !local
-                    .chars()
-                    .chain(domain.chars())
-                    .any(|c| c.is_whitespace() || c.is_ascii_control())
-        });
-        if !valid_email {
+        if !is_plain_address(&normalized) {
             return Err(CorvusError::Validation {
                 code: "blocked_sender.invalid_address".to_owned(),
                 detail: format!("invalid sender address '{address}'"),
@@ -244,110 +235,23 @@ impl ScopedWorkflows {
         )
         .await?;
 
-        let mut msg = self.load_visible_message(message_id).await?;
-
-        let blocked = self
-            .engine
-            .storage()
-            .mail
-            .list_blocked_senders(self.account.id)
-            .await?;
-        let is_blocked = msg.from.iter().any(|sender| {
-            let lower = sender.address.trim().to_ascii_lowercase();
-            blocked.iter().any(|b| b.eq_ignore_ascii_case(&lower))
-        });
-
-        if !is_blocked {
+        let message = self.load_visible_message(message_id).await?;
+        if !incoming::is_sender_blocked(&self.engine, &message).await? {
             return Ok(false);
         }
-
-        let containers = self
-            .engine
-            .storage()
-            .mail
-            .list_containers(self.account.id)
-            .await?;
-        let sink_id = containers
-            .iter()
-            .find(|c| c.effective_role() == Some(StandardContainerRole::Trash))
-            .or_else(|| {
-                containers
-                    .iter()
-                    .find(|c| c.effective_role() == Some(StandardContainerRole::Junk))
-            })
-            .map(|c| c.id);
-        let virtual_ids: BTreeSet<ContainerId> = containers
-            .iter()
-            .filter(|c| c.is_virtual())
-            .map(|c| c.id)
-            .collect();
-
-        let removed_cids: Vec<ContainerId> = msg
-            .container_ids
-            .iter()
-            .copied()
-            .filter(|cid| !virtual_ids.contains(cid) && Some(*cid) != sink_id)
-            .collect();
-        let added_cids: Vec<ContainerId> = sink_id
-            .into_iter()
-            .filter(|cid| !msg.container_ids.contains(cid))
-            .collect();
-        let add_keywords = if msg.keywords.contains(&Keyword::Seen) {
-            Vec::new()
-        } else {
-            vec![Keyword::Seen]
-        };
-
-        let storage = self.engine.storage();
-        if let Some(driver) = self.engine.drivers().mail_driver(self.account.id)
-            && let Some(loc) = storage
-                .mail
-                .get_locator_by_entity(
-                    self.account.id,
-                    LocatorKind::Message,
-                    &message_id.to_string(),
-                )
-                .await?
-        {
-            let ctx = DriverCtx::new(self.account.id, Arc::clone(self.engine.runtime()));
-            let mutation = MessageMutation {
-                add_remote_containers: resolve_remote_container_ids(
-                    storage,
-                    self.account.id,
-                    &added_cids,
-                )
-                .await?,
-                remove_remote_containers: resolve_remote_container_ids(
-                    storage,
-                    self.account.id,
-                    &removed_cids,
-                )
-                .await?,
-                add_keywords,
-                remove_keywords: Vec::new(),
-            };
-            driver
-                .mutate_message(&ctx, &loc.remote_id, &mutation)
-                .await?;
-        }
-
-        msg.container_ids.retain(|cid| virtual_ids.contains(cid));
-        if let Some(sink) = sink_id {
-            msg.container_ids.push(sink);
-        }
-        if !msg.keywords.contains(&Keyword::Seen) {
-            msg.keywords.push(Keyword::Seen);
-        }
-        msg.version = msg.version.saturating_add(1);
-        storage.mail.upsert_message(&msg).await?;
-
-        self.emit_event(
-            "message.turned_away_blocked_sender",
-            "message",
-            &message_id.to_string(),
-            serde_json::json!({ "message_id": message_id }),
-        )
-        .await?;
+        incoming::turn_away(&self.engine, message).await?;
         Ok(true)
     }
+}
+
+/// Returns `true` for a bare `local@domain` address, without a name or angle brackets.
+pub(crate) fn is_plain_address(address: &str) -> bool {
+    address.split_once('@').is_some_and(|(local, domain)| {
+        !local.is_empty()
+            && !domain.is_empty()
+            && !domain.contains('@')
+            && !address
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_ascii_control())
+    })
 }

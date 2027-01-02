@@ -70,6 +70,10 @@ pub enum CorvusError {
     #[error(transparent)]
     RuleInvalid(#[from] RuleCanonicalizeError),
 
+    /// The mail provider no longer accepts an account's login.
+    #[error("login expired: {detail}")]
+    ReauthorizationRequired { detail: String },
+
     #[error("bad gateway ({code}): {detail}")]
     BadGateway {
         code: String,
@@ -175,6 +179,15 @@ impl CorvusError {
                     "Ensure the rule contains at most one terminal move/disposition action."
                         .to_owned(),
                 ),
+            },
+            Self::ReauthorizationRequired { detail } => ProblemDetailSpec {
+                status: 409,
+                code: "account.reauthorization_required".to_owned(),
+                title: "Account Login Expired".to_owned(),
+                detail: detail.clone(),
+                violated_layer: None,
+                required_capability: None,
+                remediation: Some("Connect the account to its mail provider again.".to_owned()),
             },
             Self::BadGateway { code, detail, .. } => ProblemDetailSpec {
                 status: 502,

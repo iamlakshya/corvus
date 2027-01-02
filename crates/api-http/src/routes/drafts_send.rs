@@ -53,6 +53,7 @@ pub async fn list_drafts(
 )]
 pub async fn create_draft(
     auth: AuthContext,
+    State(state): State<AppState>,
     Path(acc): Path<String>,
     Json(req): Json<CreateDraftRequest>,
 ) -> Result<(StatusCode, Json<DraftDto>), ApiError> {
@@ -74,6 +75,7 @@ pub async fn create_draft(
             body_html: req.body_html,
         })
         .await?;
+    state.flush_outbox_events().await;
     Ok((StatusCode::CREATED, Json(DraftDto::from(draft))))
 }
 
@@ -103,7 +105,7 @@ pub async fn get_draft(
     Ok(Json(DraftDto::from(draft)))
 }
 
-/// Patches an existing draft with atomic CAS principal ownership handoff.
+/// Changes a draft. Fields left out stay as they are.
 #[utoipa::path(
     patch,
     path = "/v1/accounts/{acc}/drafts/{id}",
@@ -116,12 +118,13 @@ pub async fn get_draft(
     responses(
         (status = 200, description = "Draft updated", body = DraftDto),
         (status = 403, description = "Missing mail:draft capability", body = crate::problem::ProblemDetails),
-        (status = 409, description = "Concurrent ownership CAS conflict", body = crate::problem::ProblemDetails)
+        (status = 409, description = "The draft changed since `expected_version`, or someone else took it over", body = crate::problem::ProblemDetails)
     ),
     security(("bearer_auth" = []))
 )]
 pub async fn patch_draft(
     auth: AuthContext,
+    State(state): State<AppState>,
     Path((acc, id)): Path<(String, String)>,
     Json(req): Json<PatchDraftRequest>,
 ) -> Result<Json<DraftDto>, ApiError> {
@@ -132,16 +135,18 @@ pub async fn patch_draft(
         .update_draft(
             draft_id,
             DraftPatch {
+                expected_version: req.expected_version,
                 from: req.from.map(|a| Some(a.into())),
                 to: req.to.map(|v| v.into_iter().map(Into::into).collect()),
                 cc: req.cc.map(|v| v.into_iter().map(Into::into).collect()),
                 bcc: req.bcc.map(|v| v.into_iter().map(Into::into).collect()),
                 subject: req.subject,
                 body_markdown: req.body_markdown,
-                body_html: req.body_html.map(Some),
+                body_html: req.body_html.map(|html| (!html.is_empty()).then_some(html)),
             },
         )
         .await?;
+    state.flush_outbox_events().await;
     Ok(Json(DraftDto::from(draft)))
 }
 
@@ -163,12 +168,14 @@ pub async fn patch_draft(
 )]
 pub async fn delete_draft(
     auth: AuthContext,
+    State(state): State<AppState>,
     Path((acc, id)): Path<(String, String)>,
 ) -> Result<Json<DeleteResponse>, ApiError> {
     let acc_id: AccountId = parse_id(&acc)?;
     let draft_id: DraftId = parse_id(&id)?;
     let mail = auth.workspace.mail(acc_id).await?;
     let deleted = mail.delete_draft(draft_id).await?;
+    state.flush_outbox_events().await;
     Ok(Json(DeleteResponse { deleted, id }))
 }
 

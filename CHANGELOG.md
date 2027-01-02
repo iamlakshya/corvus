@@ -4,6 +4,34 @@ All notable changes to Corvus are documented here. Format follows [Keep a Change
 
 ## [Unreleased]
 
+### Added
+
+- **Everything a full mail app needs**, described screen by screen in [Build a Mail App](docs/mail-client.md):
+  - **Inbox:** `GET /v1/threads` lists conversations of several accounts together. Message lists can be filtered by unread, starred, and date.
+  - **Conversations:** `GET .../threads/{id}/messages` returns every message with its body, and `GET .../messages/{id}/source` the original with all headers. Message content now reports unsubscribe links, one-time codes, and whether the sender is genuine.
+  - **Actions:** `POST .../messages/bulk` changes up to 200 messages or whole threads, `POST /v1/audit/undo` undoes them together, and `POST .../messages/{id}/inbox` brings mail back from the archive, trash, or spam.
+  - **Writing:** `POST .../messages/{id}/draft` starts a reply or forward with everything filled in. `GET /v1/contacts/suggest` suggests recipients learned from your mail. Signatures, sender identities, and templates can be stored per account.
+  - **Undo send:** `GET` and `DELETE .../scheduled-sends` show outgoing mail and take it back. Until now, a held message could not be stopped.
+  - **Organizing:** folders and labels can be renamed, folders deleted, searches saved, and snoozes and reminders listed.
+  - **State:** `GET .../sync` tells how far an import is and whether an account must be connected again. `GET /v1/events/cursor` lets an app follow changes without replaying the whole history.
+- Events for drafts (`draft.created`, `draft.updated`, `draft.deleted`), for taking mail back (`outbox.cancelled`), and for expired logins (`account.reauthorization_required`, `account.reauthorized`).
+- Search results can be paged through, and drafts can refuse an edit based on an old version (`expected_version`).
+
+### Fixed
+
+- **One expired Gmail login no longer stops the other accounts:** They shared a lockout of up to 5 hours, which also blocked connecting the account again.
+- **Blocked senders, snoozes, and reply reminders now react to new mail.** Nothing applied them when mail arrived.
+- **Lists are right immediately after a change.** An archived or read conversation stayed in the inbox list until the next sync.
+- **Folder counts are real.** They were always 0 for Gmail, because its label list leaves them out.
+- **Trashing a sent message** no longer asks Gmail to remove the `SENT` label, which it manages itself.
+- Trouble at Google is no longer reported as an expired login.
+
+### Changed
+
+- **People can answer mailing lists and automatic mail.** Loop protection now applies only to agents and automations. It also takes effect for the first time, because Corvus now recognizes such mail as it is synced.
+- **Page cursors are safe to put in a URL.** Cursors from an earlier version are refused with `request.invalid_cursor`, so load the list again.
+- **OpenAPI:** file downloads and uploads are described as binary data, and the Agent Mail send operation is now called `send_agent_message`, because two operations shared a name.
+
 ## [0.1.4] - 2027-01-02
 
 ### Fixed

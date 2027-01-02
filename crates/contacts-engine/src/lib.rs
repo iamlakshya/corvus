@@ -25,6 +25,7 @@ pub mod import_merge;
 pub mod learned;
 pub mod service;
 mod service_ops;
+pub mod suggest;
 pub mod vcard;
 mod vcard_decode;
 pub mod vcard_patch;
@@ -52,6 +53,7 @@ pub use learned::{
     normalize_email, promote_learned_to_saved, rank_autocomplete_candidates,
 };
 pub use service::{CreateAddressBookInput, ScopedContacts};
+pub use suggest::suggest_recipients;
 pub use vcard::{
     ParsedContact, RawVcardLine, VcardDocument, VcardParam, VcardParseLimits, VcardVersion,
 };

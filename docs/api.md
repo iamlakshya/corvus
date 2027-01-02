@@ -1,5 +1,7 @@
 # HTTP API & CLI Reference
 
+> **Building a mail app?** Start with [Build a Mail App](mail-client.md), which goes through it screen by screen.
+
 Corvus exposes an OpenAPI 3.1 HTTP/SSE/WebSocket API (`corvusd`) alongside a deterministic operator and agent CLI (`mailctl`). The committed contract lives at [`openapi/openapi.v1.json`](../openapi/openapi.v1.json) and is verified byte-for-byte in CI.
 
 ## Discovery & Health Endpoints
@@ -60,7 +62,7 @@ See [Permissions & Guardrails](permissions.md) for diagnosing `403` denials acro
 
 ### Cursor Pagination
 
-Cursor pagination is supported on `GET /v1/accounts/{acc}/messages`, `GET /v1/accounts/{acc}/threads`, `GET /v1/approvals`, and `GET /v1/audit`. Pass `?limit=<1..200>` and `?cursor=<next_cursor>`. Stop paginating when `next_cursor` is absent (`total_estimate` is optional):
+Lists of messages, threads, approvals, and audit entries, and search results, come in pages. Pass `?limit=<1..200>` and `?cursor=<next_cursor>`. Cursors are safe to put in a URL as they are. Stop when `next_cursor` is absent (`total_estimate` is optional):
 
 ```json
 {
@@ -88,12 +90,14 @@ Every route below requires human-plane capabilities (or `admin`). Principals wit
 | Group | Endpoints |
 | :--- | :--- |
 | **System & Policy** | `GET /v1/capabilities`, `GET/PUT /v1/policy` |
-| **Accounts, Profiles & Principals** | `GET/POST /v1/accounts`, `GET/DELETE /v1/accounts/{id}`, `POST /v1/providers/discover`, `GET/POST /v1/profiles`, `GET/POST /v1/principals`, `POST /v1/principals/{id}/revoke` |
-| **Containers & Labels** | `GET/POST /v1/accounts/{acc}/containers`, `GET/POST /v1/accounts/{acc}/labels`, `DELETE /v1/accounts/{acc}/labels/{id}` |
-| **Threads & Messages** | `GET /v1/accounts/{acc}/threads`, `GET /v1/accounts/{acc}/threads/{id}`, `GET /v1/accounts/{acc}/threads/{id}/context`, `GET /v1/accounts/{acc}/messages`, `GET /v1/accounts/{acc}/messages/{id}`, `GET /v1/accounts/{acc}/messages/{id}/content`, `GET /v1/accounts/{acc}/attachments/{id}`, `GET /v1/search` |
-| **Triage (7-day undoable)** | `POST /v1/accounts/{acc}/messages/{id}/{read,star,archive,trash,spam,labels,containers}`, `POST /v1/accounts/{acc}/messages/mark-all-read`, `DELETE /v1/accounts/{acc}/messages/{id}/purge` *(irreversible, requires `mail:purge`)* |
-| **Drafts & Outbound Send** | `GET/POST /v1/accounts/{acc}/drafts`, `GET/PATCH/DELETE /v1/accounts/{acc}/drafts/{id}`, `GET/POST /v1/accounts/{acc}/drafts/{id}/attachments`, `DELETE /v1/accounts/{acc}/drafts/{id}/attachments/{attachment_id}`, `POST /v1/accounts/{acc}/messages/preflight`, `POST /v1/accounts/{acc}/messages/send`, `POST /v1/accounts/{acc}/messages/{id}/reply`, `POST /v1/accounts/{acc}/drafts/{id}/send` |
-| **Workflows, Approvals & Audit** | `POST/DELETE /v1/accounts/{acc}/threads/{id}/snooze`, `POST/DELETE /v1/accounts/{acc}/messages/{id}/reminder`, `GET/POST /v1/accounts/{acc}/blocked-senders`, `DELETE /v1/accounts/{acc}/blocked-senders/{address}`, `GET /v1/approvals`, `POST /v1/approvals/{id}/{approve,reject}`, `GET /v1/audit`, `POST /v1/audit/{id}/undo` |
+| **Accounts, Profiles & Principals** | `GET/POST /v1/accounts`, `GET/PATCH/DELETE /v1/accounts/{id}`, `GET/POST /v1/accounts/{acc}/sync`, `POST /v1/providers/discover`, `GET/POST /v1/profiles`, `GET/POST /v1/principals`, `POST /v1/principals/{id}/revoke` |
+| **Containers & Labels** | `GET/POST /v1/accounts/{acc}/containers`, `PATCH/DELETE /v1/accounts/{acc}/containers/{id}`, `GET/POST /v1/accounts/{acc}/labels`, `PATCH/DELETE /v1/accounts/{acc}/labels/{id}` |
+| **Threads & Messages** | `GET /v1/threads` *(across accounts)*, `GET /v1/accounts/{acc}/threads`, `GET /v1/accounts/{acc}/threads/{id}`, `GET /v1/accounts/{acc}/threads/{id}/{messages,context}`, `GET /v1/accounts/{acc}/messages`, `GET /v1/accounts/{acc}/messages/{id}`, `GET /v1/accounts/{acc}/messages/{id}/{content,source}`, `GET /v1/accounts/{acc}/attachments/{id}` |
+| **Search** | `GET /v1/search`, `GET/POST /v1/saved-searches`, `DELETE /v1/saved-searches/{id}`, `GET /v1/saved-searches/{id}/results` |
+| **Triage (7-day undoable)** | `POST /v1/accounts/{acc}/messages/{id}/{read,star,archive,trash,spam,inbox,labels,containers}`, `POST /v1/accounts/{acc}/messages/bulk`, `POST /v1/accounts/{acc}/messages/mark-all-read`, `DELETE /v1/accounts/{acc}/messages/{id}/purge` *(irreversible, requires `mail:purge`)* |
+| **Drafts & Outbound Send** | `GET/POST /v1/accounts/{acc}/drafts`, `GET/PATCH/DELETE /v1/accounts/{acc}/drafts/{id}`, `GET/POST /v1/accounts/{acc}/drafts/{id}/attachments`, `DELETE /v1/accounts/{acc}/drafts/{id}/attachments/{attachment_id}`, `POST /v1/accounts/{acc}/messages/preflight`, `POST /v1/accounts/{acc}/messages/send`, `POST /v1/accounts/{acc}/messages/{id}/reply`, `POST /v1/accounts/{acc}/messages/{id}/draft`, `POST /v1/accounts/{acc}/drafts/{id}/send`, `GET /v1/accounts/{acc}/scheduled-sends`, `DELETE /v1/accounts/{acc}/scheduled-sends/{id}`, `GET /v1/contacts/suggest` |
+| **Compose Settings** | `GET/POST /v1/accounts/{acc}/{signatures,identities,templates}`, `PUT/DELETE /v1/accounts/{acc}/{signatures,identities,templates}/{id}` |
+| **Workflows, Approvals & Audit** | `GET /v1/accounts/{acc}/{snoozes,reminders}`, `POST/DELETE /v1/accounts/{acc}/threads/{id}/snooze`, `POST/DELETE /v1/accounts/{acc}/messages/{id}/reminder`, `GET/POST /v1/accounts/{acc}/blocked-senders`, `DELETE /v1/accounts/{acc}/blocked-senders/{address}`, `GET /v1/approvals`, `POST /v1/approvals/{id}/{approve,reject}`, `GET /v1/audit`, `POST /v1/audit/{id}/undo`, `POST /v1/audit/undo` *(several at once)* |
 
 #### Concrete Human Mail `curl` Examples
 
@@ -147,32 +151,7 @@ curl -fsS -X POST "$CORVUS_URL/v1/approvals/$APPROVAL_ID/approve" \
   -d '{"review_note": "Approved for external send"}'
 ```
 
-**4. Search, open a message, and answer it with a file, as a mail app would:**
-
-```bash
-# Gmail-style filters work: from:, to:, subject:, has:attachment, is:unread, before:, after:
-curl -fsS -G -H "Authorization: Bearer $CORVUS_TOKEN" "$CORVUS_URL/v1/search" \
-  --data-urlencode "q=invoice from:bob has:attachment"
-
-curl -fsS -H "Authorization: Bearer $CORVUS_TOKEN" \
-  "$CORVUS_URL/v1/accounts/$ACCOUNT_ID/messages/$MESSAGE_ID/content"
-curl -fsS -H "Authorization: Bearer $CORVUS_TOKEN" -o invoice.pdf \
-  "$CORVUS_URL/v1/accounts/$ACCOUNT_ID/attachments/$ATTACHMENT_ID"
-
-# Files belong to a draft. Create one, attach up to 15 MiB in total, then send it.
-curl -fsS -X POST -H "Authorization: Bearer $CORVUS_TOKEN" -H "Content-Type: text/csv" \
-  --data-binary @figures.csv \
-  "$CORVUS_URL/v1/accounts/$ACCOUNT_ID/drafts/$DRAFT_ID/attachments?filename=figures.csv"
-curl -fsS -X POST -H "Authorization: Bearer $CORVUS_TOKEN" \
-  "$CORVUS_URL/v1/accounts/$ACCOUNT_ID/drafts/$DRAFT_ID/send"
-```
-
-To display `html` from `/content` safely:
-
-- Put it in an `<iframe sandbox>`. Corvus removes scripts, tracking pixels, and CSS that could cover your page, but the sandbox still protects you if something gets through.
-- Block remote images with a Content Security Policy until the reader allows them, because loading one tells the sender that the message was opened.
-- Replace each `cid:` image URL with the attachment that has the same `content_id`.
-- Keep the Corvus token on your app's server, not in the browser.
+To build a mail app, follow [Build a Mail App](mail-client.md). It covers conversations, bulk actions with undo, search, drafts, undo-send, showing HTML safely, and live updates.
 
 ---
 
@@ -262,6 +241,7 @@ All streams enforce strict plane isolation and live principal revocation: `agent
 
 | Endpoint | Auth & Capabilities | Query Parameters |
 | :--- | :--- | :--- |
+| `GET /v1/events/cursor` | Bearer header; same capabilities as the stream below | None. Returns `latest_seq`, to start the stream from now instead of replaying the whole history |
 | `GET /v1/events/stream` | Bearer header or single `?access_token=`; `events:read`, `agent_mail:read`, or `agent_mail:admin` | `after_seq` (overridden by `Last-Event-ID` header), `account_id`, comma-separated exact `event_types` |
 | `GET /v1/agent-mail/events/stream` | Bearer header only; `agent_mail:read` or `agent_mail:admin` (emits strictly `agent_mail.*`) | `after_seq` (overridden by `Last-Event-ID` header), `mailbox_id`, `swarm_id`, comma-separated exact `event_types` |
 
@@ -290,7 +270,7 @@ Accepts Bearer header or single `?access_token=`, requiring `events:read`, `agen
 
 | Plane | Event Types |
 | :--- | :--- |
-| **Human Mail** | `message.received`, `message.sent`, `message.updated`, `message.purged`, `message.turned_away_blocked_sender`, `outbox.scheduled`, `outbox.maybe_sent`, `approval.requested`, `approval.approved`, `approval.rejected`, `thread.snoozed`, `thread.unsnoozed`, `reply_reminder.armed`, `reply_reminder.disarmed`, `reply_reminder.triggered`, `sender.blocked`, `saved_search.created`, `saved_search.deleted`, `audit.undone` |
+| **Human Mail** | `message.received`, `message.sent`, `message.updated`, `message.purged`, `message.turned_away_blocked_sender`, `outbox.scheduled`, `outbox.cancelled`, `outbox.cancelled_on_reply`, `outbox.failed`, `outbox.maybe_sent`, `draft.created`, `draft.updated`, `draft.deleted`, `account.reauthorization_required`, `account.reauthorized`, `approval.requested`, `approval.approved`, `approval.rejected`, `thread.snoozed`, `thread.unsnoozed`, `reply_reminder.armed`, `reply_reminder.disarmed`, `reply_reminder.triggered`, `sender.blocked`, `saved_search.created`, `saved_search.deleted`, `audit.undone` |
 | **Agent Mail** | `agent_mail.mailbox.enabled`, `agent_mail.mailbox.deactivated`, `agent_mail.mailbox.resumed`, `agent_mail.mailbox.archived`, `agent_mail.message.sent`, `agent_mail.delivery.read`, `agent_mail.delivery.acked`, `agent_mail.delivery.nacked`, `agent_mail.channel.created`, `agent_mail.channel.joined`, `agent_mail.channel.left` |
 
 ---

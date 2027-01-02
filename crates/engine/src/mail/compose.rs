@@ -40,6 +40,8 @@ pub struct PreflightInput {
 pub struct AutomaticCopies {
     pub auto_cc: Vec<EmailAddress>,
     pub auto_bcc: Vec<EmailAddress>,
+    /// Where answers go, if the identity names another address.
+    pub reply_to: Option<EmailAddress>,
 }
 
 /// Shared send control options (idempotency, undo delay, send-later, loop override).
@@ -176,7 +178,75 @@ impl ScopedMail {
                 .iter()
                 .map(|addr| EmailAddress::new(addr.clone()))
                 .collect(),
+            reply_to: identity.reply_to.clone().map(EmailAddress::new),
         })
+    }
+
+    /// The sender of mail that names none: the default identity, or else the account itself.
+    pub(crate) async fn default_sender(&self) -> Result<EmailAddress, CorvusError> {
+        let identities = self
+            .engine
+            .storage()
+            .mail
+            .list_sender_identities(self.account.id)
+            .await?;
+        let default = identities
+            .into_iter()
+            .find(|identity| identity.is_default && identity.delivery_enabled);
+        Ok(match default {
+            Some(identity) => EmailAddress {
+                name: identity
+                    .display_name
+                    .or_else(|| Some(self.account.display_name.clone())),
+                address: identity.email,
+            },
+            None => EmailAddress::with_name(
+                self.account.display_name.clone(),
+                self.account.primary_email.clone(),
+            ),
+        })
+    }
+
+    /// Returns who a reply to `parent` goes to, as `(to, cc)`, leaving out the account itself.
+    pub(crate) async fn reply_recipients(
+        &self,
+        parent: &Message,
+        reply_all: bool,
+    ) -> Result<(Vec<EmailAddress>, Vec<EmailAddress>), CorvusError> {
+        let identities = self
+            .engine
+            .storage()
+            .mail
+            .list_sender_identities(self.account.id)
+            .await?;
+        let is_own = |address: &EmailAddress| {
+            let address = address.address.trim();
+            address.eq_ignore_ascii_case(self.account.primary_email.trim())
+                || identities
+                    .iter()
+                    .any(|identity| address.eq_ignore_ascii_case(identity.email.trim()))
+        };
+        let wrote_it = !parent.from.is_empty() && parent.from.iter().all(is_own);
+        let to = if wrote_it && !parent.to.is_empty() {
+            // Answering your own message writes to the same people again.
+            parent.to.clone()
+        } else if !parent.reply_to.is_empty() {
+            parent.reply_to.clone()
+        } else {
+            parent.from.clone()
+        };
+        let mut cc = Vec::new();
+        if reply_all {
+            let others: Vec<EmailAddress> = parent
+                .to
+                .iter()
+                .chain(&parent.cc)
+                .filter(|address| !is_own(address))
+                .cloned()
+                .collect();
+            merge_unique_addresses(&mut cc, &to, &others);
+        }
+        Ok((to, cc))
     }
 
     /// Composes RFC 5322 MIME, merges `AutomaticCopies`, passes `GuardrailGate`, and
@@ -186,16 +256,17 @@ impl ScopedMail {
         &self,
         mut req: SendMailRequest,
     ) -> Result<SendMailOutcome, CorvusError> {
-        let from = req.from.take().unwrap_or_else(|| {
-            EmailAddress::with_name(
-                self.account.display_name.clone(),
-                self.account.primary_email.clone(),
-            )
-        });
+        let from = match req.from.take() {
+            Some(from) => from,
+            None => self.default_sender().await?,
+        };
 
         let auto_copies = self.resolve_automatic_copies(&from.address).await?;
         merge_unique_addresses(&mut req.cc, &req.to, &auto_copies.auto_cc);
         merge_unique_addresses(&mut req.bcc, &req.to, &auto_copies.auto_bcc);
+        if req.reply_to.is_empty() {
+            req.reply_to.extend(auto_copies.reply_to);
+        }
 
         let now = Utc::now();
         let requested_undo_secs = req
@@ -438,23 +509,7 @@ impl ScopedMail {
         let reply_context = reply_context_from_message(&parent);
         let parent_subject = reply_context.parent_subject.clone();
 
-        let mut to: Vec<EmailAddress> = if !parent.reply_to.is_empty() {
-            parent.reply_to.clone()
-        } else {
-            parent.from.clone()
-        };
-        let mut cc = Vec::new();
-        if req.reply_all {
-            let self_lower = self.account.primary_email.trim().to_ascii_lowercase();
-            let extra_all: Vec<EmailAddress> = parent
-                .to
-                .iter()
-                .chain(&parent.cc)
-                .filter(|a| a.address.trim().to_ascii_lowercase() != self_lower)
-                .cloned()
-                .collect();
-            merge_unique_addresses(&mut cc, &to, &extra_all);
-        }
+        let (mut to, mut cc) = self.reply_recipients(&parent, req.reply_all).await?;
         merge_unique_addresses(&mut to, &[], &req.extra_to);
         merge_unique_addresses(&mut cc, &to, &req.extra_cc);
 

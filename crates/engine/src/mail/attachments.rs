@@ -3,10 +3,11 @@
 use bytes::Bytes;
 use core_model::{
     AttachmentAvailability, AttachmentId, AttachmentLocation, AttachmentMeta, CorvusError, DraftId,
-    MessageId,
+    Message, MessageId, MessageSignals, PermissionSet, ThreadId,
 };
 use mime_context::outbound::{OutboundAttachment, is_safe_mime_type};
 use mime_context::sanitize_header_value;
+use storage_core::LocatorKind;
 
 use crate::mail::ScopedMail;
 
@@ -15,13 +16,21 @@ use crate::mail::ScopedMail;
 pub const MAX_DRAFT_ATTACHMENT_BYTES: usize = 15 * 1024 * 1024;
 
 /// Everything needed to display one message.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MessageContent {
     pub message_id: MessageId,
     /// Sanitized HTML, absent for plain-text mail.
     pub html: Option<String>,
     pub text: String,
     pub attachments: Vec<AttachmentMeta>,
+    pub signals: MessageSignals,
+}
+
+/// A message of a thread together with its content.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThreadMessage {
+    pub message: Message,
+    pub content: MessageContent,
 }
 
 /// An attachment together with its data.
@@ -46,19 +55,73 @@ impl ScopedMail {
         message_id: MessageId,
     ) -> Result<MessageContent, CorvusError> {
         let message = self.get_message(message_id).await?;
-        let mail_store = &self.engine.storage().mail;
-        let body = mail_store
-            .get_message_body(message.id)
-            .await?
-            .ok_or_else(|| CorvusError::NotFound {
-                resource: "message_body",
+        self.content_of(&message).await
+    }
+
+    /// Returns every message of a thread with its content, oldest first.
+    pub async fn get_thread_messages(
+        &self,
+        thread_id: ThreadId,
+    ) -> Result<Vec<ThreadMessage>, CorvusError> {
+        self.require(
+            PermissionSet::MAIL_READ,
+            "mail.threads.messages",
+            "thread",
+            Some(&thread_id.to_string()),
+        )
+        .await?;
+        let messages = self.thread_messages(thread_id).await?;
+        let mut with_content = Vec::with_capacity(messages.len());
+        for message in messages {
+            let content = self.content_of(&message).await?;
+            with_content.push(ThreadMessage { message, content });
+        }
+        Ok(with_content)
+    }
+
+    /// Fetches the original message, headers included, from the mail provider.
+    pub async fn get_message_source(&self, message_id: MessageId) -> Result<Bytes, CorvusError> {
+        let message = self.get_message(message_id).await?;
+        let locator = self
+            .engine
+            .storage()
+            .mail
+            .get_locator_by_entity(
+                self.account.id,
+                LocatorKind::Message,
+                &message.id.to_string(),
+            )
+            .await?;
+        let (Some(driver), Some(locator)) = (self.mail_driver(), locator) else {
+            return Err(CorvusError::NotFound {
+                resource: "message_source",
                 id: message.id.to_string(),
-            })?;
+            });
+        };
+        Ok(driver
+            .fetch_raw_message(&self.driver_ctx(), &locator.remote_id)
+            .await?)
+    }
+
+    pub(crate) async fn content_of(
+        &self,
+        message: &Message,
+    ) -> Result<MessageContent, CorvusError> {
+        let mail_store = &self.engine.storage().mail;
+        // Mail that could not be parsed has no stored body, only the provider's short preview.
+        let (html, text) = match mail_store.get_message_body(message.id).await? {
+            Some(body) => (
+                body.sanitized_html,
+                body.raw_text.unwrap_or(body.latest_text),
+            ),
+            None => (None, message.snippet.clone().unwrap_or_default()),
+        };
         Ok(MessageContent {
             message_id: message.id,
-            html: body.sanitized_html,
-            text: body.raw_text.unwrap_or(body.latest_text),
+            html,
+            text,
             attachments: mail_store.list_attachments_for_message(message.id).await?,
+            signals: message.signals.clone(),
         })
     }
 
@@ -116,24 +179,38 @@ impl ScopedMail {
         let storage = self.engine.storage();
         let attached = storage.mail.list_attachments_for_draft(draft.id).await?;
         let size_bytes = file.data.len() as u64;
-        let total = attached.iter().map(|a| a.size_bytes).sum::<u64>() + size_bytes;
-        if total > MAX_DRAFT_ATTACHMENT_BYTES as u64 {
-            return Err(CorvusError::Validation {
-                code: "attachment.too_large".to_owned(),
-                detail: format!(
-                    "attachments would total {total} bytes; the limit is {MAX_DRAFT_ATTACHMENT_BYTES}"
-                ),
-            });
-        }
+        require_attachments_fit(attached.iter().map(|a| a.size_bytes).sum::<u64>() + size_bytes)?;
 
+        let meta = self
+            .store_draft_attachment(draft.id, NewAttachment { filename, ..file })
+            .await?;
+        self.record_allowed_audit(
+            operation,
+            "attachment",
+            Some(&meta.id.to_string()),
+            required.single_capability_name(),
+            None,
+        )
+        .await?;
+        Ok(meta)
+    }
+
+    /// Stores a file that is already known to be acceptable, as part of a draft.
+    pub(crate) async fn store_draft_attachment(
+        &self,
+        draft_id: DraftId,
+        file: NewAttachment,
+    ) -> Result<AttachmentMeta, CorvusError> {
+        let storage = self.engine.storage();
+        let size_bytes = file.data.len() as u64;
         let blob = storage.blobs.put_bytes(file.data).await?;
         let meta = AttachmentMeta {
             id: AttachmentId::new_v7(),
             message_id: None,
-            draft_id: Some(draft.id),
+            draft_id: Some(draft_id),
             account_id: self.account.id,
             blob_sha256: Some(blob.sha256),
-            filename: Some(filename),
+            filename: Some(file.filename),
             mime_type: file.mime_type,
             size_bytes,
             disposition: "attachment".to_owned(),
@@ -143,14 +220,6 @@ impl ScopedMail {
             availability: AttachmentAvailability::Stored,
         };
         storage.mail.upsert_attachment_meta(&meta).await?;
-        self.record_allowed_audit(
-            operation,
-            "attachment",
-            Some(&meta.id.to_string()),
-            required.single_capability_name(),
-            None,
-        )
-        .await?;
         Ok(meta)
     }
 
@@ -197,7 +266,10 @@ impl ScopedMail {
         Ok(outbound)
     }
 
-    async fn load_attachment(&self, meta: AttachmentMeta) -> Result<AttachmentFile, CorvusError> {
+    pub(crate) async fn load_attachment(
+        &self,
+        meta: AttachmentMeta,
+    ) -> Result<AttachmentFile, CorvusError> {
         let data = match &meta.blob_sha256 {
             Some(sha256) => self.engine.storage().blobs.get_bytes(sha256).await?,
             None => None,
@@ -208,6 +280,19 @@ impl ScopedMail {
         })?;
         Ok(AttachmentFile { meta, data })
     }
+}
+
+/// Fails if `total_bytes` of files are too much for one draft.
+pub(crate) fn require_attachments_fit(total_bytes: u64) -> Result<(), CorvusError> {
+    if total_bytes <= MAX_DRAFT_ATTACHMENT_BYTES as u64 {
+        return Ok(());
+    }
+    Err(CorvusError::Validation {
+        code: "attachment.too_large".to_owned(),
+        detail: format!(
+            "attachments would total {total_bytes} bytes; the limit is {MAX_DRAFT_ATTACHMENT_BYTES}"
+        ),
+    })
 }
 
 fn attachment_not_found(id: AttachmentId) -> CorvusError {

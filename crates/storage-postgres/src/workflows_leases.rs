@@ -6,7 +6,9 @@ use chrono::{DateTime, Utc};
 use core_model::{AccountId, ResourceDomain};
 use sqlx::PgPool;
 use sqlx::postgres::PgRow;
-use storage_core::{ScheduledAutomation, StorageResult, SyncCheckpoint, SyncLease};
+use storage_core::{
+    AutomationState, ScheduledAutomation, StorageResult, SyncCheckpoint, SyncLease,
+};
 use uuid::Uuid;
 
 use crate::{
@@ -412,6 +414,33 @@ pub(crate) async fn get_automation(
     row.as_ref().map(row_to_automation).transpose()
 }
 
+pub(crate) async fn list_automations(
+    pool: &PgPool,
+    account_id: AccountId,
+    states: &[AutomationState],
+) -> StorageResult<Vec<ScheduledAutomation>> {
+    let states = states
+        .iter()
+        .map(|state| enum_to_str(state, "automation.state"))
+        .collect::<Result<Vec<_>, _>>()?;
+    let rows = sqlx::query(
+        r"
+        SELECT id, account_id, kind, state, run_at, payload_json, attempt,
+               max_attempts, claim_token, claim_expires_at, last_error,
+               created_at, updated_at
+        FROM scheduled_automations
+        WHERE account_id = $1 AND state = ANY($2)
+        ORDER BY run_at ASC, id ASC
+        ",
+    )
+    .bind(account_id.as_uuid())
+    .bind(&states)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| map_sqlx_error(e, "scheduled_automation", "list"))?;
+    rows.iter().map(row_to_automation).collect()
+}
+
 pub(crate) async fn claim_due_automations(
     pool: &PgPool,
     worker_id: &str,
@@ -531,7 +560,7 @@ pub(crate) async fn cancel_automation(pool: &PgPool, id: &str) -> StorageResult<
             claim_expires_at = NULL,
             updated_at = NOW()
         WHERE id = $1
-          AND state IN ('pending', 'claimed')
+          AND state NOT IN ('completed', 'cancelled')
         ",
     )
     .bind(id)

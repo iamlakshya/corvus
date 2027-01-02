@@ -5,8 +5,8 @@ use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 use core_model::{
-    AccountId, ContainerId, CorvusError, Message, MessageBody, MessageId, PermissionSet, ProfileId,
-    SearchMode as CoreSearchMode, SearchQueryAst,
+    AccountId, ContainerId, CorvusError, Message, MessageBody, MessageId, PageCursor,
+    PermissionSet, SearchMode as CoreSearchMode, SearchQueryAst,
 };
 use storage_core::{LocatorKind, MessageListFilter, QueryEmbedding, RrfConfig};
 
@@ -22,8 +22,8 @@ use crate::search::parser::{
 };
 use crate::search::server_algebra::{CompiledServerPlan, ServerQueryPlan, compile_remote_ast_plan};
 use crate::search::{
-    CorvusResult, IndexMessageOutcome, MAX_SEARCH_LIMIT, RawCandidate, ScopedSearch, SearchMode,
-    SearchRequest, SearchResponse,
+    CorvusResult, IndexMessageOutcome, MAX_SEARCH_DEPTH, MAX_SEARCH_LIMIT, RawCandidate,
+    ScopedSearch, SearchMode, SearchRequest, SearchResponse,
 };
 
 impl ScopedSearch<'_> {
@@ -43,7 +43,8 @@ impl ScopedSearch<'_> {
         let mut diagnostics = parsed.diagnostics.clone();
 
         let target_accounts = self
-            .resolve_target_accounts(&request.account_ids, request.profile_id)
+            .workspace
+            .resolve_readable_accounts(&request.account_ids, request.profile_id, "search.execute")
             .await?;
 
         let parsed_ast = parsed.to_ast(
@@ -52,7 +53,7 @@ impl ScopedSearch<'_> {
             request.profile_id,
             request.include_spam_trash,
             limit,
-            request.cursor.clone(),
+            None,
         );
 
         if target_accounts.is_empty() {
@@ -78,7 +79,9 @@ impl ScopedSearch<'_> {
         }
 
         let account_contexts = load_account_contexts(self.workspace, &target_accounts).await?;
-        let candidate_limit = limit.saturating_mul(5).max(100);
+        let offset = decode_page_offset(request.cursor.as_ref())?;
+        let wanted = offset + limit;
+        let candidate_limit = wanted.saturating_mul(5).max(100);
 
         let (candidates, mode_executed, degraded_to_lexical) = match request.mode {
             SearchMode::Lexical => {
@@ -117,28 +120,30 @@ impl ScopedSearch<'_> {
             }
         };
 
-        let limit = limit as usize;
+        // Results are ranked as a whole, so a later page ranks the earlier ones again.
         let mut hits = filter_and_enrich(
             self.workspace,
             candidates,
             &parsed,
             &account_contexts,
             request.include_spam_trash,
-            limit + 1,
+            wanted as usize + 1,
         )
         .await?;
-        let has_more = hits.len() > limit;
-        hits.truncate(limit);
+        let has_more = hits.len() > wanted as usize;
+        hits.truncate(wanted as usize);
+        hits.drain(..hits.len().min(offset as usize));
 
         Ok(SearchResponse {
-            total_estimate: Some(hits.len() as u64),
+            total_estimate: (!has_more).then_some(u64::from(offset) + hits.len() as u64),
             hits,
             parsed_ast,
             mode_requested: request.mode,
             mode_executed,
             degraded_to_lexical,
             diagnostics,
-            next_cursor: None,
+            next_cursor: (has_more && wanted < MAX_SEARCH_DEPTH)
+                .then(|| PageCursor::new(wanted.to_string())),
             has_more,
         })
     }
@@ -321,78 +326,6 @@ impl ScopedSearch<'_> {
             embedding_indexed,
             embedding_model_id,
         })
-    }
-
-    async fn resolve_target_accounts(
-        &self,
-        explicit_accounts: &[AccountId],
-        profile_id: Option<ProfileId>,
-    ) -> CorvusResult<Vec<AccountId>> {
-        let principal = self.workspace.principal();
-        let explicit_mode = !explicit_accounts.is_empty();
-
-        let requested: BTreeSet<AccountId> = if explicit_mode {
-            explicit_accounts.iter().copied().collect()
-        } else {
-            self.workspace
-                .accounts()
-                .list_accounts(profile_id)
-                .await?
-                .into_iter()
-                .map(|acc| acc.id)
-                .collect()
-        };
-
-        let mut authorized = Vec::with_capacity(requested.len());
-        let mut first_denial: Option<CorvusError> = None;
-
-        for aid in requested {
-            let (_, effective) = self.workspace.resolve_account_permissions(aid).await?;
-            match require_capability(
-                self.workspace.storage(),
-                principal,
-                aid,
-                &effective,
-                PermissionSet::MAIL_READ,
-                "search.execute",
-                "account",
-                Some(&aid.to_string()),
-            )
-            .await
-            {
-                Ok(()) => authorized.push(aid),
-                Err(err) => {
-                    if explicit_mode {
-                        return Err(err);
-                    }
-                    if first_denial.is_none() {
-                        first_denial = Some(err);
-                    }
-                }
-            }
-        }
-
-        if authorized.is_empty()
-            && let Some(err) = first_denial
-        {
-            return Err(err);
-        }
-
-        // When BOTH explicit `account_ids` and `profile_id` are supplied, intersect them
-        // so narrowing filters can never widen the target account set.
-        if explicit_mode && let Some(pid) = profile_id {
-            let profile_accounts: BTreeSet<AccountId> = self
-                .workspace
-                .accounts()
-                .list_accounts(Some(pid))
-                .await?
-                .into_iter()
-                .map(|acc| acc.id)
-                .collect();
-            authorized.retain(|aid| profile_accounts.contains(aid));
-        }
-
-        Ok(authorized)
     }
 
     async fn retrieve_lexical(
@@ -670,4 +603,20 @@ impl ScopedSearch<'_> {
             })
             .collect())
     }
+}
+
+/// Reads how many results the earlier pages held from a cursor that `search` returned.
+fn decode_page_offset(cursor: Option<&PageCursor>) -> CorvusResult<u32> {
+    let Some(cursor) = cursor else {
+        return Ok(0);
+    };
+    cursor
+        .0
+        .parse()
+        .ok()
+        .filter(|offset| *offset < MAX_SEARCH_DEPTH)
+        .ok_or_else(|| CorvusError::Validation {
+            code: "search.invalid_cursor".to_owned(),
+            detail: "cursor did not come from a previous search".to_owned(),
+        })
 }

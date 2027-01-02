@@ -4,19 +4,25 @@
 pub mod a2a;
 pub mod admin;
 pub mod agent_mail;
+pub mod bulk;
+pub mod compose;
 pub mod content;
 pub mod gmail;
 pub mod mail;
 pub mod providers;
+pub mod status;
 pub mod workflows;
 
 pub use a2a::*;
 pub use admin::*;
 pub use agent_mail::*;
+pub use bulk::*;
+pub use compose::*;
 pub use content::*;
 pub use gmail::*;
 pub use mail::*;
 pub use providers::*;
+pub use status::*;
 pub use workflows::*;
 
 use core_model::{PermissionPreset, PermissionSet, PolicyLayer};
@@ -125,6 +131,7 @@ pub fn parse_capability_list(names: &[String]) -> Result<PermissionSet, ApiError
 /// Generic delete confirmation envelope.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct DeleteResponse {
+    /// `false` if there was nothing left to delete.
     pub deleted: bool,
     pub id: String,
 }

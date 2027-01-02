@@ -1,12 +1,13 @@
 //! Message content, attachments, and search results.
 
 use chrono::{DateTime, Utc};
-use core_model::AttachmentMeta;
-use engine::{MessageContent, SearchHit, SearchResponse};
+use core_model::{AttachmentMeta, TrustVerdict, UnsubscribeTargets};
+use engine::{MessageContent, SearchHit, SearchResponse, ThreadMessage};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-use super::EmailAddressDto;
+use super::{EmailAddressDto, MessageDto};
+use crate::cursor::encode_cursor;
 
 /// Metadata of a file attached to a message or draft.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -46,6 +47,61 @@ pub struct MessageContentDto {
     pub html: Option<String>,
     pub text: String,
     pub attachments: Vec<AttachmentDto>,
+    /// How to leave the mailing list that sent this message.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unsubscribe: Option<UnsubscribeDto>,
+    pub sender_check: SenderCheckDto,
+    /// A one-time login code found in the message.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verification_code: Option<String>,
+}
+
+/// Ways to unsubscribe, as the sender stated them. Corvus never follows them by itself.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct UnsubscribeDto {
+    /// Send a `POST` with the body `List-Unsubscribe=One-Click` here to unsubscribe at once. Only
+    /// present when the sender signed the link.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub one_click_url: Option<String>,
+    /// A page to open in the browser.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// A `mailto:` link naming where to send an unsubscribe request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mailto: Option<String>,
+}
+
+impl From<UnsubscribeTargets> for UnsubscribeDto {
+    fn from(t: UnsubscribeTargets) -> Self {
+        Self {
+            one_click_url: t.rfc8058_one_click_https_url,
+            url: t.https_url,
+            mailto: t.mailto_url,
+        }
+    }
+}
+
+/// Whether the message really came from the domain it names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SenderCheckDto {
+    Passed,
+    Suspicious,
+    Failed,
+    /// The receiving server reported no result, or the message was synced by Corvus 0.1.4 or
+    /// earlier.
+    Unknown,
+}
+
+impl From<TrustVerdict> for SenderCheckDto {
+    fn from(verdict: TrustVerdict) -> Self {
+        match verdict {
+            TrustVerdict::Trusted => Self::Passed,
+            TrustVerdict::Suspicious => Self::Suspicious,
+            TrustVerdict::Failed => Self::Failed,
+            TrustVerdict::Unknown => Self::Unknown,
+        }
+    }
 }
 
 impl From<MessageContent> for MessageContentDto {
@@ -55,9 +111,37 @@ impl From<MessageContent> for MessageContentDto {
             html: c.html,
             text: c.text,
             attachments: c.attachments.into_iter().map(Into::into).collect(),
+            unsubscribe: c
+                .signals
+                .list
+                .and_then(|list| list.unsubscribe)
+                .map(Into::into),
+            sender_check: c.signals.trust.verdict.into(),
+            verification_code: c.signals.verification_code.map(|code| code.code),
         }
     }
 }
+
+/// A message of a thread, ready to display.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ThreadMessageDto {
+    pub message: MessageDto,
+    pub content: MessageContentDto,
+}
+
+impl From<ThreadMessage> for ThreadMessageDto {
+    fn from(m: ThreadMessage) -> Self {
+        Self {
+            message: m.message.into(),
+            content: m.content.into(),
+        }
+    }
+}
+
+/// Raw bytes of a file.
+#[derive(ToSchema)]
+#[schema(value_type = String, format = Binary)]
+pub struct FileData(#[allow(dead_code)] Vec<u8>);
 
 /// One message matching a search.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -71,6 +155,9 @@ pub struct SearchHitDto {
     /// Query words found in the message.
     pub highlights: Vec<String>,
     pub from: Vec<EmailAddressDto>,
+    pub container_ids: Vec<String>,
+    pub keywords: Vec<String>,
+    pub has_attachments: bool,
     pub received_at: DateTime<Utc>,
 }
 
@@ -84,6 +171,9 @@ impl From<SearchHit> for SearchHitDto {
             snippet: h.snippet,
             highlights: h.highlights,
             from: h.from.into_iter().map(Into::into).collect(),
+            container_ids: h.container_ids.iter().map(ToString::to_string).collect(),
+            keywords: h.keywords.iter().map(|k| k.as_str().to_owned()).collect(),
+            has_attachments: h.has_attachments,
             received_at: h.received_at,
         }
     }
@@ -93,8 +183,11 @@ impl From<SearchHit> for SearchHitDto {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct SearchResultsDto {
     pub items: Vec<SearchHitDto>,
-    /// More messages match than `limit` allowed. Narrow the query or raise the limit.
+    /// More messages match than are listed here.
     pub has_more: bool,
+    /// Gets the next page. Absent on the last page, and after 1,000 results.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 impl From<SearchResponse> for SearchResultsDto {
@@ -102,6 +195,7 @@ impl From<SearchResponse> for SearchResultsDto {
         Self {
             items: r.hits.into_iter().map(Into::into).collect(),
             has_more: r.has_more,
+            next_cursor: encode_cursor(r.next_cursor),
         }
     }
 }

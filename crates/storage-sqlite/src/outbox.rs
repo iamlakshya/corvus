@@ -72,6 +72,14 @@ impl EventOutboxStore for SqliteStorage {
         Ok(min_seq.map(i64_to_u64))
     }
 
+    async fn latest_seq(&self) -> StorageResult<u64> {
+        let max_seq: Option<i64> = sqlx::query_scalar("SELECT MAX(seq) FROM outbox_events")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(map_sqlx)?;
+        Ok(max_seq.map_or(0, i64_to_u64))
+    }
+
     async fn upsert_webhook(&self, webhook: &WebhookSubscription) -> StorageResult<()> {
         sqlx::query(
             "INSERT INTO webhook_subscriptions (id, enabled, payload_json, created_at)

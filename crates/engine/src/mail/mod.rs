@@ -4,13 +4,18 @@
 //! preflight/scheduling, and 3-stage cross-account transfers.
 
 pub mod attachments;
+pub mod bulk;
 pub mod compose;
+pub mod compose_settings;
 pub mod containers;
 pub mod dispatch;
 pub mod drafts;
+pub mod prefill;
+pub mod scheduled;
 pub mod transfers;
 pub mod triage;
 pub mod undo;
+pub mod unified;
 
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
@@ -26,18 +31,26 @@ use storage_core::{AuditUndoOp, MessageListFilter, ThreadListFilter};
 
 use crate::audit::{AuditRecord, append_audit, emit_outbox_event, require_capability};
 use crate::drivers::{DriverCtx, MailDriver};
+use crate::sync_status::{SyncStatus, load_sync_status};
 use crate::threading::ThreadResolver;
 use crate::workspace::CorvusEngine;
 
-pub use attachments::{AttachmentFile, MAX_DRAFT_ATTACHMENT_BYTES, MessageContent, NewAttachment};
+pub use attachments::{
+    AttachmentFile, MAX_DRAFT_ATTACHMENT_BYTES, MessageContent, NewAttachment, ThreadMessage,
+};
+pub use bulk::{BulkTriageReceipt, MAX_BULK_MESSAGES, TriageAction, TriageFailure};
 pub use compose::{
     AutomaticCopies, PreflightInput, ReplyMailRequest, SendMailOutcome, SendMailRequest,
     SendOptions,
 };
+pub use compose_settings::{SenderIdentityInput, SignatureInput, TemplateInput};
 pub use dispatch::{ScheduledSendReport, process_due_scheduled_sends};
 pub use drafts::{DraftInput, DraftPatch};
+pub use prefill::DraftKind;
+pub use scheduled::ScheduledSend;
 pub use transfers::TransferRequest;
 pub use triage::{MarkAllReadReceipt, MarkAllReadScope, TriageReceipt};
+pub use unified::ThreadQuery;
 
 /// Single chronological turn inside a deduplicated [`ThreadContext`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -208,21 +221,22 @@ impl ScopedMail {
         Ok(())
     }
 
-    fn is_filter_container_allowed(
+    /// Drops the containers the caller may not see. Returns `false` if that leaves a filter that
+    /// can match nothing.
+    fn narrow_to_visible_containers(
         &self,
-        container_id: ContainerId,
+        container_ids: &mut Vec<ContainerId>,
         virtual_ids: &BTreeSet<ContainerId>,
     ) -> bool {
-        if self
-            .principal
-            .scope
-            .denied_containers
-            .contains(&container_id)
-        {
-            return false;
+        if container_ids.is_empty() {
+            return true;
         }
-        virtual_ids.contains(&container_id)
-            || self.principal.scope.is_container_visible(container_id)
+        let scope = &self.principal.scope;
+        container_ids.retain(|cid| {
+            !scope.denied_containers.contains(cid)
+                && (virtual_ids.contains(cid) || scope.is_container_visible(*cid))
+        });
+        !container_ids.is_empty()
     }
 
     async fn load_visible_thread_messages(
@@ -266,9 +280,7 @@ impl ScopedMail {
         .await?;
 
         let virtual_ids = self.virtual_container_ids().await?;
-        if let Some(cid) = filter.container_id
-            && !self.is_filter_container_allowed(cid, &virtual_ids)
-        {
+        if !self.narrow_to_visible_containers(&mut filter.container_ids, &virtual_ids) {
             return Ok(Page::empty());
         }
 
@@ -326,9 +338,7 @@ impl ScopedMail {
         .await?;
 
         let virtual_ids = self.virtual_container_ids().await?;
-        if let Some(cid) = filter.container_id
-            && !self.is_filter_container_allowed(cid, &virtual_ids)
-        {
+        if !self.narrow_to_visible_containers(&mut filter.container_ids, &virtual_ids) {
             return Ok(Page::empty());
         }
 
@@ -337,16 +347,10 @@ impl ScopedMail {
 
         let mut visible_threads = Vec::with_capacity(page.items.len());
         for thread in page.items {
-            let visible_msgs = self
-                .load_visible_thread_messages(thread.id, &virtual_ids)
-                .await?;
-            if let Some(rebuilt) =
-                ThreadResolver::build_thread_summary(thread.id, self.account.id, &visible_msgs, &[])
+            if let Some(thread) = self.visible_thread_summary(thread.id, &virtual_ids).await?
+                && (!filter.unread_only || thread.unread_count > 0)
             {
-                if filter.unread_only && rebuilt.unread_count == 0 {
-                    continue;
-                }
-                visible_threads.push(rebuilt);
+                visible_threads.push(thread);
             }
         }
 
@@ -377,15 +381,63 @@ impl ScopedMail {
             })?;
 
         let virtual_ids = self.virtual_container_ids().await?;
-        let visible_msgs = self
-            .load_visible_thread_messages(thread_id, &virtual_ids)
-            .await?;
-
-        ThreadResolver::build_thread_summary(thread_id, self.account.id, &visible_msgs, &[])
+        self.visible_thread_summary(thread_id, &virtual_ids)
+            .await?
             .ok_or_else(|| CorvusError::NotFound {
                 resource: "thread",
                 id: thread_id.to_string(),
             })
+    }
+
+    /// Summarizes a thread from the messages the caller may see, or `None` if there are none.
+    pub(crate) async fn visible_thread_summary(
+        &self,
+        thread_id: ThreadId,
+        virtual_ids: &BTreeSet<ContainerId>,
+    ) -> Result<Option<Thread>, CorvusError> {
+        let messages = self
+            .load_visible_thread_messages(thread_id, virtual_ids)
+            .await?;
+        Ok(ThreadResolver::build_thread_summary(
+            thread_id,
+            self.account.id,
+            &messages,
+            &[],
+        ))
+    }
+
+    /// Returns every message of a thread, oldest first, or an error if the caller sees none.
+    pub(crate) async fn thread_messages(
+        &self,
+        thread_id: ThreadId,
+    ) -> Result<Vec<Message>, CorvusError> {
+        let virtual_ids = self.virtual_container_ids().await?;
+        let mut messages = self
+            .load_visible_thread_messages(thread_id, &virtual_ids)
+            .await?;
+        if messages.is_empty() {
+            return Err(CorvusError::NotFound {
+                resource: "thread",
+                id: thread_id.to_string(),
+            });
+        }
+        messages.sort_by_key(|m| (m.sent_at.unwrap_or(m.received_at), m.id));
+        Ok(messages)
+    }
+
+    /// What mail sync is doing for this account, and how many messages are stored.
+    pub async fn sync_status(&self) -> Result<(SyncStatus, u64), CorvusError> {
+        self.require(
+            PermissionSet::MAIL_READ,
+            "mail.sync.status",
+            "account",
+            None,
+        )
+        .await?;
+        let storage = self.engine.storage();
+        let status = load_sync_status(storage, self.account.id).await?;
+        let stored_messages = storage.mail.count_messages(self.account.id).await?;
+        Ok((status, stored_messages))
     }
 
     /// Builds a deduplicated, context-engineered [`ThreadContext`] using each message's
@@ -403,25 +455,7 @@ impl ScopedMail {
         )
         .await?;
 
-        let virtual_ids = self.virtual_container_ids().await?;
-        let mut visible = self
-            .load_visible_thread_messages(thread_id, &virtual_ids)
-            .await?;
-
-        if visible.is_empty() {
-            return Err(CorvusError::NotFound {
-                resource: "thread",
-                id: thread_id.to_string(),
-            });
-        }
-
-        visible.sort_by(|a, b| {
-            a.sent_at
-                .unwrap_or(a.received_at)
-                .cmp(&b.sent_at.unwrap_or(b.received_at))
-                .then_with(|| a.id.cmp(&b.id))
-        });
-
+        let visible = self.thread_messages(thread_id).await?;
         let mail_store = &self.engine.storage().mail;
         let mut participants = Vec::new();
         let mut seen_addrs = HashSet::new();

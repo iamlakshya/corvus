@@ -8,6 +8,7 @@
 //! `storage-postgres` dependencies.
 
 pub mod auth;
+mod cursor;
 pub mod dto;
 pub mod openapi;
 pub mod problem;

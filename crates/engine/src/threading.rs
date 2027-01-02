@@ -24,6 +24,9 @@ pub const SUBJECT_FALLBACK_WINDOW_DAYS: i64 = 14;
 /// Maximum existing account messages scanned in a single cross-folder JWZ-Lite pass.
 const THREAD_SCAN_LIMIT: u32 = 2_000;
 
+/// Messages loaded at a time by [`refresh_thread`].
+const THREAD_REFRESH_PAGE_LIMIT: u32 = 500;
+
 /// Input metadata used by [`ThreadResolver`] to assign a message to a [`ThreadId`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadResolutionInput {
@@ -393,6 +396,47 @@ impl ThreadResolver {
             last_message_at,
         })
     }
+}
+
+/// Saves a changed message and refreshes its thread, so lists show the change right away.
+pub(crate) async fn save_message(
+    store: &dyn MailStore,
+    message: &Message,
+) -> Result<(), CorvusError> {
+    store.upsert_message(message).await?;
+    refresh_thread(store, message.account_id, message.thread_id).await
+}
+
+/// Rebuilds the stored summary of a thread from its messages, or deletes the summary once no
+/// messages are left. Call it after changing any message of the thread.
+pub async fn refresh_thread(
+    store: &dyn MailStore,
+    account_id: AccountId,
+    thread_id: ThreadId,
+) -> Result<(), CorvusError> {
+    let mut messages = Vec::new();
+    let mut filter = MessageListFilter {
+        account_ids: vec![account_id],
+        thread_id: Some(thread_id),
+        include_virtual: true,
+        limit: THREAD_REFRESH_PAGE_LIMIT,
+        ..MessageListFilter::default()
+    };
+    loop {
+        let page = store.list_messages(&filter).await?;
+        messages.extend(page.items);
+        if page.next_cursor.is_none() {
+            break;
+        }
+        filter.cursor = page.next_cursor;
+    }
+    match ThreadResolver::build_thread_summary(thread_id, account_id, &messages, &[]) {
+        Some(thread) => store.upsert_thread(&thread).await?,
+        None => {
+            store.delete_thread(thread_id).await?;
+        }
+    }
+    Ok(())
 }
 
 fn collect_input_message_ids(input: &ThreadResolutionInput) -> (HashSet<String>, bool) {

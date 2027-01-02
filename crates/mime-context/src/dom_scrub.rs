@@ -520,7 +520,9 @@ pub(crate) fn is_void_html_tag(tag: &str) -> bool {
     )
 }
 
-pub(crate) fn escape_html(s: &str) -> String {
+/// Escapes text for use between HTML tags.
+#[must_use]
+pub fn escape_html(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")

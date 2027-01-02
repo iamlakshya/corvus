@@ -11,7 +11,8 @@ use core_model::{
 use sqlx::postgres::PgRow;
 use sqlx::{Postgres, QueryBuilder};
 use storage_core::{
-    LocatorKind, LocatorRecord, MailStore, MessageListFilter, StorageResult, ThreadListFilter,
+    ContainerCounts, LocatorKind, LocatorRecord, MailStore, MessageListFilter, StorageResult,
+    ThreadListFilter,
 };
 use uuid::Uuid;
 
@@ -391,10 +392,13 @@ impl MailStore for PostgresStorage {
                 .push_bind(acc_uuids)
                 .push(")");
         }
-        if let Some(cid) = filter.container_id {
-            qb.push(" AND ")
-                .push_bind(cid.as_uuid())
-                .push(" = ANY(container_ids)");
+        if !filter.container_ids.is_empty() {
+            let container_uuids: Vec<Uuid> = filter
+                .container_ids
+                .iter()
+                .map(ContainerId::as_uuid)
+                .collect();
+            qb.push(" AND container_ids && ").push_bind(container_uuids);
         }
         if filter.unread_only {
             qb.push(" AND unread_count > 0");
@@ -441,6 +445,17 @@ impl MailStore for PostgresStorage {
 
     async fn list_messages(&self, filter: &MessageListFilter) -> StorageResult<Page<Message>> {
         mail_messages::list_messages(&self.pool, filter).await
+    }
+
+    async fn count_messages(&self, account_id: AccountId) -> StorageResult<u64> {
+        mail_messages::count_messages(&self.pool, account_id).await
+    }
+
+    async fn count_container_messages(
+        &self,
+        account_id: AccountId,
+    ) -> StorageResult<Vec<ContainerCounts>> {
+        mail_messages::count_container_messages(&self.pool, account_id).await
     }
 
     async fn delete_message(&self, id: MessageId) -> StorageResult<bool> {

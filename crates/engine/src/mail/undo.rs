@@ -1,6 +1,6 @@
 //! Typed inverse payloads and 7-day reversible undo executor for mail & workflow mutations.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 use core_model::{AccountId, ContainerId, CorvusError, Keyword, MessageId};
@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use storage_core::{AuditUndoOp, LocatorKind, StorageBundle};
 
 use crate::drivers::{DriverCtx, DriverRegistry, MessageMutation};
+use crate::threading::{refresh_thread, save_message};
 
 /// Reversible undo retention window (7 days).
 pub const UNDO_TTL_DAYS: i64 = 7;
@@ -145,12 +146,13 @@ pub(crate) async fn execute_undo_payload(
             msg.container_ids = previous_container_ids;
             msg.keywords = previous_keywords;
             msg.version = msg.version.saturating_add(1);
-            storage.mail.upsert_message(&msg).await?;
+            save_message(storage.mail.as_ref(), &msg).await?;
         }
         UndoPayload::RevertMarkAllRead {
             account_id,
             message_ids,
         } => {
+            let mut changed_threads = BTreeSet::new();
             for message_id in message_ids {
                 let Some(mut msg) = storage
                     .mail
@@ -186,6 +188,10 @@ pub(crate) async fn execute_undo_payload(
                 msg.keywords.retain(|k| *k != Keyword::Seen);
                 msg.version = msg.version.saturating_add(1);
                 storage.mail.upsert_message(&msg).await?;
+                changed_threads.insert(msg.thread_id);
+            }
+            for thread_id in changed_threads {
+                refresh_thread(storage.mail.as_ref(), account_id, thread_id).await?;
             }
         }
         UndoPayload::UnblockSender {

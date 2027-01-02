@@ -469,6 +469,7 @@ pub async fn remove_channel_member(
 /// Sends an agent message with recipient resolution and idempotent replay (`POST /v1/agent-mail/messages`).
 #[utoipa::path(
     post,
+    operation_id = "send_agent_message",
     path = "/v1/agent-mail/messages",
     tag = "Agent Mail",
     request_body = SendAgentMessageRequest,

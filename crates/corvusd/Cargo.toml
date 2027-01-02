@@ -16,6 +16,7 @@ api-mcp.workspace = true
 axum = { version = "0.8", features = ["ws"] }
 blob-cas.workspace = true
 chrono.workspace = true
+contacts-engine.workspace = true
 core-model.workspace = true
 drivers-cloud-mail.workspace = true
 engine.workspace = true

@@ -2,7 +2,7 @@
 //! `archive`, `trash`, `mark_spam`, `modify_containers`, `add_label`, `remove_label`,
 //! `mark_all_read` Whole vs Part, and irreversible `purge_message`).
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use chrono::{Duration, Utc};
 use core_model::{
@@ -16,6 +16,7 @@ use crate::drivers::MessageMutation;
 use crate::mail::ScopedMail;
 use crate::mail::undo::resolve_remote_container_ids;
 pub(crate) use crate::mail::undo::{UNDO_TTL_DAYS, UndoPayload};
+use crate::threading::{refresh_thread, save_message};
 
 /// Custom keyword storing operator-toggled message importance.
 const KEYWORD_IMPORTANT: &str = "$important";
@@ -45,6 +46,8 @@ pub struct MarkAllReadReceipt {
     pub container_id: ContainerId,
     pub updated_count: usize,
     pub updated_message_ids: Vec<MessageId>,
+    /// More unread messages are left, because one call marks at most 1,000. Call again.
+    pub has_more: bool,
 }
 
 #[derive(Default)]
@@ -290,6 +293,67 @@ impl ScopedMail {
         .await
     }
 
+    /// Moves a message back to the inbox, out of the archive, trash, spam, or any folder that
+    /// holds a message exclusively, with 7-day reversible undo.
+    pub async fn move_to_inbox(&self, message_id: MessageId) -> Result<TriageReceipt, CorvusError> {
+        let operation = "mail.triage.move_to_inbox";
+        self.require(
+            PermissionSet::MAIL_MOVE,
+            operation,
+            "message",
+            Some(&message_id.to_string()),
+        )
+        .await?;
+
+        let containers = self
+            .engine
+            .storage()
+            .mail
+            .list_containers(self.account.id)
+            .await?;
+        let inbox_id = containers
+            .iter()
+            .find(|c| c.effective_role() == Some(StandardContainerRole::Inbox))
+            .map(|c| c.id)
+            .ok_or_else(|| CorvusError::NotFound {
+                resource: "inbox_container",
+                id: self.account.id.to_string(),
+            })?;
+        self.assert_containers_visible(&[inbox_id])?;
+
+        let message = self.get_message(message_id).await?;
+        let leave: Vec<ContainerId> = containers
+            .iter()
+            .filter(|c| {
+                c.id != inbox_id
+                    && message.container_ids.contains(&c.id)
+                    && (c.is_exclusive
+                        || matches!(
+                            c.effective_role(),
+                            Some(
+                                StandardContainerRole::Archive
+                                    | StandardContainerRole::Trash
+                                    | StandardContainerRole::Junk
+                            )
+                        ))
+            })
+            .map(|c| c.id)
+            .collect();
+
+        self.apply_message_delta(
+            message_id,
+            operation,
+            "mail:move",
+            MessageDelta {
+                add_containers: &[inbox_id],
+                remove_containers: &leave,
+                remove_keywords: &[Keyword::Junk],
+                ..MessageDelta::default()
+            },
+        )
+        .await
+    }
+
     /// Permanently deletes a message (requires opt-in `MAIL_PURGE`, NOT undoable).
     pub async fn purge_message(&self, message_id: MessageId) -> Result<AuditId, CorvusError> {
         self.require(
@@ -300,7 +364,7 @@ impl ScopedMail {
         )
         .await?;
 
-        let _ = self.get_message(message_id).await?;
+        let message = self.get_message(message_id).await?;
         let storage = self.engine.storage();
 
         if let Some(driver) = self.mail_driver()
@@ -320,6 +384,7 @@ impl ScopedMail {
 
         let _ = storage.mail.delete_message(message_id).await?;
         let _ = storage.search.remove_message_index(message_id).await;
+        refresh_thread(storage.mail.as_ref(), self.account.id, message.thread_id).await?;
 
         let audit_id = self
             .record_allowed_audit(
@@ -470,7 +535,7 @@ impl ScopedMail {
         let page = mail_store
             .list_messages(&MessageListFilter {
                 account_ids: vec![self.account.id],
-                container_id: Some(container_id),
+                container_ids: vec![container_id],
                 excluded_keywords: vec![Keyword::Seen],
                 limit: 1_000,
                 ..MessageListFilter::default()
@@ -478,6 +543,7 @@ impl ScopedMail {
             .await?;
 
         let mut updated_ids = Vec::new();
+        let mut changed_threads = BTreeSet::new();
         for mut msg in page.items {
             if !self
                 .principal
@@ -502,6 +568,10 @@ impl ScopedMail {
             msg.version = msg.version.saturating_add(1);
             mail_store.upsert_message(&msg).await?;
             updated_ids.push(msg.id);
+            changed_threads.insert(msg.thread_id);
+        }
+        for thread_id in changed_threads {
+            refresh_thread(mail_store.as_ref(), self.account.id, thread_id).await?;
         }
 
         let audit_id = AuditId::new_v7();
@@ -533,11 +603,17 @@ impl ScopedMail {
             )
             .await?;
 
+        for message_id in &updated_ids {
+            self.emit_message_updated(*message_id, "mail.containers.mark_all_read", recorded_id)
+                .await?;
+        }
+
         Ok(MarkAllReadReceipt {
             audit_id: recorded_id,
             container_id,
             updated_count: updated_ids.len(),
             updated_message_ids: updated_ids,
+            has_more: scope == MarkAllReadScope::Whole && page.next_cursor.is_some(),
         })
     }
 
@@ -634,7 +710,7 @@ impl ScopedMail {
         }
 
         msg.version = msg.version.saturating_add(1);
-        storage.mail.upsert_message(&msg).await?;
+        save_message(storage.mail.as_ref(), &msg).await?;
 
         let audit_id = AuditId::new_v7();
         let undo_op = AuditUndoOp {
@@ -662,6 +738,22 @@ impl ScopedMail {
             )
             .await?;
 
+        self.emit_message_updated(message_id, operation, recorded_id)
+            .await?;
+
+        Ok(TriageReceipt {
+            audit_id: recorded_id,
+            message: msg,
+            undoable: true,
+        })
+    }
+
+    async fn emit_message_updated(
+        &self,
+        message_id: MessageId,
+        operation: &str,
+        audit_id: AuditId,
+    ) -> Result<(), CorvusError> {
         self.emit_event(
             "message.updated",
             "message",
@@ -669,16 +761,10 @@ impl ScopedMail {
             serde_json::json!({
                 "message_id": message_id,
                 "operation": operation,
-                "audit_id": recorded_id,
+                "audit_id": audit_id,
             }),
         )
-        .await?;
-
-        Ok(TriageReceipt {
-            audit_id: recorded_id,
-            message: msg,
-            undoable: true,
-        })
+        .await
     }
 
     async fn push_driver_mutation(

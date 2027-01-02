@@ -9,6 +9,7 @@
 pub mod bootstrap;
 pub mod config;
 pub mod demo;
+mod incoming_mail;
 pub mod storage;
 pub mod worker;
 

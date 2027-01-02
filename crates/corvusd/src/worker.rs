@@ -24,6 +24,8 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
+use crate::incoming_mail::process_incoming_mail;
+
 /// Default time between scheduled syncs of an account that is up to date.
 pub const DEFAULT_MAIL_SYNC_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -50,6 +52,7 @@ struct SyncRound {
 /// Counters emitted by a single [`WorkerLoop::tick_once`] pass.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorkerTickReport {
+    pub incoming_mail_handled: usize,
     pub snoozes_woken: usize,
     pub reminders_triggered: usize,
     pub scheduled_sends_dispatched: usize,
@@ -140,6 +143,11 @@ impl WorkerLoop {
     }
 
     async fn run_due_workflows(&self, report: &mut WorkerTickReport) {
+        match process_incoming_mail(&self.engine).await {
+            Ok(handled) => report.incoming_mail_handled = handled,
+            Err(err) => warn!(%err, "worker process_incoming_mail failed"),
+        }
+
         let now = Utc::now();
 
         match wake_due_snoozes(&self.engine, now, 100).await {

@@ -7,7 +7,8 @@ use core_model::{
 use sqlx::sqlite::SqliteRow;
 use sqlx::{QueryBuilder, Sqlite};
 use storage_core::{
-    LocatorKind, LocatorRecord, MailStore, MessageListFilter, StorageResult, ThreadListFilter,
+    ContainerCounts, LocatorKind, LocatorRecord, MailStore, MessageListFilter, StorageResult,
+    ThreadListFilter,
 };
 
 use crate::SqliteStorage;
@@ -158,12 +159,10 @@ impl MailStore for SqliteStorage {
             "SELECT t.payload_json, t.last_message_at, t.id FROM threads t WHERE 1=1",
         );
         push_in_clause(&mut qb, "t.account_id", &filter.account_ids);
-        if let Some(cid) = filter.container_id {
-            qb.push(
-                " AND EXISTS (SELECT 1 FROM thread_containers tc WHERE tc.thread_id = t.id AND tc.container_id = ",
-            )
-            .push_bind(cid.to_string())
-            .push(")");
+        if !filter.container_ids.is_empty() {
+            qb.push(" AND EXISTS (SELECT 1 FROM thread_containers tc WHERE tc.thread_id = t.id");
+            push_in_clause(&mut qb, "tc.container_id", &filter.container_ids);
+            qb.push(")");
         }
         if filter.unread_only {
             qb.push(" AND t.unread_count > 0");
@@ -289,17 +288,16 @@ impl MailStore for SqliteStorage {
             "SELECT m.payload_json, m.received_at, m.id FROM messages m WHERE 1=1",
         );
         push_in_clause(&mut qb, "m.account_id", &filter.account_ids);
-        if let Some(cid) = filter.container_id {
-            qb.push(
-                " AND EXISTS (SELECT 1 FROM message_containers mc WHERE mc.message_id = m.id AND mc.container_id = ",
-            )
-            .push_bind(cid.to_string())
-            .push(")");
+        if !filter.container_ids.is_empty() {
+            qb.push(" AND EXISTS (SELECT 1 FROM message_containers mc WHERE mc.message_id = m.id");
+            push_in_clause(&mut qb, "mc.container_id", &filter.container_ids);
             if !filter.include_virtual {
-                qb.push(" AND NOT EXISTS (SELECT 1 FROM containers c WHERE c.id = ")
-                    .push_bind(cid.to_string())
-                    .push(" AND c.kind = 'virtual')");
+                qb.push(
+                    " AND NOT EXISTS (SELECT 1 FROM containers c \
+                      WHERE c.id = mc.container_id AND c.kind = 'virtual')",
+                );
             }
+            qb.push(")");
         } else if !filter.include_virtual {
             qb.push(
                 " AND (NOT EXISTS (SELECT 1 FROM message_containers mc WHERE mc.message_id = m.id) \
@@ -354,6 +352,16 @@ impl MailStore for SqliteStorage {
             .map_err(map_sqlx)?;
         tx.commit().await.map_err(map_sqlx)?;
         Ok(res.rows_affected() > 0)
+    }
+
+    async fn count_messages(&self, account_id: AccountId) -> StorageResult<u64> {
+        mail_aux::count_messages(&self.pool, account_id).await
+    }
+    async fn count_container_messages(
+        &self,
+        account_id: AccountId,
+    ) -> StorageResult<Vec<ContainerCounts>> {
+        mail_aux::count_container_messages(&self.pool, account_id).await
     }
 
     async fn upsert_message_body(&self, body: &MessageBody) -> StorageResult<()> {

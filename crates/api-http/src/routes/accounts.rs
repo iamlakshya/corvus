@@ -14,8 +14,8 @@ use utoipa::IntoParams;
 use crate::auth::{AuthContext, generate_bearer_token};
 use crate::dto::{
     AccountDto, CreateAccountRequest, CreatePrincipalRequest, CreatePrincipalResponse,
-    CreateProfileRequest, DeleteResponse, PrincipalDto, ProfileDto, parse_actor_kind,
-    parse_capability_list, parse_send_mode,
+    CreateProfileRequest, DeleteResponse, PrincipalDto, ProfileDto, SyncStatusDto,
+    UpdateAccountRequest, parse_actor_kind, parse_capability_list, parse_send_mode,
 };
 use crate::problem::{ApiError, parse_id, parse_optional_id};
 use crate::state::AppState;
@@ -123,6 +123,62 @@ pub async fn get_account(
     let acc_id: AccountId = parse_id(&id)?;
     let account = auth.workspace.accounts().get_account(acc_id).await?;
     Ok(Json(AccountDto::from(account)))
+}
+
+/// Changes the name of an account, which is also the sender name of its mail (requires `admin`).
+#[utoipa::path(
+    patch,
+    path = "/v1/accounts/{id}",
+    tag = "Accounts",
+    params(("id" = String, Path, description = "Account ID (acc_...)")),
+    request_body = UpdateAccountRequest,
+    responses(
+        (status = 200, description = "Account updated", body = AccountDto),
+        (status = 403, description = "Admin capability required", body = crate::problem::ProblemDetails),
+        (status = 404, description = "Account not found", body = crate::problem::ProblemDetails),
+        (status = 422, description = "Invalid name", body = crate::problem::ProblemDetails)
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn update_account(
+    auth: AuthContext,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateAccountRequest>,
+) -> Result<Json<AccountDto>, ApiError> {
+    let account_id: AccountId = parse_id(&id)?;
+    let account = auth
+        .workspace
+        .accounts()
+        .rename_account(account_id, &req.display_name)
+        .await?;
+    Ok(Json(account.into()))
+}
+
+/// Reports how far mail sync has got, and whether the account must be connected again.
+#[utoipa::path(
+    get,
+    path = "/v1/accounts/{acc}/sync",
+    tag = "Accounts",
+    params(("acc" = String, Path, description = "Account ID (acc_...)")),
+    responses(
+        (status = 200, description = "Sync state", body = SyncStatusDto),
+        (status = 403, description = "Missing mail:read capability", body = crate::problem::ProblemDetails),
+        (status = 404, description = "Account not found", body = crate::problem::ProblemDetails)
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn get_sync_status(
+    auth: AuthContext,
+    Path(acc): Path<String>,
+) -> Result<Json<SyncStatusDto>, ApiError> {
+    let account_id: AccountId = parse_id(&acc)?;
+    let mail = auth.workspace.mail(account_id).await?;
+    let (status, stored_messages) = mail.sync_status().await?;
+    Ok(Json(SyncStatusDto::new(
+        account_id,
+        status,
+        stored_messages,
+    )))
 }
 
 /// Deletes a connected account (requires effective `admin` capability).

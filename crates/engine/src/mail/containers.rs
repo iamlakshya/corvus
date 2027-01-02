@@ -1,10 +1,12 @@
 //! Container and label CRUD on [`ScopedMail`].
 
+use std::collections::HashMap;
+
 use chrono::Utc;
 use core_model::{
     Container, ContainerId, ContainerKind, CorvusError, Label, LabelId, PermissionSet,
 };
-use storage_core::{LocatorKind, LocatorRecord};
+use storage_core::{ContainerCounts, LocatorKind, LocatorRecord};
 
 use crate::drivers::{ContainerCreateInput, ContainerUpdateInput};
 use crate::mail::ScopedMail;
@@ -18,19 +20,25 @@ impl ScopedMail {
             None,
         )
         .await?;
-        let containers = self
-            .engine
-            .storage()
-            .mail
-            .list_containers(self.account.id)
-            .await?;
-        Ok(containers
+        let mail_store = &self.engine.storage().mail;
+        let mut containers = mail_store.list_containers(self.account.id).await?;
+        containers.retain(|c| {
+            !self.principal.scope.denied_containers.contains(&c.id)
+                && (c.is_virtual() || self.principal.scope.is_container_visible(c.id))
+        });
+        // Count what is stored here. Providers report other numbers, and Gmail reports none.
+        let counts: HashMap<ContainerId, ContainerCounts> = mail_store
+            .count_container_messages(self.account.id)
+            .await?
             .into_iter()
-            .filter(|c| {
-                !self.principal.scope.denied_containers.contains(&c.id)
-                    && (c.is_virtual() || self.principal.scope.is_container_visible(c.id))
-            })
-            .collect())
+            .map(|counts| (counts.container_id, counts))
+            .collect();
+        for container in &mut containers {
+            let counts = counts.get(&container.id);
+            container.total_messages = counts.map_or(0, |c| c.total);
+            container.unread_messages = counts.map_or(0, |c| c.unread);
+        }
+        Ok(containers)
     }
 
     pub async fn create_container(
@@ -270,10 +278,7 @@ impl ScopedMail {
         .await?;
 
         if name.trim().is_empty() {
-            return Err(CorvusError::Validation {
-                code: "label.empty_name".to_owned(),
-                detail: "label name must not be empty".to_owned(),
-            });
+            return Err(empty_label_name());
         }
 
         if let Some(cid) = container_id {
@@ -309,35 +314,66 @@ impl ScopedMail {
         Ok(label)
     }
 
+    /// Renames or recolors a label. `None` leaves a field as it is.
+    pub async fn update_label(
+        &self,
+        label_id: LabelId,
+        name: Option<String>,
+        color: Option<String>,
+    ) -> Result<Label, CorvusError> {
+        let mut label = self.writable_label(label_id, "mail.labels.update").await?;
+        if let Some(name) = name {
+            if name.trim().is_empty() {
+                return Err(empty_label_name());
+            }
+            label.name = name;
+        }
+        if color.is_some() {
+            label.color = color;
+        }
+        self.engine.storage().mail.upsert_label(&label).await?;
+        Ok(label)
+    }
+
     pub async fn delete_label(&self, label_id: LabelId) -> Result<bool, CorvusError> {
+        let label = self.writable_label(label_id, "mail.labels.delete").await?;
+        Ok(self.engine.storage().mail.delete_label(label.id).await?)
+    }
+
+    async fn writable_label(
+        &self,
+        label_id: LabelId,
+        operation: &str,
+    ) -> Result<Label, CorvusError> {
         self.require(
             PermissionSet::MAIL_LABEL,
-            "mail.labels.delete",
+            operation,
             "label",
             Some(&label_id.to_string()),
         )
         .await?;
-
-        let mail_store = &self.engine.storage().mail;
-        let label = mail_store
+        self.engine
+            .storage()
+            .mail
             .list_labels(self.account.id)
             .await?
             .into_iter()
-            .find(|l| l.id == label_id)
+            .find(|label| {
+                label.id == label_id
+                    && label
+                        .container_id
+                        .is_none_or(|cid| self.principal.scope.is_container_visible(cid))
+            })
             .ok_or_else(|| CorvusError::NotFound {
                 resource: "label",
                 id: label_id.to_string(),
-            })?;
+            })
+    }
+}
 
-        if let Some(cid) = label.container_id
-            && !self.principal.scope.is_container_visible(cid)
-        {
-            return Err(CorvusError::NotFound {
-                resource: "label",
-                id: label_id.to_string(),
-            });
-        }
-
-        Ok(mail_store.delete_label(label_id).await?)
+fn empty_label_name() -> CorvusError {
+    CorvusError::Validation {
+        code: "label.empty_name".to_owned(),
+        detail: "label name must not be empty".to_owned(),
     }
 }

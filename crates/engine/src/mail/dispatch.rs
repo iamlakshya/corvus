@@ -73,30 +73,6 @@ pub struct ScheduledSendReport {
 }
 
 impl ScopedMail {
-    /// Cancels a pending Undo-Send or Send-Later [`ScheduledAutomation`].
-    pub async fn cancel_scheduled_send(&self, automation_id: &str) -> Result<bool, CorvusError> {
-        self.require(
-            PermissionSet::MAIL_SEND,
-            "mail.outbox.cancel",
-            "automation",
-            Some(automation_id),
-        )
-        .await?;
-
-        let wf = &self.engine.storage().workflows;
-        let exists = wf
-            .get_automation(automation_id)
-            .await?
-            .is_some_and(|j| j.account_id == self.account.id);
-        if !exists {
-            return Err(CorvusError::NotFound {
-                resource: "automation",
-                id: automation_id.to_owned(),
-            });
-        }
-        Ok(wf.cancel_automation(automation_id).await?)
-    }
-
     /// Executes a due claimed scheduled send job (Undo-Send / Send-Later) through the driver,
     /// refusing cancelled/completed/unclaimed jobs and handling post-dot `AmbiguousSend` ->
     /// `AutomationState::MaybeSent` safely.

@@ -4,6 +4,8 @@ pub mod a2a;
 pub mod accounts;
 pub mod agent_mail;
 pub mod agent_mail_stream;
+pub mod bulk;
+pub mod compose;
 pub mod containers;
 pub mod content;
 pub mod drafts_send;
@@ -18,10 +20,10 @@ pub mod workflows;
 
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{delete, get, patch, post, put};
 use engine::MAX_DRAFT_ATTACHMENT_BYTES;
 
-use crate::sse_ws::{events_sse, events_ws};
+use crate::sse_ws::{events_cursor, events_sse, events_ws};
 use crate::state::AppState;
 
 /// Builds the complete v1 API router (without OpenAPI UI / middleware layers).
@@ -43,9 +45,14 @@ pub fn api_routes() -> Router<AppState> {
         )
         .route(
             "/v1/accounts/{id}",
-            get(accounts::get_account).delete(accounts::delete_account),
+            get(accounts::get_account)
+                .patch(accounts::update_account)
+                .delete(accounts::delete_account),
         )
-        .route("/v1/accounts/{acc}/sync", post(gmail::sync_account_mail))
+        .route(
+            "/v1/accounts/{acc}/sync",
+            get(accounts::get_sync_status).post(gmail::sync_account_mail),
+        )
         // Provider autodiscovery, Google OAuth 2.0 & Gmail REST API v1
         .route(
             "/v1/providers/discover",
@@ -86,19 +93,28 @@ pub fn api_routes() -> Router<AppState> {
             get(containers::list_containers).post(containers::create_container),
         )
         .route(
+            "/v1/accounts/{acc}/containers/{id}",
+            patch(containers::update_container).delete(containers::delete_container),
+        )
+        .route(
             "/v1/accounts/{acc}/labels",
             get(containers::list_labels).post(containers::create_label),
         )
         .route(
             "/v1/accounts/{acc}/labels/{id}",
-            delete(containers::delete_label),
+            patch(containers::update_label).delete(containers::delete_label),
         )
         // Threads, messages & triage
+        .route("/v1/threads", get(mail::list_all_threads))
         .route("/v1/accounts/{acc}/threads", get(mail::list_threads))
         .route("/v1/accounts/{acc}/threads/{id}", get(mail::get_thread))
         .route(
             "/v1/accounts/{acc}/threads/{id}/context",
             get(mail::get_thread_context),
+        )
+        .route(
+            "/v1/accounts/{acc}/threads/{id}/messages",
+            get(content::get_thread_messages),
         )
         .route("/v1/accounts/{acc}/messages", get(mail::list_messages))
         .route("/v1/accounts/{acc}/messages/{id}", get(mail::get_message))
@@ -107,10 +123,27 @@ pub fn api_routes() -> Router<AppState> {
             get(content::get_message_content),
         )
         .route(
+            "/v1/accounts/{acc}/messages/{id}/source",
+            get(content::get_message_source),
+        )
+        .route(
             "/v1/accounts/{acc}/attachments/{id}",
             get(content::download_attachment),
         )
         .route("/v1/search", get(search::search_mail))
+        .route(
+            "/v1/saved-searches",
+            get(search::list_saved_searches).post(search::create_saved_search),
+        )
+        .route(
+            "/v1/saved-searches/{id}",
+            delete(search::delete_saved_search),
+        )
+        .route(
+            "/v1/saved-searches/{id}/results",
+            get(search::run_saved_search),
+        )
+        .route("/v1/accounts/{acc}/messages/bulk", post(bulk::bulk_triage))
         .route(
             "/v1/accounts/{acc}/messages/{id}/read",
             post(mail::mark_message_read),
@@ -130,6 +163,10 @@ pub fn api_routes() -> Router<AppState> {
         .route(
             "/v1/accounts/{acc}/messages/{id}/spam",
             post(mail::spam_message),
+        )
+        .route(
+            "/v1/accounts/{acc}/messages/{id}/inbox",
+            post(mail::move_message_to_inbox),
         )
         .route(
             "/v1/accounts/{acc}/messages/{id}/labels",
@@ -184,10 +221,53 @@ pub fn api_routes() -> Router<AppState> {
             "/v1/accounts/{acc}/drafts/{id}/send",
             post(drafts_send::send_draft),
         )
+        .route(
+            "/v1/accounts/{acc}/messages/{id}/draft",
+            post(compose::create_draft_from_message),
+        )
+        .route(
+            "/v1/accounts/{acc}/scheduled-sends",
+            get(compose::list_scheduled_sends),
+        )
+        .route(
+            "/v1/accounts/{acc}/scheduled-sends/{id}",
+            delete(compose::cancel_scheduled_send),
+        )
+        // Compose settings & recipient suggestions
+        .route("/v1/contacts/suggest", get(compose::suggest_contacts))
+        .route(
+            "/v1/accounts/{acc}/signatures",
+            get(compose::list_signatures).post(compose::create_signature),
+        )
+        .route(
+            "/v1/accounts/{acc}/signatures/{id}",
+            put(compose::replace_signature).delete(compose::delete_signature),
+        )
+        .route(
+            "/v1/accounts/{acc}/identities",
+            get(compose::list_identities).post(compose::create_identity),
+        )
+        .route(
+            "/v1/accounts/{acc}/identities/{id}",
+            put(compose::replace_identity).delete(compose::delete_identity),
+        )
+        .route(
+            "/v1/accounts/{acc}/templates",
+            get(compose::list_templates).post(compose::create_template),
+        )
+        .route(
+            "/v1/accounts/{acc}/templates/{id}",
+            put(compose::replace_template).delete(compose::delete_template),
+        )
         // Workflows, approvals & audit undo
         .route(
             "/v1/accounts/{acc}/threads/{id}/snooze",
             post(workflows::snooze_thread).delete(workflows::unsnooze_thread),
+        )
+        .route("/v1/accounts/{acc}/snoozes", get(workflows::list_snoozes))
+        .route(
+            "/v1/accounts/{acc}/reminders",
+            get(workflows::list_reminders),
         )
         .route(
             "/v1/accounts/{acc}/messages/{id}/reminder",
@@ -205,6 +285,7 @@ pub fn api_routes() -> Router<AppState> {
         .route("/v1/approvals/{id}/approve", post(workflows::approve_send))
         .route("/v1/approvals/{id}/reject", post(workflows::reject_send))
         .route("/v1/audit", get(workflows::list_audit))
+        .route("/v1/audit/undo", post(bulk::bulk_undo))
         .route("/v1/audit/{id}/undo", post(workflows::undo_audit))
         // Standard Webhooks v1 CRUD & rotation
         .route(
@@ -220,6 +301,7 @@ pub fn api_routes() -> Router<AppState> {
             post(webhooks_routes::rotate_webhook_secret),
         )
         // Real-time streams (SSE + WebSocket)
+        .route("/v1/events/cursor", get(events_cursor))
         .route("/v1/events/stream", get(events_sse))
         .route("/v1/ws", get(events_ws))
         // Native Corvus Agent Mail REST API

@@ -7,6 +7,7 @@ use std::collections::HashSet;
 use std::convert::Infallible;
 use std::ops::ControlFlow;
 
+use axum::Json;
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
 use axum::http::HeaderMap;
@@ -24,7 +25,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use utoipa::IntoParams;
 
 use crate::auth::AuthContext;
-use crate::dto::OutboxEventDto;
+use crate::dto::{EventCursorDto, OutboxEventDto};
 use crate::problem::{ApiError, parse_id, trim_non_empty};
 use crate::sse_ws_scope::{StreamSubscriber, event_visible_to_subscriber};
 use crate::state::AppState;
@@ -56,7 +57,8 @@ const MAX_WS_SUBSCRIPTION_ITEMS: usize = 256;
 /// Query parameters accepted by `GET /v1/events/stream` (SSE).
 #[derive(Default, Deserialize, IntoParams)]
 pub struct EventStreamQuery {
-    /// Optional starting sequence cursor (overridden by `Last-Event-ID` header when present).
+    /// Sends events after this position (overridden by `Last-Event-ID` header when present).
+    /// Without either, the whole history is replayed. See `GET /v1/events/cursor`.
     pub after_seq: Option<u64>,
     /// Optional single account filter (`acc_...`).
     pub account_id: Option<String>,
@@ -78,6 +80,29 @@ impl std::fmt::Debug for EventStreamQuery {
             )
             .finish()
     }
+}
+
+/// Returns the position of the newest event.
+///
+/// Read it before loading mail, then open the stream with `after_seq` set to it. That way no
+/// change is missed in between, and the whole history is not replayed.
+#[utoipa::path(
+    get,
+    path = "/v1/events/cursor",
+    tag = "Events",
+    responses(
+        (status = 200, description = "Newest event position", body = EventCursorDto),
+        (status = 403, description = "Missing events:read capability", body = crate::problem::ProblemDetails),
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn events_cursor(
+    auth: AuthContext,
+    State(state): State<AppState>,
+) -> Result<Json<EventCursorDto>, ApiError> {
+    auth.require_any_workspace_capability(STREAM_ACCESS_CAPS, PermissionSet::EVENTS_READ)?;
+    let latest_seq = state.engine.storage().outbox.latest_seq().await?;
+    Ok(Json(EventCursorDto { latest_seq }))
 }
 
 /// Server-Sent Events stream replaying from `Last-Event-ID` / `after_seq` and tailing live

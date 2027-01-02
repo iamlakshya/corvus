@@ -12,6 +12,7 @@ use storage_core::{AutomationKind, AutomationState, MessageListFilter, Scheduled
 use uuid::Uuid;
 
 use crate::audit::emit_outbox_event;
+use crate::threading::refresh_thread;
 use crate::workflows::ScopedWorkflows;
 use crate::workspace::CorvusEngine;
 
@@ -113,6 +114,8 @@ impl ScopedWorkflows {
             msg.version = msg.version.saturating_add(1);
             self.engine.storage().mail.upsert_message(&msg).await?;
         }
+        let mail_store = self.engine.storage().mail.as_ref();
+        refresh_thread(mail_store, self.account.id, thread_id).await?;
 
         let snooze_id = format!("snz_{}", Uuid::now_v7());
         let record = SnoozeRecord {
@@ -169,6 +172,28 @@ impl ScopedWorkflows {
         .await?;
 
         Ok(record)
+    }
+
+    /// Lists the threads that are snoozed now, those returning soonest first.
+    pub async fn list_snoozes(&self) -> Result<Vec<SnoozeRecord>, CorvusError> {
+        self.require(
+            PermissionSet::MAIL_READ,
+            "workflows.snooze.list",
+            "snooze",
+            None,
+        )
+        .await?;
+        let virtual_ids = self.virtual_container_ids().await?;
+        let mut snoozes = active_snoozes(self.engine.storage()).await?;
+        snoozes.retain(|snooze| {
+            snooze.account_id == self.account.id
+                && (snooze.original_container_ids.is_empty()
+                    || self
+                        .principal
+                        .scope
+                        .is_message_visible(&snooze.original_container_ids, &virtual_ids))
+        });
+        Ok(snoozes)
     }
 
     /// Manually unsnoozes an active snooze, restoring the thread's original containers.
@@ -293,19 +318,14 @@ pub async fn auto_unsnooze_on_incoming_reply(
     incoming_message: &Message,
 ) -> Result<Vec<SnoozeRecord>, CorvusError> {
     let now = Utc::now();
-    let horizon = now + Duration::days(ACTIVE_SNOOZE_SCAN_HORIZON_DAYS);
-    let active = engine
-        .storage()
-        .workflows
-        .list_due_snoozes(horizon, 500)
-        .await?;
-
     let mut woken = Vec::new();
-    for mut record in active {
+    for mut record in active_snoozes(engine.storage()).await? {
         if record.state != SnoozeState::Active
             || !record.unsnooze_on_reply
             || record.account_id != incoming_message.account_id
             || record.thread_id != incoming_message.thread_id
+            // Mail older than the snooze, as an import brings in, is not an answer to it.
+            || incoming_message.received_at < record.created_at
         {
             continue;
         }
@@ -392,6 +412,15 @@ async fn restore_snoozed_thread(
         msg.version = msg.version.saturating_add(1);
         storage.mail.upsert_message(&msg).await?;
     }
+    refresh_thread(storage.mail.as_ref(), record.account_id, record.thread_id).await
+}
 
-    Ok(())
+async fn active_snoozes(
+    storage: &storage_core::StorageBundle,
+) -> Result<Vec<SnoozeRecord>, CorvusError> {
+    let horizon = Utc::now() + Duration::days(ACTIVE_SNOOZE_SCAN_HORIZON_DAYS);
+    Ok(storage
+        .workflows
+        .list_due_snoozes(horizon, u32::MAX)
+        .await?)
 }

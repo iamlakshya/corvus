@@ -19,16 +19,16 @@ use core_model::{
     MessageId, MessageSignals, ThreadId,
 };
 use engine::{
-    DriverCtx, DriverError, DriverResult, ThreadResolutionInput, ThreadResolver,
-    normalize_rfc_message_id, normalize_thread_subject, store_message_body,
+    DriverCtx, DriverError, DriverResult, ThreadResolutionInput, ThreadResolver, message_signals,
+    normalize_rfc_message_id, normalize_thread_subject, refresh_thread, store_message_body,
 };
 use mime_context::dom_scrub::CidRewriter;
-use mime_context::dom_slicer::{SegmentKind, slice_email_context};
+use mime_context::dom_slicer::{SegmentKind, SlicedContext, slice_email_context};
 use mime_context::inbound::{AttachmentDisposition, ParsedMimeMessage, parse_raw_mime};
 use reqwest::Method;
 use runtime_net::TokenRefreshBackend;
 use serde::Deserialize;
-use storage_core::{LocatorKind, LocatorRecord, MessageListFilter, NewOutboxEvent, StorageBundle};
+use storage_core::{LocatorKind, LocatorRecord, NewOutboxEvent, StorageBundle};
 use tracing::{debug, warn};
 
 use crate::common::{deterministic_container_id, encode_path_segment, require_non_empty_segment};
@@ -199,12 +199,23 @@ pub(crate) async fn ingest_gmail_message<B: TokenRefreshBackend>(
             detail: format!("failed to resolve Gmail thread: {err}"),
         })?;
         for merged_tid in resolution.merged_thread_ids {
-            rebuild_and_upsert_thread(storage, ctx.account_id, merged_tid).await?;
+            rebuild_thread(storage, ctx.account_id, merged_tid).await?;
         }
         resolution.thread_id
     };
 
-    let existing_signals = existing_msg.map(|m| m.signals).unwrap_or_default();
+    let parsed_with_body = parsed.as_ref().map(|parsed| {
+        let body = slice_email_context(
+            parsed.html_body.as_deref(),
+            parsed.text_body.as_deref(),
+            &CidRewriter::default(),
+        );
+        (parsed, body)
+    });
+    let signals = match &parsed_with_body {
+        Some((parsed, body)) => message_signals(parsed, &body.latest_text),
+        None => existing_msg.map(|m| m.signals).unwrap_or_default(),
+    };
     let message = build_message_from_raw(
         ctx.account_id,
         canonical_id,
@@ -214,7 +225,7 @@ pub(crate) async fn ingest_gmail_message<B: TokenRefreshBackend>(
         parsed.as_ref(),
         raw_bytes.len(),
         headers,
-        existing_signals,
+        signals,
     );
 
     // Saved before the message, so a retry after an interrupted import updates this copy instead
@@ -243,8 +254,8 @@ pub(crate) async fn ingest_gmail_message<B: TokenRefreshBackend>(
             detail: format!("failed to persist Gmail message '{}': {err}", envelope.id),
         })?;
 
-    if let Some(ref parsed_email) = parsed {
-        persist_body_and_attachments(storage, &message, &envelope.id, parsed_email).await?;
+    if let Some((parsed, body)) = parsed_with_body {
+        persist_body_and_attachments(storage, &message, &envelope.id, parsed, body).await?;
     }
 
     let event_type = if is_new {
@@ -316,7 +327,7 @@ pub(crate) async fn rebuild_dirty_threads(
     dirty_threads: &HashSet<ThreadId>,
 ) -> DriverResult<()> {
     for &thread_id in dirty_threads {
-        rebuild_and_upsert_thread(storage, account_id, thread_id).await?;
+        rebuild_thread(storage, account_id, thread_id).await?;
     }
     Ok(())
 }
@@ -493,12 +504,8 @@ async fn persist_body_and_attachments(
     message: &Message,
     gmail_id: &str,
     parsed: &ParsedMimeMessage,
+    sliced: SlicedContext,
 ) -> DriverResult<()> {
-    let sliced = slice_email_context(
-        parsed.html_body.as_deref(),
-        parsed.text_body.as_deref(),
-        &CidRewriter::default(),
-    );
     let body = MessageBody {
         message_id: message.id,
         latest_markdown: sliced.latest_markdown,
@@ -615,58 +622,16 @@ async fn emit_message_outbox_event(
     }
 }
 
-const THREAD_REBUILD_PAGE_LIMIT: u32 = 500;
-const THREAD_REBUILD_MAX_PAGES: usize = 200;
-
-async fn rebuild_and_upsert_thread(
+async fn rebuild_thread(
     storage: &StorageBundle,
     account_id: AccountId,
     thread_id: ThreadId,
 ) -> DriverResult<()> {
-    let mut all_messages = Vec::new();
-    let mut cursor = None;
-    for _ in 0..THREAD_REBUILD_MAX_PAGES {
-        let page = storage
-            .mail
-            .list_messages(&MessageListFilter {
-                account_ids: vec![account_id],
-                thread_id: Some(thread_id),
-                include_virtual: true,
-                limit: THREAD_REBUILD_PAGE_LIMIT,
-                cursor: cursor.clone(),
-                ..MessageListFilter::default()
-            })
-            .await
-            .map_err(|err| DriverError::Transient {
-                detail: format!("failed to list thread messages: {err}"),
-            })?;
-        all_messages.extend(page.items);
-        match page.next_cursor {
-            Some(next) if cursor.as_ref() != Some(&next) => cursor = Some(next),
-            _ => break,
-        }
-    }
-
-    if let Some(thread) =
-        ThreadResolver::build_thread_summary(thread_id, account_id, &all_messages, &[])
-    {
-        storage
-            .mail
-            .upsert_thread(&thread)
-            .await
-            .map_err(|err| DriverError::Transient {
-                detail: format!("failed to upsert thread summary: {err}"),
-            })?;
-    } else {
-        storage
-            .mail
-            .delete_thread(thread_id)
-            .await
-            .map_err(|err| DriverError::Transient {
-                detail: format!("failed to delete empty thread summary: {err}"),
-            })?;
-    }
-    Ok(())
+    refresh_thread(storage.mail.as_ref(), account_id, thread_id)
+        .await
+        .map_err(|err| DriverError::Transient {
+            detail: format!("failed to rebuild thread: {err}"),
+        })
 }
 
 fn parse_internal_date(raw_ms: Option<&str>) -> Option<DateTime<Utc>> {

@@ -97,6 +97,27 @@ impl ScopedAccounts {
         Ok(account)
     }
 
+    /// Changes the name shown for an account, which is also the sender name of its mail.
+    pub async fn rename_account(
+        &self,
+        account_id: AccountId,
+        display_name: &str,
+    ) -> Result<ConnectedAccount, CorvusError> {
+        self.require_admin()?;
+        let display_name = display_name.trim();
+        if display_name.is_empty() || display_name.contains(char::is_control) {
+            return Err(CorvusError::Validation {
+                code: "account.invalid_display_name".to_owned(),
+                detail: "display_name must be one line of text".to_owned(),
+            });
+        }
+        let mut account = self.get_account(account_id).await?;
+        account.display_name = display_name.to_owned();
+        account.updated_at = Utc::now();
+        self.upsert_account(&account).await?;
+        Ok(account)
+    }
+
     pub async fn list_profiles(&self) -> Result<Vec<Profile>, CorvusError> {
         self.require_human_plane_read()?;
         let all_profiles = self.engine.storage().accounts.list_profiles().await?;

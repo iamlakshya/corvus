@@ -134,6 +134,19 @@ pub trait EventOutboxStore: Send + Sync {
         limit: u32,
     ) -> StorageResult<Vec<OutboxEvent>>;
     async fn min_retained_seq(&self) -> StorageResult<Option<u64>>;
+    /// The sequence number of the newest event, or 0 when there are none.
+    ///
+    /// The default reads every event, which suits test stores. Persistent adapters should
+    /// override it with a single query.
+    async fn latest_seq(&self) -> StorageResult<u64> {
+        let mut latest = 0;
+        loop {
+            match self.list_events_after(latest, 1_000).await?.last() {
+                Some(event) => latest = event.seq,
+                None => return Ok(latest),
+            }
+        }
+    }
 
     async fn upsert_webhook(&self, webhook: &WebhookSubscription) -> StorageResult<()>;
     async fn get_webhook(&self, id: WebhookId) -> StorageResult<Option<WebhookSubscription>>;

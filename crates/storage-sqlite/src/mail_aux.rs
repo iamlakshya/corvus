@@ -4,9 +4,11 @@ use core_model::{
 };
 use sqlx::SqlitePool;
 use sqlx::sqlite::SqliteRow;
-use storage_core::{LocatorKind, LocatorRecord, StorageResult};
+use storage_core::{ContainerCounts, LocatorKind, LocatorRecord, StorageResult};
 
-use crate::codec::{enum_tag, fmt_ts, map_sqlx, parse_enum_tag, parse_id, parse_ts, to_json};
+use crate::codec::{
+    enum_tag, fmt_ts, i64_to_u64, map_sqlx, parse_enum_tag, parse_id, parse_ts, to_json,
+};
 use crate::db::{
     begin_immediate, delete_by_key, fetch_json_all, fetch_json_by_key, fetch_json_opt, row_get,
 };
@@ -547,6 +549,44 @@ pub(crate) async fn delete_locator(
             .await
             .map_err(map_sqlx)?;
     Ok(res.rows_affected() > 0)
+}
+
+pub(crate) async fn count_messages(pool: &SqlitePool, account_id: AccountId) -> StorageResult<u64> {
+    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE account_id = ?1")
+        .bind(account_id.to_string())
+        .fetch_one(pool)
+        .await
+        .map_err(map_sqlx)?;
+    Ok(i64_to_u64(total))
+}
+
+pub(crate) async fn count_container_messages(
+    pool: &SqlitePool,
+    account_id: AccountId,
+) -> StorageResult<Vec<ContainerCounts>> {
+    let rows = sqlx::query(
+        "SELECT mc.container_id, COUNT(*) AS total, COUNT(*) - COUNT(seen.message_id) AS unread
+         FROM messages m
+         JOIN message_containers mc ON mc.message_id = m.id
+         LEFT JOIN message_keywords seen ON seen.message_id = m.id AND seen.keyword = '$seen'
+         WHERE m.account_id = ?1
+         GROUP BY mc.container_id
+         ORDER BY mc.container_id",
+    )
+    .bind(account_id.to_string())
+    .fetch_all(pool)
+    .await
+    .map_err(map_sqlx)?;
+    rows.iter()
+        .map(|row| {
+            let container_id: String = row_get(row, "container_id")?;
+            Ok(ContainerCounts {
+                container_id: parse_id(&container_id)?,
+                total: i64_to_u64(row_get(row, "total")?),
+                unread: i64_to_u64(row_get(row, "unread")?),
+            })
+        })
+        .collect()
 }
 
 fn decode_locator_row(row: &SqliteRow) -> StorageResult<LocatorRecord> {

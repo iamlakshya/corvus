@@ -8,14 +8,14 @@ use std::sync::{Arc, PoisonError, RwLock};
 
 use core_model::{
     AccountId, ConnectedAccount, Container, ContainerId, CorvusError, EffectivePermissions, Page,
-    PermissionSet, PolicyLayer, PolicyLayerKind, Principal, SendMode,
+    PermissionSet, PolicyLayer, PolicyLayerKind, Principal, ProfileId, SendMode,
 };
 use runtime_net::EndpointRuntime;
 use serde::{Deserialize, Serialize};
 use storage_core::StorageBundle;
 
 use crate::agent_mail::ScopedAgentMail;
-use crate::audit::ensure_active_principal;
+use crate::audit::{ensure_active_principal, require_capability};
 use crate::drivers::{
     CalendarCapabilities, ContactsCapabilities, DriverRegistry, FilesCapabilities,
     MailDriverCapabilities, ServerRulesCapabilities,
@@ -435,6 +435,78 @@ impl ScopedWorkspace {
     #[must_use]
     pub fn agent_mail(&self) -> ScopedAgentMail<'_> {
         ScopedAgentMail::new(self)
+    }
+
+    /// Resolves which accounts a request across accounts may read: the listed ones, or else every
+    /// visible account in `profile_id`. A listed account the caller may not read is an error.
+    pub async fn resolve_readable_accounts(
+        &self,
+        explicit_accounts: &[AccountId],
+        profile_id: Option<ProfileId>,
+        operation: &str,
+    ) -> Result<Vec<AccountId>, CorvusError> {
+        let explicit_mode = !explicit_accounts.is_empty();
+
+        let requested: BTreeSet<AccountId> = if explicit_mode {
+            explicit_accounts.iter().copied().collect()
+        } else {
+            self.accounts()
+                .list_accounts(profile_id)
+                .await?
+                .into_iter()
+                .map(|acc| acc.id)
+                .collect()
+        };
+
+        let mut authorized = Vec::with_capacity(requested.len());
+        let mut first_denial: Option<CorvusError> = None;
+
+        for aid in requested {
+            let (_, effective) = self.resolve_account_permissions(aid).await?;
+            match require_capability(
+                self.storage(),
+                &self.principal,
+                aid,
+                &effective,
+                PermissionSet::MAIL_READ,
+                operation,
+                "account",
+                Some(&aid.to_string()),
+            )
+            .await
+            {
+                Ok(()) => authorized.push(aid),
+                Err(err) => {
+                    if explicit_mode {
+                        return Err(err);
+                    }
+                    if first_denial.is_none() {
+                        first_denial = Some(err);
+                    }
+                }
+            }
+        }
+
+        if authorized.is_empty()
+            && let Some(err) = first_denial
+        {
+            return Err(err);
+        }
+
+        // When BOTH explicit `account_ids` and `profile_id` are supplied, intersect them
+        // so narrowing filters can never widen the target account set.
+        if explicit_mode && let Some(pid) = profile_id {
+            let profile_accounts: BTreeSet<AccountId> = self
+                .accounts()
+                .list_accounts(Some(pid))
+                .await?
+                .into_iter()
+                .map(|acc| acc.id)
+                .collect();
+            authorized.retain(|aid| profile_accounts.contains(aid));
+        }
+
+        Ok(authorized)
     }
 
     fn build_account_capability_summary(

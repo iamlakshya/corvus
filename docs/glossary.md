@@ -27,7 +27,7 @@ Concise definitions of core domain, security, and runtime terms used across Corv
 - **ResourceDomain:** One of the five resource domains modeled for a `ConnectedAccount`: Mail, Calendar, Contacts, Files, or Server Rules.
 - **MtaRelay (`MtaRelayDriver`):** A standalone outbound mail transfer configuration used to transmit mail independently of a synced `ConnectedAccount` (library crate).
 - **Profile (`prf_...`):** A named grouping of `ConnectedAccount`s (such as Work or Personal) scoping unified views, searches, and unread counts.
-- **Container (`cnt_...`):** A mailbox folder, provider label, or virtual view within a `ConnectedAccount` (`folder`, `label`, `virtual`).
+- **Container (`mbx_...`):** A mailbox folder, provider label, or virtual view within a `ConnectedAccount` (`folder`, `label`, `virtual`).
 - **Thread (`thd_...`):** A chronological conversation of related `Message`s and `Draft`s within a `ConnectedAccount`, linked by provider thread ID or RFC 5322 reply headers.
 - **Message (`msg_...`):** A received or sent email record carrying envelope fields, `Container` memberships, positive `Keyword`s, parsed body segments, extracted `Signal`s, and `Attachment`s.
 - **Draft (`dft_...`):** A mutable message-in-progress with a stable Corvus `DraftId` whose upstream `Locator` may change across edits, optionally tracking its owning `Principal`.

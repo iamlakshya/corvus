@@ -21,8 +21,8 @@ mod server_compilers;
 
 use chrono::{DateTime, Utc};
 use core_model::{
-    AccountId, EmailAddress, MessageId, PageCursor, ProfileId, SearchMode as CoreSearchMode,
-    SearchQueryAst, ThreadId,
+    AccountId, ContainerId, EmailAddress, Keyword, MessageId, PageCursor, ProfileId,
+    SearchMode as CoreSearchMode, SearchQueryAst, ThreadId,
 };
 use serde::{Deserialize, Serialize};
 use storage_core::RrfConfig;
@@ -52,6 +52,8 @@ pub use server_algebra::{
 
 pub(super) const DEFAULT_SEARCH_LIMIT: u32 = 50;
 pub(super) const MAX_SEARCH_LIMIT: u32 = 200;
+/// Most results a search can be paged through.
+pub(super) const MAX_SEARCH_DEPTH: u32 = 1_000;
 
 /// Execution mode for [`ScopedSearch::search`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -137,6 +139,9 @@ pub struct SearchHit {
     pub snippet: String,
     pub highlights: Vec<String>,
     pub from: Vec<EmailAddress>,
+    pub container_ids: Vec<ContainerId>,
+    pub keywords: Vec<Keyword>,
+    pub has_attachments: bool,
     pub received_at: DateTime<Utc>,
     pub score: f32,
     #[serde(skip_serializing_if = "Option::is_none")]

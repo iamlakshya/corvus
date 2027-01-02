@@ -228,6 +228,16 @@ pub trait WorkflowAndLeaseStore: Send + Sync {
     // Scheduled automations (send-later, undo-send, snooze, reminders)
     async fn enqueue_automation(&self, job: &ScheduledAutomation) -> StorageResult<()>;
     async fn get_automation(&self, id: &str) -> StorageResult<Option<ScheduledAutomation>>;
+    /// Lists the jobs of an account in any of `states`, soonest first.
+    ///
+    /// The default suits test stores that never list jobs. Persistent adapters MUST override it.
+    async fn list_automations(
+        &self,
+        _account_id: AccountId,
+        _states: &[AutomationState],
+    ) -> StorageResult<Vec<ScheduledAutomation>> {
+        Ok(Vec::new())
+    }
     /// Atomically claims up to `limit` due `Pending` automations (with `claim_expires_at =
     /// now + lease_ttl_secs`) using backend-native concurrency control (`FOR UPDATE SKIP LOCKED`
     /// on Postgres, transactional `UPDATE ... RETURNING` on SQLite).
@@ -252,6 +262,8 @@ pub trait WorkflowAndLeaseStore: Send + Sync {
         claim_token: &str,
         reason: &str,
     ) -> StorageResult<bool>;
+    /// Cancels a job unless it has already completed or been cancelled. Cancelling a job that
+    /// failed, or that may have been sent, dismisses it.
     async fn cancel_automation(&self, id: &str) -> StorageResult<bool>;
 }
 

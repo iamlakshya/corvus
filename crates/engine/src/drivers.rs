@@ -165,9 +165,7 @@ impl From<DriverError> for CorvusError {
                 code: "driver.cursor_expired".to_owned(),
                 detail,
             },
-            DriverError::AuthRequired { detail } => Self::Internal {
-                detail: format!("reauthorization required: {detail}"),
-            },
+            DriverError::AuthRequired { detail } => Self::ReauthorizationRequired { detail },
             DriverError::Transient { detail }
             | DriverError::Transport { detail }
             | DriverError::AmbiguousSend { reason: detail } => Self::Internal { detail },

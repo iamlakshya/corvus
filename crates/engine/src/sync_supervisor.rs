@@ -18,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::drivers::{DriverCtx, DriverRegistry, SyncBatch};
+use crate::sync_status::record_sync_result;
 
 /// Default lease duration in seconds for fenced sync loops.
 pub const DEFAULT_SYNC_LEASE_TTL_SECS: u64 = 60;
@@ -121,22 +122,34 @@ impl SyncSupervisor {
             })?;
 
         let runtime = Arc::clone(&self.runtime);
-        self.run_coalesced_sync(
-            account_id,
-            ResourceDomain::Mail,
-            move |_epoch, checkpoint| {
-                let driver = Arc::clone(&driver);
-                let ctx =
-                    DriverCtx::with_cancel(account_id, Arc::clone(&runtime), self.cancel.clone());
-                async move {
-                    driver
-                        .sync_delta(&ctx, checkpoint.as_deref())
-                        .await
-                        .map_err(CorvusError::from)
-                }
-            },
-        )
-        .await
+        let result = self
+            .run_coalesced_sync(
+                account_id,
+                ResourceDomain::Mail,
+                move |_epoch, checkpoint| {
+                    let driver = Arc::clone(&driver);
+                    let ctx = DriverCtx::with_cancel(
+                        account_id,
+                        Arc::clone(&runtime),
+                        self.cancel.clone(),
+                    );
+                    async move {
+                        driver
+                            .sync_delta(&ctx, checkpoint.as_deref())
+                            .await
+                            .map_err(CorvusError::from)
+                    }
+                },
+            )
+            .await
+            .transpose();
+        if let Some(result) = &result
+            && !self.cancel.is_cancelled()
+            && let Err(err) = record_sync_result(&self.storage, account_id, result).await
+        {
+            warn!(%account_id, %err, "failed to save the sync status");
+        }
+        result.transpose()
     }
 
     /// Acquires a two-tier concurrency permit and fenced [`storage_core::SyncLease`],

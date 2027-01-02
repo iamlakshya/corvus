@@ -67,15 +67,15 @@ Use these exact canonical strings in `allow_extra`, `forbid`, `grant_ceiling`, a
 
 | Capability | Permits |
 | :--- | :--- |
-| `mail:read` | Search, list, and read messages, threads, thread contexts, labels/containers, and attachments |
+| `mail:read` | Search, list, and read messages, threads, labels/containers, attachments, drafts, scheduled sends, signatures, sender identities, templates, sync state, and recipient suggestions |
 | `mail:mark` | Mark messages read/unread and starred/unstarred |
-| `mail:move` | Move and archive messages between containers |
+| `mail:move` | Archive messages, mark them as spam, move them between containers, and return them to the inbox |
 | `mail:label` | Add or remove labels on messages |
-| `mail:trash` | Move messages to Trash or Spam |
+| `mail:trash` | Move messages to Trash |
 | `mail:purge` | Permanently delete messages (excluded from `standard`) |
 | `mail:draft:own` | Create, update, and delete drafts authored by this principal |
-| `mail:draft:any` | Update or delete drafts authored by other principals |
-| `mail:send` | Submit outbound mail, replies, and draft sends (still subject to `SendMode` & L5 guardrails) |
+| `mail:draft:any` | Update or delete drafts authored by other principals, and change signatures and templates |
+| `mail:send` | Submit outbound mail, replies, and draft sends, and take back scheduled ones (still subject to `SendMode` & L5 guardrails) |
 | `mail:containers:write` | Create, rename, or delete folders and labels |
 
 ### Calendar, Contacts, and Files (7 — library crates)
@@ -107,7 +107,7 @@ Use these exact canonical strings in `allow_extra`, `forbid`, `grant_ceiling`, a
 | `events:read` | Subscribe to human-plane SSE (`/v1/events/stream`) and WebSocket (`/v1/ws`) streams |
 | `webhooks:manage` | Create, list, update, delete, and rotate secrets on Standard Webhooks v1 subscriptions |
 | `webhooks:write:context` | Subscribe to `context`-mode webhooks containing hydrated message content |
-| `admin` | Manage accounts, profiles, principals, revocation, OAuth connections, and global policy (excluded from `standard`) |
+| `admin` | Manage accounts, profiles, principals, revocation, OAuth connections, sender identities, and global policy (excluded from `standard`) |
 
 ### Agent Mail (5 — isolated plane)
 
@@ -127,8 +127,8 @@ Attach a `scope` object to a principal in `POST /v1/principals` to restrict whic
 | :--- | :--- |
 | `allowed_accounts` | Optional list of `acc_...` IDs. When omitted, all accounts are visible (unless denied). When set, only listed accounts are visible. |
 | `denied_accounts` | Explicit denylist of `acc_...` IDs. Always overrides `allowed_accounts`. |
-| `allowed_containers` | Optional list of `cnt_...` IDs restricting visible folders/labels. |
-| `denied_containers` | Explicit denylist of `cnt_...` IDs. Always overrides `allowed_containers`. |
+| `allowed_containers` | Optional list of `mbx_...` IDs restricting visible folders/labels. |
+| `denied_containers` | Explicit denylist of `mbx_...` IDs. Always overrides `allowed_containers`. |
 
 - **Strict container intersection (fail-closed):** Virtual containers (such as `[Gmail]/All Mail`) are ignored when checking message visibility. A message is visible **only if** it belongs to at least one non-virtual container **and every** non-virtual container it belongs to is permitted by `allowed_containers` and absent from `denied_containers`.
 - **Uniform human-plane denial for `agent_mail_only`:** Before checking account scope or hitting storage, `ScopedWorkspace` verifies the caller holds at least one human-plane capability (`HUMAN_PLANE_ALL | ADMIN`). An `agent_mail_only` principal receives a uniform `403 policy.human_plane_denied` on human account routes regardless of whether the target `acc_...` ID exists, preventing account enumeration. Human-plane principals querying an out-of-scope account receive `404 resource.not_found`.
@@ -156,7 +156,7 @@ Every principal created via `POST /v1/principals` inherits these defaults unless
 | `undo_send_secs` | `0` | Optional undo-send hold window in seconds |
 | `recipient_domain_allowlist` | `[]` *(unrestricted)* | When non-empty, every recipient domain (exact or subdomain) must match an entry (`403 policy.guardrail_recipient_blocked`) |
 | `recipient_domain_blocklist` | `[]` | Always blocks matching recipient domains and subdomains; overrides allowlist |
-| `allow_auto_reply_override` | `false` | Blocks automated replies to mailing lists / auto-generated mail per RFC 3834 (`403 policy.guardrail_auto_reply_blocked`) |
+| `allow_auto_reply_override` | `false` | Blocks `automation` and `ai_agent` replies to mailing lists and auto-generated mail per RFC 3834 (`403 policy.guardrail_auto_reply_blocked`). People may answer them |
 
 In addition, any outbound message sent by an `automation` or `ai_agent` principal (`actor_kind != "human"`) is automatically stamped with `Auto-Submitted: auto-generated`.
 

@@ -2,7 +2,8 @@
 
 use chrono::{DateTime, Utc};
 use core_model::{
-    Container, ContainerKind, Draft, EmailAddress, Label, Message, StandardContainerRole, Thread,
+    Container, ContainerKind, Draft, EmailAddress, Label, Message, MessageCategory,
+    StandardContainerRole, Thread,
 };
 use engine::{
     MarkAllReadReceipt, SendMailOutcome, ThreadContext, ThreadContextTurn, TriageReceipt,
@@ -47,18 +48,28 @@ pub struct ContainerDto {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<String>,
     pub name: String,
+    /// Path from the top, such as `Work/Clients`.
     pub full_path: String,
+    /// `folder`, `label`, or `virtual`. A virtual container shows mail that is stored elsewhere.
     pub kind: String,
+    /// What the container is for: `inbox`, `archive`, `drafts`, `sent`, `trash`, `junk`, `important`,
+    /// `flagged`, `all`, or a `category_...` tab. Absent for the user's own containers.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
+    /// A message can be in only one exclusive container. Labels are not exclusive.
     pub is_exclusive: bool,
+    /// Can hold messages. Some folders only group others.
     pub is_selectable: bool,
     pub sync_enabled: bool,
+    /// Show it in the sidebar.
     pub visible: bool,
+    /// Show its oldest mail first.
     pub oldest_first: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
+    /// Messages stored in Corvus, which can be fewer than at the provider during an import.
     pub total_messages: u64,
+    /// Unread messages among them.
     pub unread_messages: u64,
 }
 
@@ -94,10 +105,27 @@ impl From<Container> for ContainerDto {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct CreateContainerRequest {
     pub name: String,
+    /// Full path of the parent container.
     #[serde(default)]
     pub parent_remote_id: Option<String>,
     #[serde(default)]
     pub role: Option<String>,
+    #[serde(default)]
+    pub color: Option<String>,
+}
+
+/// Request payload for `PATCH /v1/accounts/{acc}/containers/{id}`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct UpdateContainerRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Treats the container as the inbox, archive, and so on, when the provider does not say.
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub visible: Option<bool>,
+    #[serde(default)]
+    pub oldest_first: Option<bool>,
     #[serde(default)]
     pub color: Option<String>,
 }
@@ -110,6 +138,7 @@ pub struct LabelDto {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
+    /// The container this label stands for, if the mail provider has one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub container_id: Option<String>,
 }
@@ -136,6 +165,15 @@ pub struct CreateLabelRequest {
     pub container_id: Option<String>,
 }
 
+/// Request payload for `PATCH /v1/accounts/{acc}/labels/{id}`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct UpdateLabelRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub color: Option<String>,
+}
+
 /// Thread summary wire representation.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct ThreadDto {
@@ -143,14 +181,22 @@ pub struct ThreadDto {
     pub account_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subject: Option<String>,
+    /// Start of the newest message.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snippet: Option<String>,
     pub participants: Vec<EmailAddressDto>,
+    /// Oldest first.
     pub message_ids: Vec<String>,
+    /// Always empty for now. Match `thread_id` in the draft list instead.
     pub draft_ids: Vec<String>,
+    /// Containers of any message in the thread.
     pub container_ids: Vec<String>,
+    /// Keywords of any message in the thread. `$flagged` means it has a star.
+    pub keywords: Vec<String>,
+    pub message_count: u32,
     pub unread_count: u32,
     pub has_attachments: bool,
+    pub first_message_at: DateTime<Utc>,
     pub last_message_at: DateTime<Utc>,
 }
 
@@ -165,8 +211,11 @@ impl From<Thread> for ThreadDto {
             message_ids: t.message_ids.into_iter().map(|m| m.to_string()).collect(),
             draft_ids: t.draft_ids.into_iter().map(|d| d.to_string()).collect(),
             container_ids: t.container_ids.into_iter().map(|c| c.to_string()).collect(),
+            keywords: t.keywords.iter().map(|k| k.as_str().to_owned()).collect(),
+            message_count: t.message_count,
             unread_count: t.unread_count,
             has_attachments: t.has_attachments,
+            first_message_at: t.first_message_at,
             last_message_at: t.last_message_at,
         }
     }
@@ -176,8 +225,10 @@ impl From<Thread> for ThreadDto {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct ThreadPageDto {
     pub items: Vec<ThreadDto>,
+    /// Pass as `cursor` to get the next page. Absent on the last page.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
+    /// Only known when everything fits on this page.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total_estimate: Option<u64>,
 }
@@ -193,6 +244,7 @@ pub struct ThreadContextTurnDto {
     pub sent_at: Option<DateTime<Utc>>,
     pub received_at: DateTime<Utc>,
     pub keywords: Vec<String>,
+    /// Only what this person wrote, without the quoted text below it.
     pub latest_markdown: String,
     pub attachment_count: usize,
 }
@@ -249,22 +301,42 @@ pub struct MessageDto {
     pub id: String,
     pub account_id: String,
     pub thread_id: String,
+    /// The `Message-ID` header, without angle brackets.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rfc_message_id: Option<String>,
+    /// `Message-ID`s this message answers.
+    pub in_reply_to: Vec<String>,
     pub from: Vec<EmailAddressDto>,
+    /// Who sent the message, if that is not `from`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sender: Option<EmailAddressDto>,
     pub to: Vec<EmailAddressDto>,
     pub cc: Vec<EmailAddressDto>,
+    /// Only known for mail the account sent.
+    pub bcc: Vec<EmailAddressDto>,
+    /// Where answers go, if not to `from`.
+    pub reply_to: Vec<EmailAddressDto>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subject: Option<String>,
+    /// Start of the text, for lists.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snippet: Option<String>,
     pub container_ids: Vec<String>,
+    /// `$seen` means read, and `$flagged` means starred.
     pub keywords: Vec<String>,
+    /// What kind of mail this is: `personal_or_direct`, `mailing_list`, `bulk_marketing`,
+    /// `transactional_notification`, `auto_reply_vacation`, `bounce_dsn`, `read_receipt_mdn`, or
+    /// `abuse_feedback_report`.
+    pub category: String,
     pub size_bytes: u64,
+    /// Has files other than images shown in its text.
     pub has_attachments: bool,
+    /// The sender's clock. Absent if the message does not say.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sent_at: Option<DateTime<Utc>>,
+    /// Lists are sorted by this.
     pub received_at: DateTime<Utc>,
+    /// Goes up with every change.
     pub version: u64,
 }
 
@@ -275,13 +347,18 @@ impl From<Message> for MessageDto {
             account_id: m.account_id.to_string(),
             thread_id: m.thread_id.to_string(),
             rfc_message_id: m.rfc_message_id,
+            in_reply_to: m.in_reply_to,
             from: m.from.into_iter().map(Into::into).collect(),
+            sender: m.sender.map(Into::into),
             to: m.to.into_iter().map(Into::into).collect(),
             cc: m.cc.into_iter().map(Into::into).collect(),
+            bcc: m.bcc.into_iter().map(Into::into).collect(),
+            reply_to: m.reply_to.into_iter().map(Into::into).collect(),
             subject: m.subject,
             snippet: m.snippet,
             container_ids: m.container_ids.into_iter().map(|c| c.to_string()).collect(),
             keywords: m.keywords.iter().map(|k| k.as_str().to_owned()).collect(),
+            category: category_to_str(m.signals.category).to_owned(),
             size_bytes: m.size_bytes,
             has_attachments: m.has_attachments,
             sent_at: m.sent_at,
@@ -295,8 +372,10 @@ impl From<Message> for MessageDto {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct MessagePageDto {
     pub items: Vec<MessageDto>,
+    /// Pass as `cursor` to get the next page. Absent on the last page.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
+    /// Only known when everything fits on this page.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total_estimate: Option<u64>,
 }
@@ -338,6 +417,7 @@ pub struct MarkAllReadRequest {
     /// `whole` (default) or `part`.
     #[serde(default = "default_whole")]
     pub mode: String,
+    /// Only used with `part`.
     #[serde(default)]
     pub message_ids: Vec<String>,
 }
@@ -349,6 +429,7 @@ fn default_whole() -> String {
 /// Receipt returned by reversible triage mutations.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct TriageReceiptDto {
+    /// Undoes the change with `POST /v1/audit/{id}/undo`, for 7 days.
     pub audit_id: String,
     pub message: MessageDto,
     pub undoable: bool,
@@ -367,10 +448,13 @@ impl From<TriageReceipt> for TriageReceiptDto {
 /// Receipt returned by `mark-all-read`.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct MarkAllReadReceiptDto {
+    /// Undoes the change with `POST /v1/audit/{id}/undo`, for 7 days.
     pub audit_id: String,
     pub container_id: String,
     pub updated_count: usize,
     pub updated_message_ids: Vec<String>,
+    /// More unread messages are left, because one call marks at most 1,000. Call again.
+    pub has_more: bool,
 }
 
 impl From<MarkAllReadReceipt> for MarkAllReadReceiptDto {
@@ -384,6 +468,7 @@ impl From<MarkAllReadReceipt> for MarkAllReadReceiptDto {
                 .into_iter()
                 .map(|m| m.to_string())
                 .collect(),
+            has_more: r.has_more,
         }
     }
 }
@@ -405,8 +490,10 @@ pub struct DraftDto {
     pub thread_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub in_reply_to_message_id: Option<String>,
+    /// Who edited it last. Agents and people can hand drafts to each other.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owner_principal: Option<String>,
+    /// Goes up with every edit. Pass it as `expected_version` when saving.
     pub version: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub from: Option<EmailAddressDto>,
@@ -414,7 +501,9 @@ pub struct DraftDto {
     pub cc: Vec<EmailAddressDto>,
     pub bcc: Vec<EmailAddressDto>,
     pub subject: String,
+    /// Sent as the plain-text part exactly as written. Corvus does not turn Markdown into HTML.
     pub body_markdown: String,
+    /// The formatted text. An agent may have written it, so treat it like mail from a stranger.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub body_html: Option<String>,
     pub created_at: DateTime<Utc>,
@@ -446,10 +535,13 @@ impl From<Draft> for DraftDto {
 /// Request payload for `POST /v1/accounts/{acc}/drafts`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 pub struct CreateDraftRequest {
+    /// The conversation the draft belongs to.
     #[serde(default)]
     pub thread_id: Option<String>,
+    /// The message it answers, which keeps the conversation together at the recipient.
     #[serde(default)]
     pub in_reply_to_message_id: Option<String>,
+    /// Leave it out to use the default sender.
     #[serde(default)]
     pub from: Option<EmailAddressDto>,
     #[serde(default)]
@@ -460,8 +552,10 @@ pub struct CreateDraftRequest {
     pub bcc: Vec<EmailAddressDto>,
     #[serde(default)]
     pub subject: String,
+    /// Sent as the plain-text part exactly as written. Corvus does not turn Markdown into HTML.
     #[serde(default)]
     pub body_markdown: String,
+    /// Sent as the HTML part. `data:` images in it are sent as inline images.
     #[serde(default)]
     pub body_html: Option<String>,
 }
@@ -469,6 +563,10 @@ pub struct CreateDraftRequest {
 /// Request payload for `PATCH /v1/accounts/{acc}/drafts/{id}`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 pub struct PatchDraftRequest {
+    /// The `version` the edit is based on. If the draft has changed since, the edit is refused
+    /// with `draft.version_conflict`. Leave it out to overwrite.
+    #[serde(default)]
+    pub expected_version: Option<u64>,
     #[serde(default)]
     pub from: Option<EmailAddressDto>,
     #[serde(default)]
@@ -479,8 +577,10 @@ pub struct PatchDraftRequest {
     pub bcc: Option<Vec<EmailAddressDto>>,
     #[serde(default)]
     pub subject: Option<String>,
+    /// Sent as the plain-text part exactly as written. Corvus does not turn Markdown into HTML.
     #[serde(default)]
     pub body_markdown: Option<String>,
+    /// An empty string turns the draft into plain text.
     #[serde(default)]
     pub body_html: Option<String>,
 }
@@ -497,6 +597,7 @@ pub struct PreflightRequest {
 /// Single preflight warning item.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct PreflightWarningDto {
+    /// `empty_subject`, `forgotten_attachment`, or `unfilled_placeholders`.
     pub kind: String,
     pub detail: String,
 }
@@ -504,6 +605,7 @@ pub struct PreflightWarningDto {
 /// Preflight check report returned by `POST /v1/accounts/{acc}/messages/preflight`.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct PreflightReportDto {
+    /// There are no warnings. Warnings never block sending.
     pub ok: bool,
     pub warnings: Vec<PreflightWarningDto>,
 }
@@ -541,6 +643,7 @@ impl From<PreflightReport> for PreflightReportDto {
 /// Request payload for `POST /v1/accounts/{acc}/messages/send`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 pub struct SendMessageRequest {
+    /// Leave it out to use the default sender.
     #[serde(default)]
     pub from: Option<EmailAddressDto>,
     pub to: Vec<EmailAddressDto>,
@@ -551,13 +654,20 @@ pub struct SendMessageRequest {
     #[serde(default)]
     pub reply_to: Vec<EmailAddressDto>,
     pub subject: String,
+    /// Sent as the plain-text part exactly as written. Corvus does not turn Markdown into HTML.
     pub body_markdown: String,
+    /// Sent as the HTML part. `data:` images in it are sent as inline images.
     #[serde(default)]
     pub body_html: Option<String>,
+    /// Holds the message this many seconds, so that it can be taken back. Without it, the token's own
+    /// `undo_send_secs` setting applies.
     #[serde(default)]
     pub undo_send_secs: Option<u32>,
+    /// Sends the message at this time instead of now.
     #[serde(default)]
     pub send_at: Option<DateTime<Utc>>,
+    /// Answers mail that loop protection blocks. Only agents and automations are blocked, and their
+    /// token must allow the override.
     #[serde(default)]
     pub override_auto_reply_block: bool,
     /// When `true` and the send is scheduled on a thread, automatically cancel the pending send if a reply arrives before dispatch.
@@ -568,6 +678,7 @@ pub struct SendMessageRequest {
 /// Request payload for `POST /v1/accounts/{acc}/messages/{id}/reply`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 pub struct ReplyMessageRequest {
+    /// Also answers everyone in `To` and `Cc`.
     #[serde(default)]
     pub reply_all: bool,
     #[serde(default)]
@@ -580,13 +691,20 @@ pub struct ReplyMessageRequest {
     pub bcc: Vec<EmailAddressDto>,
     #[serde(default)]
     pub subject_override: Option<String>,
+    /// Sent as the plain-text part exactly as written. Corvus does not turn Markdown into HTML.
     pub body_markdown: String,
+    /// Sent as the HTML part. `data:` images in it are sent as inline images.
     #[serde(default)]
     pub body_html: Option<String>,
+    /// Holds the message this many seconds, so that it can be taken back. Without it, the token's own
+    /// `undo_send_secs` setting applies.
     #[serde(default)]
     pub undo_send_secs: Option<u32>,
+    /// Sends the message at this time instead of now.
     #[serde(default)]
     pub send_at: Option<DateTime<Utc>>,
+    /// Answers mail that loop protection blocks. Only agents and automations are blocked, and their
+    /// token must allow the override.
     #[serde(default)]
     pub override_auto_reply_block: bool,
     /// When `true` and the reply is scheduled, automatically cancel the pending send if another reply arrives in the thread before dispatch.
@@ -597,10 +715,15 @@ pub struct ReplyMessageRequest {
 /// Optional options for `POST /v1/accounts/{acc}/drafts/{id}/send`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 pub struct SendDraftRequest {
+    /// Holds the message this many seconds, so that it can be taken back. Without it, the token's own
+    /// `undo_send_secs` setting applies.
     #[serde(default)]
     pub undo_send_secs: Option<u32>,
+    /// Sends the message at this time instead of now.
     #[serde(default)]
     pub send_at: Option<DateTime<Utc>>,
+    /// Answers mail that loop protection blocks. Only agents and automations are blocked, and their
+    /// token must allow the override.
     #[serde(default)]
     pub override_auto_reply_block: bool,
     /// When `true` and the draft send is scheduled on a thread, automatically cancel the pending send if a reply arrives before dispatch.
@@ -611,7 +734,10 @@ pub struct SendDraftRequest {
 /// Unified outbound send outcome across immediate, server-held, scheduled, approval, and ambiguous states.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct SendOutcomeDto {
+    /// `sent`, `scheduled` (waiting for `run_at`), `held_on_server`, `approval_required`, or `maybe_sent`
+    /// (the connection broke, so check the Sent folder before sending it again).
     pub status: String,
+    /// The `Message-ID` header of the sent message, not a Corvus ID.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -620,8 +746,10 @@ pub struct SendOutcomeDto {
     pub remote_submission_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audit_id: Option<String>,
+    /// Takes the message back with `DELETE /v1/accounts/{acc}/scheduled-sends/{id}`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub automation_id: Option<String>,
+    /// The request a person must approve first.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub approval_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -630,6 +758,7 @@ pub struct SendOutcomeDto {
     pub run_at: Option<DateTime<Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sent_copy_filed: Option<bool>,
+    /// Why the result is uncertain.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
@@ -724,6 +853,19 @@ impl From<SendMailOutcome> for SendOutcomeDto {
                 reason: Some(reason),
             },
         }
+    }
+}
+
+const fn category_to_str(category: MessageCategory) -> &'static str {
+    match category {
+        MessageCategory::PersonalOrDirect => "personal_or_direct",
+        MessageCategory::MailingList => "mailing_list",
+        MessageCategory::BulkMarketing => "bulk_marketing",
+        MessageCategory::TransactionalNotification => "transactional_notification",
+        MessageCategory::AutoReplyVacation => "auto_reply_vacation",
+        MessageCategory::BounceDsn => "bounce_dsn",
+        MessageCategory::ReadReceiptMdn => "read_receipt_mdn",
+        MessageCategory::AbuseFeedbackReport => "abuse_feedback_report",
     }
 }
 

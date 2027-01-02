@@ -1,8 +1,10 @@
 use chrono::{DateTime, Duration, Utc};
 use core_model::{AccountId, ResourceDomain};
-use sqlx::SqlitePool;
 use sqlx::sqlite::SqliteRow;
-use storage_core::{ScheduledAutomation, StorageResult, SyncCheckpoint, SyncLease};
+use sqlx::{QueryBuilder, Sqlite, SqlitePool};
+use storage_core::{
+    AutomationState, ScheduledAutomation, StorageResult, SyncCheckpoint, SyncLease,
+};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
@@ -10,7 +12,7 @@ use crate::codec::{
     EPOCH_ZERO_TS, enum_tag, fmt_opt_ts, fmt_ts, from_json, i64_to_u32, i64_to_u64, map_sqlx,
     parse_enum_tag, parse_id, parse_opt_ts, parse_ts, to_json, u64_to_i64,
 };
-use crate::db::{begin_immediate, row_get};
+use crate::db::{begin_immediate, push_in_clause, row_get};
 
 pub(crate) async fn get_sync_checkpoint(
     pool: &SqlitePool,
@@ -285,6 +287,27 @@ pub(crate) async fn get_automation(
     row.as_ref().map(decode_automation_row).transpose()
 }
 
+pub(crate) async fn list_automations(
+    pool: &SqlitePool,
+    account_id: AccountId,
+    states: &[AutomationState],
+) -> StorageResult<Vec<ScheduledAutomation>> {
+    if states.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+        "SELECT id, account_id, kind, state, run_at, payload_json, attempt, max_attempts,
+                claim_token, claim_expires_at, last_error, created_at, updated_at
+         FROM scheduled_automations WHERE account_id = ",
+    );
+    qb.push_bind(account_id.to_string());
+    let states = states.iter().map(enum_tag).collect::<Result<Vec<_>, _>>()?;
+    push_in_clause(&mut qb, "state", &states);
+    qb.push(" ORDER BY run_at ASC, id ASC");
+    let rows = qb.build().fetch_all(pool).await.map_err(map_sqlx)?;
+    rows.iter().map(decode_automation_row).collect()
+}
+
 pub(crate) async fn claim_due_automations(
     pool: &SqlitePool,
     worker_id: &str,
@@ -429,7 +452,7 @@ pub(crate) async fn cancel_automation(pool: &SqlitePool, id: &str) -> StorageRes
     let res = sqlx::query(
         "UPDATE scheduled_automations
          SET state = 'cancelled', claim_token = NULL, claim_expires_at = NULL, updated_at = ?2
-         WHERE id = ?1 AND state IN ('pending', 'claimed')",
+         WHERE id = ?1 AND state NOT IN ('completed', 'cancelled')",
     )
     .bind(id)
     .bind(fmt_ts(Utc::now()))

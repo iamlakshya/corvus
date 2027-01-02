@@ -6,8 +6,8 @@ use core_model::{
 };
 use sqlx::sqlite::SqliteRow;
 use storage_core::{
-    ScheduledAutomation, ServerRuleMirror, StorageResult, SyncCheckpoint, SyncLease,
-    WorkflowAndLeaseStore,
+    AutomationState, ScheduledAutomation, ServerRuleMirror, StorageResult, SyncCheckpoint,
+    SyncLease, WorkflowAndLeaseStore,
 };
 
 use crate::SqliteStorage;
@@ -429,6 +429,14 @@ impl WorkflowAndLeaseStore for SqliteStorage {
 
     async fn get_automation(&self, id: &str) -> StorageResult<Option<ScheduledAutomation>> {
         leases::get_automation(&self.pool, id).await
+    }
+
+    async fn list_automations(
+        &self,
+        account_id: AccountId,
+        states: &[AutomationState],
+    ) -> StorageResult<Vec<ScheduledAutomation>> {
+        leases::list_automations(&self.pool, account_id, states).await
     }
 
     async fn claim_due_automations(

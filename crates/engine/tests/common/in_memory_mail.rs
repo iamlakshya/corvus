@@ -207,9 +207,11 @@ impl MailStore for InMemoryStorage {
             .values()
             .filter(|t| filter.account_ids.is_empty() || filter.account_ids.contains(&t.account_id))
             .filter(|t| {
-                filter
-                    .container_id
-                    .is_none_or(|cid| t.container_ids.contains(&cid))
+                filter.container_ids.is_empty()
+                    || filter
+                        .container_ids
+                        .iter()
+                        .any(|cid| t.container_ids.contains(cid))
             })
             .filter(|t| !filter.unread_only || t.unread_count > 0)
             .take(filter.limit as usize)
@@ -243,9 +245,11 @@ impl MailStore for InMemoryStorage {
             .values()
             .filter(|m| filter.account_ids.is_empty() || filter.account_ids.contains(&m.account_id))
             .filter(|m| {
-                filter
-                    .container_id
-                    .is_none_or(|cid| m.container_ids.contains(&cid))
+                filter.container_ids.is_empty()
+                    || filter
+                        .container_ids
+                        .iter()
+                        .any(|cid| m.container_ids.contains(cid))
             })
             .filter(|m| filter.thread_id.is_none_or(|tid| m.thread_id == tid))
             .filter(|m| {

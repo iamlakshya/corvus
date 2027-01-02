@@ -3,22 +3,22 @@
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use chrono::{Duration, Utc};
 use core_model::{
-    AccountId, ApprovalId, AuditId, MessageId, PageCursor, PermissionSet, PolicyLayerKind,
-    PrincipalId, ReplyReminderState, SnoozeState, ThreadId,
+    AccountId, ApprovalId, AuditId, MessageId, PermissionSet, PolicyLayerKind, PrincipalId,
+    ThreadId,
 };
 use serde::Deserialize;
 use storage_core::DEFAULT_PAGE_LIMIT;
 use utoipa::IntoParams;
 
 use crate::auth::AuthContext;
+use crate::cursor::{decode_cursor, encode_cursor};
 use crate::dto::{
     ApprovalDto, ApprovalPageDto, ApprovalReviewRequest, ApprovedSendResponse, ArmReminderRequest,
     AuditEntryDto, AuditPageDto, BlockSenderRequest, BlockSenderResponse, DeleteResponse,
     ReplyReminderDto, SnoozeDto, SnoozeThreadRequest, parse_approval_status,
 };
-use crate::problem::{ApiError, parse_id, parse_optional_id};
+use crate::problem::{ApiError, parse_id, parse_optional_id, trim_non_empty};
 use crate::state::AppState;
 
 /// Optional query for `DELETE /v1/accounts/{acc}/threads/{id}/snooze`.
@@ -36,18 +36,24 @@ pub struct CancelReminderQuery {
 /// Query filters for `GET /v1/approvals`.
 #[derive(Debug, Default, Deserialize, IntoParams)]
 pub struct ListApprovalsQuery {
+    /// `pending`, `approved`, `rejected`, `expired`, or `dispatched`.
     pub status: Option<String>,
     pub account_id: Option<String>,
+    /// Page size, 1 to 200 (default 50).
     pub limit: Option<u32>,
+    /// `next_cursor` of the previous page.
     pub cursor: Option<String>,
 }
 
 /// Query filters for `GET /v1/audit`.
 #[derive(Debug, Default, Deserialize, IntoParams)]
 pub struct ListAuditQuery {
+    /// Needs `admin` to look at anyone but yourself.
     pub principal_id: Option<String>,
     pub account_id: Option<String>,
+    /// Page size, 1 to 200 (default 50).
     pub limit: Option<u32>,
+    /// `next_cursor` of the previous page.
     pub cursor: Option<String>,
 }
 
@@ -109,39 +115,61 @@ pub async fn unsnooze_thread(
     let thread_id: ThreadId = parse_id(&id)?;
     auth.require_workspace_capability(PermissionSet::WORKFLOWS_WRITE)?;
     let wf = auth.workspace.workflows(acc_id).await?;
-
-    let snooze_id = match query.snooze_id {
-        Some(sid) if !sid.trim().is_empty() => {
-            if let Some(existing) = state.engine.storage().workflows.get_snooze(&sid).await?
-                && existing.thread_id != thread_id
-            {
-                return Err(ApiError::not_found("snooze", &sid));
-            }
-            sid
-        }
-        _ => {
-            let horizon = Utc::now() + Duration::days(36_500);
-            let active = state
-                .engine
-                .storage()
-                .workflows
-                .list_due_snoozes(horizon, 500)
-                .await?;
-            active
-                .into_iter()
-                .find(|s| {
-                    s.account_id == acc_id
-                        && s.thread_id == thread_id
-                        && s.state == SnoozeState::Active
-                })
-                .map(|s| s.id)
-                .ok_or_else(|| ApiError::not_found("snooze", &id))?
-        }
-    };
-
+    let wanted = trim_non_empty(query.snooze_id.as_deref());
+    let snooze_id = wf
+        .list_snoozes()
+        .await?
+        .into_iter()
+        .find(|s| s.thread_id == thread_id && wanted.is_none_or(|id| s.id == id))
+        .map(|s| s.id)
+        .ok_or_else(|| ApiError::not_found("snooze", wanted.unwrap_or(&id)))?;
     let record = wf.unsnooze_thread(&snooze_id).await?;
     state.flush_outbox_events().await;
     Ok(Json(SnoozeDto::from(record)))
+}
+
+/// Lists the threads that are snoozed now, those returning soonest first.
+#[utoipa::path(
+    get,
+    path = "/v1/accounts/{acc}/snoozes",
+    tag = "Workflows",
+    params(("acc" = String, Path, description = "Account ID (acc_...)")),
+    responses(
+        (status = 200, description = "Snoozed threads", body = [SnoozeDto]),
+        (status = 403, description = "Missing mail:read capability", body = crate::problem::ProblemDetails)
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn list_snoozes(
+    auth: AuthContext,
+    Path(acc): Path<String>,
+) -> Result<Json<Vec<SnoozeDto>>, ApiError> {
+    let acc_id: AccountId = parse_id(&acc)?;
+    let wf = auth.workspace.workflows(acc_id).await?;
+    let snoozes = wf.list_snoozes().await?;
+    Ok(Json(snoozes.into_iter().map(Into::into).collect()))
+}
+
+/// Lists the reminders still waiting for an answer, those due soonest first.
+#[utoipa::path(
+    get,
+    path = "/v1/accounts/{acc}/reminders",
+    tag = "Workflows",
+    params(("acc" = String, Path, description = "Account ID (acc_...)")),
+    responses(
+        (status = 200, description = "Armed reminders", body = [ReplyReminderDto]),
+        (status = 403, description = "Missing mail:read capability", body = crate::problem::ProblemDetails)
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn list_reminders(
+    auth: AuthContext,
+    Path(acc): Path<String>,
+) -> Result<Json<Vec<ReplyReminderDto>>, ApiError> {
+    let acc_id: AccountId = parse_id(&acc)?;
+    let wf = auth.workspace.workflows(acc_id).await?;
+    let reminders = wf.list_reply_reminders().await?;
+    Ok(Json(reminders.into_iter().map(Into::into).collect()))
 }
 
 /// Arms a "remind me if no reply" timer on a message.
@@ -192,7 +220,6 @@ pub async fn arm_reminder(
 )]
 pub async fn cancel_reminder(
     auth: AuthContext,
-    State(state): State<AppState>,
     Path((acc, id)): Path<(String, String)>,
     Query(query): Query<CancelReminderQuery>,
 ) -> Result<Json<DeleteResponse>, ApiError> {
@@ -200,41 +227,14 @@ pub async fn cancel_reminder(
     let msg_id: MessageId = parse_id(&id)?;
     auth.require_workspace_capability(PermissionSet::WORKFLOWS_WRITE)?;
     let wf = auth.workspace.workflows(acc_id).await?;
-
-    let reminder_id = match query.reminder_id {
-        Some(rid) if !rid.trim().is_empty() => {
-            if let Some(existing) = state
-                .engine
-                .storage()
-                .workflows
-                .get_reply_reminder(&rid)
-                .await?
-                && existing.message_id != msg_id
-            {
-                return Err(ApiError::not_found("reply_reminder", &rid));
-            }
-            rid
-        }
-        _ => {
-            let horizon = Utc::now() + Duration::days(36_500);
-            let armed = state
-                .engine
-                .storage()
-                .workflows
-                .list_due_reply_reminders(horizon, 500)
-                .await?;
-            armed
-                .into_iter()
-                .find(|r| {
-                    r.account_id == acc_id
-                        && r.message_id == msg_id
-                        && r.state == ReplyReminderState::Armed
-                })
-                .map(|r| r.id)
-                .ok_or_else(|| ApiError::not_found("reply_reminder", &id))?
-        }
-    };
-
+    let wanted = trim_non_empty(query.reminder_id.as_deref());
+    let reminder_id = wf
+        .list_reply_reminders()
+        .await?
+        .into_iter()
+        .find(|r| r.message_id == msg_id && wanted.is_none_or(|id| r.id == id))
+        .map(|r| r.id)
+        .ok_or_else(|| ApiError::not_found("reply_reminder", wanted.unwrap_or(&id)))?;
     let deleted = wf.cancel_reply_reminder(&reminder_id).await?;
     Ok(Json(DeleteResponse {
         deleted,
@@ -345,7 +345,7 @@ pub async fn list_approvals(
         .transpose()?;
     let account_id: Option<AccountId> = parse_optional_id(query.account_id.as_deref())?;
     let limit = query.limit.unwrap_or(DEFAULT_PAGE_LIMIT).clamp(1, 200);
-    let cursor = query.cursor.map(PageCursor::new);
+    let cursor = decode_cursor(query.cursor.as_deref())?;
 
     let page = auth
         .workspace
@@ -354,7 +354,7 @@ pub async fn list_approvals(
         .await?;
     Ok(Json(ApprovalPageDto {
         items: page.items.into_iter().map(ApprovalDto::from).collect(),
-        next_cursor: page.next_cursor.map(|c| c.0),
+        next_cursor: encode_cursor(page.next_cursor),
         total_estimate: page.total_estimate,
     }))
 }
@@ -452,7 +452,7 @@ pub async fn list_audit(
     };
     let account_id: Option<AccountId> = parse_optional_id(query.account_id.as_deref())?;
     let limit = query.limit.unwrap_or(DEFAULT_PAGE_LIMIT).clamp(1, 200);
-    let cursor = query.cursor.map(PageCursor::new);
+    let cursor = decode_cursor(query.cursor.as_deref())?;
 
     let page = auth
         .workspace
@@ -461,7 +461,7 @@ pub async fn list_audit(
         .await?;
     Ok(Json(AuditPageDto {
         items: page.items.into_iter().map(AuditEntryDto::from).collect(),
-        next_cursor: page.next_cursor.map(|c| c.0),
+        next_cursor: encode_cursor(page.next_cursor),
         total_estimate: page.total_estimate,
     }))
 }

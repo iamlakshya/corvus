@@ -6,7 +6,7 @@ use core_model::{
     CorvusError, Message, MessageCategory, MessageId, PermissionSet, ReplyReminder,
     ReplyReminderState,
 };
-use storage_core::{AutomationKind, AutomationState, ScheduledAutomation};
+use storage_core::{AutomationKind, AutomationState, ScheduledAutomation, StorageBundle};
 use uuid::Uuid;
 
 use crate::audit::emit_outbox_event;
@@ -16,19 +16,21 @@ use crate::workspace::CorvusEngine;
 /// Horizon used to locate armed reminders across a thread via `list_due_reply_reminders`.
 const ARMED_REMINDER_SCAN_HORIZON_DAYS: i64 = 36_500;
 
-/// Returns `true` iff `msg` looks like a genuine human reply rather than an automated
-/// out-of-office/vacation reply, bounce DSN, read receipt, feedback report, or
-/// RFC 3834 auto-submitted message.
+/// Returns `true` if a person seems to have written `msg`, also through a mailing list. Automatic
+/// answers, bounces, receipts, reports, newsletters, and notifications do not count.
 #[must_use]
 pub fn is_human_reply(msg: &Message) -> bool {
-    !matches!(
-        msg.signals.category,
-        MessageCategory::AutoReplyVacation
-            | MessageCategory::BounceDsn
-            | MessageCategory::ReadReceiptMdn
-            | MessageCategory::AbuseFeedbackReport
-            | MessageCategory::BulkMarketing
-    ) && msg.signals.auto_reply_safety.allowed
+    let safety = &msg.signals.auto_reply_safety;
+    match msg.signals.category {
+        MessageCategory::PersonalOrDirect => safety.allowed,
+        MessageCategory::MailingList => !safety.block_reasons.iter().any(|reason| {
+            matches!(
+                reason.as_str(),
+                "auto_submitted" | "automated_sender" | "null_return_path"
+            )
+        }),
+        _ => false,
+    }
 }
 
 impl ScopedWorkflows {
@@ -115,6 +117,29 @@ impl ScopedWorkflows {
         Ok(reminder)
     }
 
+    /// Lists the reminders still waiting for an answer, those due soonest first.
+    pub async fn list_reply_reminders(&self) -> Result<Vec<ReplyReminder>, CorvusError> {
+        self.require(
+            PermissionSet::MAIL_READ,
+            "workflows.reply_reminder.list",
+            "reply_reminder",
+            None,
+        )
+        .await?;
+        let mut visible = Vec::new();
+        for reminder in armed_reminders(self.engine.storage()).await? {
+            if reminder.account_id != self.account.id {
+                continue;
+            }
+            match self.load_visible_message(reminder.message_id).await {
+                Ok(_) => visible.push(reminder),
+                Err(CorvusError::NotFound { .. }) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(visible)
+    }
+
     /// Cancels an armed reply reminder.
     pub async fn cancel_reply_reminder(&self, reminder_id: &str) -> Result<bool, CorvusError> {
         self.require(
@@ -171,6 +196,14 @@ impl ScopedWorkflows {
     }
 }
 
+async fn armed_reminders(storage: &StorageBundle) -> Result<Vec<ReplyReminder>, CorvusError> {
+    let horizon = Utc::now() + Duration::days(ARMED_REMINDER_SCAN_HORIZON_DAYS);
+    Ok(storage
+        .workflows
+        .list_due_reply_reminders(horizon, u32::MAX)
+        .await?)
+}
+
 /// Disarms any `Armed` reply reminders on `(incoming.account_id, incoming.thread_id)`
 /// when a **human** reply from another party arrives. Automated / out-of-office /
 /// bounce messages and self-sent follow-ups are ignored so the reminder stays armed
@@ -188,32 +221,20 @@ pub async fn disarm_on_human_reply(
         .accounts
         .get_account(incoming.account_id)
         .await?
+        && incoming.is_from(&account.primary_email)
     {
-        let self_email = account.primary_email.trim().to_ascii_lowercase();
-        let is_self_sent = !incoming.from.is_empty()
-            && incoming
-                .from
-                .iter()
-                .all(|addr| addr.address.trim().to_ascii_lowercase() == self_email);
-        if is_self_sent {
-            return Ok(Vec::new());
-        }
+        return Ok(Vec::new());
     }
 
     let now = Utc::now();
-    let horizon = now + Duration::days(ARMED_REMINDER_SCAN_HORIZON_DAYS);
-    let armed = engine
-        .storage()
-        .workflows
-        .list_due_reply_reminders(horizon, 500)
-        .await?;
-
     let mut disarmed = Vec::new();
-    for mut reminder in armed {
+    for mut reminder in armed_reminders(engine.storage()).await? {
         if reminder.state != ReplyReminderState::Armed
             || reminder.account_id != incoming.account_id
             || reminder.thread_id != incoming.thread_id
             || reminder.message_id == incoming.id
+            // Mail older than the reminder, as an import brings in, is not the awaited answer.
+            || incoming.received_at < reminder.created_at
         {
             continue;
         }

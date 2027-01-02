@@ -2,17 +2,19 @@
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use core_model::{AccountId, ContainerId, LabelId, MessageId, PageCursor, ThreadId};
-use engine::MarkAllReadScope;
+use chrono::{DateTime, Utc};
+use core_model::{AccountId, ContainerId, Keyword, LabelId, MessageId, ThreadId};
+use engine::{MarkAllReadScope, ThreadQuery};
 use serde::Deserialize;
 use storage_core::{DEFAULT_PAGE_LIMIT, MessageListFilter, ThreadListFilter};
 use utoipa::IntoParams;
 
 use crate::auth::AuthContext;
+use crate::cursor::{decode_cursor, encode_cursor};
 use crate::dto::{
     MarkAllReadReceiptDto, MarkAllReadRequest, MarkReadRequest, MessageDto, MessagePageDto,
     ModifyContainersRequest, ModifyLabelsRequest, PurgeReceiptDto, StarRequest, ThreadContextDto,
-    ThreadDto, ThreadPageDto, TriageReceiptDto,
+    ThreadDto, ThreadPageDto, TriageReceiptDto, parse_container_role,
 };
 use crate::problem::{ApiError, parse_id, parse_optional_id};
 use crate::state::AppState;
@@ -20,19 +22,104 @@ use crate::state::AppState;
 /// Query parameters for `GET /v1/accounts/{acc}/threads`.
 #[derive(Debug, Default, Deserialize, IntoParams)]
 pub struct ListThreadsQuery {
+    /// Keeps threads with a message in this container.
     pub container_id: Option<String>,
     pub unread_only: Option<bool>,
+    /// Page size, 1 to 200 (default 50).
     pub limit: Option<u32>,
+    /// `next_cursor` of the previous page.
     pub cursor: Option<String>,
 }
 
 /// Query parameters for `GET /v1/accounts/{acc}/messages`.
 #[derive(Debug, Default, Deserialize, IntoParams)]
 pub struct ListMessagesQuery {
+    /// Keeps messages in this container.
     pub container_id: Option<String>,
+    /// Keeps messages of this thread.
     pub thread_id: Option<String>,
+    pub unread_only: Option<bool>,
+    pub starred_only: Option<bool>,
+    /// Keeps messages received at or after this time.
+    pub received_after: Option<DateTime<Utc>>,
+    /// Keeps messages received before this time.
+    pub received_before: Option<DateTime<Utc>>,
+    /// Page size, 1 to 200 (default 50).
     pub limit: Option<u32>,
+    /// `next_cursor` of the previous page.
     pub cursor: Option<String>,
+}
+
+/// Query parameters for `GET /v1/threads`.
+#[derive(Debug, Default, Deserialize, IntoParams)]
+pub struct ListAllThreadsQuery {
+    /// Keeps threads in the folders with this role, such as `inbox`, `sent`, or `flagged`.
+    pub role: Option<String>,
+    /// Comma-separated account IDs. Leave it out for every account the caller can read.
+    pub account_ids: Option<String>,
+    /// Uses the accounts of this profile.
+    pub profile_id: Option<String>,
+    pub unread_only: Option<bool>,
+    /// Page size, 1 to 200 (default 50).
+    pub limit: Option<u32>,
+    /// `next_cursor` of the previous page.
+    pub cursor: Option<String>,
+}
+
+fn keyword_if(wanted: Option<bool>, keyword: Keyword) -> Vec<Keyword> {
+    wanted
+        .unwrap_or(false)
+        .then_some(keyword)
+        .into_iter()
+        .collect()
+}
+
+/// Lists threads of several accounts together, newest first. `role=inbox` gives a shared inbox.
+#[utoipa::path(
+    get,
+    path = "/v1/threads",
+    tag = "Mail",
+    params(ListAllThreadsQuery),
+    responses(
+        (status = 200, description = "Paginated threads", body = ThreadPageDto),
+        (status = 400, description = "Unknown role or malformed ID", body = crate::problem::ProblemDetails),
+        (status = 403, description = "Missing mail:read capability", body = crate::problem::ProblemDetails)
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn list_all_threads(
+    auth: AuthContext,
+    Query(query): Query<ListAllThreadsQuery>,
+) -> Result<Json<ThreadPageDto>, ApiError> {
+    let account_ids = query
+        .account_ids
+        .as_deref()
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(parse_id)
+        .collect::<Result<Vec<AccountId>, _>>()?;
+    let page = auth
+        .workspace
+        .list_threads(ThreadQuery {
+            account_ids,
+            profile_id: parse_optional_id(query.profile_id.as_deref())?,
+            role: query
+                .role
+                .as_deref()
+                .map(parse_container_role)
+                .transpose()?,
+            unread_only: query.unread_only.unwrap_or(false),
+            limit: query.limit.unwrap_or(DEFAULT_PAGE_LIMIT).clamp(1, 200),
+            cursor: decode_cursor(query.cursor.as_deref())?,
+        })
+        .await?;
+    Ok(Json(ThreadPageDto {
+        items: page.items.into_iter().map(ThreadDto::from).collect(),
+        next_cursor: encode_cursor(page.next_cursor),
+        total_estimate: page.total_estimate,
+    }))
 }
 
 /// Lists threads in `acc` visible to the caller.
@@ -59,16 +146,16 @@ pub async fn list_threads(
     let container_id: Option<ContainerId> = parse_optional_id(query.container_id.as_deref())?;
     let filter = ThreadListFilter {
         account_ids: vec![acc_id],
-        container_id,
+        container_ids: container_id.into_iter().collect(),
         unread_only: query.unread_only.unwrap_or(false),
         limit: query.limit.unwrap_or(DEFAULT_PAGE_LIMIT).clamp(1, 200),
-        cursor: query.cursor.map(PageCursor::new),
+        cursor: decode_cursor(query.cursor.as_deref())?,
     };
     let mail = auth.workspace.mail(acc_id).await?;
     let page = mail.list_threads(filter).await?;
     Ok(Json(ThreadPageDto {
         items: page.items.into_iter().map(ThreadDto::from).collect(),
-        next_cursor: page.next_cursor.map(|c| c.0),
+        next_cursor: encode_cursor(page.next_cursor),
         total_estimate: page.total_estimate,
     }))
 }
@@ -150,17 +237,21 @@ pub async fn list_messages(
     let thread_id: Option<ThreadId> = parse_optional_id(query.thread_id.as_deref())?;
     let filter = MessageListFilter {
         account_ids: vec![acc_id],
-        container_id,
+        container_ids: container_id.into_iter().collect(),
         thread_id,
+        required_keywords: keyword_if(query.starred_only, Keyword::Flagged),
+        excluded_keywords: keyword_if(query.unread_only, Keyword::Seen),
+        received_after: query.received_after,
+        received_before: query.received_before,
         limit: query.limit.unwrap_or(DEFAULT_PAGE_LIMIT).clamp(1, 200),
-        cursor: query.cursor.map(PageCursor::new),
+        cursor: decode_cursor(query.cursor.as_deref())?,
         ..MessageListFilter::default()
     };
     let mail = auth.workspace.mail(acc_id).await?;
     let page = mail.list_messages(filter).await?;
     Ok(Json(MessagePageDto {
         items: page.items.into_iter().map(MessageDto::from).collect(),
-        next_cursor: page.next_cursor.map(|c| c.0),
+        next_cursor: encode_cursor(page.next_cursor),
         total_estimate: page.total_estimate,
     }))
 }
@@ -331,6 +422,34 @@ pub async fn spam_message(
     let msg_id: MessageId = parse_id(&id)?;
     let mail = auth.workspace.mail(acc_id).await?;
     let receipt = mail.mark_spam(msg_id).await?;
+    state.flush_outbox_events().await;
+    Ok(Json(TriageReceiptDto::from(receipt)))
+}
+
+/// Moves a message back to the inbox, out of the archive, trash, and spam, with 7-day reversible undo.
+#[utoipa::path(
+    post,
+    path = "/v1/accounts/{acc}/messages/{id}/inbox",
+    tag = "Mail",
+    params(
+        ("acc" = String, Path, description = "Account ID (acc_...)"),
+        ("id" = String, Path, description = "Message ID (msg_...)")
+    ),
+    responses(
+        (status = 200, description = "Message moved to the inbox", body = TriageReceiptDto),
+        (status = 403, description = "Missing mail:move capability", body = crate::problem::ProblemDetails)
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn move_message_to_inbox(
+    auth: AuthContext,
+    State(state): State<AppState>,
+    Path((acc, id)): Path<(String, String)>,
+) -> Result<Json<TriageReceiptDto>, ApiError> {
+    let acc_id: AccountId = parse_id(&acc)?;
+    let msg_id: MessageId = parse_id(&id)?;
+    let mail = auth.workspace.mail(acc_id).await?;
+    let receipt = mail.move_to_inbox(msg_id).await?;
     state.flush_outbox_events().await;
     Ok(Json(TriageReceiptDto::from(receipt)))
 }

@@ -513,6 +513,30 @@ async fn test_scheduled_automations(bundle: &StorageBundle, account_id: AccountI
         "cancel_automation"
     ));
 
+    assert!(
+        !must(
+            bundle.workflows.cancel_automation(&job_cancel.id).await,
+            "cancel_automation twice"
+        ),
+        "a cancelled job cannot be cancelled again"
+    );
+    let pending = must(
+        bundle
+            .workflows
+            .list_automations(account_id, &[AutomationState::Pending])
+            .await,
+        "list_automations",
+    );
+    assert_eq!(
+        pending.iter().map(|j| &j.id).collect::<Vec<_>>(),
+        [
+            &job_complete.id,
+            &job_maybe.id,
+            &job_retry.id,
+            &job_future.id
+        ]
+    );
+
     let claimed = must(
         bundle
             .workflows
@@ -614,6 +638,22 @@ async fn test_scheduled_automations(bundle: &StorageBundle, account_id: AccountI
         bundle.workflows.cancel_automation(&job_future.id).await,
         "cancel job_future"
     ));
+    for finished in [&job_retry.id, &job_maybe.id] {
+        assert!(
+            must(
+                bundle.workflows.cancel_automation(finished).await,
+                "dismiss failed or uncertain job"
+            ),
+            "a job that failed or may have been sent can be dismissed"
+        );
+    }
+    assert!(
+        !must(
+            bundle.workflows.cancel_automation(&job_complete.id).await,
+            "cancel completed job"
+        ),
+        "a completed job cannot be cancelled"
+    );
 }
 
 async fn test_outbox_and_webhook_deliveries(bundle: &StorageBundle, account_id: AccountId) {
@@ -664,6 +704,8 @@ async fn test_outbox_and_webhook_deliveries(bundle: &StorageBundle, account_id: 
         "min_retained_seq present",
     );
     assert!(min_seq <= e1.seq);
+    // Other suites may share the database, so newer events are fine.
+    assert!(must(bundle.outbox.latest_seq().await, "latest_seq") >= e3.seq);
 
     // Webhook subscription CRUD
     let hook = WebhookSubscription {

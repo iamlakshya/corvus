@@ -8,7 +8,7 @@ use core_model::{
     TransferState,
 };
 use storage_core::{
-    LocatorKind, LocatorRecord, MessageListFilter, StorageBundle, ThreadListFilter,
+    ContainerCounts, LocatorKind, LocatorRecord, MessageListFilter, StorageBundle, ThreadListFilter,
 };
 
 use crate::{must, must_some, seed_account, ts};
@@ -294,7 +294,8 @@ async fn test_threads_messages_and_bodies(
             .mail
             .list_threads(&ThreadListFilter {
                 account_ids: vec![account_id],
-                container_id: Some(inbox_id),
+                // Any listed container is enough, so one without mail changes nothing.
+                container_ids: vec![inbox_id, ContainerId::new_v7()],
                 unread_only: true,
                 limit: 10,
                 cursor: None,
@@ -358,13 +359,41 @@ async fn test_threads_messages_and_bodies(
         Some(msg1.clone())
     );
 
+    assert_eq!(
+        must(
+            bundle.mail.count_messages(account_id).await,
+            "count_messages"
+        ),
+        3
+    );
+    let mut counts = must(
+        bundle.mail.count_container_messages(account_id).await,
+        "count_container_messages",
+    );
+    counts.sort_by_key(|c| c.total);
+    assert_eq!(
+        counts,
+        vec![
+            ContainerCounts {
+                container_id: inbox_id,
+                total: 2,
+                unread: 1,
+            },
+            ContainerCounts {
+                container_id: virtual_all_id,
+                total: 3,
+                unread: 1,
+            },
+        ]
+    );
+
     // Filter by required + excluded keywords (Flagged AND NOT Seen -> only msg1)
     let flagged_unread = must(
         bundle
             .mail
             .list_messages(&MessageListFilter {
                 account_ids: vec![account_id],
-                container_id: Some(inbox_id),
+                container_ids: vec![inbox_id],
                 required_keywords: vec![Keyword::Flagged],
                 excluded_keywords: vec![Keyword::Seen],
                 ..MessageListFilter::default()

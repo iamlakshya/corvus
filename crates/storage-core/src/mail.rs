@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use core_model::{
@@ -42,7 +44,8 @@ pub const DEFAULT_PAGE_LIMIT: u32 = 50;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MessageListFilter {
     pub account_ids: Vec<AccountId>,
-    pub container_id: Option<ContainerId>,
+    /// Keeps messages in any of these containers. Empty means every container.
+    pub container_ids: Vec<ContainerId>,
     pub thread_id: Option<ThreadId>,
     pub required_keywords: Vec<Keyword>,
     pub excluded_keywords: Vec<Keyword>,
@@ -57,7 +60,7 @@ impl Default for MessageListFilter {
     fn default() -> Self {
         Self {
             account_ids: Vec::new(),
-            container_id: None,
+            container_ids: Vec::new(),
             thread_id: None,
             required_keywords: Vec::new(),
             excluded_keywords: Vec::new(),
@@ -74,7 +77,8 @@ impl Default for MessageListFilter {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadListFilter {
     pub account_ids: Vec<AccountId>,
-    pub container_id: Option<ContainerId>,
+    /// Keeps threads with a message in any of these containers. Empty means every container.
+    pub container_ids: Vec<ContainerId>,
     pub unread_only: bool,
     pub limit: u32,
     pub cursor: Option<PageCursor>,
@@ -84,13 +88,24 @@ impl Default for ThreadListFilter {
     fn default() -> Self {
         Self {
             account_ids: Vec::new(),
-            container_id: None,
+            container_ids: Vec::new(),
             unread_only: false,
             limit: DEFAULT_PAGE_LIMIT,
             cursor: None,
         }
     }
 }
+
+/// How many stored messages a container holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContainerCounts {
+    pub container_id: ContainerId,
+    pub total: u64,
+    pub unread: u64,
+}
+
+/// Page size of the default counting methods.
+const COUNT_PAGE_LIMIT: u32 = 500;
 
 /// Storage trait for mail containers, labels, identities, threads,
 /// messages, bodies, drafts, attachments, transfers, receipts, and upstream locators.
@@ -145,6 +160,38 @@ pub trait MailStore: Send + Sync {
     async fn get_message(&self, id: MessageId) -> StorageResult<Option<Message>>;
     async fn list_messages(&self, filter: &MessageListFilter) -> StorageResult<Page<Message>>;
     async fn delete_message(&self, id: MessageId) -> StorageResult<bool>;
+
+    /// Counts the stored messages of an account.
+    ///
+    /// The default reads every message, which suits test stores. Persistent adapters should
+    /// override it with a single query, and [`Self::count_container_messages`] too.
+    async fn count_messages(&self, account_id: AccountId) -> StorageResult<u64> {
+        let mut total = 0;
+        for_each_message(self, account_id, |_| total += 1).await?;
+        Ok(total)
+    }
+
+    /// Counts the stored messages in each container of an account. Empty containers are left out.
+    async fn count_container_messages(
+        &self,
+        account_id: AccountId,
+    ) -> StorageResult<Vec<ContainerCounts>> {
+        let mut counts: BTreeMap<ContainerId, ContainerCounts> = BTreeMap::new();
+        for_each_message(self, account_id, |message| {
+            let unread = u64::from(!message.keywords.contains(&Keyword::Seen));
+            for &container_id in &message.container_ids {
+                let entry = counts.entry(container_id).or_insert(ContainerCounts {
+                    container_id,
+                    total: 0,
+                    unread: 0,
+                });
+                entry.total += 1;
+                entry.unread += unread;
+            }
+        })
+        .await?;
+        Ok(counts.into_values().collect())
+    }
 
     async fn upsert_message_body(&self, body: &MessageBody) -> StorageResult<()>;
     async fn get_message_body(&self, message_id: MessageId) -> StorageResult<Option<MessageBody>>;
@@ -211,4 +258,25 @@ pub trait MailStore: Send + Sync {
         kind: LocatorKind,
         entity_id: &str,
     ) -> StorageResult<bool>;
+}
+
+async fn for_each_message<S: MailStore + ?Sized>(
+    store: &S,
+    account_id: AccountId,
+    mut visit: impl FnMut(&Message) + Send,
+) -> StorageResult<()> {
+    let mut filter = MessageListFilter {
+        account_ids: vec![account_id],
+        include_virtual: true,
+        limit: COUNT_PAGE_LIMIT,
+        ..MessageListFilter::default()
+    };
+    loop {
+        let page = store.list_messages(&filter).await?;
+        page.items.iter().for_each(&mut visit);
+        if page.next_cursor.is_none() {
+            return Ok(());
+        }
+        filter.cursor = page.next_cursor;
+    }
 }
