@@ -96,7 +96,7 @@ Save to `/etc/systemd/system/corvusd.service`:
 
 ```ini
 [Unit]
-Description=Corvus Mail & Agent Mail Daemon
+Description=Corvus Mail Daemon
 After=network-online.target
 Wants=network-online.target
 
@@ -128,7 +128,7 @@ sudo rm -f /var/lib/corvus/bootstrap-admin.token
 
 ### 3. Reverse Proxy with Unbuffered SSE & WebSocket Streaming
 
-Corvus serves long-lived SSE streams (`/v1/events/stream`, `/v1/agent-mail/events/stream`, `/a2a/agents/{handle}/message:stream`, `/a2a/agents/{handle}/tasks/{task_id}:subscribe`, and `/mcp`) plus WebSockets (`/v1/ws`). Disable proxy response buffering and use long read timeouts.
+Corvus serves long-lived SSE streams (`/v1/events/stream` and `/mcp`) plus WebSockets (`/v1/ws`). Disable proxy response buffering and use long read timeouts.
 
 **Caddy (`/etc/caddy/Caddyfile`):**
 
@@ -258,7 +258,7 @@ pg_restore --clean --if-exists --dbname="$DATABASE_URL" corvus-YYYYMMDD.dump
 ```
 
 > [!NOTE]
-> `crates/migration-snapshots` provides a Rust library API for portable account/mail JSONL+CAS snapshots, but it is not wired into `corvusd` or `mailctl` and does not cover workflows, approvals, audit logs, webhooks, Agent Mail, or search indexes. Always use `sqlite3 VACUUM INTO` or `pg_dump` for full operational backups.
+> `crates/migration-snapshots` provides a Rust library API for portable account/mail JSONL+CAS snapshots, but it is not wired into `corvusd` or `mailctl` and does not cover workflows, approvals, audit logs, webhooks, or search indexes. Always use `sqlite3 VACUUM INTO` or `pg_dump` for full operational backups.
 
 ---
 

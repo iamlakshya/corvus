@@ -10,7 +10,6 @@ use axum::http::HeaderMap;
 use axum::response::sse::Event as SseEvent;
 use chrono::Utc;
 use core_model::{PermissionSet, Principal, PrincipalId};
-use serde::Serialize;
 use storage_core::{EventOutboxStore, OutboxEvent};
 use tokio::sync::mpsc;
 
@@ -66,11 +65,10 @@ pub(crate) fn parse_event_types_csv(raw: Option<&str>) -> HashSet<String> {
 /// Re-validates a streaming subscriber principal against live storage and L1 instance policy.
 ///
 /// Returns `Some((principal, effective_caps))` iff the principal still exists, is active
-/// (neither revoked nor expired), and `L1 ∩ L4` intersects `required_any_of`.
+/// (neither revoked nor expired), and `L1 ∩ L4` allows `events:read`.
 pub(crate) async fn verify_active_stream_principal(
     state: &AppState,
     principal_id: PrincipalId,
-    required_any_of: PermissionSet,
 ) -> Option<(Principal, PermissionSet)> {
     let principal = state
         .engine
@@ -83,7 +81,8 @@ pub(crate) async fn verify_active_stream_principal(
         return None;
     }
     let eff = state.engine.instance_policy().resolve() & principal.policy.resolve();
-    eff.intersects(required_any_of).then_some((principal, eff))
+    eff.contains(PermissionSet::EVENTS_READ)
+        .then_some((principal, eff))
 }
 
 /// Stateful cursor paginator draining committed outbox events strictly after `*cursor_seq`
@@ -170,46 +169,25 @@ where
     ControlFlow::Continue(())
 }
 
-/// Serializes `payload` as JSON and sends it as an SSE frame with bounded backpressure timeout.
+/// Sends an [`OutboxEvent`] as an SSE frame with bounded backpressure timeout.
 ///
 /// Logs a warning and returns `true` on serialization failure; returns `false` when the receiver
 /// is closed or timed out.
-pub(crate) async fn send_sse_json<T: Serialize>(
-    tx: &mpsc::Sender<Result<SseEvent, Infallible>>,
-    id: Option<String>,
-    event_type: Option<&str>,
-    payload: &T,
-) -> bool {
-    let json = match serde_json::to_string(payload) {
-        Ok(json) => json,
-        Err(err) => {
-            tracing::warn!(%err, ?event_type, "failed to serialize SSE payload");
-            return true;
-        }
-    };
-    let mut sse = SseEvent::default().data(json);
-    if let Some(id) = id {
-        sse = sse.id(id);
-    }
-    if let Some(et) = event_type {
-        sse = sse.event(et);
-    }
-    tokio::time::timeout(STREAM_SEND_TIMEOUT, tx.send(Ok(sse)))
-        .await
-        .is_ok_and(|res| res.is_ok())
-}
-
-/// Convenience helper formatting an [`OutboxEvent`] as an [`OutboxEventDto`] SSE frame.
 pub(crate) async fn send_outbox_sse_event(
     tx: &mpsc::Sender<Result<SseEvent, Infallible>>,
     event: &OutboxEvent,
 ) -> bool {
-    let dto = OutboxEventDto::from(event.clone());
-    send_sse_json(
-        tx,
-        Some(event.seq.to_string()),
-        Some(&event.event_type),
-        &dto,
-    )
-    .await
+    let frame = SseEvent::default()
+        .id(event.seq.to_string())
+        .event(&event.event_type);
+    let frame = match frame.json_data(OutboxEventDto::from(event.clone())) {
+        Ok(frame) => frame,
+        Err(err) => {
+            tracing::warn!(%err, seq = event.seq, "failed to serialize SSE payload");
+            return true;
+        }
+    };
+    tokio::time::timeout(STREAM_SEND_TIMEOUT, tx.send(Ok(frame)))
+        .await
+        .is_ok_and(|res| res.is_ok())
 }

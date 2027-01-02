@@ -347,7 +347,6 @@ fn parse_initial_preset(raw: &str) -> Result<PermissionPreset, ConfigError> {
         "triage_and_draft" => Ok(PermissionPreset::TriageAndDraft),
         "triage_only" => Ok(PermissionPreset::TriageOnly),
         "read_only" => Ok(PermissionPreset::ReadOnly),
-        "agent_mail_only" => Ok(PermissionPreset::AgentMailOnly),
         "custom" => Ok(PermissionPreset::Custom),
         other => Err(ConfigError::InvalidValue {
             key: "CORVUS_INITIAL_PRESET",

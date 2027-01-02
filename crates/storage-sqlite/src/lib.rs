@@ -12,14 +12,13 @@ use std::time::Duration;
 
 use blob_cas::{CasBackend, KeyringVault};
 use core_model::{AccountId, ResourceDomain};
-use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
+use sqlx::{ConnectOptions, SqliteConnection, SqlitePool};
 use storage_core::{BackendCapabilities, StorageBundle, StorageError, StorageResult};
 use tokio::sync::broadcast;
 
 mod accounts;
 mod accounts_audit;
-mod agent_mail;
 mod calendar;
 mod cas_vault;
 mod codec;
@@ -45,6 +44,9 @@ static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 #[derive(Clone)]
 pub struct SqliteStorage {
     pool: SqlitePool,
+    /// Keeps an in-memory database alive. SQLite drops it with its last connection, and the pool
+    /// may close its own when a request is cancelled.
+    _anchor: Option<Arc<SqliteConnection>>,
     capabilities: BackendCapabilities,
     sync_wakeup_tx: broadcast::Sender<(AccountId, ResourceDomain)>,
     outbox_seq_tx: broadcast::Sender<u64>,
@@ -84,6 +86,12 @@ impl SqliteStorage {
             opts = opts.journal_mode(SqliteJournalMode::Wal);
         }
 
+        let anchor = if is_memory {
+            Some(Arc::new(opts.connect().await.map_err(codec::map_sqlx)?))
+        } else {
+            None
+        };
+        // Connections to the same in-memory database fail instead of waiting for each other.
         let max_conns = if is_memory { 1 } else { 8 };
         let pool = SqlitePoolOptions::new()
             .max_connections(max_conns)
@@ -109,6 +117,7 @@ impl SqliteStorage {
 
         Ok(Self {
             pool,
+            _anchor: anchor,
             capabilities,
             sync_wakeup_tx,
             outbox_seq_tx,
@@ -133,7 +142,7 @@ impl SqliteStorage {
         self.outbox_seq_tx.subscribe()
     }
 
-    /// Wires all 11 `storage-core` storage traits into a [`StorageBundle`].
+    /// Wires all 10 `storage-core` storage traits into a [`StorageBundle`].
     #[must_use]
     pub fn into_bundle(
         &self,
@@ -157,7 +166,6 @@ impl SqliteStorage {
                 cas_backend,
                 DEFAULT_MAX_BLOB_BYTES,
             )),
-            agent_mail: shared,
         }
     }
 }

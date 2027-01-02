@@ -33,7 +33,6 @@ DENY_TRIGGER_FILENAMES = {"Cargo.toml", "Cargo.lock", "deny.toml"}
 
 # Non-crate paths embedded or validated by specific crates (e.g. include_str! or zero-drift tests).
 EXTRA_PATH_OWNERS: list[tuple[str, str]] = [
-    ("plugins/", "mailctl"),
     ("openapi/", "api-http"),
 ]
 

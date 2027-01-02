@@ -5,7 +5,6 @@ use std::sync::Arc;
 use rmcp::model::{Tool, ToolAnnotations};
 use serde_json::{Map, Value, json};
 
-use crate::agent_schemas::agent_tool_definitions;
 use crate::tools::{
     TOOL_APPROVALS_DECIDE, TOOL_APPROVALS_LIST, TOOL_MAIL_DRAFT_CREATE, TOOL_MAIL_LIST_THREADS,
     TOOL_MAIL_READ_THREAD_CONTEXT, TOOL_MAIL_SEARCH, TOOL_MAIL_SEND, TOOL_MAIL_TRIAGE,
@@ -16,7 +15,7 @@ use crate::tools::{
 /// dynamic `EffectivePermissions` filtering.
 #[must_use]
 pub(crate) fn all_tool_definitions() -> Vec<Tool> {
-    let mut tools = vec![
+    vec![
         build_tool(
             TOOL_WORKSPACE_CAPABILITIES,
             "Inspect caller principal identity, send mode, permitted MCP tools, and per-account EffectivePermissions.",
@@ -153,38 +152,15 @@ pub(crate) fn all_tool_definitions() -> Vec<Tool> {
             false,
             true,
         ),
-    ];
-    tools.extend(agent_tool_definitions());
-    tools
+    ]
 }
 
-pub(crate) fn build_tool(
+fn build_tool(
     name: &'static str,
     description: &'static str,
     schema: Value,
     read_only: bool,
     destructive: bool,
-) -> Tool {
-    build_tool_with_hints(name, description, schema, read_only, destructive, false)
-}
-
-pub(crate) fn build_open_world_tool(
-    name: &'static str,
-    description: &'static str,
-    schema: Value,
-    read_only: bool,
-    destructive: bool,
-) -> Tool {
-    build_tool_with_hints(name, description, schema, read_only, destructive, true)
-}
-
-fn build_tool_with_hints(
-    name: &'static str,
-    description: &'static str,
-    schema: Value,
-    read_only: bool,
-    destructive: bool,
-    open_world: bool,
 ) -> Tool {
     let schema_obj = match schema {
         Value::Object(map) => map,
@@ -196,7 +172,7 @@ fn build_tool_with_hints(
         Some(read_only),
         Some(destructive),
         Some(read_only),
-        Some(open_world),
+        Some(false),
     ));
     tool
 }

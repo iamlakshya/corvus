@@ -22,7 +22,6 @@ use storage_core::{BackendCapabilities, StorageBundle, StorageError, StorageResu
 
 mod accounts;
 mod accounts_audit;
-mod agent_mail;
 mod calendar;
 pub mod cas_vault;
 mod contacts;
@@ -56,10 +55,11 @@ pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 /// Raw SQL text of the initial schema migration (useful for inspection and unit validation).
 pub const INITIAL_MIGRATION_SQL: &str = include_str!("../migrations/0001_initial_schema.sql");
 
-/// Raw SQL text of the agent mailbox schema migration (useful for inspection and unit validation).
+/// Tables of agent mail, which Corvus had until version 0.2. Nothing uses them any more, but their
+/// data is kept.
 pub const AGENT_MAILBOX_MIGRATION_SQL: &str = include_str!("../migrations/0002_agent_mailbox.sql");
 
-/// Raw SQL text of the isolated agent-plane blob ownership migration.
+/// Files of agent mail, see [`AGENT_MAILBOX_MIGRATION_SQL`].
 pub const AGENT_BLOBS_MIGRATION_SQL: &str = include_str!("../migrations/0003_agent_blobs.sql");
 
 /// Current schema version applied by [`MIGRATOR`].
@@ -102,7 +102,7 @@ pub struct PgExtensionFlags {
 /// Concrete PostgreSQL 17 / Neon Serverless storage adapter.
 ///
 /// Cheaply cloneable (`Arc`-backed `PgPool`, `KeyringVault`, and `CasBackend`) and
-/// convertible into a [`StorageBundle`] implementing all 11 `storage-core` traits.
+/// convertible into a [`StorageBundle`] implementing all 10 `storage-core` traits.
 #[derive(Clone)]
 pub struct PostgresStorage {
     pool: PgPool,
@@ -220,14 +220,13 @@ impl PostgresStorage {
         capabilities_for_extensions(self.extensions)
     }
 
-    /// Wires all 11 `storage-core` storage traits into a [`StorageBundle`].
+    /// Wires all 10 `storage-core` storage traits into a [`StorageBundle`].
     #[must_use]
     pub fn into_storage_bundle(self) -> StorageBundle {
         let capabilities = self.capabilities();
         let vault = Arc::clone(&self.vault);
         let blobs = Arc::clone(&self.blobs);
         let shared = Arc::new(self);
-        let agent_mail = Arc::clone(&shared);
 
         StorageBundle {
             capabilities,
@@ -241,7 +240,6 @@ impl PostgresStorage {
             outbox: shared,
             vault,
             blobs,
-            agent_mail,
         }
     }
 }

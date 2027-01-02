@@ -52,7 +52,7 @@ pub(crate) fn handle_auth_set_token(
     runtime_net::http_util::validate_auth_token("bearer token", &raw)
         .map_err(|err| CliError::Usage(err.to_string()))?;
 
-    let resolved_url = normalize_http_base_url(&conn.resolve_server_url())?;
+    let resolved_url = normalize_http_base_url(&conn.resolve_url())?;
     save_credentials(
         conn.creds_path,
         &StoredCredentials {

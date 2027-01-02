@@ -53,7 +53,6 @@ impl InMemoryStore {
             outbox: s.clone(),
             vault: s.clone(),
             blobs: s,
-            agent_mail: Arc::new(storage_core::UnavailableAgentMailboxStore),
         }
     }
 }

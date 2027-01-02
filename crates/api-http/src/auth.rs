@@ -42,12 +42,6 @@ impl AuthContext {
         self.workspace.engine().instance_policy().resolve() & self.principal.policy.resolve()
     }
 
-    /// Returns `true` iff both L1 (instance policy) and L4 (principal policy) permit all bits in `required`.
-    #[must_use]
-    pub fn has_workspace_capability(&self, required: PermissionSet) -> bool {
-        self.workspace_capabilities().contains(required)
-    }
-
     /// Returns `true` iff `L1 Instance ∩ L4 Principal` permits at least one bit in `any_of`.
     #[must_use]
     pub fn has_any_workspace_capability(&self, any_of: PermissionSet) -> bool {

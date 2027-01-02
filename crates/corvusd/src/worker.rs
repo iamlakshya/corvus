@@ -1,6 +1,6 @@
 //! Background worker loop driving `SyncSupervisor`, `wake_due_snoozes`,
-//! `check_due_reminders`, `process_due_scheduled_sends`,
-//! `sweep_agent_mail_maintenance`, and `WebhookDispatcher` with graceful cancellation.
+//! `check_due_reminders`, `process_due_scheduled_sends`, and `WebhookDispatcher` with graceful
+//! cancellation.
 //!
 //! Mail sync runs in its own loop because provider quotas can stretch an import over hours,
 //! which must not hold up scheduled sends, reminders, or webhooks. Imports run without a break.
@@ -18,7 +18,7 @@ use chrono::Utc;
 use core_model::{AccountId, AccountStatus, CorvusError, ResourceDomain};
 use engine::{
     CorvusEngine, SyncSupervisor, check_due_reminders, process_due_scheduled_sends,
-    sweep_agent_mail_maintenance, wake_due_snoozes,
+    wake_due_snoozes,
 };
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -61,8 +61,6 @@ pub struct WorkerTickReport {
     pub scheduled_sends_retried: usize,
     pub scheduled_sends_failed: usize,
     pub accounts_synced: usize,
-    pub agent_heartbeats_expired: u64,
-    pub agent_deliveries_expired: u64,
     pub webhook_deliveries_enqueued: usize,
     pub webhook_deliveries_succeeded: usize,
     pub webhook_deliveries_retried: usize,
@@ -130,7 +128,7 @@ impl WorkerLoop {
     }
 
     /// Executes one full deterministic worker tick (snoozes -> reminders -> scheduled sends
-    /// -> sync -> agent-mail maintenance -> webhooks).
+    /// -> sync -> webhooks).
     pub async fn tick_once(&self) -> WorkerTickReport {
         let mut report = WorkerTickReport::default();
         self.run_due_workflows(&mut report).await;
@@ -138,7 +136,7 @@ impl WorkerLoop {
             .sync_due_accounts(&self.supervisor, &CancellationToken::new())
             .await
             .synced;
-        self.run_maintenance_and_webhooks(&mut report).await;
+        self.run_webhooks(&mut report).await;
         report
     }
 
@@ -256,17 +254,7 @@ impl WorkerLoop {
             .insert(account_id, NextSync { at, wakeable });
     }
 
-    async fn run_maintenance_and_webhooks(&self, report: &mut WorkerTickReport) {
-        let now = Utc::now();
-
-        match sweep_agent_mail_maintenance(self.engine.storage(), now).await {
-            Ok((heartbeats_expired, deliveries_expired)) => {
-                report.agent_heartbeats_expired = heartbeats_expired;
-                report.agent_deliveries_expired = deliveries_expired;
-            }
-            Err(err) => warn!(%err, "worker sweep_agent_mail_maintenance failed"),
-        }
-
+    async fn run_webhooks(&self, report: &mut WorkerTickReport) {
         let after_seq = self.last_webhook_event_seq.load(Ordering::SeqCst);
         match self
             .engine
@@ -323,7 +311,7 @@ impl WorkerLoop {
             repeat_until_cancelled(self.interval, &cancel, || async {
                 let mut report = WorkerTickReport::default();
                 self.run_due_workflows(&mut report).await;
-                self.run_maintenance_and_webhooks(&mut report).await;
+                self.run_webhooks(&mut report).await;
             }),
         );
         debug!(worker_id = %self.worker_id, "background worker shut down");

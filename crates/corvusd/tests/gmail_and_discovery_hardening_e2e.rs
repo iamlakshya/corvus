@@ -1,9 +1,8 @@
-//! End-to-end Gmail hardening, Code Mode discovery, status/idempotency, and `/mcp` body-limit tests:
+//! End-to-end Gmail hardening, agent guide, and `/mcp` body-limit tests:
 //! - Gmail HTTPS + Google host allowlist under `RuntimeSsrf`, verify-before-persist,
 //!   4-layer `sync`, and `pubsub` write/admin gate + email mismatch rejection
 //! - Merged `/mcp` endpoint enforces 16 MiB body limit (`413 Payload Too Large`)
-//! - `Idempotency-Key` header (`201` -> `200`), `GET /v1/agent-mail/mailboxes/{id}/status`,
-//!   `GET /llms.txt`, and `GET /v1/agent-mail/openapi.json`
+//! - `GET /llms.txt`
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -246,7 +245,7 @@ async fn gmail_https_allowlist_verify_before_persist_sync_and_pubsub_gates() {
 }
 
 #[tokio::test]
-async fn discovery_endpoints_status_idempotency_header_and_merged_mcp_body_limit() {
+async fn the_agent_guide_names_real_endpoints_and_mcp_limits_its_body() {
     let h = InProcessHarness::new(HttpTransport::RuntimeSsrf, true).await;
 
     // 1. Unauthenticated GET /llms.txt
@@ -254,111 +253,25 @@ async fn discovery_endpoints_status_idempotency_header_and_merged_mcp_body_limit
     assert_eq!(st, StatusCode::OK);
     assert!(ct.starts_with("text/plain"));
     let llms_text = llms_val.as_str().unwrap();
-    assert!(llms_text.contains("mailctl agent --help"));
-    assert!(llms_text.contains("/v1/agent-mail/openapi.json"));
-    assert!(llms_text.contains("/.well-known/agent-card.json"));
-    assert!(llms_text.contains("agent_mail_only"));
-    assert!(llms_text.contains("/v1/agent-mail/events/stream"));
-    assert!(llms_text.contains("/v1/agent-mail/a2a/discover"));
-    assert!(llms_text.contains("/v1/agent-mail/a2a/send"));
-    assert!(llms_text.contains("/mcp"));
     assert!(llms_text.len() < 3_000, "llms.txt should stay concise");
+    let (_, _, spec) = h.call(Method::GET, "/openapi.json", None, None, &[]).await;
+    let documented = spec["paths"].as_object().unwrap();
+    // `/mcp` speaks its own protocol, and the last two describe the API itself.
+    let elsewhere = ["/mcp", "/docs", "/openapi.json"];
+    let paths = llms_text
+        .split(['`', ' ', '?'])
+        .filter(|word| word.starts_with("/v1/") || elsewhere.contains(word));
+    let mut count = 0;
+    for path in paths {
+        assert!(
+            documented.contains_key(path) || elsewhere.contains(&path),
+            "{path} does not exist"
+        );
+        count += 1;
+    }
+    assert!(count > 10);
 
-    // 2. Unauthenticated GET /v1/agent-mail/openapi.json
-    let (st, ct, spec) = h
-        .call(Method::GET, "/v1/agent-mail/openapi.json", None, None, &[])
-        .await;
-    assert_eq!(st, StatusCode::OK);
-    assert!(ct.starts_with("application/json"));
-    assert_eq!(spec["openapi"], "3.1.0");
-    let paths = spec["paths"].as_object().unwrap();
-    assert!(paths.contains_key("/v1/agent-mail/mailboxes/{id}/status"));
-    assert!(paths.contains_key("/.well-known/agent-card.json"));
-    assert!(!paths.contains_key("/v1/accounts"));
-    assert!(!paths.contains_key("/v1/webhooks"));
-
-    // 3. Idempotency-Key HTTP header returns 201 first, 200 on replay + read-only GET .../status.
-    let agent_tok = "cvk_discovery_agent";
-    let _agent_p = h
-        .add_principal(
-            "disc-agent",
-            ActorKind::AiAgent,
-            PolicyLayer::from_preset(PermissionPreset::AgentMailOnly),
-            ResourceScope::default(),
-            agent_tok,
-        )
-        .await;
-
-    let (_, _, mbx_a) = h
-        .call(
-            Method::POST,
-            "/v1/agent-mail/mailboxes",
-            Some(agent_tok),
-            Some(json!({ "handle": "disc-a", "runtime": "codex", "session_id": "s-da" })),
-            &[],
-        )
-        .await;
-    let a_id = mbx_a["id"].as_str().unwrap().to_owned();
-    let (_, _, mbx_b) = h
-        .call(
-            Method::POST,
-            "/v1/agent-mail/mailboxes",
-            Some(agent_tok),
-            Some(json!({ "handle": "disc-b", "runtime": "claude", "session_id": "s-db" })),
-            &[],
-        )
-        .await;
-    let b_id = mbx_b["id"].as_str().unwrap().to_owned();
-
-    let msg_body = json!({
-        "sender_mailbox_id": a_id,
-        "to": ["@disc-b"],
-        "subject": "Idempotent via header",
-        "parts": [{ "type": "text", "text": "hello" }],
-        "requires_ack": true
-    });
-    let (st1, _, res1) = h
-        .call(
-            Method::POST,
-            "/v1/agent-mail/messages",
-            Some(agent_tok),
-            Some(msg_body.clone()),
-            &[("Idempotency-Key", "hdr-idem-001")],
-        )
-        .await;
-    assert_eq!(st1, StatusCode::CREATED);
-    assert_eq!(res1["idempotent_replay"], false);
-
-    let (st2, _, res2) = h
-        .call(
-            Method::POST,
-            "/v1/agent-mail/messages",
-            Some(agent_tok),
-            Some(msg_body),
-            &[("Idempotency-Key", "hdr-idem-001")],
-        )
-        .await;
-    assert_eq!(st2, StatusCode::OK);
-    assert_eq!(res2["idempotent_replay"], true);
-    assert_eq!(res2["message"]["id"], res1["message"]["id"]);
-
-    let (st_status, _, digest) = h
-        .call(
-            Method::GET,
-            &format!("/v1/agent-mail/mailboxes/{b_id}/status?recent_limit=5"),
-            Some(agent_tok),
-            None,
-            &[],
-        )
-        .await;
-    assert_eq!(st_status, StatusCode::OK);
-    assert_eq!(digest["mailbox"]["id"], b_id);
-    assert_eq!(digest["unread_count"], 1);
-    assert_eq!(digest["pending_ack_count"], 1);
-    assert_eq!(digest["recent_unread"].as_array().unwrap().len(), 1);
-    assert_eq!(digest["recent_unread"][0]["delivery"]["state"], "queued");
-
-    // 4. Merged /mcp router enforces 16 MiB RequestBodyLimitLayer -> 413 Payload Too Large.
+    // 2. Merged /mcp router enforces 16 MiB RequestBodyLimitLayer -> 413 Payload Too Large.
     let oversized = vec![b'x'; DEFAULT_MAX_BODY_BYTES + 2048];
     let mcp_req = Request::builder()
         .method(Method::POST)
@@ -366,7 +279,7 @@ async fn discovery_endpoints_status_idempotency_header_and_merged_mcp_body_limit
         .header("host", "localhost")
         .header("content-type", "application/json")
         .header("accept", "application/json, text/event-stream")
-        .header("authorization", format!("Bearer {agent_tok}"))
+        .header("authorization", format!("Bearer {}", h.admin_token))
         .body(Body::from(oversized))
         .unwrap();
     let mcp_resp = h.router.clone().oneshot(mcp_req).await.unwrap();

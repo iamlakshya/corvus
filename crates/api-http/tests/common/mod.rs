@@ -29,8 +29,7 @@ use storage_core::{
     NewOutboxEvent, OutboxEvent, QueryEmbedding, RrfConfig, ScheduledAutomation, SealedSecret,
     SearchAndVectorStore, SecretAad, SecretVaultStore, ServerRuleMirror, StorageBundle,
     StorageError, StorageHealth, StorageResult, SyncCheckpoint, SyncLease, ThreadListFilter,
-    UnavailableAgentMailboxStore, VectorHit, WebhookDelivery, WebhookDeliveryOutcome,
-    WebhookSubscription, WorkflowAndLeaseStore,
+    VectorHit, WebhookDelivery, WebhookDeliveryOutcome, WebhookSubscription, WorkflowAndLeaseStore,
 };
 
 #[derive(Clone, Default)]
@@ -63,7 +62,6 @@ impl TestAuthStorage {
             outbox: Arc::clone(&shared) as Arc<dyn EventOutboxStore>,
             vault: Arc::clone(&shared) as Arc<dyn SecretVaultStore>,
             blobs: shared as Arc<dyn BlobCasStore>,
-            agent_mail: Arc::new(UnavailableAgentMailboxStore),
         }
     }
 }

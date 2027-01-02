@@ -35,8 +35,8 @@ async fn approval_queue_parks_send_without_calling_driver_and_approve_dispatches
         SendMode::Autonomous,
     );
 
-    let agent_mail = h.engine.scope(&agent).mail(h.account.id).await.unwrap();
-    let outcome = agent_mail
+    let bot_mail = h.engine.scope(&agent).mail(h.account.id).await.unwrap();
+    let outcome = bot_mail
         .send_message(SendMailRequest {
             to: vec![EmailAddress::new("partner@example.com")],
             subject: "Contract Draft".to_owned(),
@@ -92,8 +92,8 @@ async fn ai_agent_cannot_self_approve_and_human_can_reject() {
         SendMode::Autonomous,
     );
 
-    let agent_mail = h.engine.scope(&agent).mail(h.account.id).await.unwrap();
-    let SendMailOutcome::ApprovalRequired(approval) = agent_mail
+    let bot_mail = h.engine.scope(&agent).mail(h.account.id).await.unwrap();
+    let SendMailOutcome::ApprovalRequired(approval) = bot_mail
         .send_message(SendMailRequest {
             to: vec![EmailAddress::new("ceo@example.com")],
             subject: "Unapproved".to_owned(),
@@ -541,8 +541,8 @@ async fn draft_cas_ownership_handoff_blocks_agent_after_human_edit() {
         SendMode::Autonomous,
     );
 
-    let agent_mail = h.engine.scope(&agent).mail(h.account.id).await.unwrap();
-    let draft = agent_mail
+    let bot_mail = h.engine.scope(&agent).mail(h.account.id).await.unwrap();
+    let draft = bot_mail
         .create_draft(DraftInput {
             to: vec![EmailAddress::new("client@example.com")],
             subject: "Proposal".to_owned(),
@@ -554,7 +554,7 @@ async fn draft_cas_ownership_handoff_blocks_agent_after_human_edit() {
     assert_eq!(draft.owner_principal, Some(agent.id));
 
     // Agent can freely edit its own draft.
-    let edited_by_agent = agent_mail
+    let edited_by_agent = bot_mail
         .update_draft(
             draft.id,
             DraftPatch {
@@ -583,7 +583,7 @@ async fn draft_cas_ownership_handoff_blocks_agent_after_human_edit() {
     assert_eq!(edited_by_human.version, 3);
 
     // Subsequent edit attempt by the agent MUST be blocked!
-    let err = agent_mail
+    let err = bot_mail
         .update_draft(
             draft.id,
             DraftPatch {

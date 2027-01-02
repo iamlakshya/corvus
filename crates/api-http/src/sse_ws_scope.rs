@@ -1,118 +1,34 @@
-//! Plane-isolated visibility filtering for SSE (`/v1/events/stream`) and WebSocket (`/v1/ws`).
+//! Which events a subscriber of SSE (`/v1/events/stream`) or WebSocket (`/v1/ws`) may see.
 //!
-//! Enforces strict isolation between the agent coordination plane (`agent_mail.*`) and
-//! the human mail plane (`!agent_mail.*`):
-//! - `agent_mail.*` events require `L1 ∩ L4` to hold `AGENT_MAIL_READ` or `AGENT_MAIL_ADMIN`,
-//!   and non-admin callers must own at least one mailbox referenced in the event payload.
-//! - Human events require `L1 ∩ L4` to intersect `HUMAN_PLANE_READ | ADMIN` and pass the
-//!   caller's account-level and strict container-intersection [`ResourceScope`] checks.
+//! Subscribers need a read capability, and events must be inside their account-level and strict
+//! container-intersection [`ResourceScope`].
 
 use std::collections::BTreeSet;
 
 use core_model::{
-    AccountId, AgentMailboxId, ContainerId, ContainerKind, MessageId, PermissionSet, PrincipalId,
-    ResourceScope, ThreadId,
+    AccountId, ContainerId, ContainerKind, MessageId, PermissionSet, ResourceScope, ThreadId,
 };
 use serde_json::Value;
 use storage_core::OutboxEvent;
 
 use crate::state::AppState;
 
-/// Authenticated subscriber context evaluated against every replayed or live outbox event.
-#[derive(Debug, Clone)]
-pub(crate) struct StreamSubscriber {
-    pub principal_id: PrincipalId,
-    pub scope: ResourceScope,
-}
-
-/// Evaluates whether `event` is visible to `subscriber` under pre-resolved `effective_caps`,
-/// enforcing plane isolation and per-plane authorization (mailbox ownership for `agent_mail.*`,
-/// strict [`ResourceScope`] for human-plane events).
+/// Returns `true` if a subscriber with `effective_caps` and `scope` may see `event`.
+///
+/// Evaluated for every replayed or live event. Fail-closed when container restrictions are active
+/// and container membership cannot be verified as visible.
 pub(crate) async fn event_visible_to_subscriber(
     state: &AppState,
     event: &OutboxEvent,
-    subscriber: &StreamSubscriber,
-    effective_caps: PermissionSet,
-) -> bool {
-    if event.event_type.starts_with("agent_mail.") {
-        let mailbox_ids = extract_event_mailbox_ids(&event.payload_json);
-        return agent_mail_mailboxes_visible(
-            state,
-            &mailbox_ids,
-            subscriber.principal_id,
-            effective_caps,
-        )
-        .await;
-    }
-
-    if !effective_caps.intersects(PermissionSet::HUMAN_PLANE_READ | PermissionSet::ADMIN) {
-        return false;
-    }
-
-    event_visible_to_human_scope(state, event, &subscriber.scope).await
-}
-
-/// Evaluates whether an `agent_mail.*` event referencing `mailbox_ids` is visible to `principal_id`
-/// under pre-resolved `effective_caps`.
-pub(crate) async fn agent_mail_mailboxes_visible(
-    state: &AppState,
-    mailbox_ids: &[AgentMailboxId],
-    principal_id: PrincipalId,
-    effective_caps: PermissionSet,
-) -> bool {
-    if !effective_caps.intersects(PermissionSet::AGENT_MAIL_READ | PermissionSet::AGENT_MAIL_ADMIN)
-    {
-        return false;
-    }
-    if effective_caps.contains(PermissionSet::AGENT_MAIL_ADMIN) {
-        return true;
-    }
-    if mailbox_ids.is_empty() {
-        return false;
-    }
-
-    for &mbx_id in mailbox_ids {
-        if let Ok(Some(mbx)) = state.engine.storage().agent_mail.get_mailbox(mbx_id).await
-            && mbx.owner_principal_id == principal_id
-        {
-            return true;
-        }
-    }
-    false
-}
-
-/// Extracts all referenced [`AgentMailboxId`]s from an `agent_mail.*` event payload.
-pub(crate) fn extract_event_mailbox_ids(payload: &Value) -> Vec<AgentMailboxId> {
-    let mut ids = Vec::new();
-    for key in ["mailbox_id", "sender_mailbox_id", "recipient_mailbox_id"] {
-        if let Some(id) = parse_payload_id::<AgentMailboxId>(payload, key)
-            && !ids.contains(&id)
-        {
-            ids.push(id);
-        }
-    }
-    for array_key in ["recipient_mailbox_ids", "member_mailbox_ids"] {
-        if let Some(arr) = payload.get(array_key).and_then(Value::as_array) {
-            for item in arr {
-                if let Some(id) = item.as_str().and_then(|s| s.parse::<AgentMailboxId>().ok())
-                    && !ids.contains(&id)
-                {
-                    ids.push(id);
-                }
-            }
-        }
-    }
-    ids
-}
-
-/// Evaluates BOTH account-level and container-level [`ResourceScope`] visibility for a
-/// human-plane outbox event (used identically for replayed and live events). Fail-closed when
-/// container restrictions are active and container membership cannot be verified as visible.
-async fn event_visible_to_human_scope(
-    state: &AppState,
-    event: &OutboxEvent,
     scope: &ResourceScope,
+    effective_caps: PermissionSet,
 ) -> bool {
+    !event.is_retired()
+        && effective_caps.intersects(PermissionSet::READ_ACCESS)
+        && event_in_scope(state, event, scope).await
+}
+
+async fn event_in_scope(state: &AppState, event: &OutboxEvent, scope: &ResourceScope) -> bool {
     let has_container_scope =
         scope.allowed_containers.is_some() || !scope.denied_containers.is_empty();
 
@@ -249,30 +165,4 @@ async fn load_virtual_container_ids(
                 .collect()
         })
         .unwrap_or_default()
-}
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-mod tests {
-    use serde_json::json;
-
-    use super::*;
-
-    #[test]
-    fn extract_event_mailbox_ids_deduplicates_all_referenced_fields() {
-        let a = AgentMailboxId::new_v7();
-        let b = AgentMailboxId::new_v7();
-        let c = AgentMailboxId::new_v7();
-        let d = AgentMailboxId::new_v7();
-        let payload = json!({
-            "mailbox_id": a.to_string(),
-            "sender_mailbox_id": b.to_string(),
-            "recipient_mailbox_id": c.to_string(),
-            "recipient_mailbox_ids": [a.to_string(), d.to_string(), "not-an-id"],
-            "member_mailbox_ids": [b.to_string(), c.to_string()],
-        });
-        let extracted = extract_event_mailbox_ids(&payload);
-        assert_eq!(extracted, vec![a, b, c, d]);
-        assert!(extract_event_mailbox_ids(&json!({})).is_empty());
-    }
 }

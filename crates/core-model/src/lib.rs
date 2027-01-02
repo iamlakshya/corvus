@@ -7,7 +7,6 @@
 //! This crate intentionally has **zero** I/O, networking, or database driver
 //! dependencies.
 
-pub mod agent_mail;
 pub mod calendar;
 pub mod contacts;
 pub mod errors;
@@ -20,9 +19,7 @@ pub mod rules;
 pub mod search_ast;
 pub mod signals;
 pub mod spotlighting;
-mod spotlighting_agent_mail;
 
-pub use agent_mail::*;
 pub use calendar::*;
 pub use contacts::*;
 pub use errors::*;

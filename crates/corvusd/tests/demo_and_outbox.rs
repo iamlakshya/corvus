@@ -15,9 +15,8 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::{Duration as ChronoDuration, Utc};
 use core_model::{
-    AccountId, ApprovalStatus, Container, ContainerId, ContainerKind, CorvusError, EmailAddress,
-    Keyword, Message, MessageCategory, MessageId, MessageSignals, PermissionPreset,
-    StandardContainerRole,
+    AccountId, ApprovalStatus, Container, ContainerId, ContainerKind, EmailAddress, Keyword,
+    Message, MessageCategory, MessageId, MessageSignals, PermissionPreset, StandardContainerRole,
 };
 use corvusd::{
     CorvusDaemon, CorvusRole, DemoSandboxDir, WorkerLoop, build_demo_config, format_demo_banner,
@@ -29,9 +28,7 @@ use engine::{
     RawMimePayload, ReplyMailRequest, SendMailOutcome, SendMailRequest, SendOptions, SendResult,
     SyncBatch, VerifiedOutbound, hash_bearer_token, normalize_thread_subject,
 };
-use storage_core::{
-    AgentInboxFilter, AgentMailboxFilter, AutomationState, MessageListFilter, ThreadListFilter,
-};
+use storage_core::{AutomationState, MessageListFilter, ThreadListFilter};
 
 use common::{base_config, pick_ephemeral_addr};
 
@@ -216,7 +213,7 @@ impl MailDriver for RecordingMockDriver {
 }
 
 #[tokio::test]
-async fn seed_demo_workspace_populates_human_and_isolated_agent_planes_and_cleans_up_sandbox() {
+async fn seed_demo_workspace_populates_sample_mail_and_cleans_up_sandbox() {
     let sandbox_path;
     {
         let sandbox = DemoSandboxDir::create().unwrap();
@@ -236,10 +233,9 @@ async fn seed_demo_workspace_populates_human_and_isolated_agent_planes_and_clean
         // Debug representation MUST redact tokens.
         let dbg = format!("{summary:?}");
         assert!(!dbg.contains(&summary.triage_bot_token));
-        assert!(!dbg.contains(&summary.agent_swarm_token));
         assert!(dbg.contains("[REDACTED]"));
 
-        // 1. Human Mail Plane: account + 4 containers + 2 threads + 4 messages.
+        // 1. Account + 4 containers + 2 threads + 4 messages.
         assert_eq!(summary.account.primary_email, "demo@corvus.local");
         assert_eq!(summary.account.display_name, "Alex Rivera (Demo)");
         assert_eq!(summary.message_ids.len(), 4);
@@ -333,77 +329,15 @@ async fn seed_demo_workspace_populates_human_and_isolated_agent_planes_and_clean
         assert_eq!(approvals.items[0].draft_id, Some(summary.pending_draft_id));
         assert_eq!(approvals.items[0].requested_by, triage_principal.id);
 
-        // 3. Isolated Agent Mail Plane (`agent_mail_only`, 3 mailboxes, #deployments, 1 unread handoff).
-        let swarm_principal = daemon
-            .engine
-            .storage()
-            .accounts
-            .get_principal_by_token_hash(&hash_bearer_token(&summary.agent_swarm_token))
-            .await
-            .unwrap()
-            .expect("agent swarm principal persisted");
-        assert_eq!(swarm_principal.name, "demo-agent-swarm");
-        assert_eq!(
-            swarm_principal.policy.preset,
-            PermissionPreset::AgentMailOnly
-        );
-
-        // Strictly isolated from human mail plane!
-        let swarm_ws = daemon.engine.scope(&swarm_principal);
-        let human_err = swarm_ws.accounts().list_accounts(None).await.unwrap_err();
-        assert!(matches!(human_err, CorvusError::PolicyDenied { .. }));
-
-        let peers = swarm_ws
-            .agent_mail()
-            .list_peers(AgentMailboxFilter::default())
-            .await
-            .unwrap();
-        assert_eq!(peers.len(), 3);
-        let handles: Vec<&str> = peers.iter().map(|p| p.handle.as_str()).collect();
-        assert!(handles.contains(&"planner-1"));
-        assert!(handles.contains(&"coder-1"));
-        assert!(handles.contains(&"reviewer-1"));
-
-        let channel = swarm_ws
-            .agent_mail()
-            .get_channel_by_slug("deployments")
-            .await
-            .unwrap();
-        assert_eq!(channel.id, summary.deployments_channel_id);
-        assert_eq!(channel.member_mailbox_ids.len(), 3);
-
-        let reviewer_inbox = swarm_ws
-            .agent_mail()
-            .poll_inbox_with_options(
-                summary.reviewer_mailbox_id,
-                AgentInboxFilter {
-                    unread_only: true,
-                    ..AgentInboxFilter::for_mailbox(summary.reviewer_mailbox_id)
-                },
-                false,
-            )
-            .await
-            .unwrap();
-        assert_eq!(reviewer_inbox.len(), 1);
-        assert_eq!(reviewer_inbox[0].message.id, summary.handoff_message_id);
-        assert_eq!(reviewer_inbox[0].delivery.id, summary.handoff_delivery_id);
-        assert_eq!(
-            reviewer_inbox[0].message.subject.as_deref(),
-            Some("Auth middleware refactor ready for review")
-        );
-        assert!(reviewer_inbox[0].message.requires_ack);
-        assert_eq!(reviewer_inbox[0].message.sender_handle, "coder-1");
-
-        // 4. Startup banner includes URL, /docs, /llms.txt, both tokens, and 4 mailctl commands.
+        // 3. Startup banner includes URL, /docs, /llms.txt, both tokens, and mailctl commands.
         let banner = format_demo_banner("http://127.0.0.1:8080", ADMIN_TOKEN, &summary);
         assert!(banner.contains("http://127.0.0.1:8080/docs"));
         assert!(banner.contains("http://127.0.0.1:8080/llms.txt"));
         assert!(banner.contains(ADMIN_TOKEN));
-        assert!(banner.contains(&summary.agent_swarm_token));
+        assert!(banner.contains(&summary.triage_bot_token));
         assert!(banner.contains("mailctl mail list"));
         assert!(banner.contains("mailctl approvals list"));
-        assert!(banner.contains("mailctl agent peers"));
-        assert!(banner.contains("mailctl agent inbox"));
+        assert!(banner.contains("mailctl auth whoami"));
 
         drop(daemon);
     }
@@ -672,7 +606,7 @@ async fn corvusd_demo_flag_serves_seeded_http_api_and_shuts_down_cleanly() {
 
     let stderr = child.stderr.take().unwrap();
     let mut reader = BufReader::new(stderr).lines();
-    let mut agent_token: Option<String> = None;
+    let mut bot_token: Option<String> = None;
     let mut saw_banner = false;
 
     let banner_fut = async {
@@ -680,10 +614,10 @@ async fn corvusd_demo_flag_serves_seeded_http_api_and_shuts_down_cleanly() {
             if line.contains("Corvus Demo Sandbox Ready") {
                 saw_banner = true;
             }
-            if let Some(rest) = line.strip_prefix("Agent Token (agent_mail_only):") {
-                agent_token = Some(rest.trim().to_owned());
+            if let Some(rest) = line.strip_prefix("Assistant Token (needs approval):") {
+                bot_token = Some(rest.trim().to_owned());
             }
-            if saw_banner && agent_token.is_some() && line.contains("mailctl agent inbox") {
+            if saw_banner && bot_token.is_some() && line.contains("mailctl auth whoami") {
                 break;
             }
         }
@@ -691,7 +625,7 @@ async fn corvusd_demo_flag_serves_seeded_http_api_and_shuts_down_cleanly() {
     tokio::time::timeout(Duration::from_secs(10), banner_fut)
         .await
         .expect("timed out waiting for corvusd --demo startup banner");
-    let agent_token = agent_token.expect("demo banner must print agent_mail_only token");
+    let bot_token = bot_token.expect("demo banner must print the assistant's token");
 
     common::wait_for_tcp_ready(addr).await;
     let base_url = format!("http://{addr}");
@@ -728,22 +662,12 @@ async fn corvusd_demo_flag_serves_seeded_http_api_and_shuts_down_cleanly() {
     assert_eq!(apr_status, reqwest::StatusCode::OK);
     assert_eq!(approvals["items"].as_array().unwrap().len(), 1);
 
-    // Agent token sees 3 swarm mailboxes and is blocked from human accounts.
-    let (peers_status, peers) = common::get_json(
-        &client,
-        &format!("{base_url}/v1/agent-mail/mailboxes"),
-        &agent_token,
-    )
-    .await;
-    assert_eq!(peers_status, reqwest::StatusCode::OK);
-    let peer_items = peers["items"]
-        .as_array()
-        .or_else(|| peers.as_array())
-        .expect("peers list");
-    assert_eq!(peer_items.len(), 3);
-
+    // The assistant sees the same mail but may not administer anything.
+    let (bot_status, _) =
+        common::get_json(&client, &format!("{base_url}/v1/accounts"), &bot_token).await;
+    assert_eq!(bot_status, reqwest::StatusCode::OK);
     let (blocked_status, _) =
-        common::get_json(&client, &format!("{base_url}/v1/accounts"), &agent_token).await;
+        common::get_json(&client, &format!("{base_url}/v1/principals"), &bot_token).await;
     assert_eq!(blocked_status, reqwest::StatusCode::FORBIDDEN);
 
     // Send SIGTERM for clean shutdown and verify exit status 0.

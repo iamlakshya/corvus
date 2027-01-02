@@ -7,14 +7,13 @@ use std::path::{Path, PathBuf};
 use runtime_net::http_util::parse_http_base_url;
 
 use crate::CliError;
-use crate::agent_sessions::default_sessions_path;
 use crate::client::{ApiClientError, EXIT_OK};
-use crate::oauth::load_credentials;
+use crate::oauth::{StoredCredentials, load_credentials};
 
 /// Default `corvusd` HTTP base URL when no CLI flag, env var, or saved credential specifies one.
 pub const DEFAULT_SERVER_URL: &str = "http://127.0.0.1:8080";
 
-/// Connection inputs shared by top-level CLI commands and lifecycle hooks.
+/// Connection inputs shared by top-level CLI commands.
 #[derive(Debug, Clone, Copy)]
 pub struct ConnectionOptions<'a> {
     pub creds_path: &'a Path,
@@ -24,41 +23,30 @@ pub struct ConnectionOptions<'a> {
 }
 
 impl ConnectionOptions<'_> {
-    /// Resolves the target server URL from CLI flags, `CORVUS_URL`, saved credentials
-    /// (best-effort), and [`DEFAULT_SERVER_URL`] without touching `--token-file`.
-    #[must_use]
-    pub fn resolve_server_url(&self) -> String {
-        let saved_url = load_credentials(self.creds_path)
-            .ok()
-            .flatten()
-            .and_then(|c| c.server_url)
-            .map(|u| u.trim().to_owned())
-            .filter(|u| !u.is_empty());
-        resolve_server_url_with_fallback(
-            self.url,
-            non_empty_env("CORVUS_URL").as_deref(),
-            None,
-            saved_url.as_deref(),
-        )
+    /// Resolves the server URL from CLI flags, `CORVUS_URL`, readable saved credentials, and
+    /// [`DEFAULT_SERVER_URL`], without needing a token.
+    pub(crate) fn resolve_url(&self) -> String {
+        let saved = load_credentials(self.creds_path).ok().flatten();
+        self.server_url(saved.as_ref())
     }
 
     /// Resolves `(server_url, optional_bearer_token)` using the standard precedence chain.
     pub(crate) fn resolve(&self) -> Result<(String, Option<String>), CliError> {
-        self.resolve_with_fallback(None)
-    }
-
-    /// Resolves `(server_url, optional_bearer_token)` with an optional `fallback_url`
-    /// evaluated after `CORVUS_URL` and before saved credentials.
-    pub(crate) fn resolve_with_fallback(
-        &self,
-        fallback_url: Option<&str>,
-    ) -> Result<(String, Option<String>), CliError> {
-        resolve_connection_with_fallback(
-            self.url,
-            fallback_url,
+        let saved = load_credentials(self.creds_path)?;
+        let token = resolve_token(
             self.token,
             self.token_file,
-            self.creds_path,
+            non_empty_env("CORVUS_TOKEN").as_deref(),
+            saved.as_ref().and_then(|c| c.bearer_token.as_deref()),
+        )?;
+        Ok((self.server_url(saved.as_ref()), token))
+    }
+
+    fn server_url(&self, saved: Option<&StoredCredentials>) -> String {
+        resolve_server_url(
+            self.url,
+            non_empty_env("CORVUS_URL").as_deref(),
+            saved.and_then(|c| c.server_url.as_deref()),
         )
     }
 }
@@ -110,16 +98,14 @@ pub(crate) fn read_secret_file(path: &Path, label: &str) -> Result<String, CliEr
     Ok(trimmed)
 }
 
-/// Resolves the server URL in strict precedence order: CLI flag > env var > fallback > saved > default.
-pub(crate) fn resolve_server_url_with_fallback(
+/// Resolves the server URL in strict precedence order: CLI flag > env var > saved > default.
+pub(crate) fn resolve_server_url(
     cli_url: Option<&str>,
     env_url: Option<&str>,
-    fallback_url: Option<&str>,
     saved_url: Option<&str>,
 ) -> String {
     cli_url
         .or(env_url)
-        .or(fallback_url)
         .or(saved_url)
         .unwrap_or(DEFAULT_SERVER_URL)
         .to_owned()
@@ -142,48 +128,6 @@ pub(crate) fn resolve_token(
         return Ok(Some(tok.to_owned()));
     }
     Ok(saved_token.map(str::to_owned))
-}
-
-/// Loads saved credentials and resolves both server URL and optional Bearer token.
-pub(crate) fn resolve_connection_with_fallback(
-    cli_url: Option<&str>,
-    fallback_url: Option<&str>,
-    cli_token: Option<&str>,
-    cli_token_file: Option<&Path>,
-    creds_path: &Path,
-) -> Result<(String, Option<String>), CliError> {
-    let saved = load_credentials(creds_path)?;
-    let url = resolve_server_url_with_fallback(
-        cli_url,
-        non_empty_env("CORVUS_URL").as_deref(),
-        fallback_url,
-        saved.as_ref().and_then(|c| c.server_url.as_deref()),
-    );
-    let token = resolve_token(
-        cli_token,
-        cli_token_file,
-        non_empty_env("CORVUS_TOKEN").as_deref(),
-        saved.as_ref().and_then(|c| c.bearer_token.as_deref()),
-    )?;
-    Ok((url, token))
-}
-
-/// Resolves the `agent-sessions.json` path from explicit override, sibling of explicit credentials
-/// file, or the default config directory.
-pub(crate) fn resolve_sessions_path(
-    explicit: Option<PathBuf>,
-    creds_file: Option<&Path>,
-) -> PathBuf {
-    if let Some(path) = explicit {
-        return path;
-    }
-    if let Some(creds) = creds_file
-        && let Some(parent) = creds.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        return parent.join("agent-sessions.json");
-    }
-    default_sessions_path()
 }
 
 /// Appends optional URL-encoded query parameters to `path`.
@@ -232,19 +176,17 @@ mod tests {
     fn precedence_gives_explicit_flags_priority_over_env_and_saved_creds()
     -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(
-            resolve_server_url_with_fallback(
+            resolve_server_url(
                 Some("http://127.0.0.1:8080"),
                 Some("https://env.example.com"),
-                Some("https://bound.example.com"),
                 Some("https://saved.example.com"),
             ),
             "http://127.0.0.1:8080"
         );
         assert_eq!(
-            resolve_server_url_with_fallback(
+            resolve_server_url(
                 None,
                 Some("https://env.example.com"),
-                Some("https://bound.example.com"),
                 Some("https://saved.example.com"),
             ),
             "https://env.example.com"

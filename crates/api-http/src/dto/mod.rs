@@ -1,9 +1,7 @@
 //! Wire-level OpenAPI 3.1 Data Transfer Objects (`utoipa::ToSchema`) for all v1 REST,
 //! SSE, WebSocket, and Standard Webhooks v1 payloads.
 
-pub mod a2a;
 pub mod admin;
-pub mod agent_mail;
 pub mod bulk;
 pub mod compose;
 pub mod content;
@@ -13,9 +11,7 @@ pub mod providers;
 pub mod status;
 pub mod workflows;
 
-pub use a2a::*;
 pub use admin::*;
-pub use agent_mail::*;
 pub use bulk::*;
 pub use compose::*;
 pub use content::*;
@@ -34,7 +30,7 @@ use crate::problem::ApiError;
 /// Policy layer payload configuring `(preset | allow_extra) & !forbid` by capability names.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct PolicyLayerDto {
-    /// Named preset (`full`, `standard`, `triage_and_draft`, `triage_only`, `read_only`, `agent_mail_only`, `custom`).
+    /// Named preset (`full`, `standard`, `triage_and_draft`, `triage_only`, `read_only`, `custom`).
     pub preset: String,
     /// Additional capability names to enable beyond `preset` (e.g. `["mail:purge"]`).
     #[serde(default)]
@@ -88,7 +84,6 @@ pub const fn preset_to_str(preset: PermissionPreset) -> &'static str {
         PermissionPreset::TriageAndDraft => "triage_and_draft",
         PermissionPreset::TriageOnly => "triage_only",
         PermissionPreset::ReadOnly => "read_only",
-        PermissionPreset::AgentMailOnly => "agent_mail_only",
         PermissionPreset::Custom => "custom",
     }
 }
@@ -101,12 +96,11 @@ pub fn parse_preset(raw: &str) -> Result<PermissionPreset, ApiError> {
         "triage_and_draft" => Ok(PermissionPreset::TriageAndDraft),
         "triage_only" => Ok(PermissionPreset::TriageOnly),
         "read_only" => Ok(PermissionPreset::ReadOnly),
-        "agent_mail_only" => Ok(PermissionPreset::AgentMailOnly),
         "custom" => Ok(PermissionPreset::Custom),
         other => Err(ApiError::bad_request(
             "policy.invalid_preset",
             format!(
-                "unknown permission preset '{other}'; expected one of full, standard, triage_and_draft, triage_only, read_only, agent_mail_only, custom"
+                "unknown permission preset '{other}'; expected one of full, standard, triage_and_draft, triage_only, read_only, custom"
             ),
         )),
     }

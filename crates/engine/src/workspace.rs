@@ -14,7 +14,6 @@ use runtime_net::EndpointRuntime;
 use serde::{Deserialize, Serialize};
 use storage_core::StorageBundle;
 
-use crate::agent_mail::ScopedAgentMail;
 use crate::audit::{ensure_active_principal, require_capability};
 use crate::drivers::{
     CalendarCapabilities, ContactsCapabilities, DriverRegistry, FilesCapabilities,
@@ -200,36 +199,23 @@ impl CorvusEngine {
 
     /// Enforces that `principal` is active and holds at least one capability in `gate`
     /// across both L1 (instance) and L4 (principal), returning the workspace intersection
-    /// (`L1 ∩ L4`) or a layer-accurate `policy.human_plane_denied` error.
-    pub fn require_human_plane(
+    /// (`L1 ∩ L4`) or a layer-accurate `policy.denied` error.
+    pub fn require_any_capability(
         &self,
         principal: &Principal,
         gate: PermissionSet,
         context: &str,
     ) -> Result<PermissionSet, CorvusError> {
-        self.require_human_plane_with_policy(principal, gate, context)
-            .map(|(_, eff)| eff)
-    }
-
-    pub(crate) fn require_human_plane_with_policy(
-        &self,
-        principal: &Principal,
-        gate: PermissionSet,
-        context: &str,
-    ) -> Result<(PolicyLayer, PermissionSet), CorvusError> {
         ensure_active_principal(principal)?;
-        let instance_policy = self.instance_policy();
-        let l1 = instance_policy.resolve();
+        let l1 = self.instance_policy().resolve();
         if !l1.intersects(gate) {
             return Err(CorvusError::PolicyDenied {
                 layer: PolicyLayerKind::Instance,
-                code: "policy.human_plane_denied".to_owned(),
+                code: "policy.denied".to_owned(),
                 required_capability: Some("mail:read".to_owned()),
-                detail: format!(
-                    "human-plane capability to {context} is not enabled at the instance layer"
-                ),
+                detail: format!("no capability to {context} is enabled at the instance layer"),
                 remediation: Some(
-                    "Enable a human-plane capability or admin on the instance policy.".to_owned(),
+                    "Enable a read capability or admin on the instance policy.".to_owned(),
                 ),
             });
         }
@@ -237,16 +223,15 @@ impl CorvusEngine {
         if !eff.intersects(gate) {
             return Err(CorvusError::PolicyDenied {
                 layer: PolicyLayerKind::Principal,
-                code: "policy.human_plane_denied".to_owned(),
+                code: "policy.denied".to_owned(),
                 required_capability: Some("mail:read".to_owned()),
-                detail: format!("caller principal lacks human-plane capability to {context}"),
+                detail: format!("the caller has no capability to {context}"),
                 remediation: Some(
-                    "Grant a human-plane capability (such as mail:read) or admin on the caller principal."
-                        .to_owned(),
+                    "Grant the caller a read capability, such as mail:read, or admin.".to_owned(),
                 ),
             });
         }
-        Ok((instance_policy, eff))
+        Ok(eff)
     }
 
     pub(crate) async fn virtual_container_ids(
@@ -296,24 +281,24 @@ impl ScopedWorkspace {
         &self.engine
     }
 
-    /// Returns the workspace-plane capability intersection (`L1 Instance ∩ L4 Principal`).
+    /// Returns the workspace capability intersection (`L1 Instance ∩ L4 Principal`).
     #[must_use]
     pub fn workspace_capabilities(&self) -> PermissionSet {
         self.engine.instance_policy().resolve() & self.principal.policy.resolve()
     }
 
-    /// Validates that the caller principal is active and holds at least one human-plane
-    /// capability (`HUMAN_PLANE_ALL | ADMIN`), checks account visibility (returning
+    /// Validates that the caller principal is active and holds any
+    /// capability, checks account visibility (returning
     /// [`CorvusError::NotFound`] if out of scope), loads the account, and computes the
     /// four-layer [`EffectivePermissions`] intersection.
     pub async fn resolve_account_permissions(
         &self,
         account_id: AccountId,
     ) -> Result<(ConnectedAccount, EffectivePermissions), CorvusError> {
-        let (instance_policy, _) = self.engine.require_human_plane_with_policy(
+        self.engine.require_any_capability(
             &self.principal,
-            PermissionSet::HUMAN_PLANE_ALL | PermissionSet::ADMIN,
-            "access human accounts",
+            PermissionSet::all(),
+            "access accounts",
         )?;
 
         if !self.principal.scope.is_account_visible(account_id) {
@@ -335,7 +320,7 @@ impl ScopedWorkspace {
             })?;
 
         let effective = EffectivePermissions::intersect(
-            &instance_policy,
+            &self.engine.instance_policy(),
             &account.policy,
             account.grant_ceiling,
             &self.principal.policy,
@@ -354,16 +339,14 @@ impl ScopedWorkspace {
     }
 
     /// Lists all caller-visible connected accounts paired with their four-layer
-    /// [`AccountCapabilitySummary`] using the `HUMAN_PLANE_ALL | ADMIN` gate so
-    /// write-only human principals discover their own accounts consistently while
-    /// agent-mail-only principals receive an empty list without probing human storage.
+    /// [`AccountCapabilitySummary`]. Callers who may only write find their accounts too.
     pub async fn list_visible_account_capabilities(
         &self,
     ) -> Result<Vec<(ConnectedAccount, AccountCapabilitySummary)>, CorvusError> {
         ensure_active_principal(&self.principal)?;
         let instance_policy = self.engine.instance_policy();
         let ws_caps = instance_policy.resolve() & self.principal.policy.resolve();
-        if !ws_caps.intersects(PermissionSet::HUMAN_PLANE_ALL | PermissionSet::ADMIN) {
+        if ws_caps.is_empty() {
             return Ok(Vec::new());
         }
 
@@ -429,12 +412,6 @@ impl ScopedWorkspace {
     #[must_use]
     pub fn search(&self) -> ScopedSearch<'_> {
         ScopedSearch::new(self)
-    }
-
-    /// Opens the Corvus Agent Mail coordination handle bound to this workspace.
-    #[must_use]
-    pub fn agent_mail(&self) -> ScopedAgentMail<'_> {
-        ScopedAgentMail::new(self)
     }
 
     /// Resolves which accounts a request across accounts may read: the listed ones, or else every

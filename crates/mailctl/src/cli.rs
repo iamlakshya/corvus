@@ -9,9 +9,6 @@ use std::str::FromStr;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 
-use crate::agent_cli::{
-    AgentCommand, AgentHookArgs, AgentReconcileArgs, AgentRuntimeArg, PluginCommand,
-};
 use crate::format::OutputFormat;
 
 /// Secret-bearing CLI string whose [`fmt::Debug`] representation always prints `"[REDACTED]"`.
@@ -98,14 +95,6 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub jq: Option<String>,
 
-    /// Wrap untrusted peer Agent Mail fields in CSPRNG prompt-injection delimiters (auto-enabled when `CORVUS_AGENT_SPOTLIGHT=1` or `CORVUS_AGENT_RUNTIME` is set).
-    #[arg(long, global = true, conflicts_with = "no_spotlight")]
-    pub spotlight: bool,
-
-    /// Disable CSPRNG prompt-injection spotlighting even when running inside an agent runtime.
-    #[arg(long, global = true, conflicts_with = "spotlight")]
-    pub no_spotlight: bool,
-
     #[command(subcommand)]
     pub command: Command,
 }
@@ -155,28 +144,8 @@ pub enum Command {
         #[command(subcommand)]
         action: EventsCommand,
     },
-    /// Manage opt-in Agent Mail mailboxes, messages, deliveries, channels, live SSE watch, and A2A interop.
-    Agent {
-        #[command(subcommand)]
-        action: AgentCommand,
-    },
-    /// Cross-runtime lifecycle hook router invoked by Antigravity, Claude Code, and Codex CLI.
-    #[command(name = "agent-hook")]
-    AgentHook(AgentHookArgs),
-    /// Reconcile local agent session bindings and archive mailboxes whose sessions were deleted.
-    #[command(name = "agent-reconcile")]
-    AgentReconcile(AgentReconcileArgs),
-    /// Install Corvus Agent Mail plugins for Antigravity, Claude Code, and Codex CLI.
-    Plugin {
-        #[command(subcommand)]
-        action: PluginCommand,
-    },
-    /// Opt-in legacy stdio-to-Streamable-HTTP MCP bridge (`POST <server_url>/mcp`) using saved Corvus credentials.
-    Mcp {
-        /// Optional coding-agent runtime invoking this bridge (`agy`, `claude`, or `codex`).
-        #[arg(long, value_enum)]
-        runtime: Option<AgentRuntimeArg>,
-    },
+    /// Offer the server's MCP tools over stdin and stdout, using the saved URL and token.
+    Mcp,
     /// Generate dynamic shell completion scripts (`bash`, `zsh`, `fish`, `powershell`, `elvish`).
     Completion {
         #[arg(value_enum)]
@@ -232,7 +201,7 @@ pub enum PolicyCommand {
     Get,
     /// Live-reconfigure L1 instance policy (`PUT /v1/policy`).
     Set {
-        /// Preset (`full`, `standard`, `triage_and_draft`, `triage_only`, `read_only`, `agent_mail_only`, `custom`).
+        /// Preset (`full`, `standard`, `triage_and_draft`, `triage_only`, `read_only`, `custom`).
         #[arg(long)]
         preset: String,
         #[arg(long = "allow-extra")]

@@ -39,7 +39,7 @@ impl ScopedApprovals {
         Self { engine, principal }
     }
 
-    /// Lists approval requests filtered by the caller's effective human-plane capability
+    /// Lists approval requests filtered by the caller's effective capability
     /// and [`core_model::ResourceScope`].
     pub async fn list_approvals(
         &self,
@@ -50,7 +50,7 @@ impl ScopedApprovals {
     ) -> Result<Page<ApprovalRequest>, CorvusError> {
         ensure_active_principal(&self.principal)?;
         let eff = self.workspace_eff();
-        if !has_human_plane_approval_access(eff) {
+        if !has_approval_access(eff) {
             return Ok(Page::new(Vec::new(), None, Some(0)));
         }
         if let Some(acc_id) = account_id
@@ -74,12 +74,12 @@ impl ScopedApprovals {
         }))
     }
 
-    /// Retrieves a single approval request if caller holds human-plane capability and
+    /// Retrieves a single approval request if the caller may read mail or send it, and
     /// the approval's account and requester are within caller scope.
     pub async fn get_approval(&self, id: ApprovalId) -> Result<ApprovalRequest, CorvusError> {
         ensure_active_principal(&self.principal)?;
         let eff = self.workspace_eff();
-        if !has_human_plane_approval_access(eff) {
+        if !has_approval_access(eff) {
             return Err(CorvusError::NotFound {
                 resource: "approval",
                 id: id.to_string(),
@@ -401,7 +401,7 @@ impl ScopedApprovals {
     }
 
     fn is_approval_visible_with_eff(&self, req: &ApprovalRequest, eff: PermissionSet) -> bool {
-        if !has_human_plane_approval_access(eff) {
+        if !has_approval_access(eff) {
             return false;
         }
         if !self.principal.scope.is_account_visible(req.account_id) {
@@ -478,8 +478,6 @@ impl ScopedApprovals {
     }
 }
 
-fn has_human_plane_approval_access(eff: PermissionSet) -> bool {
-    eff.intersects(
-        PermissionSet::HUMAN_PLANE_READ | PermissionSet::MAIL_SEND | PermissionSet::ADMIN,
-    )
+fn has_approval_access(eff: PermissionSet) -> bool {
+    eff.intersects(PermissionSet::ALL_READ | PermissionSet::MAIL_SEND | PermissionSet::ADMIN)
 }

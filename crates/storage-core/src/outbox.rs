@@ -52,6 +52,15 @@ pub struct OutboxEvent {
     pub occurred_at: DateTime<Utc>,
 }
 
+impl OutboxEvent {
+    /// Returns `true` for events of agent mail, which Corvus had until version 0.2. Databases from
+    /// then still contain them, but nobody may see them any more.
+    #[must_use]
+    pub fn is_retired(&self) -> bool {
+        self.event_type.starts_with("agent_mail.")
+    }
+}
+
 /// Payload verbosity configured on a [`WebhookSubscription`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -261,36 +261,6 @@ define_prefixed_id!(
     AuditId,
     "aud"
 );
-define_prefixed_id!(
-    /// Identifier for an [`crate::AgentMailbox`].
-    AgentMailboxId,
-    "amx"
-);
-define_prefixed_id!(
-    /// Identifier for an [`crate::AgentChannel`].
-    AgentChannelId,
-    "ach"
-);
-define_prefixed_id!(
-    /// Identifier for an agent mail thread.
-    AgentThreadId,
-    "ath"
-);
-define_prefixed_id!(
-    /// Identifier for an [`crate::AgentMessage`].
-    AgentMessageId,
-    "ams"
-);
-define_prefixed_id!(
-    /// Identifier for an [`crate::AgentDelivery`].
-    AgentDeliveryId,
-    "adl"
-);
-define_prefixed_id!(
-    /// Identifier for a correlated agent task or A2A task.
-    AgentTaskId,
-    "atk"
-);
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
@@ -365,19 +335,13 @@ mod tests {
             WebhookId::new_v7().to_string(),
             EventSeqId::new_v7().to_string(),
             AuditId::new_v7().to_string(),
-            AgentMailboxId::new_v7().to_string(),
-            AgentChannelId::new_v7().to_string(),
-            AgentThreadId::new_v7().to_string(),
-            AgentMessageId::new_v7().to_string(),
-            AgentDeliveryId::new_v7().to_string(),
-            AgentTaskId::new_v7().to_string(),
         ];
 
-        assert_eq!(samples.len(), 31);
+        assert_eq!(samples.len(), 25);
         let prefixes: std::collections::BTreeSet<&str> = samples
             .iter()
             .map(|s| s.split_once('_').unwrap().0)
             .collect();
-        assert_eq!(prefixes.len(), 31);
+        assert_eq!(prefixes.len(), 25);
     }
 }

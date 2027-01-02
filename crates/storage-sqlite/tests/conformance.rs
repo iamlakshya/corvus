@@ -7,16 +7,18 @@ use std::sync::Arc;
 use blob_cas::{KeyringVault, LocalPosixCas, ObjectStoreCas};
 use chrono::{Duration, TimeZone, Utc};
 use core_model::{
-    AccountId, AddressBook, AddressBookId, EventSeqId, FileNode, FileNodeId, FileNodeKind,
-    FileSpace, FileSpaceId, FileSpaceKind, Keyword, Message, MessageId, MessageSignals, Profile,
-    ProfileId, ResourceDomain, SavedContact, SearchExpr, SearchFilterField, SearchMode,
-    SearchQueryAst, ThreadId,
+    AccountId, AccountStatus, ActorKind, AddressBook, AddressBookId, ConnectedAccount,
+    ContentFraming, E2eePolicy, EventSeqId, FileNode, FileNodeId, FileNodeKind, FileSpace,
+    FileSpaceId, FileSpaceKind, GuardrailConfig, Keyword, Message, MessageId, MessageSignals,
+    PermissionSet, PolicyLayer, Principal, PrincipalId, Profile, ProfileId, ResourceDomain,
+    ResourceScope, SavedContact, SearchExpr, SearchFilterField, SearchMode, SearchQueryAst,
+    SendMode, ThreadId,
 };
 use object_store::memory::InMemory;
 use serde_json::json;
 use storage_core::{
-    AutomationKind, AutomationState, NewOutboxEvent, QueryEmbedding, RrfConfig,
-    ScheduledAutomation, SecretAad, SecretPurpose, SecretVaultStore,
+    AccountAndPrincipalStore, AutomationKind, AutomationState, NewOutboxEvent, QueryEmbedding,
+    RrfConfig, ScheduledAutomation, SecretAad, SecretPurpose, SecretVaultStore,
 };
 use storage_sqlite::{SqliteStorage, VaultAdapter};
 use tempfile::tempdir;
@@ -27,6 +29,73 @@ fn make_test_vault() -> Arc<KeyringVault> {
     Arc::new(
         KeyringVault::from_raw_keys("k2", [0x22u8; 32], retired).expect("valid test keyring vault"),
     )
+}
+
+#[tokio::test]
+async fn an_in_memory_database_survives_a_lost_connection() {
+    let storage = SqliteStorage::open_handle(":memory:").await.unwrap();
+    let connection = storage.pool().acquire().await.unwrap();
+    connection.close().await.unwrap();
+    storage.list_profiles().await.unwrap();
+}
+
+/// Accounts and tokens written before version 0.2 name the capabilities of agent mail.
+#[tokio::test]
+async fn accounts_and_principals_that_name_agent_mail_can_still_be_read() {
+    const OLD: &str = "MAIL_READ | AGENT_MAIL_READ | AGENT_MAIL_ADMIN";
+    let storage = SqliteStorage::open_handle(":memory:").await.unwrap();
+    let now = Utc::now();
+    let account = ConnectedAccount {
+        id: AccountId::new_v7(),
+        display_name: "Old".to_owned(),
+        primary_email: "old@example.com".to_owned(),
+        provider_hint: None,
+        status: AccountStatus::Active,
+        policy: PolicyLayer::default(),
+        grant_ceiling: PermissionSet::all(),
+        profile_ids: Vec::new(),
+        created_at: now,
+        updated_at: now,
+    };
+    storage.upsert_account(&account).await.unwrap();
+    let principal = Principal {
+        id: PrincipalId::new_v7(),
+        name: "old".to_owned(),
+        actor_kind: ActorKind::AiAgent,
+        policy: PolicyLayer::default(),
+        scope: ResourceScope::default(),
+        send_mode: SendMode::Disabled,
+        e2ee_policy: E2eePolicy::WithholdEncrypted,
+        content_framing: ContentFraming::UntrustedSpotlighting,
+        guardrails: GuardrailConfig::default(),
+        token_hash: "sha256:old".to_owned(),
+        revoked: false,
+        expires_at: None,
+        created_at: now,
+        updated_at: now,
+    };
+    storage.upsert_principal(&principal).await.unwrap();
+    for (table, field) in [
+        ("connected_accounts", "grant_ceiling"),
+        ("principals", "policy.forbid"),
+    ] {
+        let update =
+            format!("UPDATE {table} SET payload_json = json_set(payload_json, '$.{field}', ?1)");
+        let update = sqlx::query(sqlx::AssertSqlSafe(update)).bind(OLD);
+        assert_eq!(
+            update
+                .execute(storage.pool())
+                .await
+                .unwrap()
+                .rows_affected(),
+            1
+        );
+    }
+
+    let account = storage.get_account(account.id).await.unwrap().unwrap();
+    assert_eq!(account.grant_ceiling, PermissionSet::MAIL_READ);
+    let principal = storage.get_principal(principal.id).await.unwrap().unwrap();
+    assert_eq!(principal.policy.forbid, PermissionSet::MAIL_READ);
 }
 
 #[tokio::test]

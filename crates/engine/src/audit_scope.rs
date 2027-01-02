@@ -40,11 +40,11 @@ impl ScopedAudit {
     ) -> Result<Page<AuditEntry>, CorvusError> {
         ensure_active_principal(&self.principal)?;
 
-        let human_gate = PermissionSet::HUMAN_PLANE_READ | PermissionSet::ADMIN;
+        let read_gate = PermissionSet::READ_ACCESS;
         let eff = if let Some(acc_id) = account_id {
-            let eff = self.engine.require_human_plane(
+            let eff = self.engine.require_any_capability(
                 &self.principal,
-                human_gate,
+                read_gate,
                 "query account audit logs",
             )?;
             if !self.principal.scope.is_account_visible(acc_id) {
@@ -58,22 +58,17 @@ impl ScopedAudit {
             self.engine.instance_policy().resolve() & self.principal.policy.resolve()
         };
 
-        let has_human_read = eff.intersects(human_gate);
+        let can_read = eff.intersects(read_gate);
 
-        // If caller lacks both human-plane read and AGENT_MAIL_ADMIN, they can strictly only
-        // view their own entries; push that constraint into storage to avoid scanning/leaking
-        // human-plane audit cursors.
-        let effective_principal_id =
-            if !has_human_read && !eff.contains(PermissionSet::AGENT_MAIL_ADMIN) {
-                if let Some(requested) = principal_id
-                    && requested != self.principal.id
-                {
-                    return Ok(Page::new(Vec::new(), None, Some(0)));
-                }
-                Some(self.principal.id)
-            } else {
-                principal_id
-            };
+        // Callers without read access see only their own entries. The storage applies that, so that
+        // cursors reveal nothing about other entries.
+        let effective_principal_id = if can_read {
+            principal_id
+        } else if principal_id.is_none_or(|requested| requested == self.principal.id) {
+            Some(self.principal.id)
+        } else {
+            return Ok(Page::new(Vec::new(), None, Some(0)));
+        };
 
         let page = self
             .engine
@@ -226,13 +221,9 @@ impl ScopedAudit {
     }
 
     fn is_audit_visible_with_eff(&self, entry: &AuditEntry, eff: PermissionSet) -> bool {
-        if entry.operation.starts_with("agent_mail.") {
-            return entry.principal_id == self.principal.id
-                || eff.contains(PermissionSet::AGENT_MAIL_ADMIN);
-        }
         match entry.account_id {
             Some(acc_id) => {
-                eff.intersects(PermissionSet::HUMAN_PLANE_READ | PermissionSet::ADMIN)
+                eff.intersects(PermissionSet::READ_ACCESS)
                     && self.principal.scope.is_account_visible(acc_id)
             }
             None => entry.principal_id == self.principal.id || eff.contains(PermissionSet::ADMIN),

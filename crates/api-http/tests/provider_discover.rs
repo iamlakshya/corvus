@@ -74,11 +74,8 @@ async fn spawn_test_server(
 #[tokio::test]
 async fn provider_discover_resolves_well_known_offline_and_enforces_admin_and_validation() {
     let (admin_tok, admin) = make_principal("admin", ActorKind::Human, PermissionPreset::Full);
-    let (agent_tok, agent) = make_principal(
-        "agent-isolated",
-        ActorKind::AiAgent,
-        PermissionPreset::AgentMailOnly,
-    );
+    let (reader_tok, reader) =
+        make_principal("reader", ActorKind::AiAgent, PermissionPreset::ReadOnly);
     let (std_tok, std_human) = make_principal(
         "standard-user",
         ActorKind::Human,
@@ -86,7 +83,7 @@ async fn provider_discover_resolves_well_known_offline_and_enforces_admin_and_va
     );
 
     let (base_url, server) =
-        spawn_test_server(PermissionPreset::Full, vec![admin, agent, std_human]).await;
+        spawn_test_server(PermissionPreset::Full, vec![admin, reader, std_human]).await;
     let client = reqwest::Client::new();
 
     // 1. Offline well-known Gmail discovery returns `gmail_rest`.
@@ -153,17 +150,17 @@ async fn provider_discover_resolves_well_known_offline_and_enforces_admin_and_va
         assert_eq!(problem.error_code, "provider.invalid_email");
     }
 
-    // 5. `agent_mail_only` principal ALWAYS receives 403 Forbidden (can never trigger probes).
-    let agent_resp = client
+    // 5. A read-only principal ALWAYS receives 403 Forbidden (can never trigger probes).
+    let reader_resp = client
         .post(format!("{base_url}/v1/providers/discover"))
-        .bearer_auth(&agent_tok)
+        .bearer_auth(&reader_tok)
         .json(&json!({ "email": "alice@gmail.com", "offline_only": false }))
         .send()
         .await
         .unwrap();
-    assert_eq!(agent_resp.status(), StatusCode::FORBIDDEN);
-    let agent_problem: ProblemDetails = agent_resp.json().await.unwrap();
-    assert_eq!(agent_problem.required_capability.as_deref(), Some("admin"));
+    assert_eq!(reader_resp.status(), StatusCode::FORBIDDEN);
+    let reader_problem: ProblemDetails = reader_resp.json().await.unwrap();
+    assert_eq!(reader_problem.required_capability.as_deref(), Some("admin"));
 
     // 6. Non-admin human principal also receives 403 Forbidden.
     let std_resp = client

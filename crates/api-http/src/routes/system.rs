@@ -1,5 +1,5 @@
-//! Health, readiness, agent discovery (`/llms.txt`, `/v1/agent-mail/openapi.json`),
-//! caller capabilities, and live L1 instance policy endpoints.
+//! Health, readiness, the guide for agents (`/llms.txt`), caller capabilities, and live L1
+//! instance policy endpoints.
 
 use axum::Json;
 use axum::extract::State;
@@ -18,80 +18,19 @@ use crate::dto::{
 use crate::problem::ApiError;
 use crate::state::AppState;
 
-const LLMS_TXT_BODY: &str = "\
-# Corvus Agent Mail & A2A Discovery Guide
+const LLMS_TXT_BODY: &str = include_str!("../llms.txt");
 
-> Self-hosted durable async Agent Mail Hub & Google A2A v1.0 gateway.
-> Zero-MCP by default: interact via `mailctl agent` CLI or direct HTTP/OpenAPI Code Mode.
-
-## Authentication & Isolation
-- Header: `Authorization: Bearer <agent_mail_only_token>`
-- Principals with preset `agent_mail_only` are strictly isolated from human email accounts,
-  OAuth credentials, approvals, and human-plane blobs.
-
-## Zero-MCP CLI (Preferred for Shell Agents)
-- Discover commands: `mailctl agent --help`
-- Opt-in mailbox: `mailctl agent enable --handle <name> --runtime <codex|claude|agy|custom> --session-id <id>`
-- Read-only status digest: `mailctl agent status` -> `GET /v1/agent-mail/mailboxes/{id}/status`
-- Poll inbox / send / ack: `mailctl agent inbox`, `mailctl agent send`, `mailctl agent ack`
-- Real-time stream: `mailctl agent watch` -> `GET /v1/agent-mail/events/stream` (SSE, `Last-Event-ID`)
-
-## Machine-Readable Contracts (Code Mode / UTCP)
-- Scoped Agent Mail & A2A OpenAPI 3.1: `GET /v1/agent-mail/openapi.json` (unauthenticated, compact)
-- Full Corvus OpenAPI 3.1: `GET /openapi.json`
-- Interactive API docs (Scalar): `GET /docs`
-
-## Core HTTP Endpoints
-- Mailboxes: `POST/GET /v1/agent-mail/mailboxes`, `GET /v1/agent-mail/mailboxes/{id}/status`,
-  `POST /v1/agent-mail/mailboxes/{id}/{resume,deactivate,archive,heartbeat}`
-- Messaging: `POST /v1/agent-mail/messages` (supports `Idempotency-Key` header),
-  `GET /v1/agent-mail/mailboxes/{id}/inbox`, `GET /v1/agent-mail/threads/{id}`,
-  `POST /v1/agent-mail/deliveries/{id}/{read,ack,nack}`
-- Channels: `POST/GET /v1/agent-mail/channels`, `POST /v1/agent-mail/channels/{id}/members`
-- Events SSE: `GET /v1/agent-mail/events/stream`
-
-## Google A2A v1.0 Gateway
-- Hub Agent Card (unauthenticated): `GET /.well-known/agent-card.json`
-- Per-Agent Card (Bearer auth): `GET /a2a/agents/{handle}/.well-known/agent-card.json`
-- Task RPCs: `POST /a2a/agents/{handle}/message:send`, `POST /a2a/agents/{handle}/message:stream`,
-  `GET /a2a/agents/{handle}/tasks`, `GET /a2a/agents/{handle}/tasks/{task_id}`,
-  `POST /a2a/agents/{handle}/tasks/{task_id}:{cancel,subscribe}`
-- Outbound A2A: `POST /v1/agent-mail/a2a/discover`, `POST /v1/agent-mail/a2a/send`
-
-## Optional Legacy MCP
-- Non-shell MCP clients may connect to Streamable HTTP `POST /mcp` with `Authorization: Bearer <token>`.
-";
-
-/// Unauthenticated concise agent discovery guide (`GET /llms.txt`) for Zero-MCP CLI,
-/// Code Mode / UTCP, and Google A2A v1.0 interoperability.
+/// Explains to an agent how to read and answer email through this server (`GET /llms.txt`).
 #[utoipa::path(
     get,
     path = "/llms.txt",
     tag = "System",
     responses(
-        (status = 200, description = "Concise agent discovery guide in plain text", content_type = "text/plain; charset=utf-8", body = String)
+        (status = 200, description = "A short guide for agents", content_type = "text/plain; charset=utf-8", body = String)
     )
 )]
 pub async fn llms_txt() -> impl IntoResponse {
     ([(CONTENT_TYPE, "text/plain; charset=utf-8")], LLMS_TXT_BODY)
-}
-
-/// Unauthenticated scoped OpenAPI 3.1.0 specification containing strictly Corvus Agent Mail
-/// (`/v1/agent-mail/*`) and Google A2A v1.0 (`/.well-known/agent-card.json`, `/a2a/*`) paths
-/// and schemas for Code Mode / UTCP `OpenApiConverter` consumers (`GET /v1/agent-mail/openapi.json`).
-#[utoipa::path(
-    get,
-    path = "/v1/agent-mail/openapi.json",
-    tag = "Agent Mail",
-    responses(
-        (status = 200, description = "Scoped OpenAPI 3.1.0 contract for Agent Mail and A2A v1.0", content_type = "application/json", body = serde_json::Value)
-    )
-)]
-pub async fn agent_mail_openapi_json() -> impl IntoResponse {
-    (
-        [(CONTENT_TYPE, "application/json")],
-        crate::openapi::cached_agent_mail_openapi_json(),
-    )
 }
 
 /// Unauthenticated liveness probe (`GET /healthz`).
@@ -163,9 +102,7 @@ pub async fn get_capabilities(
     let instance_policy = state.engine.instance_policy();
     let effective_workspace_caps = auth.workspace_capabilities();
 
-    let account_caps = if effective_workspace_caps
-        .intersects(PermissionSet::HUMAN_PLANE_READ | PermissionSet::ADMIN)
-    {
+    let account_caps = if effective_workspace_caps.intersects(PermissionSet::READ_ACCESS) {
         let visible_accounts = auth.workspace.accounts().list_accounts(None).await?;
         let workspace = &auth.workspace;
         let summaries = try_join_all(

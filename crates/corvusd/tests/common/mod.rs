@@ -7,10 +7,7 @@ pub mod google;
 mod http;
 
 #[allow(unused_imports)]
-pub use http::{
-    create_agent_principal, delete_json, enable_mailbox_http, get_json, next_sse_json, post_json,
-    post_mcp,
-};
+pub use http::{delete_json, get_json, next_sse_json, post_json, post_mcp};
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener as StdTcpListener};
@@ -26,9 +23,9 @@ use axum::http::{Method, Request, StatusCode as AxumStatusCode};
 use blob_cas::{KeyringVault, LocalPosixCas};
 use chrono::Utc;
 use core_model::{
-    AccountId, AccountStatus, ActorKind, AgentMailbox, AgentMailboxId, AgentMailboxStatus,
-    AgentRuntimeKind, ConnectedAccount, ContentFraming, E2eePolicy, EventSeqId, GuardrailConfig,
-    PermissionPreset, PermissionSet, PolicyLayer, Principal, PrincipalId, ResourceScope, SendMode,
+    AccountId, AccountStatus, ActorKind, ConnectedAccount, ContentFraming, E2eePolicy, EventSeqId,
+    GuardrailConfig, PermissionPreset, PermissionSet, PolicyLayer, Principal, PrincipalId,
+    ResourceScope, SendMode,
 };
 use corvusd::{
     CasBackendConfig, CorvusConfig, CorvusDaemon, CorvusRole, CorvusdError, McpTransport,
@@ -37,7 +34,7 @@ use corvusd::{
 use drivers_cloud_mail::HttpTransport;
 use engine::{CorvusEngine, DriverRegistry, hash_bearer_token};
 use runtime_net::{EndpointRuntime, EndpointRuntimeConfig, IpPolicy};
-use serde_json::{Value, json};
+use serde_json::Value;
 use storage_core::{NewOutboxEvent, OutboxEvent};
 use storage_sqlite::SqliteStorage;
 use tempfile::TempDir;
@@ -297,7 +294,7 @@ impl Drop for LiveTestServer {
 
 impl LiveTestServer {
     /// Spawns a live HTTP server backed by on-disk SQLite + outbox bridge.
-    pub async fn spawn_disk(admin_token: &str, outbound_http: Option<reqwest::Client>) -> Self {
+    pub async fn spawn_disk(admin_token: &str) -> Self {
         let tmp = TempDir::new().unwrap();
         let cfg = base_config(
             tmp.path(),
@@ -322,31 +319,7 @@ impl LiveTestServer {
         let cancel = CancellationToken::new();
         opened.spawn_outbox_bridge(Arc::clone(&broadcaster), cancel.clone());
 
-        Self::serve(
-            tmp,
-            engine,
-            broadcaster,
-            admin.raw_token,
-            outbound_http,
-            cancel,
-        )
-        .await
-    }
-
-    /// Spawns a live HTTP server backed by in-memory SQLite with an explicit [`IpPolicy`].
-    pub async fn spawn_with_ip_policy(ip_policy: IpPolicy) -> Self {
-        let tmp = TempDir::new().unwrap();
-        let engine = open_in_memory_engine(&tmp, ip_policy).await;
-        let broadcaster = Arc::new(EventBroadcaster::default());
-        Self::serve(
-            tmp,
-            engine,
-            broadcaster,
-            String::new(),
-            None,
-            CancellationToken::new(),
-        )
-        .await
+        Self::serve(tmp, engine, broadcaster, admin.raw_token, cancel).await
     }
 
     async fn serve(
@@ -354,7 +327,6 @@ impl LiveTestServer {
         engine: CorvusEngine,
         broadcaster: Arc<EventBroadcaster>,
         admin_token: String,
-        outbound_http: Option<reqwest::Client>,
         cancel: CancellationToken,
     ) -> Self {
         let api_cfg = ApiConfig {
@@ -363,10 +335,7 @@ impl LiveTestServer {
             ws_heartbeat_interval: Duration::from_secs(30),
             ..ApiConfig::default()
         };
-        let mut state = AppState::with_config(engine.clone(), Arc::clone(&broadcaster), api_cfg);
-        if let Some(client) = outbound_http {
-            state = state.with_a2a_outbound_http(client);
-        }
+        let state = AppState::with_config(engine.clone(), Arc::clone(&broadcaster), api_cfg);
 
         let router = build_router(state);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -452,72 +421,6 @@ pub async fn spawn_router_for_daemon(
         let _ = axum::serve(listener, router).await;
     });
     format!("http://{addr}")
-}
-
-/// Persists an AI-agent principal directly in storage and returns it.
-pub async fn insert_agent_principal(
-    engine: &CorvusEngine,
-    name: &str,
-    policy: PolicyLayer,
-    raw_token: &str,
-) -> Principal {
-    let mut principal = make_principal(
-        name,
-        ActorKind::AiAgent,
-        policy,
-        ResourceScope::default(),
-        raw_token,
-    );
-    principal.send_mode = SendMode::Disabled;
-    engine
-        .storage()
-        .accounts
-        .upsert_principal(&principal)
-        .await
-        .unwrap();
-    principal
-}
-
-/// Persists an active agent mailbox owned by `owner` directly in storage.
-pub async fn insert_mailbox(
-    engine: &CorvusEngine,
-    owner: PrincipalId,
-    handle: &str,
-) -> AgentMailboxId {
-    let now = Utc::now();
-    let id = AgentMailboxId::new_v7();
-    engine
-        .storage()
-        .agent_mail
-        .upsert_mailbox(&AgentMailbox {
-            id,
-            handle: handle.to_owned(),
-            display_name: handle.to_owned(),
-            owner_principal_id: owner,
-            runtime: AgentRuntimeKind::Codex,
-            session_id: format!("sess-{handle}"),
-            machine_id: None,
-            workspace_root: None,
-            git_repo: None,
-            git_branch: None,
-            swarm_id: Some("swarm-test".to_owned()),
-            parent_mailbox_id: None,
-            role: None,
-            capabilities: Vec::new(),
-            tags: Vec::new(),
-            status: AgentMailboxStatus::Active,
-            lease_generation: 1,
-            last_heartbeat_at: now,
-            heartbeat_ttl_secs: 300,
-            transcript_path: None,
-            metadata: json!({}),
-            created_at: now,
-            updated_at: now,
-            archived_at: None,
-        })
-        .await
-        .unwrap();
-    id
 }
 
 /// Appends an outbox event to storage and publishes it on `broadcaster`.

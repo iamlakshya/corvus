@@ -4,6 +4,24 @@ All notable changes to Corvus are documented here. Format follows [Keep a Change
 
 ## [Unreleased]
 
+## [0.2.0] - 2027-01-02
+
+### Removed
+
+- **Messages between coding agents are now a project of their own: [Roost](https://github.com/iamlakshya/roost).** Corvus is only about your email again. Gone are `/v1/agent-mail/*`, `/a2a/*`, `/.well-known/agent-card.json`, the MCP tools `agent_*`, `mailctl agent`, `agent-hook`, `agent-reconcile`, and `plugin`, the flags `--spotlight`, `--no-spotlight`, and `mailctl mcp --runtime`, the `CORVUS_AGENT_*` variables, the `agent_mail:*` capabilities, the `agent_mail_only` preset, and exit code `6`.
+
+### Changed
+
+- `/llms.txt` now explains to an agent how to read and answer email.
+- The error `policy.human_plane_denied` no longer exists. Callers without the access they need get another `403`, such as `policy.denied`.
+- Event streams need `events:read`. Until now, `agent_mail:read` was enough to connect. Every preset includes `events:read`, so this concerns only tokens with a `custom` policy.
+
+### Upgrading
+
+- **Nothing is deleted.** Messages between agents stay in the database, and nothing reads them any more. Roost starts empty and does not import them.
+- **Your accounts, mail, and tokens keep working.** Tokens with the `agent_mail_only` preset may do nothing any more, so revoke them. `CORVUS_INITIAL_PRESET=agent_mail_only` is refused at startup.
+- **Remove the plugins that `mailctl plugin install` added** to your coding agents, because their hooks call a command that no longer exists.
+
 ## [0.1.5] - 2027-01-02
 
 ### Added

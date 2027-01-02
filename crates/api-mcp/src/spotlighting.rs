@@ -1,5 +1,4 @@
-//! CSPRNG prompt-injection spotlighting re-exports for untrusted email, Agent Mail,
-//! and remote A2A content returned by MCP tools.
+//! CSPRNG prompt-injection spotlighting re-exports for untrusted email returned by MCP tools.
 //!
 //! Every untrusted string returned over MCP is enclosed in per-response 128-bit OS CSPRNG
 //! random-nonce delimiters (`<<<UNTRUSTED_EMAIL_DATA_<hex>>>>` ...
@@ -8,8 +7,8 @@
 use core_model::spotlighting::SPOOFED_DELIMITER_REPLACEMENT;
 
 pub use core_model::spotlighting::{
-    ANTI_INJECTION_BOUNDARY_NOTICE, MAX_SPOTLIGHT_JSON_DEPTH, SPOTLIGHT_CLOSE_PREFIX,
-    SPOTLIGHT_OPEN_PREFIX, SpotlightingMetadata, spotlight_json_value,
+    ANTI_INJECTION_BOUNDARY_NOTICE, SPOTLIGHT_CLOSE_PREFIX, SPOTLIGHT_OPEN_PREFIX,
+    SpotlightingMetadata,
 };
 
 /// Per-response 128-bit CSPRNG spotlighter shared across all untrusted fields in one

@@ -14,7 +14,7 @@ use axum::http::HeaderMap;
 use axum::response::IntoResponse;
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use chrono::Utc;
-use core_model::{AccountId, PermissionSet, ResourceScope};
+use core_model::{AccountId, PermissionSet, PrincipalId, ResourceScope};
 use futures::StreamExt;
 use futures::stream::Stream;
 use serde::{Deserialize, Serialize};
@@ -27,17 +27,12 @@ use utoipa::IntoParams;
 use crate::auth::AuthContext;
 use crate::dto::{EventCursorDto, OutboxEventDto};
 use crate::problem::{ApiError, parse_id, trim_non_empty};
-use crate::sse_ws_scope::{StreamSubscriber, event_visible_to_subscriber};
+use crate::sse_ws_scope::event_visible_to_subscriber;
 use crate::state::AppState;
 use crate::stream_util::{
     OutboxPager, STREAM_SEND_TIMEOUT, drain_outbox_after, parse_event_types_csv,
     parse_last_event_id, send_outbox_sse_event, verify_active_stream_principal,
 };
-
-/// Capabilities permitting connection to the unified SSE / WebSocket event stream.
-const STREAM_ACCESS_CAPS: PermissionSet = PermissionSet::EVENTS_READ
-    .union(PermissionSet::AGENT_MAIL_READ)
-    .union(PermissionSet::AGENT_MAIL_ADMIN);
 
 /// Bounded per-replay outbox page size.
 const REPLAY_PAGE_SIZE: u32 = 256;
@@ -100,7 +95,7 @@ pub async fn events_cursor(
     auth: AuthContext,
     State(state): State<AppState>,
 ) -> Result<Json<EventCursorDto>, ApiError> {
-    auth.require_any_workspace_capability(STREAM_ACCESS_CAPS, PermissionSet::EVENTS_READ)?;
+    auth.require_workspace_capability(PermissionSet::EVENTS_READ)?;
     let latest_seq = state.engine.storage().outbox.latest_seq().await?;
     Ok(Json(EventCursorDto { latest_seq }))
 }
@@ -126,7 +121,7 @@ pub async fn events_sse(
     headers: HeaderMap,
     Query(query): Query<EventStreamQuery>,
 ) -> Result<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>, ApiError> {
-    auth.require_any_workspace_capability(STREAM_ACCESS_CAPS, PermissionSet::EVENTS_READ)?;
+    auth.require_workspace_capability(PermissionSet::EVENTS_READ)?;
     let last_event_id = parse_last_event_id(&headers, query.after_seq)?;
 
     let mut accounts = HashSet::new();
@@ -243,7 +238,7 @@ async fn replay_sse_batch(
         let filter = &*filter;
         async move {
             if filter.matches(&event)
-                && event_visible_to_subscriber(state, &event, subscriber, eff).await
+                && event_visible_to_subscriber(state, &event, &subscriber.scope, eff).await
                 && !send_outbox_sse_event(tx, &event).await
             {
                 return ControlFlow::Break(());
@@ -313,7 +308,7 @@ pub async fn events_ws(
     State(state): State<AppState>,
     ws: WebSocketUpgrade,
 ) -> Result<impl IntoResponse, ApiError> {
-    auth.require_any_workspace_capability(STREAM_ACCESS_CAPS, PermissionSet::EVENTS_READ)?;
+    auth.require_workspace_capability(PermissionSet::EVENTS_READ)?;
     let subscriber = StreamSubscriber {
         principal_id: auth.principal.id,
         scope: auth.principal.scope,
@@ -344,6 +339,12 @@ impl EventFilter {
     }
 }
 
+/// Who listens, and to which accounts and folders they are limited.
+struct StreamSubscriber {
+    principal_id: PrincipalId,
+    scope: ResourceScope,
+}
+
 struct EventCursor {
     state: AppState,
     subscriber: StreamSubscriber,
@@ -354,18 +355,14 @@ struct EventCursor {
 impl EventCursor {
     /// Re-validates the subscriber principal from storage, refreshing live policy and scope.
     async fn refresh_subscriber(&mut self) -> Option<PermissionSet> {
-        let (principal, eff) = verify_active_stream_principal(
-            &self.state,
-            self.subscriber.principal_id,
-            STREAM_ACCESS_CAPS,
-        )
-        .await?;
+        let (principal, eff) =
+            verify_active_stream_principal(&self.state, self.subscriber.principal_id).await?;
         self.subscriber.scope = principal.scope;
         Some(eff)
     }
 
     /// Advances `last_sent_seq` for a live broadcast event and returns it iff it matches
-    /// the subscriber's filters and plane-isolated visibility rules.
+    /// the subscriber's filters and scope.
     async fn accept_event(
         &mut self,
         event: OutboxEvent,
@@ -376,8 +373,13 @@ impl EventCursor {
         }
         self.last_sent_seq = event.seq;
         if self.filter.matches(&event)
-            && event_visible_to_subscriber(&self.state, &event, &self.subscriber, effective_caps)
-                .await
+            && event_visible_to_subscriber(
+                &self.state,
+                &event,
+                &self.subscriber.scope,
+                effective_caps,
+            )
+            .await
         {
             Some(event)
         } else {
@@ -626,7 +628,7 @@ async fn replay_ws_batch(cursor: &mut EventCursor, socket: &mut WebSocket) -> Co
     while let Some(events) = pager.next_page().await {
         for event in events {
             if filter.matches(&event)
-                && event_visible_to_subscriber(state, &event, subscriber, eff).await
+                && event_visible_to_subscriber(state, &event, &subscriber.scope, eff).await
             {
                 let frame = WsServerFrame::Event {
                     event: OutboxEventDto::from(event),

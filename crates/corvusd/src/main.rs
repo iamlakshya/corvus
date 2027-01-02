@@ -39,13 +39,13 @@ fn parse_cli_args(args: impl IntoIterator<Item = String>) -> Result<CliMode, Str
 
 fn print_help() {
     println!(
-        "corvusd {} — Corvus headless mail & Agent Mail daemon\n\n\
+        "corvusd {} — Corvus headless mail daemon\n\n\
          USAGE:\n  \
            corvusd [OPTIONS]\n\n\
          OPTIONS:\n  \
            --demo          Boot an isolated ephemeral SQLite demo sandbox seeded with\n  \
-                           sample human mail, a pending AI triage approval, and an\n  \
-                           isolated Agent Mail swarm (cleaned up on clean shutdown)\n  \
+                           sample mail and an assistant's reply that waits for\n  \
+                           approval (cleaned up on clean shutdown)\n  \
            -V, --version   Print version information and exit\n  \
            -h, --help      Print this help message and exit\n\n\
          KEY ENVIRONMENT VARIABLES:\n  \
@@ -53,7 +53,7 @@ fn print_help() {
            DATABASE_URL                  sqlite://<path> or postgres://... (default: sqlite://./data/corvus.db)\n  \
            CORVUS_DATA_DIR               Local data & CAS root directory (default: ./data)\n  \
            CORVUS_ROLE                   all | server | worker | mcp (default: all)\n  \
-           CORVUS_INITIAL_PRESET         full | standard | triage_and_draft | read_only | agent_mail_only\n  \
+           CORVUS_INITIAL_PRESET         full | standard | triage_and_draft | read_only\n  \
            CORVUS_BOOTSTRAP_TOKEN        Optional explicit initial admin Bearer token\n  \
            CORVUS_BOOTSTRAP_TOKEN_FILE   Optional 0600 file path for generated bootstrap token\n  \
            CORVUS_VAULT_KEY_HEX          Optional 64-char hex 32-byte vault master key\n  \

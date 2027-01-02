@@ -7,7 +7,6 @@
 //! [`ScopedWorkspace`] and the unforgeable [`VerifiedOutbound<T>`] witness.
 
 pub mod accounts_scope;
-pub mod agent_mail;
 mod audit;
 pub mod audit_scope;
 pub mod drivers;
@@ -21,16 +20,6 @@ pub mod threading;
 pub mod workflows;
 pub mod workspace;
 
-pub use agent_mail::{
-    A2A_MAILBOX_EXTENSION_URI, A2aMessagePartInput, A2aSenderHint, AgentThreadDetail,
-    AuthorizedTask, AuthorizedTaskEntry, CreateChannelInput, DEFAULT_HEARTBEAT_TTL_SECS,
-    DEFAULT_RESUME_RECENT_LIMIT, EnableMailboxInput, HeartbeatResult, MAX_A2A_DISCOVER_BYTES,
-    MAX_A2A_SEND_RESPONSE_BYTES, MAX_AGENT_BLOB_BYTES, MAX_HEARTBEAT_TTL_SECS, MAX_MESSAGE_PARTS,
-    MAX_METADATA_BYTES, MAX_RECIPIENT_SELECTORS, MAX_RESOLVED_RECIPIENTS, MAX_SESSION_ID_CHARS,
-    MAX_SUBJECT_CHARS, RemoteA2aDiscoverInput, RemoteA2aResponse, RemoteA2aSendInput,
-    ScopedAgentMail, SendA2aMessageInput, SendA2aMessageResult, SendAgentMessageInput,
-    SendAgentMessageResult, normalize_channel_slug, normalize_handle, sweep_agent_mail_maintenance,
-};
 pub use audit_scope::BulkUndoReceipt;
 pub use drivers::{
     AccountDrivers, BoxAsyncRead, CalendarCapabilities, CalendarDriver, ContactsCapabilities,

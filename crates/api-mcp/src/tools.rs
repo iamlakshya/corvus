@@ -2,8 +2,7 @@
 //!
 //! Every tool advertised by `tools/list` is dynamically gated by the caller's
 //! resolved [`core_model::EffectivePermissions`] and [`SendMode`], and every tool returning
-//! untrusted email, Agent Mail, or external A2A data wraps it in per-response CSPRNG
-//! spotlighting delimiters.
+//! untrusted email wraps it in per-response CSPRNG spotlighting delimiters.
 
 use core_model::{
     AccountId, ActorKind, ApprovalId, ApprovalStatus, CorvusError, EmailAddress, MessageId,
@@ -18,7 +17,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use storage_core::ThreadListFilter;
 
-use crate::agent_tools::{allows_agent_tool, invoke_agent_tool};
 use crate::schemas::all_tool_definitions;
 use crate::spotlighting::{ResponseSpotlighter, SpotlightingMetadata};
 
@@ -33,38 +31,18 @@ pub const TOOL_MAIL_SEND: &str = "mail_send";
 pub const TOOL_APPROVALS_LIST: &str = "approvals_list";
 pub const TOOL_APPROVALS_DECIDE: &str = "approvals_decide";
 
-/// Aggregated effective capability summary split strictly between workspace-plane
-/// permissions (`L1 Instance ∩ L4 Principal`, used for Agent Mail and outbound A2A tools)
-/// and human-plane permissions (four-layer union across visible connected accounts).
+/// What the caller may do: the four-layer union across all visible connected accounts.
 #[derive(Debug, Clone, Copy)]
 pub struct CallerEffectiveSummary {
-    pub workspace_permissions: PermissionSet,
     pub account_union_permissions: PermissionSet,
     pub actor_kind: ActorKind,
     pub send_mode: SendMode,
 }
 
 impl CallerEffectiveSummary {
-    /// Resolves the caller's workspace permissions (`L1 ∩ L4`) and, only when permitted
-    /// on the human plane (`HUMAN_PLANE_ALL | ADMIN`), its effective permission union
-    /// across all visible connected accounts.
+    /// Resolves the union of what the caller may do across all visible connected accounts.
     pub async fn resolve(workspace: &ScopedWorkspace) -> Result<Self, CorvusError> {
         let principal = workspace.principal();
-        let workspace_permissions = workspace.workspace_capabilities();
-
-        // Check HUMAN_PLANE_ALL | ADMIN (not only HUMAN_PLANE_READ | ADMIN) so custom
-        // write-only human principals (e.g. MAIL_SEND or MAIL_DRAFT_OWN without MAIL_READ)
-        // still resolve their four-layer account permissions.
-        if !workspace_permissions.intersects(PermissionSet::HUMAN_PLANE_ALL | PermissionSet::ADMIN)
-        {
-            return Ok(Self {
-                workspace_permissions,
-                account_union_permissions: PermissionSet::empty(),
-                actor_kind: principal.actor_kind,
-                send_mode: principal.send_mode,
-            });
-        }
-
         let visible = workspace.list_visible_account_capabilities().await?;
         let account_union_permissions = if visible.is_empty() {
             // Only fall back to `L1 ∩ L4` when the instance genuinely has zero accounts
@@ -74,7 +52,7 @@ impl CallerEffectiveSummary {
             {
                 PermissionSet::empty()
             } else {
-                workspace_permissions
+                workspace.workspace_capabilities()
             }
         } else {
             visible
@@ -85,7 +63,6 @@ impl CallerEffectiveSummary {
         };
 
         Ok(Self {
-            workspace_permissions,
             account_union_permissions,
             actor_kind: principal.actor_kind,
             send_mode: principal.send_mode,
@@ -110,9 +87,8 @@ impl CallerEffectiveSummary {
                 acct.contains(PermissionSet::MAIL_SEND) && self.send_mode != SendMode::Disabled
             }
             TOOL_APPROVALS_LIST => {
-                let has_human_cap =
-                    acct.intersects(PermissionSet::HUMAN_PLANE_READ | PermissionSet::ADMIN);
-                (self.actor_kind == ActorKind::Human && has_human_cap)
+                let can_read = acct.intersects(PermissionSet::READ_ACCESS);
+                (self.actor_kind == ActorKind::Human && can_read)
                     || acct.contains(PermissionSet::ADMIN)
                     || (self.send_mode == SendMode::ApprovalQueue
                         && acct.contains(PermissionSet::MAIL_SEND))
@@ -124,7 +100,7 @@ impl CallerEffectiveSummary {
                     acct.contains(PermissionSet::MAIL_SEND) || acct.contains(PermissionSet::ADMIN);
                 is_reviewer && has_cap
             }
-            other => allows_agent_tool(self.workspace_permissions, other),
+            _ => false,
         }
     }
 }
@@ -176,7 +152,10 @@ pub async fn invoke_tool(
         TOOL_MAIL_SEND => handle_mail_send(workspace, args_value).await,
         TOOL_APPROVALS_LIST => handle_approvals_list(workspace, args_value).await,
         TOOL_APPROVALS_DECIDE => handle_approvals_decide(workspace, args_value).await,
-        other => invoke_agent_tool(workspace, other, args_value).await,
+        other => Err(McpError::invalid_params(
+            format!("unknown tool '{other}'"),
+            None,
+        )),
     }
 }
 
@@ -197,8 +176,7 @@ async fn handle_workspace_capabilities(
         .into_iter()
         .map(|t| t.name.into_owned())
         .collect();
-    let workspace_capabilities: Vec<&'static str> =
-        summary.workspace_permissions.capability_names();
+    let workspace_capabilities = workspace.workspace_capabilities().capability_names();
 
     json_tool_result(&json!({
         "principal_id": principal.id,
@@ -624,12 +602,12 @@ async fn handle_approvals_decide(
     }
 }
 
-pub(crate) fn parse_args<T: for<'de> Deserialize<'de>>(value: Value) -> Result<T, McpError> {
+fn parse_args<T: for<'de> Deserialize<'de>>(value: Value) -> Result<T, McpError> {
     serde_json::from_value(value)
         .map_err(|err| McpError::invalid_params(format!("invalid tool arguments: {err}"), None))
 }
 
-pub(crate) fn parse_prefixed_id<T>(field: &str, raw: &str) -> Result<T, McpError>
+fn parse_prefixed_id<T>(field: &str, raw: &str) -> Result<T, McpError>
 where
     T: std::str::FromStr,
     T::Err: std::fmt::Display,
@@ -639,7 +617,7 @@ where
         .map_err(|err| McpError::invalid_params(format!("invalid {field} '{raw}': {err}"), None))
 }
 
-pub(crate) fn parse_optional_id<T>(field: &str, raw: Option<&str>) -> Result<Option<T>, McpError>
+fn parse_optional_id<T>(field: &str, raw: Option<&str>) -> Result<Option<T>, McpError>
 where
     T: std::str::FromStr,
     T::Err: std::fmt::Display,
@@ -647,7 +625,7 @@ where
     raw.map(|s| parse_prefixed_id(field, s)).transpose()
 }
 
-pub(crate) fn parse_id_list<T>(field: &str, raw: &[String]) -> Result<Vec<T>, McpError>
+fn parse_id_list<T>(field: &str, raw: &[String]) -> Result<Vec<T>, McpError>
 where
     T: std::str::FromStr,
     T::Err: std::fmt::Display,
@@ -675,12 +653,12 @@ pub(crate) fn corvus_err_to_mcp(err: CorvusError) -> McpError {
     let data = Some(json!({ "code": problem.code, "status": problem.status }));
     match problem.status {
         400 | 404 | 422 => McpError::invalid_params(message, data),
-        401 | 403 | 409 | 410 => McpError::invalid_request(message, data),
+        401 | 403 | 409 => McpError::invalid_request(message, data),
         _ => McpError::internal_error(message, data),
     }
 }
 
-pub(crate) fn json_tool_result<T: Serialize>(payload: &T) -> Result<CallToolResult, McpError> {
+fn json_tool_result<T: Serialize>(payload: &T) -> Result<CallToolResult, McpError> {
     let val = serde_json::to_value(payload)
         .map_err(|err| McpError::internal_error(format!("JSON encode failed: {err}"), None))?;
     let text = serde_json::to_string_pretty(&val)
@@ -690,7 +668,7 @@ pub(crate) fn json_tool_result<T: Serialize>(payload: &T) -> Result<CallToolResu
     Ok(res)
 }
 
-pub(crate) fn spotlighted_tool_result(
+fn spotlighted_tool_result(
     data: Value,
     spotlighting: SpotlightingMetadata,
 ) -> Result<CallToolResult, McpError> {

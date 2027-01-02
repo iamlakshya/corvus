@@ -1,6 +1,6 @@
 # Permissions and Outbound Guardrails
 
-Corvus enforces least-privilege access across two strictly separated communication planes so you can safely automate personal email without handing raw credentials — or unrestricted send access — to scripts or AI assistants.
+Corvus enforces least-privilege access so you can safely automate personal email without handing raw credentials — or unrestricted send access — to scripts or AI assistants.
 
 For underlying threat-model internals (SSRF protection, `VerifiedOutbound<T>`, CSPRNG spotlighting, and vault crypto), see [Security Architecture](security.md). For environment variables, see [Configuration Reference](configuration.md).
 
@@ -16,7 +16,7 @@ Explicit `forbid` entries **always win** over both `preset` and `allow_extra`.
 
 ```mermaid
 flowchart TB
-    subgraph Human["Human Mail Plane (4 Layers + Scope + L5 Guardrails)"]
+    subgraph Mail["4 Layers + Scope + L5 Guardrails"]
         direction LR
         HL1["L1 Instance<br/>(CORVUS_INITIAL_PRESET /<br/>PUT /v1/policy)"]
         HL2["L2 Account<br/>(ConnectedAccount.policy)"]
@@ -27,21 +27,14 @@ flowchart TB
         HL1 --> HL2 --> HL3 --> HL4 --> HS --> HL5
     end
 
-    subgraph Agent["Agent Mail Plane (2 Layers, Disjoint Bits)"]
-        direction LR
-        AL1["L1 Instance<br/>(agent_mail:* bits)"]
-        AL4["L4 Principal<br/>(agent_mail:* bits +<br/>Mailbox Ownership)"]
-        AL1 --> AL4
-    end
 ```
 
-- **Human Mail Plane (`L1 ∩ L2 ∩ L3 ∩ L4`):** Every human mail, account, draft, workflow, and webhook action must be allowed by the instance policy (L1), the target account policy (L2), the account's verified upstream provider grant ceiling (L3), and the caller's principal policy (L4). Outbound sends then pass through `L5 GuardrailGate`.
-- **Agent Mail Plane (`L1 ∩ L4`):** Agent Mail uses five dedicated capability bits (`agent_mail:*`) that never overlap with human-plane bits. It never touches human accounts, OAuth tokens, or mail drivers.
+Every mail, account, draft, workflow, and webhook action must be allowed by the instance policy (L1), the target account policy (L2), the account's verified upstream provider grant ceiling (L3), and the caller's principal policy (L4). Outbound sends then pass through `L5 GuardrailGate`.
 
 > [!NOTE]
-> **Why `admin` is off by default in `standard`:** `corvusd` boots with `CORVUS_INITIAL_PRESET=standard`, which intentionally omits `admin`, `agent_mail:admin`, `mail:purge`, and `sieve:raw`. Because L1 is checked first, even the bootstrap admin token gets `403 policy.instance_capability_disabled` on admin routes (`POST /v1/accounts`, `POST /v1/principals`) until you opt in via `mailctl policy set --preset standard --allow-extra admin`.
+> **Why `admin` is off by default in `standard`:** `corvusd` boots with `CORVUS_INITIAL_PRESET=standard`, which intentionally omits `admin`, `mail:purge`, and `sieve:raw`. Because L1 is checked first, even the bootstrap admin token gets `403 policy.instance_capability_disabled` on admin routes (`POST /v1/accounts`, `POST /v1/principals`) until you opt in via `mailctl policy set --preset standard --allow-extra admin`.
 >
-> Live updates made through `PUT /v1/policy` are held **in memory** and reset to `CORVUS_INITIAL_PRESET` when `corvusd` restarts. Start `corvusd` with `CORVUS_INITIAL_PRESET=full` (or `agent_mail_only` for an Agent Mail hub) to make the startup preset persistent.
+> Live updates made through `PUT /v1/policy` are held **in memory** and reset to `CORVUS_INITIAL_PRESET` when `corvusd` restarts. Start `corvusd` with `CORVUS_INITIAL_PRESET=full` to make the startup preset persistent.
 
 ## Permission Presets
 
@@ -49,17 +42,16 @@ Select a preset at L1 (`CORVUS_INITIAL_PRESET` or `PUT /v1/policy`), L2 (`Connec
 
 | Preset | Included Capabilities | Notable Exclusions |
 | :--- | :--- | :--- |
-| `full` | All 31 capabilities | None |
-| `standard` *(default)* | 27 capabilities (all non-admin human + standard Agent Mail) | `mail:purge`, `sieve:raw`, `admin`, `agent_mail:admin` |
-| `triage_and_draft` | All human read (`mail:read`, `calendar:read`, `contacts:read`, `files:read`, `rules:read`, `events:read`) + `mail:mark`, `mail:move`, `mail:label`, `mail:trash`, `mail:draft:own`, `workflows:write` | `mail:send`, `mail:purge`, `mail:draft:any`, `admin`, `agent_mail:*`, PIM/Files/Rules writes |
-| `triage_only` | All human read + `mail:mark`, `mail:move`, `mail:label` | `mail:trash`, drafts, `mail:send`, `workflows:write`, `admin`, `agent_mail:*` |
-| `read_only` | `mail:read`, `calendar:read`, `contacts:read`, `files:read`, `rules:read`, `events:read` | All write, send, `agent_mail:*`, and admin capabilities |
-| `agent_mail_only` | `agent_mail:read`, `agent_mail:send`, `agent_mail:manage`, `agent_mail:discover` | All human-plane capabilities (`mail:*`, `calendar:*`, `contacts:*`, `files:*`, `rules:*`, `events:read`), `admin`, `agent_mail:admin` |
+| `full` | All 26 capabilities | None |
+| `standard` *(default)* | 23 capabilities | `mail:purge`, `sieve:raw`, `admin` |
+| `triage_and_draft` | All read (`mail:read`, `calendar:read`, `contacts:read`, `files:read`, `rules:read`, `events:read`) + `mail:mark`, `mail:move`, `mail:label`, `mail:trash`, `mail:draft:own`, `workflows:write` | `mail:send`, `mail:purge`, `mail:draft:any`, `admin`, PIM/Files/Rules writes |
+| `triage_only` | All read + `mail:mark`, `mail:move`, `mail:label` | `mail:trash`, drafts, `mail:send`, `workflows:write`, `admin` |
+| `read_only` | `mail:read`, `calendar:read`, `contacts:read`, `files:read`, `rules:read`, `events:read` | All write, send, and admin capabilities |
 | `custom` | Empty baseline (grant explicitly via `allow_extra`) | All unless listed in `allow_extra` |
 
 > When creating a principal via `POST /v1/principals`, omitting `policy` defaults to `standard`, omitting `scope` allows all accounts, and omitting `send_mode` defaults to `autonomous`. Always pass `policy`, `scope`, and `send_mode` explicitly for least-privilege tokens.
 
-## All 31 Capabilities
+## All 26 Capabilities
 
 Use these exact canonical strings in `allow_extra`, `forbid`, `grant_ceiling`, and `mailctl policy set --allow-extra / --forbid`:
 
@@ -104,20 +96,10 @@ Use these exact canonical strings in `allow_extra`, `forbid`, `grant_ceiling`, a
 
 | Capability | Permits |
 | :--- | :--- |
-| `events:read` | Subscribe to human-plane SSE (`/v1/events/stream`) and WebSocket (`/v1/ws`) streams |
+| `events:read` | Subscribe to SSE (`/v1/events/stream`) and WebSocket (`/v1/ws`) streams |
 | `webhooks:manage` | Create, list, update, delete, and rotate secrets on Standard Webhooks v1 subscriptions |
 | `webhooks:write:context` | Subscribe to `context`-mode webhooks containing hydrated message content |
 | `admin` | Manage accounts, profiles, principals, revocation, OAuth connections, sender identities, and global policy (excluded from `standard`) |
-
-### Agent Mail (5 — isolated plane)
-
-| Capability | Permits |
-| :--- | :--- |
-| `agent_mail:read` | Poll owned mailbox inboxes, inspect status, read participating threads, `read`/`ack`/`nack` owned deliveries, and stream `/v1/agent-mail/events/stream` |
-| `agent_mail:send` | Send direct/channel Agent Mail messages and inbound/outbound Google A2A v1.0 messages |
-| `agent_mail:manage` | Enable, heartbeat, deactivate, resume, and archive owned mailboxes; create/join/leave `#channels` |
-| `agent_mail:discover` | List peer agent mailboxes/channels, fetch per-agent A2A cards, and run outbound A2A discovery |
-| `agent_mail:admin` | Inspect or manage mailboxes, threads, tasks, channels, and `agent_mail.*` webhooks across all principals (excluded from `standard` and `agent_mail_only`) |
 
 ## Resource Scopes
 
@@ -131,7 +113,7 @@ Attach a `scope` object to a principal in `POST /v1/principals` to restrict whic
 | `denied_containers` | Explicit denylist of `mbx_...` IDs. Always overrides `allowed_containers`. |
 
 - **Strict container intersection (fail-closed):** Virtual containers (such as `[Gmail]/All Mail`) are ignored when checking message visibility. A message is visible **only if** it belongs to at least one non-virtual container **and every** non-virtual container it belongs to is permitted by `allowed_containers` and absent from `denied_containers`.
-- **Uniform human-plane denial for `agent_mail_only`:** Before checking account scope or hitting storage, `ScopedWorkspace` verifies the caller holds at least one human-plane capability (`HUMAN_PLANE_ALL | ADMIN`). An `agent_mail_only` principal receives a uniform `403 policy.human_plane_denied` on human account routes regardless of whether the target `acc_...` ID exists, preventing account enumeration. Human-plane principals querying an out-of-scope account receive `404 resource.not_found`.
+- **No account enumeration:** Before checking account scope or hitting storage, `ScopedWorkspace` verifies that the caller holds any capability at all. Callers with none receive the same `403 policy.denied` whether or not the `acc_...` ID exists. Callers querying an out-of-scope account receive `404 resource.not_found`.
 
 ## Outbound `SendMode` and L5 Guardrails
 
@@ -202,29 +184,6 @@ curl -sS -X POST http://127.0.0.1:8080/v1/principals \
   }"
 ```
 
-### 3. Isolated coding-agent principal (`agent_mail_only`)
-
-```bash
-curl -sS -X POST http://127.0.0.1:8080/v1/principals \
-  -H "Authorization: Bearer $CORVUS_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "name": "coding-agents",
-    "actor_kind": "ai_agent",
-    "policy": {"preset": "agent_mail_only"}
-  }'
-```
-
-### 4. Dedicated Agent Mail hub (zero human-plane capabilities at L1)
-
-Start `corvusd` with `CORVUS_INITIAL_PRESET=agent_mail_only`:
-
-```bash
-CORVUS_INITIAL_PRESET=agent_mail_only corvusd
-```
-
-Every human-plane capability is disabled at L1 across the entire daemon. When you need to mint a new principal, temporarily grant `admin` with your bootstrap token (`mailctl policy set --preset agent_mail_only --allow-extra admin`), create the principal, and switch L1 back to `agent_mail_only`.
-
 ## Diagnosing `403` Policy Denials
 
 Every policy failure returns an RFC 9457 `application/problem+json` body identifying the exact outermost blocking layer (`violated_layer`), the missing capability (`required_capability`), and a fix (`remediation`):
@@ -252,5 +211,5 @@ Use `violated_layer` and `error_code` to pinpoint the fix immediately:
 | `instance` | `policy.instance_capability_disabled` | Run `mailctl policy set --preset standard --allow-extra <cap>` or restart with `CORVUS_INITIAL_PRESET=full` |
 | `account` | `policy.account_capability_disabled` | Update the target account's L2 policy to allow `required_capability` |
 | `provider_grant` | `policy.provider_grant_insufficient` | Reconnect the provider with broader OAuth scopes (e.g. `gmail.modify` instead of `gmail.readonly`) |
-| `principal` | `policy.principal_capability_disabled`, `policy.human_plane_denied`, `policy.agent_mailbox_not_owned` | Check `mailctl auth whoami`; mint a principal with the required capability or plane preset, or use a mailbox owned by this principal |
+| `principal` | `policy.principal_capability_disabled`, `policy.denied` | Check `mailctl auth whoami`; mint a principal with the required capability |
 | `guardrail` | `policy.send_disabled`, `policy.guardrail_recipient_blocked`, `policy.guardrail_auto_reply_blocked` | Check `send_mode`, `Idempotency-Key`, domain allow/blocklists, or RFC 3834 reply safety |

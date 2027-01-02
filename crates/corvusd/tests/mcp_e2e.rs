@@ -1,26 +1,14 @@
-//! Integration tests for `corvusd` MCP transports and background maintenance worker:
+//! Integration tests for `corvusd` MCP transports:
 //! - Streamable HTTP `/mcp` mounted alongside REST routes in `CorvusRole::All | Server`
 //! - Dedicated `CorvusRole::Mcp` with `McpTransport::Http` and `McpTransport::Stdio` auth resolution
-//! - `WorkerLoop::tick_once` sweeping stale agent-mail heartbeats (`-> Dormant`) and
-//!   expired deliveries (`-> Expired`)
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
 
-use std::sync::Arc;
-use std::time::Duration;
-
-use api_http::EventBroadcaster;
-use chrono::{Duration as ChronoDuration, Utc};
-use core_model::{
-    ActorKind, AgentDelivery, AgentDeliveryId, AgentDeliveryState, AgentMailboxStatus,
-    AgentMessage, AgentMessageId, AgentMessageKind, AgentMessagePart, AgentMessagePriority,
-    AgentThreadId, PermissionPreset, PolicyLayer, ResourceScope, SendMode, SenderContextSnapshot,
-};
-use corvusd::{CorvusDaemon, CorvusRole, CorvusdError, McpTransport, WorkerLoop};
-use engine::EnableMailboxInput;
-use serde_json::{Value, json};
+use core_model::{ActorKind, PermissionPreset, PolicyLayer, ResourceScope, SendMode};
+use corvusd::{CorvusDaemon, CorvusRole, CorvusdError, McpTransport};
+use serde_json::json;
 
 use common::{RunningDaemon, base_config, make_principal, pick_ephemeral_addr, post_mcp};
 
@@ -212,124 +200,4 @@ async fn daemon_mcp_stdio_principal_resolution_handles_valid_and_invalid_tokens(
         .await
         .unwrap_err();
     assert!(matches!(revoked_err, CorvusdError::McpAuth(_)));
-}
-
-#[tokio::test]
-async fn worker_loop_sweeps_stale_agent_mail_heartbeats_and_expired_deliveries() {
-    let tmp = tempfile::tempdir().unwrap();
-    let cfg = base_config(
-        tmp.path(),
-        CorvusRole::Worker,
-        pick_ephemeral_addr(),
-        ADMIN_TOKEN,
-        WORKER_ID,
-    );
-    let daemon = CorvusDaemon::init(cfg).await.unwrap();
-    let admin = daemon.bootstrap_admin.as_ref().unwrap().principal.clone();
-    let workspace = daemon.engine.scope(&admin);
-
-    // Enable an agent mailbox and backdate its heartbeat into the past.
-    let mut mailbox = workspace
-        .agent_mail()
-        .enable_mailbox(EnableMailboxInput {
-            handle: "stale-worker".to_owned(),
-            session_id: "sess-stale-1".to_owned(),
-            heartbeat_ttl_secs: Some(60),
-            ..EnableMailboxInput::default()
-        })
-        .await
-        .unwrap();
-    assert_eq!(mailbox.status, AgentMailboxStatus::Active);
-
-    let past = Utc::now() - ChronoDuration::minutes(5);
-    mailbox.last_heartbeat_at = past;
-    daemon
-        .engine
-        .storage()
-        .agent_mail
-        .upsert_mailbox(&mailbox)
-        .await
-        .unwrap();
-
-    // Persist an agent message and a queued delivery whose expires_at is already in the past.
-    let message_id = AgentMessageId::new_v7();
-    let thread_id = AgentThreadId::new_v7();
-    let delivery_id = AgentDeliveryId::new_v7();
-    let message = AgentMessage {
-        id: message_id,
-        thread_id,
-        sender_mailbox_id: mailbox.id,
-        sender_handle: mailbox.handle.clone(),
-        sender_context: SenderContextSnapshot::from_mailbox(&mailbox),
-        channel_id: None,
-        to_mailbox_ids: vec![mailbox.id],
-        cc_mailbox_ids: Vec::new(),
-        kind: AgentMessageKind::Chat,
-        priority: AgentMessagePriority::Normal,
-        subject: Some("Expiring check".to_owned()),
-        parts: vec![AgentMessagePart::Text {
-            text: "This delivery should expire on worker tick.".to_owned(),
-            media_type: None,
-        }],
-        in_reply_to: None,
-        task_id: None,
-        correlation_id: None,
-        idempotency_key: None,
-        requires_ack: false,
-        ack_deadline_at: None,
-        expires_at: Some(past),
-        metadata: Value::Null,
-        created_at: past,
-    };
-    let delivery = AgentDelivery {
-        id: delivery_id,
-        message_id,
-        thread_id,
-        recipient_mailbox_id: mailbox.id,
-        state: AgentDeliveryState::Queued,
-        delivered_at: None,
-        read_at: None,
-        acked_at: None,
-        nack_reason: None,
-        expires_at: Some(past),
-        created_at: past,
-        updated_at: past,
-    };
-    daemon
-        .engine
-        .storage()
-        .agent_mail
-        .insert_message_with_deliveries(&message, &[delivery])
-        .await
-        .unwrap();
-
-    let worker = WorkerLoop::new(
-        daemon.engine.clone(),
-        Arc::new(EventBroadcaster::default()),
-        "maintenance-worker",
-        Duration::from_secs(60),
-    );
-    let report = worker.tick_once().await;
-    assert_eq!(report.agent_heartbeats_expired, 1);
-    assert_eq!(report.agent_deliveries_expired, 1);
-
-    let updated_mailbox = daemon
-        .engine
-        .storage()
-        .agent_mail
-        .get_mailbox(mailbox.id)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(updated_mailbox.status, AgentMailboxStatus::Dormant);
-
-    let updated_delivery = daemon
-        .engine
-        .storage()
-        .agent_mail
-        .get_delivery(delivery_id)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(updated_delivery.state, AgentDeliveryState::Expired);
 }

@@ -10,17 +10,15 @@ use std::time::Duration as StdDuration;
 use api_http::generate_bearer_token;
 use chrono::{DateTime, Duration, Utc};
 use core_model::{
-    AccountId, AccountStatus, ActorKind, AgentChannelId, AgentDeliveryId, AgentMailboxId,
-    AgentMessageId, AgentMessageKind, AgentMessagePart, AgentMessagePriority, AgentRuntimeKind,
-    ApprovalRequest, AutoReplySafety, ConnectedAccount, Container, ContainerId, ContainerKind,
-    ContentFraming, ContentSegment, ContentSegmentKind, CorvusError, DraftId, E2eePolicy,
-    EmailAddress, GuardrailConfig, Keyword, Message, MessageBody, MessageCategory, MessageId,
-    MessageSignals, PermissionPreset, PermissionSet, PolicyLayer, Principal, PrincipalId,
-    ResourceScope, SendMode, StandardContainerRole, ThreadId,
+    AccountId, AccountStatus, ActorKind, ApprovalRequest, AutoReplySafety, ConnectedAccount,
+    Container, ContainerId, ContainerKind, ContentFraming, ContentSegment, ContentSegmentKind,
+    CorvusError, DraftId, E2eePolicy, EmailAddress, GuardrailConfig, Keyword, Message, MessageBody,
+    MessageCategory, MessageId, MessageSignals, PermissionPreset, PermissionSet, PolicyLayer,
+    Principal, PrincipalId, ResourceScope, SendMode, StandardContainerRole, ThreadId,
 };
 use engine::{
-    CorvusEngine, CreateChannelInput, DraftInput, EnableMailboxInput, SendAgentMessageInput,
-    SendMailOutcome, SendOptions, ThreadResolver, normalize_thread_subject, store_message_body,
+    CorvusEngine, DraftInput, SendMailOutcome, SendOptions, ThreadResolver,
+    normalize_thread_subject, store_message_body,
 };
 use uuid::Uuid;
 
@@ -94,8 +92,7 @@ pub fn build_demo_config(
     }
 }
 
-/// Summary of seeded human-plane and isolated agent-plane entities created by
-/// [`seed_demo_workspace`].
+/// What [`seed_demo_workspace`] created.
 #[derive(Clone)]
 pub struct DemoSeedSummary {
     pub account: ConnectedAccount,
@@ -110,14 +107,6 @@ pub struct DemoSeedSummary {
     pub triage_bot_token: String,
     pub pending_draft_id: DraftId,
     pub pending_approval: ApprovalRequest,
-    pub agent_swarm_principal_id: PrincipalId,
-    pub agent_swarm_token: String,
-    pub planner_mailbox_id: AgentMailboxId,
-    pub coder_mailbox_id: AgentMailboxId,
-    pub reviewer_mailbox_id: AgentMailboxId,
-    pub deployments_channel_id: AgentChannelId,
-    pub handoff_message_id: AgentMessageId,
-    pub handoff_delivery_id: AgentDeliveryId,
 }
 
 impl fmt::Debug for DemoSeedSummary {
@@ -132,23 +121,12 @@ impl fmt::Debug for DemoSeedSummary {
             .field("triage_bot_token", &"[REDACTED]")
             .field("pending_draft_id", &self.pending_draft_id)
             .field("pending_approval_id", &self.pending_approval.id)
-            .field("agent_swarm_principal_id", &self.agent_swarm_principal_id)
-            .field("agent_swarm_token", &"[REDACTED]")
-            .field("planner_mailbox_id", &self.planner_mailbox_id)
-            .field("coder_mailbox_id", &self.coder_mailbox_id)
-            .field("reviewer_mailbox_id", &self.reviewer_mailbox_id)
-            .field("deployments_channel_id", &self.deployments_channel_id)
-            .field("handoff_message_id", &self.handoff_message_id)
-            .field("handoff_delivery_id", &self.handoff_delivery_id)
             .finish()
     }
 }
 
-/// Seeds a fresh Corvus instance with deterministic realistic data spanning both
-/// the Human Mail Plane (`demo@corvus.local`, 4 messages across 2 threads, scoped
-/// `demo-triage-bot` with 1 pending approval draft) and the isolated Agent Mail Plane
-/// (`demo-agent-swarm` `agent_mail_only` principal, `@planner-1`/`@coder-1`/`@reviewer-1`,
-/// `#deployments` channel, and 1 unread `requires_ack` handoff message).
+/// Fills a fresh Corvus instance with sample mail: the account `demo@corvus.local`, 4 messages in
+/// 2 threads, and the assistant `demo-triage-bot`, whose reply waits for approval.
 pub async fn seed_demo_workspace(
     engine: &CorvusEngine,
     admin: &Principal,
@@ -157,7 +135,7 @@ pub async fn seed_demo_workspace(
     let storage = engine.storage();
 
     // -------------------------------------------------------------------------
-    // 1. Human Mail Plane: account + standard containers
+    // 1. Account + standard containers
     // -------------------------------------------------------------------------
     let account = ConnectedAccount {
         id: AccountId::new_v7(),
@@ -219,7 +197,7 @@ pub async fn seed_demo_workspace(
     .await?;
 
     // -------------------------------------------------------------------------
-    // 2. Human Mail Plane: 4 realistic messages across 2 threads
+    // 2. 4 realistic messages across 2 threads
     // -------------------------------------------------------------------------
     let alex = EmailAddress::with_name("Alex Rivera", "demo@corvus.local");
     let maya = EmailAddress::with_name("Maya Chen", "maya@acme.dev");
@@ -407,125 +385,6 @@ pub async fn seed_demo_workspace(
     })?;
     storage.mail.upsert_thread(&eng_thread).await?;
 
-    // -------------------------------------------------------------------------
-    // 4. Isolated Agent Mail Plane (`demo-agent-swarm`, 3 mailboxes, #deployments, 1 handoff)
-    // -------------------------------------------------------------------------
-    let (agent_swarm_token, agent_swarm_hash) = generate_bearer_token();
-    let swarm_principal = Principal {
-        id: PrincipalId::new_v7(),
-        name: "demo-agent-swarm".to_owned(),
-        actor_kind: ActorKind::AiAgent,
-        policy: PolicyLayer::from_preset(PermissionPreset::AgentMailOnly),
-        scope: ResourceScope::default(),
-        send_mode: SendMode::Disabled,
-        e2ee_policy: E2eePolicy::WithholdEncrypted,
-        content_framing: ContentFraming::UntrustedSpotlighting,
-        guardrails: GuardrailConfig::default(),
-        token_hash: agent_swarm_hash,
-        revoked: false,
-        expires_at: None,
-        created_at: now,
-        updated_at: now,
-    };
-    storage.accounts.upsert_principal(&swarm_principal).await?;
-
-    let swarm_ws = engine.scope(&swarm_principal);
-    let agent_mail = swarm_ws.agent_mail();
-
-    let planner = agent_mail
-        .enable_mailbox(EnableMailboxInput {
-            handle: "planner-1".to_owned(),
-            display_name: Some("Planner Agent".to_owned()),
-            runtime: AgentRuntimeKind::Agy,
-            session_id: "demo-sess-planner-1".to_owned(),
-            swarm_id: Some("demo-swarm".to_owned()),
-            role: Some("planner".to_owned()),
-            capabilities: vec!["planning".to_owned(), "architecture".to_owned()],
-            git_branch: Some("main".to_owned()),
-            ..EnableMailboxInput::default()
-        })
-        .await?;
-
-    let coder = agent_mail
-        .enable_mailbox(EnableMailboxInput {
-            handle: "coder-1".to_owned(),
-            display_name: Some("Coder Agent".to_owned()),
-            runtime: AgentRuntimeKind::Claude,
-            session_id: "demo-sess-coder-1".to_owned(),
-            swarm_id: Some("demo-swarm".to_owned()),
-            role: Some("coder".to_owned()),
-            capabilities: vec!["rust".to_owned(), "auth".to_owned()],
-            git_branch: Some("feat/auth-middleware-refactor".to_owned()),
-            ..EnableMailboxInput::default()
-        })
-        .await?;
-
-    let reviewer = agent_mail
-        .enable_mailbox(EnableMailboxInput {
-            handle: "reviewer-1".to_owned(),
-            display_name: Some("Reviewer Agent".to_owned()),
-            runtime: AgentRuntimeKind::Codex,
-            session_id: "demo-sess-reviewer-1".to_owned(),
-            swarm_id: Some("demo-swarm".to_owned()),
-            role: Some("reviewer".to_owned()),
-            capabilities: vec!["security-review".to_owned(), "rust".to_owned()],
-            git_branch: Some("feat/auth-middleware-refactor".to_owned()),
-            ..EnableMailboxInput::default()
-        })
-        .await?;
-
-    let deployments = agent_mail
-        .create_channel(CreateChannelInput {
-            slug: "deployments".to_owned(),
-            name: Some("Deployments".to_owned()),
-            description: Some("Release coordination and canary rollout handoffs".to_owned()),
-            swarm_id: Some("demo-swarm".to_owned()),
-            member_mailbox_ids: vec![planner.id, coder.id, reviewer.id],
-        })
-        .await?;
-
-    let handoff = agent_mail
-        .send_message(SendAgentMessageInput {
-            sender_mailbox_id: coder.id,
-            to: vec!["@reviewer-1".to_owned()],
-            cc: Vec::new(),
-            channel_id: None,
-            channel_slug: None,
-            thread_id: None,
-            in_reply_to: None,
-            kind: AgentMessageKind::Handoff,
-            priority: AgentMessagePriority::High,
-            subject: Some("Auth middleware refactor ready for review".to_owned()),
-            parts: vec![
-                AgentMessagePart::Text {
-                    text: "Refactored Bearer token verification to use constant-time hash comparison and strict principal expiry enforcement. All unit & integration tests pass — please review and ack before we lock the 10:00 UTC canary.".to_owned(),
-                    media_type: Some("text/markdown".to_owned()),
-                },
-                AgentMessagePart::CodeRef {
-                    repo: Some("corvus".to_owned()),
-                    branch: Some("feat/auth-middleware-refactor".to_owned()),
-                    commit: None,
-                    path: "crates/api-http/src/auth.rs".to_owned(),
-                    start_line: Some(1),
-                    end_line: Some(120),
-                },
-            ],
-            task_id: None,
-            correlation_id: Some("demo-rollout-q4".to_owned()),
-            idempotency_key: Some("demo-handoff-auth-refactor-1".to_owned()),
-            requires_ack: true,
-            ack_deadline_at: Some(now + Duration::hours(4)),
-            expires_at: None,
-            metadata: Default::default(),
-        })
-        .await?;
-
-    let handoff_delivery_id = handoff.deliveries.first().map(|d| d.id).ok_or_else(|| {
-        CorvusdError::Engine(CorvusError::Internal {
-            detail: "demo agent handoff message produced zero deliveries".to_owned(),
-        })
-    })?;
-
     Ok(DemoSeedSummary {
         account,
         inbox_container_id: inbox_id,
@@ -539,14 +398,6 @@ pub async fn seed_demo_workspace(
         triage_bot_token,
         pending_draft_id,
         pending_approval,
-        agent_swarm_principal_id: swarm_principal.id,
-        agent_swarm_token,
-        planner_mailbox_id: planner.id,
-        coder_mailbox_id: coder.id,
-        reviewer_mailbox_id: reviewer.id,
-        deployments_channel_id: deployments.id,
-        handoff_message_id: handoff.message.id,
-        handoff_delivery_id,
     })
 }
 
@@ -559,26 +410,23 @@ pub fn format_demo_banner(base_url: &str, admin_token: &str, summary: &DemoSeedS
          ====================================================================\n\
          HTTP API:          {base_url}\n\
          Scalar Docs:       {base_url}/docs\n\
-         Agent Discovery:   {base_url}/llms.txt\n\
+         Guide for Agents:  {base_url}/llms.txt\n\
          Demo Account:      {email} ({account_id})\n\
          \n\
          Admin Token (full):               {admin_token}\n\
-         Agent Token (agent_mail_only):    {agent_token}\n\
+         Assistant Token (needs approval): {bot_token}\n\
          \n\
          Try these mailctl commands:\n\
-           1. List human mail threads:\n\
+           1. List mail threads:\n\
               CORVUS_URL={base_url} CORVUS_TOKEN={admin_token} mailctl mail list -a {account_id} --threads\n\
            2. Review pending AI triage approval:\n\
               CORVUS_URL={base_url} CORVUS_TOKEN={admin_token} mailctl approvals list\n\
-           3. Discover isolated Agent Mail swarm peers:\n\
-              CORVUS_URL={base_url} CORVUS_TOKEN={agent_token} mailctl agent peers\n\
-           4. Poll @reviewer-1 unread handoff inbox:\n\
-              CORVUS_URL={base_url} CORVUS_TOKEN={agent_token} mailctl agent inbox {reviewer_id} --unread-only\n\
+           3. See what the assistant may do:\n\
+              CORVUS_URL={base_url} CORVUS_TOKEN={bot_token} mailctl auth whoami\n\
          ====================================================================\n",
         email = summary.account.primary_email,
         account_id = summary.account.id,
-        agent_token = summary.agent_swarm_token,
-        reviewer_id = summary.reviewer_mailbox_id,
+        bot_token = summary.triage_bot_token,
     )
 }
 

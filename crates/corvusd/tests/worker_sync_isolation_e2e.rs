@@ -11,16 +11,17 @@ use std::time::Duration;
 use api_http::EventBroadcaster;
 use async_trait::async_trait;
 use bytes::Bytes;
-use chrono::{Duration as ChronoDuration, Utc};
+use chrono::Utc;
 use core_model::{
-    AccountId, AccountStatus, AgentMailboxStatus, ConnectedAccount, Container, Keyword,
-    PermissionPreset, PermissionSet, PolicyLayer, ResourceDomain, SearchQueryAst,
+    AccountId, AccountStatus, ConnectedAccount, Container, Keyword, MessageId, PermissionPreset,
+    PermissionSet, PolicyLayer, ReplyReminder, ReplyReminderState, ResourceDomain, SearchQueryAst,
+    ThreadId,
 };
 use corvusd::{CorvusDaemon, CorvusRole, WorkerLoop};
 use engine::{
     AccountDrivers, BoxAsyncRead, ContainerCreateInput, ContainerUpdateInput, DraftUploadResult,
-    DriverCtx, DriverError, DriverResult, EnableMailboxInput, MailDriver, MailDriverCapabilities,
-    MessageMutation, RawMimePayload, SendResult, SyncBatch, VerifiedOutbound,
+    DriverCtx, DriverError, DriverResult, MailDriver, MailDriverCapabilities, MessageMutation,
+    RawMimePayload, SendResult, SyncBatch, VerifiedOutbound,
 };
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
@@ -261,35 +262,35 @@ async fn slow_sync_does_not_hold_up_other_work_or_shutdown() {
     let running = tokio::spawn(Arc::clone(&f.worker).run_until_cancelled(cancel.clone()));
     f.wait_for_sync_calls(1).await;
 
-    // A mailbox that goes stale while the sync is still running.
-    let admin = &f.daemon.bootstrap_admin.as_ref().unwrap().principal;
-    let mut mailbox = f
-        .daemon
-        .engine
-        .scope(admin)
-        .agent_mail()
-        .enable_mailbox(EnableMailboxInput {
-            handle: "stale-agent".to_owned(),
-            session_id: "sess-stale".to_owned(),
-            heartbeat_ttl_secs: Some(60),
-            ..EnableMailboxInput::default()
-        })
+    // A reminder that comes due while the sync is still running.
+    let now = Utc::now();
+    let reminder = ReplyReminder {
+        id: "reminder-1".to_owned(),
+        account_id: f.account_id,
+        message_id: MessageId::new_v7(),
+        thread_id: ThreadId::new_v7(),
+        remind_at: now,
+        state: ReplyReminderState::Armed,
+        created_at: now,
+        updated_at: now,
+    };
+    storage
+        .workflows
+        .upsert_reply_reminder(&reminder)
         .await
         .unwrap();
-    mailbox.last_heartbeat_at = Utc::now() - ChronoDuration::minutes(5);
-    storage.agent_mail.upsert_mailbox(&mailbox).await.unwrap();
 
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let current = storage.agent_mail.get_mailbox(mailbox.id).await.unwrap();
-            if current.unwrap().status == AgentMailboxStatus::Dormant {
+            let current = storage.workflows.get_reply_reminder(&reminder.id).await;
+            if current.unwrap().unwrap().state == ReplyReminderState::Triggered {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
-    .expect("maintenance runs while a sync is in progress");
+    .expect("other work continues while a sync is in progress");
     assert_eq!(f.sync_calls(), 1);
 
     cancel.cancel();

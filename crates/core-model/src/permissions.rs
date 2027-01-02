@@ -2,15 +2,18 @@ use std::collections::BTreeSet;
 
 use bitflags::bitflags;
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::errors::PolicyLayerKind;
 use crate::guardrails::GuardrailConfig;
 use crate::ids::{AccountId, ApprovalId, AuditId, ContainerId, DraftId, PrincipalId};
 
 bitflags! {
-    /// 31-capability `u128` permission bitmask evaluated across all four policy layers.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+    /// 26-capability `u128` permission bitmask evaluated across all four policy layers.
+    ///
+    /// Stored as the names of its flags, such as `MAIL_READ | MAIL_SEND`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize)]
     #[serde(transparent)]
     pub struct PermissionSet: u128 {
         // Mail (10)
@@ -50,18 +53,11 @@ bitflags! {
         const WEBHOOKS_MANAGE       = 1 << 23;
         const WEBHOOKS_CONTEXT      = 1 << 24;
         const ADMIN                 = 1 << 25;
-
-        // Agent Mail (5)
-        const AGENT_MAIL_READ       = 1 << 26;
-        const AGENT_MAIL_SEND       = 1 << 27;
-        const AGENT_MAIL_MANAGE     = 1 << 28;
-        const AGENT_MAIL_DISCOVER   = 1 << 29;
-        const AGENT_MAIL_ADMIN      = 1 << 30;
     }
 }
 
 impl PermissionSet {
-    /// All read-only capabilities across every human-plane domain.
+    /// All read-only capabilities.
     pub const ALL_READ: Self = Self::MAIL_READ
         .union(Self::CALENDAR_READ)
         .union(Self::CONTACTS_READ)
@@ -69,8 +65,8 @@ impl PermissionSet {
         .union(Self::RULES_READ)
         .union(Self::EVENTS_READ);
 
-    /// Alias for [`Self::ALL_READ`] explicitly naming human-plane read access.
-    pub const HUMAN_PLANE_READ: Self = Self::ALL_READ;
+    /// Any of these lets a caller see mail data. An admin can, because they may grant it to themselves.
+    pub const READ_ACCESS: Self = Self::ALL_READ.union(Self::ADMIN);
 
     /// Standard non-destructive mail triage capabilities.
     pub const MAIL_TRIAGE: Self = Self::MAIL_MARK
@@ -78,21 +74,7 @@ impl PermissionSet {
         .union(Self::MAIL_LABEL)
         .union(Self::MAIL_TRASH);
 
-    /// Standard agent-to-agent mail capabilities (excluding [`Self::AGENT_MAIL_ADMIN`]).
-    pub const AGENT_MAIL_STANDARD: Self = Self::AGENT_MAIL_READ
-        .union(Self::AGENT_MAIL_SEND)
-        .union(Self::AGENT_MAIL_MANAGE)
-        .union(Self::AGENT_MAIL_DISCOVER);
-
-    /// All agent-to-agent mail capabilities including [`Self::AGENT_MAIL_ADMIN`].
-    pub const AGENT_MAIL_ALL: Self = Self::AGENT_MAIL_STANDARD.union(Self::AGENT_MAIL_ADMIN);
-
-    /// All non-admin human-plane capabilities (excluding agent mail and [`Self::ADMIN`]).
-    pub const HUMAN_PLANE_ALL: Self = Self::all()
-        .difference(Self::AGENT_MAIL_ALL)
-        .difference(Self::ADMIN);
-
-    /// Canonical registry of all 31 capabilities and their scope names.
+    /// Canonical registry of all 26 capabilities and their scope names.
     pub const CAPABILITY_NAMES: &[(Self, &'static str)] = &[
         (Self::MAIL_READ, "mail:read"),
         (Self::MAIL_MARK, "mail:mark"),
@@ -120,11 +102,6 @@ impl PermissionSet {
         (Self::WEBHOOKS_MANAGE, "webhooks:manage"),
         (Self::WEBHOOKS_CONTEXT, "webhooks:write:context"),
         (Self::ADMIN, "admin"),
-        (Self::AGENT_MAIL_READ, "agent_mail:read"),
-        (Self::AGENT_MAIL_SEND, "agent_mail:send"),
-        (Self::AGENT_MAIL_MANAGE, "agent_mail:manage"),
-        (Self::AGENT_MAIL_DISCOVER, "agent_mail:discover"),
-        (Self::AGENT_MAIL_ADMIN, "agent_mail:admin"),
     ];
 
     /// Returns the canonical human-readable scope name for a single capability bit.
@@ -159,6 +136,19 @@ impl PermissionSet {
     }
 }
 
+/// Ignores the capabilities of agent mail, which Corvus had until version 0.2. Tokens and accounts
+/// from then can still name them.
+impl<'de> Deserialize<'de> for PermissionSet {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let names = String::deserialize(deserializer)?;
+        let known: Vec<&str> = names
+            .split('|')
+            .filter(|name| !name.trim().starts_with("AGENT_MAIL_"))
+            .collect();
+        bitflags::parser::from_str(&known.join("|")).map_err(D::Error::custom)
+    }
+}
+
 /// Named capability bundles selectable at Instance, Account, or Principal layers.
 ///
 /// Defaults to [`PermissionPreset::Standard`] (zero hardcoded `read_only` lock).
@@ -171,7 +161,9 @@ pub enum PermissionPreset {
     TriageAndDraft,
     TriageOnly,
     ReadOnly,
-    AgentMailOnly,
+    /// Also read from `agent_mail_only`, a preset that Corvus had until version 0.2. Its tokens
+    /// may do nothing any more.
+    #[serde(alias = "agent_mail_only")]
     Custom,
 }
 
@@ -184,8 +176,7 @@ impl PermissionPreset {
             Self::Standard => PermissionSet::all()
                 .difference(PermissionSet::MAIL_PURGE)
                 .difference(PermissionSet::SIEVE_RAW)
-                .difference(PermissionSet::ADMIN)
-                .difference(PermissionSet::AGENT_MAIL_ADMIN),
+                .difference(PermissionSet::ADMIN),
             Self::TriageAndDraft => PermissionSet::ALL_READ
                 .union(PermissionSet::MAIL_TRIAGE)
                 .union(PermissionSet::MAIL_DRAFT_OWN)
@@ -195,7 +186,6 @@ impl PermissionPreset {
                 .union(PermissionSet::MAIL_MOVE)
                 .union(PermissionSet::MAIL_LABEL),
             Self::ReadOnly => PermissionSet::ALL_READ,
-            Self::AgentMailOnly => PermissionSet::AGENT_MAIL_STANDARD,
             Self::Custom => PermissionSet::empty(),
         }
     }
@@ -524,21 +514,23 @@ pub struct AuditEntry {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     #[test]
-    fn permission_set_has_31_distinct_capabilities() {
+    fn permission_set_has_26_distinct_capabilities() {
         let all = PermissionSet::all();
-        assert_eq!(all.bits().count_ones(), 31);
+        assert_eq!(all.bits().count_ones(), 26);
 
         let mut names = BTreeSet::new();
-        for bit in 0..31u32 {
+        for bit in 0..26u32 {
             let flag = PermissionSet::from_bits(1u128 << bit).unwrap();
             let name = flag.single_capability_name().unwrap();
             assert_eq!(PermissionSet::from_capability_name(name), Some(flag));
             assert!(names.insert(name), "duplicate capability name {name}");
         }
-        assert_eq!(names.len(), 31);
+        assert_eq!(names.len(), 26);
         assert_eq!(PermissionSet::from_capability_name("unknown:cap"), None);
         assert_eq!(
             (PermissionSet::MAIL_READ | PermissionSet::MAIL_SEND).capability_names(),
@@ -554,17 +546,14 @@ mod tests {
         assert!(std.contains(PermissionSet::MAIL_SEND));
         assert!(std.contains(PermissionSet::CALENDAR_WRITE));
         assert!(std.contains(PermissionSet::AI_USE));
-        assert!(std.contains(PermissionSet::AGENT_MAIL_STANDARD));
         assert!(!std.contains(PermissionSet::MAIL_PURGE));
         assert!(!std.contains(PermissionSet::SIEVE_RAW));
         assert!(!std.contains(PermissionSet::ADMIN));
-        assert!(!std.contains(PermissionSet::AGENT_MAIL_ADMIN));
 
         let full = PermissionPreset::Full.permissions();
         assert!(full.contains(PermissionSet::MAIL_PURGE));
         assert!(full.contains(PermissionSet::SIEVE_RAW));
         assert!(full.contains(PermissionSet::ADMIN));
-        assert!(full.contains(PermissionSet::AGENT_MAIL_ADMIN));
 
         let ro = PermissionPreset::ReadOnly.permissions();
         assert!(ro.contains(PermissionSet::MAIL_READ));
@@ -573,22 +562,20 @@ mod tests {
     }
 
     #[test]
-    fn agent_mail_only_preset_has_zero_human_plane_bits() {
-        let agent_only = PermissionPreset::AgentMailOnly.permissions();
-        assert_eq!(agent_only, PermissionSet::AGENT_MAIL_STANDARD);
-        assert!(agent_only.intersection(PermissionSet::ALL_READ).is_empty());
-        assert!(
-            agent_only
-                .intersection(PermissionSet::HUMAN_PLANE_READ)
-                .is_empty()
+    fn policies_that_name_agent_mail_can_still_be_read() {
+        let old = json!({
+            "preset": "agent_mail_only",
+            "allow_extra": "MAIL_READ | AGENT_MAIL_ADMIN | MAIL_SEND",
+            "forbid": "AGENT_MAIL_SEND"
+        });
+        let layer: PolicyLayer = serde_json::from_value(old).unwrap();
+        let expected = PermissionSet::MAIL_READ | PermissionSet::MAIL_SEND;
+        assert_eq!(layer.resolve(), expected);
+        assert_eq!(
+            serde_json::to_value(&layer).unwrap(),
+            json!({ "preset": "custom", "allow_extra": "MAIL_READ | MAIL_SEND", "forbid": "" })
         );
-        assert!(
-            agent_only
-                .intersection(PermissionSet::HUMAN_PLANE_ALL)
-                .is_empty()
-        );
-        assert!(!agent_only.contains(PermissionSet::ADMIN));
-        assert!(!agent_only.contains(PermissionSet::AGENT_MAIL_ADMIN));
+        assert!(serde_json::from_value::<PermissionSet>(json!("MAIL_READ | NONSENSE")).is_err());
     }
 
     #[test]

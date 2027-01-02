@@ -15,7 +15,7 @@ use crate::problem::ApiError;
 /// Discovers recommended mail protocol, TLS endpoints, and authentication hints for an email address.
 ///
 /// Requires effective `admin` capability across L1 instance and L4 principal policy layers so
-/// non-admin and `agent_mail_only` tokens can never trigger outbound DNS/HTTPS discovery probes.
+/// non-admin tokens can never trigger outbound DNS/HTTPS discovery probes.
 #[utoipa::path(
     post,
     path = "/v1/providers/discover",

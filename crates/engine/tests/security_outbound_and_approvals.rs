@@ -215,8 +215,8 @@ async fn approve_send_blocks_double_approve_expired_rejected_disabled_mode_self_
         SendMode::ApprovalQueue,
     );
 
-    let agent_mail = h.engine.scope(&agent).mail(h.account.id).await.unwrap();
-    let SendMailOutcome::ApprovalRequired(apr1) = agent_mail
+    let bot_mail = h.engine.scope(&agent).mail(h.account.id).await.unwrap();
+    let SendMailOutcome::ApprovalRequired(apr1) = bot_mail
         .send_message(SendMailRequest {
             to: vec![EmailAddress::new("bob@example.com")],
             subject: "Queued 1".to_owned(),
@@ -316,7 +316,7 @@ async fn approve_send_blocks_double_approve_expired_rejected_disabled_mode_self_
         Err(CorvusError::Conflict { ref code, .. }) if code == "approval.not_pending"
     ));
 
-    let SendMailOutcome::ApprovalRequired(mut expired_apr) = agent_mail
+    let SendMailOutcome::ApprovalRequired(mut expired_apr) = bot_mail
         .send_message(SendMailRequest {
             to: vec![EmailAddress::new("bob@example.com")],
             subject: "Expired".to_owned(),
@@ -353,7 +353,7 @@ async fn approve_send_blocks_double_approve_expired_rejected_disabled_mode_self_
         .unwrap();
     assert_eq!(stored_expired.status, ApprovalStatus::Expired);
 
-    let SendMailOutcome::ApprovalRequired(apr_l2) = agent_mail
+    let SendMailOutcome::ApprovalRequired(apr_l2) = bot_mail
         .send_message(SendMailRequest {
             to: vec![EmailAddress::new("bob@example.com")],
             subject: "Blocked by L2".to_owned(),

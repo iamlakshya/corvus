@@ -94,7 +94,6 @@ impl InMemoryStorage {
             outbox: Arc::clone(&shared) as Arc<dyn EventOutboxStore>,
             vault: stubs as Arc<dyn storage_core::SecretVaultStore>,
             blobs: shared as Arc<dyn BlobCasStore>,
-            agent_mail: Arc::new(storage_core::UnavailableAgentMailboxStore),
         }
     }
 }

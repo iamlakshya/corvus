@@ -1,8 +1,7 @@
 //! Thin async HTTP & SSE client for `mailctl` mapping RFC 9457 `ProblemDetails`
 //! into deterministic CLI exit codes (`0` success, `1` server/transport, `2` usage/validation,
-//! `3` auth/policy, `4` not found, `5` conflict/rate-limit, `6` gone).
+//! `3` auth/policy, `4` not found, `5` conflict/rate-limit).
 
-use std::borrow::Cow;
 use std::io::Write;
 use std::time::Duration;
 
@@ -13,7 +12,6 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::connection::normalize_http_base_url;
-use crate::spotlight::{SpotlightTarget, spotlight_agent_json_output};
 use crate::sse::{SseLineError, SseLineReader};
 
 /// Maximum JSON API response body size read by `mailctl` (64 MiB).
@@ -30,7 +28,6 @@ pub const EXIT_USAGE_OR_VALIDATION: u8 = 2;
 pub const EXIT_AUTH_OR_POLICY: u8 = 3;
 pub const EXIT_NOT_FOUND: u8 = 4;
 pub const EXIT_CONFLICT_OR_RATE_LIMIT: u8 = 5;
-pub const EXIT_GONE: u8 = 6;
 
 /// Minimal RFC 9457 Problem Details envelope decoded from non-2xx API responses.
 #[derive(Debug, Clone, Deserialize)]
@@ -74,7 +71,6 @@ impl ApiClientError {
                 401 | 403 => EXIT_AUTH_OR_POLICY,
                 404 => EXIT_NOT_FOUND,
                 409 | 429 => EXIT_CONFLICT_OR_RATE_LIMIT,
-                410 => EXIT_GONE,
                 _ => EXIT_SERVER_OR_TRANSPORT,
             },
             Self::InvalidInput(_) => EXIT_USAGE_OR_VALIDATION,
@@ -225,80 +221,11 @@ impl CorvusClient {
         if let Some(et) = event_types {
             query_pairs.push(("event_types", et.to_owned()));
         }
-        self.stream_sse(
-            "/v1/events/stream",
-            &query_pairs,
-            after_seq,
-            max_events,
-            None,
-            out,
-        )
-        .await
-    }
-
-    /// Streams Agent Mail SSE frames from `GET /v1/agent-mail/events/stream`, writing each JSON
-    /// data line to `out` until `max_events` (if specified) have been received or the stream closes.
-    pub async fn watch_agent_events(
-        &self,
-        mailbox_id: Option<&str>,
-        swarm_id: Option<&str>,
-        after_seq: Option<u64>,
-        max_events: Option<usize>,
-        out: &mut dyn Write,
-    ) -> Result<usize, ApiClientError> {
-        self.watch_agent_events_with_spotlight(
-            mailbox_id, swarm_id, after_seq, max_events, None, out,
-        )
-        .await
-    }
-
-    /// Streams Agent Mail SSE frames from `GET /v1/agent-mail/events/stream`, optionally wrapping
-    /// each emitted JSON event frame with CSPRNG spotlighting (`spotlight_target`) before writing
-    /// it to `out`.
-    pub async fn watch_agent_events_with_spotlight(
-        &self,
-        mailbox_id: Option<&str>,
-        swarm_id: Option<&str>,
-        after_seq: Option<u64>,
-        max_events: Option<usize>,
-        spotlight_target: Option<SpotlightTarget>,
-        out: &mut dyn Write,
-    ) -> Result<usize, ApiClientError> {
-        let mut query_pairs: Vec<(&str, String)> = Vec::new();
-        if let Some(mbx) = mailbox_id {
-            query_pairs.push(("mailbox_id", mbx.to_owned()));
-        }
-        if let Some(swarm) = swarm_id {
-            query_pairs.push(("swarm_id", swarm.to_owned()));
-        }
-        if let Some(seq) = after_seq {
-            query_pairs.push(("after_seq", seq.to_string()));
-        }
-        self.stream_sse(
-            "/v1/agent-mail/events/stream",
-            &query_pairs,
-            after_seq,
-            max_events,
-            spotlight_target,
-            out,
-        )
-        .await
-    }
-
-    async fn stream_sse(
-        &self,
-        path: &str,
-        query_pairs: &[(&str, String)],
-        after_seq: Option<u64>,
-        max_events: Option<usize>,
-        spotlight_target: Option<SpotlightTarget>,
-        out: &mut dyn Write,
-    ) -> Result<usize, ApiClientError> {
-        let url = format!("{}{path}", self.base_url);
+        let url = format!("{}/v1/events/stream", self.base_url);
         let mut req = self
             .http
             .get(&url)
-            .query(query_pairs)
+            .query(&query_pairs)
             .header("Accept", "text/event-stream");
         if let Some(auth_val) = &self.auth_header {
             req = req.header(reqwest::header::AUTHORIZATION, auth_val.clone());
@@ -327,16 +254,7 @@ impl CorvusClient {
             if payload.is_empty() {
                 continue;
             }
-            let rendered: Cow<'_, str> = match spotlight_target {
-                Some(target) => {
-                    let parsed = serde_json::from_str::<Value>(payload)
-                        .unwrap_or_else(|_| Value::String(payload.to_owned()));
-                    let wrapped = spotlight_agent_json_output(parsed, target);
-                    Cow::Owned(serde_json::to_string(&wrapped)?)
-                }
-                None => Cow::Borrowed(payload),
-            };
-            if let Err(err) = writeln!(out, "{rendered}").and_then(|()| out.flush()) {
+            if let Err(err) = writeln!(out, "{payload}").and_then(|()| out.flush()) {
                 if err.kind() == std::io::ErrorKind::BrokenPipe {
                     return Ok(received);
                 }

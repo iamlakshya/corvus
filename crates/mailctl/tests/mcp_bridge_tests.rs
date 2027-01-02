@@ -15,9 +15,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use clap::Parser;
-use mailctl::{
-    AgentRuntimeArg, ApiClientError, Cli, Command, CorvusClient, run_mcp_stdio_bridge_on_io,
-};
+use mailctl::{ApiClientError, Cli, Command, CorvusClient, run_mcp_stdio_bridge_on_io};
 use serde_json::{Value, json};
 use tokio::io::BufReader;
 use tokio::net::TcpListener;
@@ -107,8 +105,8 @@ async fn handle_mock_mcp(
                 "id": body["id"],
                 "result": {
                     "tools": [
-                        { "name": "agent_mailbox_enable" },
-                        { "name": "agent_mail_send" }
+                        { "name": "mail_search" },
+                        { "name": "mail_send" }
                     ]
                 }
             }))
@@ -171,18 +169,12 @@ async fn handle_mock_mcp(
     }
 }
 
-async fn run_bridge_lines(
-    base_url: &str,
-    token: Option<&str>,
-    runtime: Option<AgentRuntimeArg>,
-    lines: &[&str],
-) -> Vec<Value> {
+async fn run_bridge_lines(base_url: &str, token: Option<&str>, lines: &[&str]) -> Vec<Value> {
     let stdin = format!("{}\n", lines.join("\n"));
     let mut writer: Vec<u8> = Vec::new();
     run_mcp_stdio_bridge_on_io(
         base_url,
         token,
-        runtime,
         BufReader::new(Cursor::new(stdin.into_bytes())),
         &mut writer,
     )
@@ -197,19 +189,13 @@ async fn run_bridge_lines(
 
 #[tokio::test]
 async fn mcp_bridge_initialize_session_id_bearer_auth_202_sse_and_http_error_roundtrip() {
-    let parsed_mcp = Cli::try_parse_from(["mailctl", "mcp", "--runtime", "codex"]).unwrap();
-    assert!(matches!(
-        parsed_mcp.command,
-        Command::Mcp {
-            runtime: Some(AgentRuntimeArg::Codex)
-        }
-    ));
+    let parsed_mcp = Cli::try_parse_from(["mailctl", "mcp"]).unwrap();
+    assert!(matches!(parsed_mcp.command, Command::Mcp));
 
     let (base_url, state) = start_mock_mcp_server().await;
     let frames = run_bridge_lines(
         &base_url,
         Some("cvk_bridge_secret"),
-        Some(AgentRuntimeArg::Agy),
         &[
             "",
             r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"0.1.0"}}}"#,
@@ -227,10 +213,7 @@ async fn mcp_bridge_initialize_session_id_bearer_auth_202_sse_and_http_error_rou
     assert_eq!(frames[0]["id"], 1);
     assert_eq!(frames[0]["result"]["serverInfo"]["name"], "corvus-mcp");
     assert_eq!(frames[1]["id"], 2);
-    assert_eq!(
-        frames[1]["result"]["tools"][0]["name"],
-        "agent_mailbox_enable"
-    );
+    assert_eq!(frames[1]["result"]["tools"][0]["name"], "mail_search");
     assert_eq!(frames[2]["method"], "notifications/progress");
     assert_eq!(frames[2]["params"]["progress"], 50);
     assert_eq!(frames[3]["id"], 3);
@@ -272,7 +255,6 @@ async fn mcp_bridge_wraps_transport_errors_and_invalid_json_without_hanging() {
     let frames = run_bridge_lines(
         &format!("http://{dead_addr}"),
         None,
-        None,
         &[
             "{not-valid-json",
             r#"{"jsonrpc":"2.0","id":"req-99","method":"tools/list"}"#,
@@ -305,7 +287,6 @@ async fn mcp_bridge_rejects_oversized_multiline_sse_and_emits_error_on_premature
     let frames = run_bridge_lines(
         &base_url,
         Some("cvk_bridge_secret"),
-        Some(AgentRuntimeArg::Claude),
         &[
             r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"0.1.0"}}}"#,
             r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"sse_oversized_multiline","arguments":{}}}"#,
@@ -361,7 +342,7 @@ async fn mcp_bridge_and_corvus_client_do_not_follow_http_redirects() {
             get(|| async { (StatusCode::FOUND, [("location", "/leak")], "redirect") }),
         )
         .route(
-            "/v1/agent-mail/events/stream",
+            "/v1/events/stream",
             get(|| async {
                 (
                     StatusCode::TEMPORARY_REDIRECT,
@@ -394,7 +375,7 @@ async fn mcp_bridge_and_corvus_client_do_not_follow_http_redirects() {
 
     let mut sse_out = Vec::new();
     let sse_err = client
-        .watch_agent_events(None, None, None, Some(1), &mut sse_out)
+        .watch_events(None, None, None, Some(1), &mut sse_out)
         .await
         .unwrap_err();
     assert!(matches!(
@@ -405,7 +386,6 @@ async fn mcp_bridge_and_corvus_client_do_not_follow_http_redirects() {
     let frames = run_bridge_lines(
         &base_url,
         Some("cvk_secret"),
-        None,
         &[r#"{"jsonrpc":"2.0","id":7,"method":"tools/list","params":{}}"#],
     )
     .await;

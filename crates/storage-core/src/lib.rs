@@ -13,7 +13,6 @@ use core_model::CorvusError;
 use thiserror::Error;
 
 pub mod accounts;
-pub mod agent_mail;
 pub mod calendar;
 pub mod cas_vault;
 pub mod contacts;
@@ -25,10 +24,6 @@ pub mod tx;
 pub mod workflows;
 
 pub use accounts::AccountAndPrincipalStore;
-pub use agent_mail::{
-    AgentBlobRecord, AgentInboxFilter, AgentMailboxFilter, AgentMailboxStore,
-    UnavailableAgentMailboxStore,
-};
 pub use calendar::CalendarStore;
 pub use cas_vault::{
     BlobCasStore, BlobMeta, SealedSecret, SecretAad, SecretPurpose, SecretVaultStore,
@@ -124,7 +119,6 @@ pub struct StorageBundle {
     pub outbox: Arc<dyn EventOutboxStore>,
     pub vault: Arc<dyn SecretVaultStore>,
     pub blobs: Arc<dyn BlobCasStore>,
-    pub agent_mail: Arc<dyn AgentMailboxStore>,
 }
 
 #[cfg(test)]
@@ -135,7 +129,7 @@ mod tests {
     fn assert_send_sync<T: Send + Sync>() {}
 
     #[test]
-    fn storage_bundle_and_all_11_ports_are_object_safe_send_sync() {
+    fn storage_bundle_and_all_10_ports_are_object_safe_send_sync() {
         assert_send_sync::<StorageBundle>();
         assert_send_sync::<Arc<dyn AccountAndPrincipalStore>>();
         assert_send_sync::<Arc<dyn MailStore>>();
@@ -147,8 +141,6 @@ mod tests {
         assert_send_sync::<Arc<dyn EventOutboxStore>>();
         assert_send_sync::<Arc<dyn SecretVaultStore>>();
         assert_send_sync::<Arc<dyn BlobCasStore>>();
-        assert_send_sync::<Arc<dyn AgentMailboxStore>>();
-        let _stub: Arc<dyn AgentMailboxStore> = Arc::new(UnavailableAgentMailboxStore);
     }
 
     #[test]

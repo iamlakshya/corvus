@@ -5,7 +5,7 @@
 //! `mailctl`'s standard credential chain (`--url`/`CORVUS_URL`/`credentials.json`
 //! and `--token`/`--token-file`/`CORVUS_TOKEN`/`credentials.json`). Automatically
 //! captures `Mcp-Session-Id` from the server's `initialize` response and replays
-//! it on all subsequent requests, keeping zero plaintext tokens inside plugin files.
+//! it on all subsequent requests, so MCP clients never need the token.
 
 use std::time::Duration;
 
@@ -18,7 +18,6 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 use crate::CliError;
-use crate::agent_cli::AgentRuntimeArg;
 use crate::client::ApiClientError;
 use crate::connection::normalize_http_base_url;
 use crate::sse::{SseLineError, SseLineReader};
@@ -75,14 +74,10 @@ impl BridgeRpcError {
 }
 
 /// Runs the authenticated stdio-to-Streamable-HTTP MCP bridge on process `stdin` and `stdout`.
-pub async fn run_mcp_stdio_bridge(
-    server_url: &str,
-    token: Option<&str>,
-    runtime: Option<AgentRuntimeArg>,
-) -> Result<(), CliError> {
+pub async fn run_mcp_stdio_bridge(server_url: &str, token: Option<&str>) -> Result<(), CliError> {
     let reader = BufReader::new(tokio::io::stdin());
     let writer = tokio::io::stdout();
-    run_mcp_stdio_bridge_on_io(server_url, token, runtime, reader, writer).await
+    run_mcp_stdio_bridge_on_io(server_url, token, reader, writer).await
 }
 
 /// Runs the authenticated stdio-to-Streamable-HTTP MCP bridge over arbitrary async `reader` and
@@ -90,7 +85,6 @@ pub async fn run_mcp_stdio_bridge(
 pub async fn run_mcp_stdio_bridge_on_io<R, W>(
     server_url: &str,
     token: Option<&str>,
-    runtime: Option<AgentRuntimeArg>,
     mut reader: R,
     writer: W,
 ) -> Result<(), CliError>
@@ -98,7 +92,7 @@ where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut bridge = McpBridge::new(server_url, token, runtime, writer)?;
+    let mut bridge = McpBridge::new(server_url, token, writer)?;
     let mut line_buf: Vec<u8> = Vec::new();
 
     loop {
@@ -146,12 +140,7 @@ struct McpBridge<W> {
 }
 
 impl<W: AsyncWrite + Unpin> McpBridge<W> {
-    fn new(
-        server_url: &str,
-        token: Option<&str>,
-        runtime: Option<AgentRuntimeArg>,
-        writer: W,
-    ) -> Result<Self, CliError> {
+    fn new(server_url: &str, token: Option<&str>, writer: W) -> Result<Self, CliError> {
         let endpoint = resolve_mcp_endpoint(server_url)?;
         let auth_header = token
             .map(|tok| {
@@ -160,18 +149,14 @@ impl<W: AsyncWrite + Unpin> McpBridge<W> {
             })
             .transpose()?;
 
-        let user_agent = match runtime {
-            Some(rt) => format!(
-                "mailctl/{} (mcp-bridge; runtime={})",
-                env!("CARGO_PKG_VERSION"),
-                rt.as_str()
-            ),
-            None => format!("mailctl/{} (mcp-bridge)", env!("CARGO_PKG_VERSION")),
-        };
         let http = reqwest::Client::builder()
             .connect_timeout(MCP_CONNECT_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
-            .user_agent(user_agent)
+            .user_agent(concat!(
+                "mailctl/",
+                env!("CARGO_PKG_VERSION"),
+                " (mcp-bridge)"
+            ))
             .build()
             .map_err(|err| ApiClientError::Transport(err.without_url().to_string()))?;
 

@@ -24,7 +24,7 @@ async fn mcp_http_enforces_body_size_limit_with_413_and_allows_above_2mib() {
     fx.create_principal(
         "body-limit-agent",
         ActorKind::AiAgent,
-        PolicyLayer::from_preset(PermissionPreset::AgentMailOnly),
+        PolicyLayer::from_preset(PermissionPreset::ReadOnly),
         SendMode::Disabled,
         tok,
     )
@@ -82,7 +82,7 @@ async fn revoked_static_stdio_principal_is_rejected_immediately() {
         .create_principal(
             "stdio-revocable",
             ActorKind::AiAgent,
-            PolicyLayer::from_preset(PermissionPreset::AgentMailOnly),
+            PolicyLayer::from_preset(PermissionPreset::ReadOnly),
             SendMode::Disabled,
             "cvk_stdio_revocable",
         )
@@ -136,7 +136,7 @@ async fn unauthenticated_mcp_chunked_post_rejected_401_before_body_buffering() {
     fx.create_principal(
         "chunked-agent",
         ActorKind::AiAgent,
-        PolicyLayer::from_preset(PermissionPreset::AgentMailOnly),
+        PolicyLayer::from_preset(PermissionPreset::ReadOnly),
         SendMode::Disabled,
         tok,
     )

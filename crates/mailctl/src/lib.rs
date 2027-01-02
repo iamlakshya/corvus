@@ -4,15 +4,6 @@
 //!
 //! Strictly database-agnostic: talks exclusively to the `corvusd` HTTP/SSE API.
 
-mod agent;
-mod agent_a2a;
-pub mod agent_cli;
-mod agent_helpers;
-pub mod agent_hook;
-mod agent_hook_format;
-mod agent_hook_legacy_mcp;
-mod agent_reconcile;
-pub mod agent_sessions;
 pub mod cli;
 pub mod client;
 pub mod connection;
@@ -22,8 +13,6 @@ mod handlers;
 pub mod jq;
 pub mod mcp_bridge;
 pub mod oauth;
-pub mod plugin_install;
-pub mod spotlight;
 mod sse;
 
 use std::io::Write;
@@ -34,28 +23,14 @@ use reqwest::Method;
 use serde_json::{Value, json};
 use thiserror::Error;
 
-pub use agent_cli::{
-    AgentA2aCommand, AgentA2aSendArgs, AgentChannelCommand, AgentCommand, AgentEnableArgs,
-    AgentHookArgs, AgentHookEvent, AgentReconcileArgs, AgentRuntimeArg, AgentSendArgs,
-    PluginCommand, PluginScope, PluginTarget,
-};
-pub use agent_hook::{
-    HookContext, format_context_injection, format_passive_unread_summary,
-    format_resume_digest_summary, run_agent_hook_with_input,
-};
-pub use agent_sessions::{
-    BoundSession, default_sessions_path, load_session_store, remove_bound_session_by_key,
-    remove_bound_session_by_mailbox_id, run_agent_reconcile, save_session_store,
-    session_binding_key, update_notified_delivery_ids, upsert_bound_session,
-};
 pub use cli::{
     AccountsCommand, ApprovalsCommand, AuthCommand, Cli, Command, DraftCommand, EventsCommand,
     GmailCommand, MailCommand, OAuthMode, PolicyCommand, RedactedString, SendArgs, TriageAction,
     WebhooksCommand,
 };
 pub use client::{
-    ApiClientError, CorvusClient, EXIT_AUTH_OR_POLICY, EXIT_CONFLICT_OR_RATE_LIMIT, EXIT_GONE,
-    EXIT_NOT_FOUND, EXIT_OK, EXIT_SERVER_OR_TRANSPORT, EXIT_USAGE_OR_VALIDATION,
+    ApiClientError, CorvusClient, EXIT_AUTH_OR_POLICY, EXIT_CONFLICT_OR_RATE_LIMIT, EXIT_NOT_FOUND,
+    EXIT_OK, EXIT_SERVER_OR_TRANSPORT, EXIT_USAGE_OR_VALIDATION,
 };
 pub use connection::ConnectionOptions;
 pub use format::{OutputFormat, render_value, render_values};
@@ -97,7 +72,7 @@ impl CliError {
 }
 
 pub(crate) enum CommandOutcome {
-    Done(u8),
+    Done,
     Json(Value),
 }
 
@@ -116,12 +91,8 @@ pub async fn run_cli(cli: Cli, out: &mut dyn Write) -> Result<u8, CliError> {
         credentials_file,
         output,
         jq,
-        spotlight,
-        no_spotlight,
         command,
     } = cli;
-    let spotlight_enabled = spotlight::resolve_spotlight_enabled(spotlight, no_spotlight);
-    let explicit_creds_file = credentials_file.clone();
     let creds_path = credentials_file.unwrap_or_else(default_credentials_path);
     let conn = ConnectionOptions {
         creds_path: &creds_path,
@@ -134,18 +105,7 @@ pub async fn run_cli(cli: Cli, out: &mut dyn Write) -> Result<u8, CliError> {
         Command::Completion { shell } => {
             let mut cmd = Cli::command();
             generate(shell, &mut cmd, "mailctl", out);
-            CommandOutcome::Done(EXIT_OK)
-        }
-        Command::AgentHook(args) => {
-            let sessions_path = connection::resolve_sessions_path(
-                args.sessions_file.clone(),
-                explicit_creds_file.as_deref(),
-            );
-            let ctx = HookContext {
-                sessions_path: &sessions_path,
-                conn,
-            };
-            CommandOutcome::Done(agent_hook::run_agent_hook(args, &ctx, out).await?)
+            CommandOutcome::Done
         }
         Command::Auth {
             action: AuthCommand::SetToken { bearer_token },
@@ -185,15 +145,10 @@ pub async fn run_cli(cli: Cli, out: &mut dyn Write) -> Result<u8, CliError> {
                     .await?,
             )
         }
-        Command::Plugin { action } => CommandOutcome::Json(plugin_install::handle_plugin(
-            action,
-            &conn.resolve_server_url(),
-        )?),
-        Command::Mcp { runtime } => {
+        Command::Mcp => {
             let (resolved_url, resolved_token) = conn.resolve()?;
-            mcp_bridge::run_mcp_stdio_bridge(&resolved_url, resolved_token.as_deref(), runtime)
-                .await?;
-            CommandOutcome::Done(EXIT_OK)
+            mcp_bridge::run_mcp_stdio_bridge(&resolved_url, resolved_token.as_deref()).await?;
+            CommandOutcome::Done
         }
         Command::Events {
             action:
@@ -214,7 +169,7 @@ pub async fn run_cli(cli: Cli, out: &mut dyn Write) -> Result<u8, CliError> {
                     out,
                 )
                 .await?;
-            CommandOutcome::Done(EXIT_OK)
+            CommandOutcome::Done
         }
         Command::Status => {
             let (_, client) = connect_client(conn)?;
@@ -250,34 +205,10 @@ pub async fn run_cli(cli: Cli, out: &mut dyn Write) -> Result<u8, CliError> {
             let (_, client) = connect_client(conn)?;
             CommandOutcome::Json(handlers::handle_webhooks(action, &client).await?)
         }
-        Command::Agent { action } => {
-            let (resolved_url, client) = connect_client(conn)?;
-            let sessions_path =
-                connection::resolve_sessions_path(None, explicit_creds_file.as_deref());
-            agent::handle_agent(
-                action,
-                &client,
-                &resolved_url,
-                &sessions_path,
-                spotlight_enabled,
-                out,
-            )
-            .await?
-        }
-        Command::AgentReconcile(args) => {
-            let (_, client) = connect_client(conn)?;
-            let sessions_path = connection::resolve_sessions_path(
-                args.sessions_file.clone(),
-                explicit_creds_file.as_deref(),
-            );
-            CommandOutcome::Json(
-                agent_sessions::run_agent_reconcile(args, &client, &sessions_path).await?,
-            )
-        }
     };
 
     let value = match outcome {
-        CommandOutcome::Done(code) => return Ok(code),
+        CommandOutcome::Done => return Ok(EXIT_OK),
         CommandOutcome::Json(value) => value,
     };
     let projected = match jq.as_deref() {

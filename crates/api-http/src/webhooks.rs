@@ -231,19 +231,16 @@ pub fn verify_standard_webhook_with_tolerance(
 /// Evaluates whether an [`OutboxEvent`] matches a [`WebhookSubscription`]'s filters.
 #[must_use]
 pub fn subscription_matches_event(sub: &WebhookSubscription, event: &OutboxEvent) -> bool {
-    if !sub.enabled {
+    if !sub.enabled || event.is_retired() {
         return false;
     }
 
-    if sub.event_types.is_empty() {
-        if event.event_type.starts_with("agent_mail.") {
-            return false;
-        }
-    } else if !sub
-        .event_types
-        .iter()
-        .any(|pat| event_type_matches(pat, &event.event_type))
-    {
+    let has_type = sub.event_types.is_empty()
+        || sub
+            .event_types
+            .iter()
+            .any(|pat| event_type_matches(pat, &event.event_type));
+    if !has_type {
         return false;
     }
 
@@ -267,7 +264,7 @@ pub fn subscription_matches_event(sub: &WebhookSubscription, event: &OutboxEvent
 fn event_type_matches(pattern: &str, event_type: &str) -> bool {
     let pat = pattern.trim();
     if pat == "*" {
-        return !event_type.starts_with("agent_mail.");
+        return true;
     }
     if let Some(prefix) = pat.strip_suffix(".*") {
         return event_type.starts_with(prefix)
@@ -522,6 +519,10 @@ impl WebhookDispatcher {
                     delivery.event_seq
                 ))
             })?;
+
+        if event.is_retired() {
+            return Err(DeliveryFailure::permanent("event type no longer exists"));
+        }
 
         let body_json = self.build_payload(&sub, &event).await;
         let body_bytes = serde_json::to_vec(&body_json).map_err(|e| {

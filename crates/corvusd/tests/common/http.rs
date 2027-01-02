@@ -4,7 +4,7 @@
 
 use futures::StreamExt;
 use reqwest::StatusCode;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 pub async fn post_json(
     http: &reqwest::Client,
@@ -36,58 +36,6 @@ pub async fn delete_json(http: &reqwest::Client, url: &str, token: &str) -> (Sta
     let status = resp.status();
     let val: Value = resp.json().await.unwrap();
     (status, val)
-}
-
-/// Creates an isolated `agent_mail_only` principal via `POST /v1/principals` and returns its token.
-pub async fn create_agent_principal(
-    http: &reqwest::Client,
-    base_url: &str,
-    admin_token: &str,
-    name: &str,
-) -> String {
-    let (status, body) = post_json(
-        http,
-        &format!("{base_url}/v1/principals"),
-        admin_token,
-        json!({
-            "name": name,
-            "actor_kind": "ai_agent",
-            "policy": { "preset": "agent_mail_only" },
-            "scope": { "allowed_accounts": [] },
-            "send_mode": "disabled"
-        }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    body["bearer_token"].as_str().unwrap().to_owned()
-}
-
-/// Enables an agent mailbox via `POST /v1/agent-mail/mailboxes` and returns its ID.
-pub async fn enable_mailbox_http(
-    http: &reqwest::Client,
-    base_url: &str,
-    token: &str,
-    handle: &str,
-    display_name: &str,
-    swarm_id: &str,
-    capabilities: &[&str],
-) -> String {
-    let (status, body) = post_json(
-        http,
-        &format!("{base_url}/v1/agent-mail/mailboxes"),
-        token,
-        json!({
-            "handle": handle,
-            "display_name": display_name,
-            "runtime": "codex",
-            "session_id": format!("sess-{handle}"),
-            "swarm_id": swarm_id,
-            "capabilities": capabilities
-        }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    body["id"].as_str().unwrap().to_owned()
 }
 
 /// Reads the next JSON payload from a `data:` SSE line, returning `None` on clean stream EOF.

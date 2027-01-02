@@ -29,7 +29,7 @@ impl ScopedAccounts {
         &self,
         profile_id: Option<ProfileId>,
     ) -> Result<Vec<ConnectedAccount>, CorvusError> {
-        self.require_human_plane_read()?;
+        self.require_read_access()?;
         let all = self
             .engine
             .storage()
@@ -46,7 +46,7 @@ impl ScopedAccounts {
         &self,
         account_id: AccountId,
     ) -> Result<ConnectedAccount, CorvusError> {
-        self.require_human_plane_read()?;
+        self.require_read_access()?;
         if !self.principal.scope.is_account_visible(account_id) {
             return Err(CorvusError::NotFound {
                 resource: "account",
@@ -119,7 +119,7 @@ impl ScopedAccounts {
     }
 
     pub async fn list_profiles(&self) -> Result<Vec<Profile>, CorvusError> {
-        self.require_human_plane_read()?;
+        self.require_read_access()?;
         let all_profiles = self.engine.storage().accounts.list_profiles().await?;
         let is_account_restricted = self.principal.scope.allowed_accounts.is_some()
             || !self.principal.scope.denied_accounts.is_empty();
@@ -151,11 +151,11 @@ impl ScopedAccounts {
         Ok(())
     }
 
-    fn require_human_plane_read(&self) -> Result<(), CorvusError> {
-        self.engine.require_human_plane(
+    fn require_read_access(&self) -> Result<(), CorvusError> {
+        self.engine.require_any_capability(
             &self.principal,
-            PermissionSet::HUMAN_PLANE_READ | PermissionSet::ADMIN,
-            "access human accounts or profiles",
+            PermissionSet::READ_ACCESS,
+            "access accounts or profiles",
         )?;
         Ok(())
     }

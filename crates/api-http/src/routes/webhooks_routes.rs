@@ -61,7 +61,8 @@ pub async fn create_webhook(
     Json(req): Json<CreateWebhookRequest>,
 ) -> Result<(StatusCode, Json<WebhookWithSecretResponse>), ApiError> {
     require_webhook_management(&auth)?;
-    validate_webhook_event_types(&auth, &req.event_types)?;
+    // Webhooks send events out, so they need the same access as reading.
+    auth.require_any_workspace_capability(PermissionSet::READ_ACCESS, PermissionSet::MAIL_READ)?;
     let payload_mode = parse_webhook_payload_mode(&req.payload_mode)?;
     if payload_mode == WebhookPayloadMode::Context {
         auth.require_workspace_capability(PermissionSet::WEBHOOKS_CONTEXT)?;
@@ -73,8 +74,9 @@ pub async fn create_webhook(
         "webhook",
         "webhook URL",
     )?;
-    let targets_human = event_patterns_target_human_plane(&req.event_types);
-    let account_ids = parse_and_validate_webhook_accounts(&req.account_ids, &auth, targets_human)?;
+    let scope = &auth.principal.scope;
+    let account_ids = parse_visible_accounts(&req.account_ids, scope)?;
+    require_explicit_account_scope(&account_ids, scope)?;
 
     let webhook_id = WebhookId::new_v7();
     let signing_secret = generate_webhook_secret();
@@ -147,19 +149,13 @@ pub async fn patch_webhook(
         sub.url = url;
     }
     if let Some(event_types) = req.event_types {
-        validate_webhook_event_types(&auth, &event_types)?;
         sub.event_types = event_types;
     }
-    let targets_human = event_patterns_target_human_plane(&sub.event_types);
+    let scope = &auth.principal.scope;
     if let Some(account_ids) = req.account_ids {
-        sub.account_ids = parse_and_validate_webhook_accounts(&account_ids, &auth, targets_human)?;
-    } else {
-        require_explicit_account_scope(
-            targets_human,
-            sub.account_ids.is_empty(),
-            &auth.principal.scope,
-        )?;
+        sub.account_ids = parse_visible_accounts(&account_ids, scope)?;
     }
+    require_explicit_account_scope(&sub.account_ids, scope)?;
     if let Some(mode_raw) = req.payload_mode {
         let mode = parse_webhook_payload_mode(&mode_raw)?;
         if mode == WebhookPayloadMode::Context {
@@ -276,63 +272,16 @@ fn require_webhook_management(auth: &AuthContext) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn is_agent_mail_event_pattern(pat: &str) -> bool {
-    pat.trim().to_ascii_lowercase().starts_with("agent_mail")
-}
-
-fn event_patterns_target_agent_mail(event_types: &[String]) -> bool {
-    event_types.iter().any(|p| is_agent_mail_event_pattern(p))
-}
-
-fn event_patterns_target_human_plane(event_types: &[String]) -> bool {
-    event_types.is_empty() || event_types.iter().any(|p| !is_agent_mail_event_pattern(p))
-}
-
-/// Enforces plane isolation on webhook event subscriptions:
-/// - Any pattern targeting `agent_mail*` requires `AGENT_MAIL_ADMIN`.
-/// - Wildcard (`[]`, `"*"`) or non-`agent_mail*` patterns require human-plane capability
-///   (`HUMAN_PLANE_READ | ADMIN`).
-fn validate_webhook_event_types(
-    auth: &AuthContext,
-    event_types: &[String],
-) -> Result<(), ApiError> {
-    if event_patterns_target_agent_mail(event_types) {
-        auth.require_workspace_capability(PermissionSet::AGENT_MAIL_ADMIN)?;
-    }
-    if event_patterns_target_human_plane(event_types)
-        && !auth
-            .has_any_workspace_capability(PermissionSet::HUMAN_PLANE_READ | PermissionSet::ADMIN)
-    {
-        return Err(ApiError::forbidden(
-            "policy.human_plane_denied",
-            "caller principal lacks human-plane capability to subscribe to human-plane webhook events",
-            Some(PolicyLayerKind::Principal),
-            Some("mail:read".to_owned()),
-        ));
-    }
-    Ok(())
-}
-
 fn is_account_scope_restricted(scope: &ResourceScope) -> bool {
     scope.allowed_accounts.is_some() || !scope.denied_accounts.is_empty()
 }
 
 fn webhook_visible_to_scope(sub: &WebhookSubscription, auth: &AuthContext) -> bool {
-    let targets_agent = event_patterns_target_agent_mail(&sub.event_types);
-    let targets_human = event_patterns_target_human_plane(&sub.event_types);
-
-    if targets_agent && !auth.has_workspace_capability(PermissionSet::AGENT_MAIL_ADMIN) {
+    if !auth.has_any_workspace_capability(PermissionSet::READ_ACCESS) {
         return false;
     }
-    if targets_human
-        && !auth
-            .has_any_workspace_capability(PermissionSet::HUMAN_PLANE_READ | PermissionSet::ADMIN)
-    {
-        return false;
-    }
-
     let scope = &auth.principal.scope;
-    if !targets_human || !is_account_scope_restricted(scope) {
+    if !is_account_scope_restricted(scope) {
         return true;
     }
     !sub.account_ids.is_empty()
@@ -362,11 +311,10 @@ async fn load_visible_webhook(
 }
 
 fn require_explicit_account_scope(
-    targets_human_plane: bool,
-    account_ids_empty: bool,
+    account_ids: &[AccountId],
     scope: &ResourceScope,
 ) -> Result<(), ApiError> {
-    if targets_human_plane && account_ids_empty && is_account_scope_restricted(scope) {
+    if account_ids.is_empty() && is_account_scope_restricted(scope) {
         return Err(ApiError::forbidden(
             "webhook.account_scope_required",
             "account-scoped principals must explicitly specify visible account_ids for webhooks",
@@ -377,24 +325,10 @@ fn require_explicit_account_scope(
     Ok(())
 }
 
-fn parse_and_validate_webhook_accounts(
+fn parse_visible_accounts(
     raw_ids: &[String],
-    auth: &AuthContext,
-    targets_human_plane: bool,
+    scope: &ResourceScope,
 ) -> Result<Vec<AccountId>, ApiError> {
-    let scope = &auth.principal.scope;
-    if raw_ids.is_empty() {
-        require_explicit_account_scope(targets_human_plane, true, scope)?;
-        return Ok(Vec::new());
-    }
-    if !auth.has_any_workspace_capability(PermissionSet::HUMAN_PLANE_READ | PermissionSet::ADMIN) {
-        return Err(ApiError::forbidden(
-            "policy.human_plane_denied",
-            "caller principal lacks human-plane capability to bind webhooks to human accounts",
-            Some(PolicyLayerKind::Principal),
-            Some("mail:read".to_owned()),
-        ));
-    }
     raw_ids
         .iter()
         .map(|raw| {

@@ -1,10 +1,10 @@
 # Getting Started
 
-This tutorial takes you from a clean checkout to working examples on **both** Corvus planes in about 15 minutes:
+This tutorial takes about 15 minutes:
 
 1. Build and boot `corvusd` with embedded SQLite.
-2. **Track A (2 minutes, no external accounts):** Exchange durable Agent Mail messages with delivery receipts and spotlighting.
-3. **Track B (10 minutes):** Connect a Gmail account via OAuth 2.0 PKCE and create a scoped AI triage agent gated behind `approval_queue`.
+2. Connect a Gmail account via OAuth 2.0 PKCE.
+3. Create an AI assistant that sends nothing without your approval.
 
 Want Docker Compose, PostgreSQL 17, or a Linux VPS with TLS instead of a local build? Head straight to [Deployment & Operations](deployment.md).
 
@@ -32,7 +32,7 @@ cargo install --path crates/mailctl
 ## 2. First Boot and Authentication
 
 > [!TIP]
-> **5-second zero-setup demo:** Run `corvusd --demo` to boot an ephemeral SQLite sandbox pre-seeded with sample human mail, a pending AI triage approval, and an isolated Agent Mail swarm (ready to inspect immediately via `/docs` or `mailctl` and cleaned up automatically on shutdown).
+> **5-second zero-setup demo:** Run `corvusd --demo` to boot an ephemeral SQLite sandbox pre-seeded with sample mail and a reply by an AI assistant that waits for approval (ready to inspect immediately via `/docs` or `mailctl` and cleaned up automatically on shutdown).
 
 Start a persistent `corvusd` instance in terminal 1:
 
@@ -50,7 +50,7 @@ On first boot with zero principals in the database, `corvusd`:
 CORVUS_BOOTSTRAP_TOKEN=cvk_...
 ```
 
-4. Binds `http://127.0.0.1:8080` (interactive Scalar docs at `/docs`, OpenAPI JSON at `/openapi.json`, agent discovery at `/llms.txt`).
+4. Binds `http://127.0.0.1:8080` (interactive Scalar docs at `/docs`, OpenAPI JSON at `/openapi.json`, a guide for AI agents at `/llms.txt`).
 
 In terminal 2, store the token in `~/.config/corvus/credentials.json` (`0600`) without passing secrets as CLI flags, then verify daemon health and your identity:
 
@@ -76,66 +76,7 @@ Expected output from `mailctl auth whoami`:
 
 > `mailctl ... --jq '<expr>'` prints quoted JSON strings by default (`-o json`). Append `-o yaml` when capturing an ID into a shell variable (e.g. `$(mailctl ... --jq '.id' -o yaml)`) to get an unquoted raw value.
 
-## Track A: Try Agent Mail Locally (2 Minutes)
-
-Agent Mail works out of the box with zero external credentials and is isolated from human email.
-
-### 1. Enable two mailboxes and discover peers
-
-```bash
-CODER=$(mailctl agent enable \
-  --runtime custom --session-id tutorial-coder --handle coder-1 \
-  --role coder --swarm-id tutorial --jq '.id' -o yaml)
-
-REVIEWER=$(mailctl agent enable \
-  --runtime custom --session-id tutorial-rev --handle reviewer-1 \
-  --role reviewer --swarm-id tutorial --jq '.id' -o yaml)
-
-mailctl agent peers --swarm-id tutorial --status active --no-spotlight \
-  --jq '[.[] | {handle: .handle, id: .id, role: .role, liveness: .liveness}]' \
-  -o table
-```
-
-### 2. Send a handoff with `--requires-ack`
-
-```bash
-THREAD_ID=$(mailctl agent send \
-  --from "$CODER" --to @reviewer-1 \
-  --subject "Auth middleware ready" \
-  --text "Please check rate-limit handling in middleware.rs" \
-  --kind handoff --priority high --requires-ack \
-  --jq '.message.thread_id' -o yaml)
-```
-
-### 3. Inspect the inbox with CSPRNG spotlighting, read the thread, and `ack`
-
-When `--spotlight` is passed (or `CORVUS_AGENT_RUNTIME` is set inside a coding agent), `mailctl agent inbox` wraps untrusted peer text in 128-bit CSPRNG delimiters and envelopes the list under `.items`:
-
-```bash
-# Inspect unread deliveries with CSPRNG prompt-injection framing
-mailctl agent inbox "$REVIEWER" --unread-only --spotlight \
-  --jq '.items[] | {delivery: .delivery.id, from: .message.sender_handle, subject: .message.subject}'
-
-# Read the full thread context
-mailctl agent thread "$THREAD_ID" --mailbox-id "$REVIEWER" --spotlight \
-  --jq '{thread: .thread_id, messages: [.messages[] | {from: .sender_handle, subject: .subject}]}'
-
-# Capture the delivery ID and acknowledge receipt
-DELIVERY_ID=$(mailctl agent inbox "$REVIEWER" --unread-only --spotlight --jq '.items[0].delivery.id' -o yaml)
-mailctl agent ack "$DELIVERY_ID" --jq '{id: .id, state: .state, acked_at: .acked_at}'
-```
-
-### 4. Optional: install Zero-MCP coding-agent plugins
-
-To wire Antigravity, Claude Code, and Codex CLI into your local or remote `corvusd` with native lifecycle hooks (and zero idle MCP schema tokens):
-
-```bash
-mailctl plugin install all
-```
-
-See [Agent Mail Guide](agent-mail.md) for isolated `agent_mail_only` principals, `#channels`, `mailctl agent-reconcile`, and Google A2A v1.0.
-
-## Track B: Connect Gmail and Add an Approval-Queued Agent
+## 3. Connect Gmail and Add an Approval-Queued Agent
 
 ### 1. Enable `admin` on the instance policy
 
@@ -240,10 +181,8 @@ mailctl approvals reject "$APPROVAL_ID" --note "Tutorial dry run"
 | **`mail_driver` not found** when syncing or sending | Connect Gmail with `mailctl gmail connect "$ACCOUNT_ID" ...`. IMAP, SMTP, POP3, JMAP, and Microsoft Graph currently live in workspace library crates; embed them via a custom Rust host ([Architecture](architecture.md)). |
 | **No `CORVUS_BOOTSTRAP_TOKEN` printed on restart** | Bootstrap runs only when the `principals` table is empty. Mint a new principal using an existing admin token, or delete `./data/corvus.db` in local development. |
 | **Address `127.0.0.1:8080` already in use** | Start `corvusd` with `CORVUS_BIND_ADDR=127.0.0.1:8090`, and point `mailctl` at it via `CORVUS_URL=http://127.0.0.1:8090` or `--url`. |
-| **`410 Gone` (exit code `6`) on an Agent Mail command** | The target mailbox or channel is permanently `archived` (terminal read-only). Enable a new mailbox for the session instead; see [Agent Mail Guide](agent-mail.md). |
 
 ## Next Steps
 
-- [Agent Mail Guide](agent-mail.md) — isolate coding-agent tokens, install plugins, and interoperate over A2A v1.0.
-- [Permissions & Guardrails](permissions.md) — presets, all 31 capabilities, container scopes, and guardrail limits.
+- [Permissions & Guardrails](permissions.md) — presets, all 26 capabilities, container scopes, and guardrail limits.
 - [Deployment & Operations](deployment.md) — Docker Compose, PostgreSQL 17, systemd, Caddy TLS, and backups.

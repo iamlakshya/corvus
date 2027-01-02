@@ -1,6 +1,6 @@
 # Configuration Reference
 
-All runtime configuration for `corvusd` and `mailctl` is supplied through environment variables. For permission presets, the 31 capability names, resource scopes, and outbound `SendMode` settings, see [Permissions & Guardrails](permissions.md).
+All runtime configuration for `corvusd` and `mailctl` is supplied through environment variables. For permission presets, the 26 capability names, resource scopes, and outbound `SendMode` settings, see [Permissions & Guardrails](permissions.md).
 
 ## Loading Rules
 
@@ -32,7 +32,7 @@ All runtime configuration for `corvusd` and `mailctl` is supplied through enviro
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `CORVUS_INITIAL_PRESET` | `standard` | Initial in-memory L1 instance policy preset: `full`, `standard`, `triage_and_draft`, `triage_only`, `read_only`, `agent_mail_only`, or `custom` ([details](permissions.md)) |
+| `CORVUS_INITIAL_PRESET` | `standard` | Initial in-memory L1 instance policy preset: `full`, `standard`, `triage_and_draft`, `triage_only`, `read_only`, or `custom` ([details](permissions.md)) |
 | `CORVUS_BOOTSTRAP_TOKEN` | unset | Deterministic Bearer token for first-run admin bootstrap (ignored once any principal exists in storage) |
 | `CORVUS_BOOTSTRAP_TOKEN_FILE` | unset | Path to write the first-run bootstrap admin token (`0600` on Unix) whenever bootstrap runs—including when `CORVUS_BOOTSTRAP_TOKEN` is set; suppresses stderr printing |
 | `CORVUS_PRINT_BOOTSTRAP_TOKEN` | `true` when token and token-file are unset, else `false` | Emit an auto-generated bootstrap token once to `stderr` (`CORVUS_BOOTSTRAP_TOKEN=...`) when `CORVUS_BOOTSTRAP_TOKEN_FILE` is not set |
@@ -71,7 +71,7 @@ Master key lookup precedence: `CORVUS_VAULT_KEY_HEX` > `CORVUS_VAULT_KEY_BASE64`
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `CORVUS_WORKER_ID` | `corvusd-<uuidv7>` | Worker identifier used for fenced sync and webhook delivery leases |
-| `CORVUS_WORKER_INTERVAL_MS` | `2000` (min `100`) | Poll interval in milliseconds for snoozes, reminders, Agent Mail heartbeat/delivery expiry sweeps, webhook dispatch, and checking which mail accounts are due to sync (unparseable values fall back to `2000`) |
+| `CORVUS_WORKER_INTERVAL_MS` | `2000` (min `100`) | Poll interval in milliseconds for snoozes, reminders, webhook dispatch, and checking which mail accounts are due to sync (unparseable values fall back to `2000`) |
 | `CORVUS_MAIL_SYNC_INTERVAL_SECS` | `30` (min `5`, max `86400`) | Seconds between scheduled syncs of a mail account that is up to date. Imports run without a break, and a wakeup such as a Gmail push notification syncs the account sooner (unparseable values fall back to `30`) |
 
 ### Dedicated MCP Server (`CORVUS_ROLE=mcp`)
@@ -92,7 +92,6 @@ When `CORVUS_ROLE=all` or `server`, Streamable HTTP MCP is automatically mounted
 
 - **Server URL:** `--url` > `CORVUS_URL` > saved `credentials.json` (`server_url`) > `http://127.0.0.1:8080`
 - **Bearer token:** `--token` > `--token-file` > `CORVUS_TOKEN` > saved `credentials.json` (`bearer_token`)
-- **Spotlighting:** `--no-spotlight` > `--spotlight` > `CORVUS_AGENT_SPOTLIGHT` > `CORVUS_AGENT_RUNTIME` being non-empty
 
 ### Variables
 
@@ -100,12 +99,7 @@ When `CORVUS_ROLE=all` or `server`, Streamable HTTP MCP is automatically mounted
 | :--- | :--- | :--- |
 | `CORVUS_URL` | `http://127.0.0.1:8080` | Base URL of the `corvusd` HTTP API (`--url`) |
 | `CORVUS_TOKEN` | unset | Bearer token (`--token` or `--token-file`) |
-| `CORVUS_CONFIG_DIR` | `$XDG_CONFIG_HOME/corvus` or `$HOME/.config/corvus` | Directory storing `credentials.json` and `agent-sessions.json` (`0600` on Unix) |
-| `CORVUS_AGENT_SPOTLIGHT` | unset | Explicit toggle (`1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off`) for CSPRNG prompt-injection framing on `mailctl agent` read outputs |
-| `CORVUS_AGENT_RUNTIME` | unset | Default coding-agent runtime (`agy`, `claude`, `codex`, `a2a_remote`, `custom`); when set, also auto-enables spotlighting unless overridden |
-| `CORVUS_AGENT_SESSION_ID` | unset | Default `--session-id` for `mailctl agent enable` and active-mailbox resolution |
-| `CORVUS_AGENT_MAILBOX` | unset | Default `amx_...` mailbox ID when omitted on `mailctl agent` commands |
-| `CORVUS_AGENT_TRANSCRIPT_PATH` | unset | Default `--transcript-path` recorded by `mailctl agent enable` |
+| `CORVUS_CONFIG_DIR` | `$XDG_CONFIG_HOME/corvus` or `$HOME/.config/corvus` | Directory storing `credentials.json` (`0600` on Unix) |
 
 ---
 
@@ -137,22 +131,7 @@ export RUST_LOG=info
 corvusd
 ```
 
-### 2. Dedicated Agent Mail Hub (No Human Mail Plane)
-
-Disables every human-plane capability at L1 so the daemon serves strictly Agent Mail and Google A2A v1.0:
-
-```bash
-export CORVUS_BIND_ADDR=127.0.0.1:8080
-export CORVUS_DATA_DIR=/var/lib/corvus
-export CORVUS_INITIAL_PRESET=agent_mail_only
-export CORVUS_VAULT_KEY_FILE=/etc/corvus/vault.key
-export CORVUS_BOOTSTRAP_TOKEN_FILE=/var/lib/corvus/bootstrap-admin.token
-export CORVUS_PRINT_BOOTSTRAP_TOKEN=false
-export RUST_LOG=info
-corvusd
-```
-
-### 3. Production Multi-Process (PostgreSQL 17 + S3 CAS)
+### 2. Production Multi-Process (PostgreSQL 17 + S3 CAS)
 
 Shared configuration for `CORVUS_ROLE=server` and `CORVUS_ROLE=worker` nodes:
 

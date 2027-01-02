@@ -660,30 +660,30 @@ fn ip_policy_verify_https_or_allowlisted_normalizes_trailing_dots_and_blocks_htt
     // HTTPS allowed for normal hosts, still SSRF-checked for loopback.
     assert!(
         policy
-            .verify_https_or_allowlisted(&Url::parse("https://api.example.com/a2a").unwrap())
+            .verify_https_or_allowlisted(&Url::parse("https://api.example.com/hook").unwrap())
             .is_ok()
     );
     assert!(matches!(
-        policy.verify_https_or_allowlisted(&Url::parse("https://127.0.0.1/a2a").unwrap()),
+        policy.verify_https_or_allowlisted(&Url::parse("https://127.0.0.1/hook").unwrap()),
         Err(OutboundUrlError::SsrfBlocked(NetError::SsrfBlocked { .. }))
     ));
 
     // HTTP allowed ONLY when allow_http_scheme == true AND host is allowlisted.
     assert!(
         policy
-            .verify_https_or_allowlisted(&Url::parse("http://peer.internal.lan./a2a").unwrap())
+            .verify_https_or_allowlisted(&Url::parse("http://peer.internal.lan./hook").unwrap())
             .is_ok()
     );
     assert!(matches!(
-        policy.verify_https_or_allowlisted(&Url::parse("http://public.example.com/a2a").unwrap()),
+        policy.verify_https_or_allowlisted(&Url::parse("http://public.example.com/hook").unwrap()),
         Err(OutboundUrlError::HttpsRequired { .. })
     ));
     assert!(matches!(
-        policy.verify_https_or_allowlisted(&Url::parse("http://127.0.0.1/a2a").unwrap()),
+        policy.verify_https_or_allowlisted(&Url::parse("http://127.0.0.1/hook").unwrap()),
         Err(OutboundUrlError::SsrfBlocked(NetError::SsrfBlocked { .. }))
     ));
     assert!(matches!(
-        policy.verify_https_or_allowlisted(&Url::parse("ftp://peer.internal.lan/a2a").unwrap()),
+        policy.verify_https_or_allowlisted(&Url::parse("ftp://peer.internal.lan/hook").unwrap()),
         Err(OutboundUrlError::UnsupportedScheme { .. })
     ));
 
@@ -691,7 +691,7 @@ fn ip_policy_verify_https_or_allowlisted_normalizes_trailing_dots_and_blocks_htt
     let https_only = policy.https_only();
     assert!(matches!(
         https_only
-            .verify_https_or_allowlisted(&Url::parse("http://peer.internal.lan/a2a").unwrap()),
+            .verify_https_or_allowlisted(&Url::parse("http://peer.internal.lan/hook").unwrap()),
         Err(OutboundUrlError::HttpsRequired { .. })
     ));
 }
