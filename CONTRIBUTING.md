@@ -1,6 +1,6 @@
 # Contributing to Corvus
 
-Thank you for your interest in contributing. Corvus is in pre-alpha (`0.1.3`), so opening an issue to discuss larger design changes before writing code can save time.
+Thank you for your interest in contributing. Corvus is in pre-alpha (`0.1.4`), so opening an issue to discuss larger design changes before writing code can save time.
 
 ## Prerequisites
 

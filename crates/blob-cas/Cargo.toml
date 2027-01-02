@@ -1,6 +1,6 @@
 [package]
 name = "blob-cas"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Streaming O(1)-memory SHA-256 content-addressed blob storage (POSIX & S3/object_store) and HKDF-SHA256 + AES-256-GCM envelope credential vault."

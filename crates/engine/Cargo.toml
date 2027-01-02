@@ -16,13 +16,13 @@ base64 = "0.22"
 bytes.workspace = true
 chrono.workspace = true
 core-model.workspace = true
-mime-context = { path = "../mime-context", version = "0.1.3" }
+mime-context = { path = "../mime-context", version = "0.1.4" }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"] }
-runtime-net = { path = "../runtime-net", version = "0.1.3" }
+runtime-net = { path = "../runtime-net", version = "0.1.4" }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
-storage-core = { path = "../storage-core", version = "0.1.3" }
+storage-core = { path = "../storage-core", version = "0.1.4" }
 thiserror.workspace = true
 tokio = { version = "1", features = ["io-util", "macros", "rt", "sync", "time"] }
 tokio-util = "0.7"

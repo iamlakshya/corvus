@@ -255,7 +255,7 @@ impl ImapSession {
 
     async fn query_server_id(&mut self) -> DriverResult<()> {
         let (untagged, _) = self
-            .run_simple_command("ID (\"name\" \"Corvus\" \"version\" \"0.1.3\")")
+            .run_simple_command("ID (\"name\" \"Corvus\" \"version\" \"0.1.4\")")
             .await?;
         for line in untagged {
             if strip_prefix_ci(&line, "* ID ").is_some() {
