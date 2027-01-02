@@ -75,7 +75,8 @@ pub async fn mutate_message<B: TokenRefreshBackend>(
         apply_keyword_label(kw, &mut remove_labels, &mut add_labels);
     }
 
-    remove_labels.retain(|id| !add_labels.contains(id));
+    add_labels.retain(|id| is_changeable_label(id));
+    remove_labels.retain(|id| is_changeable_label(id) && !add_labels.contains(id));
 
     if add_labels.is_empty() && remove_labels.is_empty() {
         return Ok(());
@@ -101,6 +102,12 @@ pub async fn mutate_message<B: TokenRefreshBackend>(
             .with_json(&body),
         )
         .await
+}
+
+/// Gmail sets `SENT` and `DRAFT` by itself, and names starting with `$` are keywords that only
+/// Corvus knows. Asking Gmail to change either fails the whole request.
+fn is_changeable_label(label_id: &str) -> bool {
+    !matches!(label_id, "SENT" | "DRAFT") && !label_id.starts_with('$')
 }
 
 fn apply_keyword_label(
