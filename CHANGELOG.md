@@ -4,6 +4,12 @@ All notable changes to Corvus are documented here. Format follows [Keep a Change
 
 ## [Unreleased]
 
+## [0.2.1] - 2027-01-02
+
+### Fixed
+
+- **Archived Gmail messages without a label are visible again.** Corvus stored them, but hid them from lists, conversations, and search, because they are in no folder. Tokens with `allowed_containers` or `denied_containers` still do not see them. Nothing needs to be imported again.
+
 ## [0.2.0] - 2027-01-02
 
 ### Removed

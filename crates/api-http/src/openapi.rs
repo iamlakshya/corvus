@@ -57,7 +57,7 @@ impl Modify for BearerSecurityAddon {
 #[openapi(
     info(
         title = "Corvus HTTP API",
-        version = "0.2.0",
+        version = "0.2.1",
         description = include_str!("openapi_intro.md"),
         license(name = "MIT OR Apache-2.0")
     ),

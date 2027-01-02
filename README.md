@@ -114,7 +114,7 @@ mailctl approvals approve "$APPROVAL_ID" --note "Looks good"
 
 ## What Works Today
 
-Corvus is **pre-alpha (`0.2.0`)**. The mail gateway and Gmail are wired end-to-end in `corvusd`, while additional mail and PIM protocols live in tested library crates.
+Corvus is **pre-alpha (`0.2.1`)**. The mail gateway and Gmail are wired end-to-end in `corvusd`, while additional mail and PIM protocols live in tested library crates.
 
 | Capability | Status in `corvusd` | Details |
 | :--- | :--- | :--- |
@@ -126,7 +126,7 @@ Corvus is **pre-alpha (`0.2.0`)**. The mail gateway and Gmail are wired end-to-e
 | Calendar, Contacts, Files, Rules/Sieve, AI Translate, Snapshots | **Library crate** | Standalone workspace crates not yet mounted on `corvusd` HTTP routes |
 
 **Known pre-alpha limitations:**
-- Pre-alpha (`0.2.0`): APIs may still change before `1.0`. Crates.io packages are not published yet; install via [GitHub Releases](https://github.com/iamlakshya/corvus/releases), `ghcr.io/iamlakshya/corvus`, or source.
+- Pre-alpha (`0.2.1`): APIs may still change before `1.0`. Crates.io packages are not published yet; install via [GitHub Releases](https://github.com/iamlakshya/corvus/releases), `ghcr.io/iamlakshya/corvus`, or source.
 - Live instance policy updates (`PUT /v1/policy`) are held in memory and reset to `CORVUS_INITIAL_PRESET` on restart.
 
 ## Documentation

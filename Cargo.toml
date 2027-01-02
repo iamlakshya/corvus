@@ -27,7 +27,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.95"
@@ -41,21 +41,21 @@ unwrap_used = "deny"
 expect_used = "deny"
 
 [workspace.dependencies]
-contacts-engine = { path = "crates/contacts-engine", version = "0.2.0" }
-core-model = { path = "crates/core-model", version = "0.2.0" }
-storage-core = { path = "crates/storage-core", version = "0.2.0" }
-blob-cas = { path = "crates/blob-cas", version = "0.2.0" }
-runtime-net = { path = "crates/runtime-net", version = "0.2.0" }
-mime-context = { path = "crates/mime-context", version = "0.2.0" }
-storage-conformance = { path = "crates/storage-conformance", version = "0.2.0" }
-storage-sqlite = { path = "crates/storage-sqlite", version = "0.2.0" }
-storage-postgres = { path = "crates/storage-postgres", version = "0.2.0" }
-engine = { path = "crates/engine", version = "0.2.0" }
-api-http = { path = "crates/api-http", version = "0.2.0" }
-api-mcp = { path = "crates/api-mcp", version = "0.2.0" }
-drivers-jmap = { path = "crates/drivers-jmap", version = "0.2.0" }
-drivers-cloud-mail = { path = "crates/drivers-cloud-mail", version = "0.2.0" }
-drivers-mail = { path = "crates/drivers-mail", version = "0.2.0" }
+contacts-engine = { path = "crates/contacts-engine", version = "0.2.1" }
+core-model = { path = "crates/core-model", version = "0.2.1" }
+storage-core = { path = "crates/storage-core", version = "0.2.1" }
+blob-cas = { path = "crates/blob-cas", version = "0.2.1" }
+runtime-net = { path = "crates/runtime-net", version = "0.2.1" }
+mime-context = { path = "crates/mime-context", version = "0.2.1" }
+storage-conformance = { path = "crates/storage-conformance", version = "0.2.1" }
+storage-sqlite = { path = "crates/storage-sqlite", version = "0.2.1" }
+storage-postgres = { path = "crates/storage-postgres", version = "0.2.1" }
+engine = { path = "crates/engine", version = "0.2.1" }
+api-http = { path = "crates/api-http", version = "0.2.1" }
+api-mcp = { path = "crates/api-mcp", version = "0.2.1" }
+drivers-jmap = { path = "crates/drivers-jmap", version = "0.2.1" }
+drivers-cloud-mail = { path = "crates/drivers-cloud-mail", version = "0.2.1" }
+drivers-mail = { path = "crates/drivers-mail", version = "0.2.1" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 uuid = { version = "1.11", features = ["v7", "serde"] }
