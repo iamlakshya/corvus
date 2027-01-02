@@ -12,8 +12,8 @@ use core_model::{
     ThreadId, VerificationCode,
 };
 use engine::{
-    ContainerCreateInput, ContainerUpdateInput, DraftInput, MailDriverCapabilities,
-    SendMailOutcome, SendMailRequest, SendOptions, ServerQuirkProfile, ThreadResolver,
+    ContainerCreateInput, ContainerUpdateInput, DraftInput, MailDriverCapabilities, SearchRequest,
+    SendMailOutcome, SendMailRequest, SendOptions, ServerQuirkProfile, ThreadQuery, ThreadResolver,
 };
 use storage_core::MessageListFilter;
 
@@ -371,6 +371,73 @@ async fn strict_container_intersection_hides_dual_inbox_and_spam_message() {
             ..
         })
     ));
+}
+
+#[tokio::test]
+async fn messages_without_a_container_are_hidden_only_from_limited_principals() {
+    let h = build_harness(MailDriverCapabilities::default()).await;
+    // Gmail keeps an archived message without any label.
+    let archived = make_message(
+        h.account.id,
+        ThreadId::new_v7(),
+        vec![],
+        "friend@example.com",
+        "Archived lunch plans",
+        Some("<archived@example.com>"),
+        vec![],
+        vec![],
+        Utc::now(),
+    );
+    let thread = ThreadResolver::build_thread_summary(
+        archived.thread_id,
+        h.account.id,
+        std::slice::from_ref(&archived),
+        &[],
+    );
+    let store = &h.engine.storage().mail;
+    store.upsert_message(&archived).await.unwrap();
+    store.upsert_thread(&thread.unwrap()).await.unwrap();
+
+    let mut reader = make_principal(
+        "reader",
+        ActorKind::Human,
+        PermissionPreset::ReadOnly,
+        SendMode::Disabled,
+    );
+    h.engine
+        .scope(&reader)
+        .search()
+        .index_message(h.account.id, archived.id)
+        .await
+        .unwrap();
+    let only_inbox = ResourceScope {
+        allowed_containers: Some(BTreeSet::from([h.inbox_id])),
+        ..ResourceScope::default()
+    };
+    let all_but_junk = ResourceScope {
+        denied_containers: BTreeSet::from([h.junk_id]),
+        ..ResourceScope::default()
+    };
+    for (scope, expected) in [
+        (ResourceScope::default(), 1),
+        (only_inbox, 0),
+        (all_but_junk, 0),
+    ] {
+        reader.scope = scope;
+        let workspace = h.engine.scope(&reader);
+        let mail = workspace.mail(h.account.id).await.unwrap();
+        let messages = mail.list_messages(MessageListFilter::default()).await;
+        let threads = workspace.list_threads(ThreadQuery::default()).await;
+        let request = SearchRequest {
+            query: "lunch".to_owned(),
+            ..SearchRequest::default()
+        };
+        let found = workspace.search().search(request).await;
+        assert_eq!(messages.unwrap().items.len(), expected);
+        assert_eq!(mail.get_message(archived.id).await.is_ok(), expected == 1);
+        assert_eq!(threads.unwrap().items.len(), expected);
+        assert_eq!(found.unwrap().hits.len(), expected);
+    }
 }
 
 #[tokio::test]

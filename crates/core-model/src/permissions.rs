@@ -324,7 +324,8 @@ impl EffectivePermissions {
 
 /// Account and container visibility scope attached to a [`Principal`].
 ///
-/// Enforces **strict container intersection**: a message is visible iff it belongs
+/// A scope that names no containers shows every message, including those in no container at all.
+/// Otherwise it enforces **strict container intersection**: a message is visible iff it belongs
 /// to at least one non-virtual container AND every non-virtual container it belongs
 /// to is permitted by `allowed_containers` (and not present in `denied_containers`).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -362,17 +363,23 @@ impl ResourceScope {
                 .is_none_or(|allowed| allowed.contains(&container_id))
     }
 
-    /// Evaluates strict container intersection visibility for a message.
+    /// Returns `true` if a message in `msg_containers` is within this principal's scope.
     ///
-    /// Virtual containers (such as `[Gmail]/All Mail`) are ignored when computing
-    /// membership. Returns `true` iff the message has at least one non-virtual
-    /// container AND every non-virtual container is permitted by [`Self::is_container_visible`].
+    /// Without container limits, every message is. Archived Gmail messages can have no label, so
+    /// they are in no container.
+    ///
+    /// With limits, virtual containers (such as `[Gmail]/All Mail`) are ignored when computing
+    /// membership. The message needs at least one non-virtual container, AND every non-virtual
+    /// container must be permitted by [`Self::is_container_visible`].
     #[must_use]
     pub fn is_message_visible(
         &self,
         msg_containers: &[ContainerId],
         virtual_containers: &BTreeSet<ContainerId>,
     ) -> bool {
+        if self.allowed_containers.is_none() && self.denied_containers.is_empty() {
+            return true;
+        }
         let mut saw_non_virtual = false;
         for &cid in msg_containers {
             if virtual_containers.contains(&cid) {
@@ -683,6 +690,17 @@ mod tests {
         assert!(!scope.is_message_visible(&[all_mail, inbox, spam], &virtual_set));
         assert!(!scope.is_message_visible(&[all_mail], &virtual_set));
         assert!(!scope.is_message_visible(&[], &virtual_set));
+
+        let only_denied = ResourceScope {
+            denied_containers: BTreeSet::from([spam]),
+            ..ResourceScope::default()
+        };
+        assert!(only_denied.is_message_visible(&[inbox], &virtual_set));
+        assert!(!only_denied.is_message_visible(&[], &virtual_set));
+
+        let unlimited = ResourceScope::default();
+        assert!(unlimited.is_message_visible(&[], &virtual_set));
+        assert!(unlimited.is_message_visible(&[all_mail], &virtual_set));
 
         let conflicting_scope = ResourceScope {
             allowed_containers: Some(BTreeSet::from([inbox])),

@@ -112,7 +112,8 @@ Attach a `scope` object to a principal in `POST /v1/principals` to restrict whic
 | `allowed_containers` | Optional list of `mbx_...` IDs restricting visible folders/labels. |
 | `denied_containers` | Explicit denylist of `mbx_...` IDs. Always overrides `allowed_containers`. |
 
-- **Strict container intersection (fail-closed):** Virtual containers (such as `[Gmail]/All Mail`) are ignored when checking message visibility. A message is visible **only if** it belongs to at least one non-virtual container **and every** non-virtual container it belongs to is permitted by `allowed_containers` and absent from `denied_containers`.
+- **No container limits:** A principal without `allowed_containers` and `denied_containers` sees every message in its accounts, including archived Gmail messages that have no label.
+- **Strict container intersection (fail-closed):** With either list set, messages in no container are hidden. Virtual containers (such as `[Gmail]/All Mail`) are ignored when checking message visibility. A message is visible **only if** it belongs to at least one non-virtual container **and every** non-virtual container it belongs to is permitted by `allowed_containers` and absent from `denied_containers`.
 - **No account enumeration:** Before checking account scope or hitting storage, `ScopedWorkspace` verifies that the caller holds any capability at all. Callers with none receive the same `403 policy.denied` whether or not the `acc_...` ID exists. Callers querying an out-of-scope account receive `404 resource.not_found`.
 
 ## Outbound `SendMode` and L5 Guardrails
