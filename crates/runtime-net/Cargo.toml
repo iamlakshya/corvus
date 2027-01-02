@@ -1,6 +1,6 @@
 [package]
 name = "runtime-net"
-version = "0.1.5"
+version = "0.2.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "SSRF-safe networking, greeting-safe proxy tunnels, TLS, quota pacing, multi-audience OAuth token broker, autoconfig discovery, and runtime watchdogs"
