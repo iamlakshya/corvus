@@ -67,7 +67,7 @@ impl Modify for BearerSecurityAddon {
 #[openapi(
     info(
         title = "Corvus HTTP API",
-        version = "0.1.4",
+        version = "0.1.5",
         description = include_str!("openapi_intro.md"),
         license(name = "MIT OR Apache-2.0")
     ),
@@ -294,7 +294,7 @@ pub struct ApiDoc;
 #[openapi(
     info(
         title = "Corvus Agent Mail & A2A API",
-        version = "0.1.4",
+        version = "0.1.5",
         description = "Scoped OpenAPI 3.1 contract for Corvus Agent Mail and Google A2A v1.0 interoperability (Code Mode / UTCP ready; strictly isolated from human email endpoints).",
         license(name = "MIT OR Apache-2.0")
     ),

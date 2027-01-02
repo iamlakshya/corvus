@@ -4,6 +4,8 @@ All notable changes to Corvus are documented here. Format follows [Keep a Change
 
 ## [Unreleased]
 
+## [0.1.5] - 2027-01-02
+
 ### Added
 
 - **Everything a full mail app needs**, described screen by screen in [Build a Mail App](docs/mail-client.md):
@@ -125,7 +127,8 @@ All notable changes to Corvus are documented here. Format follows [Keep a Change
 - **Standalone library crates:** IMAP/SMTP/MTA/POP3/local archive (`drivers-mail`), JMAP (`drivers-jmap`), Microsoft Graph (`drivers-cloud-mail`), calendars (`calendar-engine`), contacts (`contacts-engine`), files (`files-engine`), rules/Sieve/OOO/cloud links (`rules-engine`), translation/AI (`ai-translate`), and importers/snapshots (`migration-snapshots`).
 - **Release distribution:** Prebuilt release archives (`x86_64` / `aarch64` Linux and macOS) with SHA-256 checksums, CycloneDX SBOMs, and native multi-arch container images (`ghcr.io/iamlakshya/corvus`).
 
-[Unreleased]: https://github.com/iamlakshya/corvus/compare/v0.1.4...HEAD
+[Unreleased]: https://github.com/iamlakshya/corvus/compare/v0.1.5...HEAD
+[0.1.5]: https://github.com/iamlakshya/corvus/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/iamlakshya/corvus/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/iamlakshya/corvus/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/iamlakshya/corvus/compare/v0.1.1...v0.1.2
