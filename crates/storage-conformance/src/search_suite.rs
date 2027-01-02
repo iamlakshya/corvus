@@ -1,5 +1,7 @@
+use chrono::Duration;
 use core_model::{
-    MessageId, ProfileId, SavedSearch, SearchExpr, SearchFilterField, SearchMode, SearchQueryAst,
+    Message, MessageId, MessageSignals, ProfileId, SavedSearch, SearchExpr, SearchFilterField,
+    SearchMode, SearchQueryAst, Thread, ThreadId,
 };
 use storage_core::{QueryEmbedding, RrfConfig, StorageBundle};
 
@@ -10,6 +12,7 @@ use crate::{must, seed_account, ts};
 pub async fn run_search_suite(bundle: &StorageBundle) {
     let account = seed_account(bundle, "search-suite@example.com", Vec::new()).await;
     let other_account = seed_account(bundle, "other-search@example.com", Vec::new()).await;
+    test_filter_only_search_returns_newest_first(bundle).await;
 
     let msg_both = MessageId::new_v7();
     let msg_lex_strong = MessageId::new_v7();
@@ -286,4 +289,88 @@ pub async fn run_search_suite(bundle: &StorageBundle) {
         ),
         None
     );
+}
+
+async fn test_filter_only_search_returns_newest_first(bundle: &StorageBundle) {
+    let account = seed_account(bundle, "filter-search@example.com", Vec::new()).await;
+    let base = ts(1_735_007_000);
+    let thread = Thread {
+        id: ThreadId::new_v7(),
+        account_id: account.id,
+        subject: None,
+        normalized_subject: String::new(),
+        message_ids: Vec::new(),
+        draft_ids: Vec::new(),
+        participants: Vec::new(),
+        container_ids: Vec::new(),
+        keywords: Vec::new(),
+        snippet: None,
+        message_count: 3,
+        unread_count: 3,
+        has_attachments: true,
+        first_message_at: base,
+        last_message_at: base,
+    };
+    must(bundle.mail.upsert_thread(&thread).await, "upsert thread");
+
+    // Stored in this order, so neither storage order nor its reverse gives the right answer.
+    let mut by_age = Vec::new();
+    for days_old in [2, 1, 3] {
+        let message = Message {
+            id: MessageId::new_v7(),
+            account_id: account.id,
+            thread_id: thread.id,
+            version: 1,
+            container_ids: Vec::new(),
+            keywords: Vec::new(),
+            rfc_message_id: None,
+            in_reply_to: Vec::new(),
+            references: Vec::new(),
+            subject: None,
+            normalized_subject: String::new(),
+            from: Vec::new(),
+            sender: None,
+            to: Vec::new(),
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            reply_to: Vec::new(),
+            sent_at: None,
+            received_at: base - Duration::days(days_old),
+            size_bytes: 1,
+            snippet: None,
+            has_attachments: true,
+            signals: MessageSignals::default(),
+        };
+        must(bundle.mail.upsert_message(&message).await, "upsert message");
+        must(
+            bundle
+                .search
+                .index_message_lexical(account.id, message.id, "", "", "")
+                .await,
+            "index message",
+        );
+        by_age.push((days_old, message.id));
+    }
+    by_age.sort_unstable();
+
+    let query = SearchQueryAst {
+        raw_query: "has:attachment".to_owned(),
+        mode: SearchMode::Local,
+        expr: Some(SearchExpr::Filter {
+            field: SearchFilterField::HasAttachment,
+            value: "true".to_owned(),
+        }),
+        account_ids: vec![account.id],
+        profile_id: None,
+        include_spam_trash: false,
+        limit: 10,
+        cursor: None,
+    };
+    let found = must(
+        bundle.search.search_lexical(&query, 10).await,
+        "filter-only search",
+    );
+    let found: Vec<MessageId> = found.iter().map(|hit| hit.message_id).collect();
+    let newest_first: Vec<MessageId> = by_age.into_iter().map(|(_, id)| id).collect();
+    assert_eq!(found, newest_first);
 }

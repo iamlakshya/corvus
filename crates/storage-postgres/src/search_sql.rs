@@ -386,6 +386,11 @@ pub fn build_lexical_search_plan(
     } else {
         clauses.join(" AND ")
     };
+    let order_by = if query.expr.is_some() && rank_terms.is_empty() {
+        "m.received_at DESC NULLS LAST, idx.message_id DESC"
+    } else {
+        "score DESC, idx.message_id ASC"
+    };
     let p_limit = push_param(&mut params, SearchParam::Int64(i64::from(limit)));
 
     let sql = format!(
@@ -395,7 +400,7 @@ pub fn build_lexical_search_plan(
          FROM message_search_index idx \
          LEFT JOIN messages m ON m.id = idx.message_id \
          WHERE {where_clause} \
-         ORDER BY score DESC, idx.message_id ASC \
+         ORDER BY {order_by} \
          LIMIT {p_limit}"
     );
 

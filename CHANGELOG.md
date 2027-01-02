@@ -4,6 +4,11 @@ All notable changes to Corvus are documented here. Format follows [Keep a Change
 
 ## [Unreleased]
 
+### Fixed
+
+- **Large imports stay fast on SQLite:** Adding, updating, or deleting a message read the whole search index, which slowed an import from 90 messages a minute to 15 once the index no longer fitted in memory. The first start after this update adds a small lookup table. Earlier versions cannot open the database after that, so back it up first.
+- **Searches that use only filters are fast and show the newest mail first**, such as `is:unread newer_than:30d`. They read the whole index on SQLite, and returned mail in import order, or by an unrelated score on PostgreSQL.
+
 ## [0.1.3] - 2027-01-01
 
 ### Added

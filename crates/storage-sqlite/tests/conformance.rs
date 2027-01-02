@@ -596,3 +596,55 @@ async fn wal_concurrent_automation_claims_and_pre_lease_wakeups_are_race_free() 
     }
     assert_eq!(seen.len(), 24);
 }
+
+#[tokio::test]
+async fn search_entries_written_before_the_rowid_lookup_can_still_be_replaced_and_deleted() {
+    let dir = tempdir().expect("create tempdir");
+    let path = dir.path().join("corvus.db");
+    let path = path.to_str().expect("utf8 path");
+    let (acc, replaced, deleted) = (
+        AccountId::new_v7(),
+        MessageId::new_v7(),
+        MessageId::new_v7(),
+    );
+
+    // Put the database back to how version 3 left it, with two messages indexed.
+    let old = SqliteStorage::open_handle(path).await.expect("create");
+    for sql in [
+        "DROP TABLE message_fts_rows",
+        "DELETE FROM _sqlx_migrations WHERE version = 4",
+    ] {
+        sqlx::query(sql).execute(old.pool()).await.expect("undo v4");
+    }
+    for id in [replaced, deleted] {
+        sqlx::query(
+            "INSERT INTO messages_fts (message_id, account_id, subject, body_text, participants_text)
+             VALUES (?1, ?2, 'Old subject', '', '')",
+        )
+        .bind(id.to_string())
+        .bind(acc.to_string())
+        .execute(old.pool())
+        .await
+        .expect("index as version 3 did");
+    }
+    old.pool().close().await;
+
+    let handle = SqliteStorage::open_handle(path).await.expect("upgrade");
+    let cas = Arc::new(ObjectStoreCas::new(Arc::new(InMemory::new())));
+    let bundle = handle.clone().into_bundle(make_test_vault(), cas);
+    let search = &bundle.search;
+    search
+        .index_message_lexical(acc, replaced, "New subject", "", "")
+        .await
+        .expect("replace entry");
+    search
+        .remove_message_index(deleted)
+        .await
+        .expect("delete entry");
+
+    let subjects: Vec<String> = sqlx::query_scalar("SELECT subject FROM messages_fts")
+        .fetch_all(handle.pool())
+        .await
+        .expect("read index");
+    assert_eq!(subjects, ["New subject"]);
+}

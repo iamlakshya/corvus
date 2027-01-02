@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use async_trait::async_trait;
 use chrono::Utc;
 use core_model::{AccountId, MessageId, ProfileId, SavedSearch, SearchQueryAst};
-use sqlx::{QueryBuilder, Sqlite};
+use sqlx::{QueryBuilder, Sqlite, SqliteConnection};
 use storage_core::{
     AffinityBoost, FusedSearchHit, LexicalHit, QueryEmbedding, RrfConfig, SearchAndVectorStore,
     StorageResult, VectorHit, compute_rrf_fusion,
@@ -19,6 +19,38 @@ use crate::search_query::{
     apply_structured_filters, compile_query, cosine_from_le_bytes, encode_embedding,
 };
 
+/// Removes everything search stores about a message.
+pub(crate) async fn delete_message_index(
+    conn: &mut SqliteConnection,
+    message_id: &str,
+) -> StorageResult<()> {
+    delete_lexical_entry(conn, message_id).await?;
+    sqlx::query("DELETE FROM message_embeddings WHERE message_id = ?1")
+        .bind(message_id)
+        .execute(conn)
+        .await
+        .map_err(map_sqlx)?;
+    Ok(())
+}
+
+async fn delete_lexical_entry(conn: &mut SqliteConnection, message_id: &str) -> StorageResult<()> {
+    let entry: Option<i64> = sqlx::query_scalar(
+        "DELETE FROM message_fts_rows WHERE message_id = ?1 RETURNING fts_rowid",
+    )
+    .bind(message_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(map_sqlx)?;
+    if let Some(rowid) = entry {
+        sqlx::query("DELETE FROM messages_fts WHERE rowid = ?1")
+            .bind(rowid)
+            .execute(conn)
+            .await
+            .map_err(map_sqlx)?;
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl SearchAndVectorStore for SqliteStorage {
     async fn index_message_lexical(
@@ -31,12 +63,8 @@ impl SearchAndVectorStore for SqliteStorage {
     ) -> StorageResult<()> {
         let mut tx = begin_immediate(&self.pool).await?;
         let msg_str = message_id.to_string();
-        sqlx::query("DELETE FROM messages_fts WHERE message_id = ?1")
-            .bind(&msg_str)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sqlx)?;
-        sqlx::query(
+        delete_lexical_entry(&mut tx, &msg_str).await?;
+        let entry = sqlx::query(
             "INSERT INTO messages_fts (message_id, account_id, subject, body_text, participants_text)
              VALUES (?1, ?2, ?3, ?4, ?5)",
         )
@@ -48,23 +76,19 @@ impl SearchAndVectorStore for SqliteStorage {
         .execute(&mut *tx)
         .await
         .map_err(map_sqlx)?;
+        sqlx::query("INSERT INTO message_fts_rows (message_id, fts_rowid) VALUES (?1, ?2)")
+            .bind(&msg_str)
+            .bind(entry.last_insert_rowid())
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
         tx.commit().await.map_err(map_sqlx)?;
         Ok(())
     }
 
     async fn remove_message_index(&self, message_id: MessageId) -> StorageResult<()> {
         let mut tx = begin_immediate(&self.pool).await?;
-        let msg_str = message_id.to_string();
-        sqlx::query("DELETE FROM messages_fts WHERE message_id = ?1")
-            .bind(&msg_str)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sqlx)?;
-        sqlx::query("DELETE FROM message_embeddings WHERE message_id = ?1")
-            .bind(&msg_str)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sqlx)?;
+        delete_message_index(&mut tx, &message_id.to_string()).await?;
         tx.commit().await.map_err(map_sqlx)?;
         Ok(())
     }
@@ -316,8 +340,8 @@ impl SqliteStorage {
         } else {
             QueryBuilder::new(
                 "SELECT f.message_id, f.account_id, 1.0 AS score
-                 FROM messages_fts f
-                 LEFT JOIN messages m ON m.id = f.message_id
+                 FROM (SELECT id AS message_id, account_id FROM messages) f
+                 JOIN messages m ON m.id = f.message_id
                  WHERE 1=1",
             )
         };
@@ -339,7 +363,7 @@ impl SqliteStorage {
         if compiled.fts_match.is_some() {
             qb.push(" ORDER BY bm25(messages_fts) ASC, f.message_id ASC LIMIT ");
         } else {
-            qb.push(" ORDER BY f.message_id ASC LIMIT ");
+            qb.push(" ORDER BY m.received_at DESC, m.id DESC LIMIT ");
         }
         qb.push_bind(i64::from(limit));
 

@@ -107,11 +107,11 @@ fn make_message(
 }
 
 #[tokio::test]
-async fn schema_version_is_3_and_indexed_columns_stay_in_parity_with_payload_json() {
+async fn schema_version_is_4_and_indexed_columns_stay_in_parity_with_payload_json() {
     let (handle, bundle) = open_test_bundle().await;
     let health = bundle.accounts.health_check().await.expect("health check");
-    assert_eq!(SCHEMA_VERSION, 3);
-    assert_eq!(health.schema_version, 3);
+    assert_eq!(SCHEMA_VERSION, 4);
+    assert_eq!(health.schema_version, 4);
 
     let store = &bundle.agent_mail;
     let now = base_time();

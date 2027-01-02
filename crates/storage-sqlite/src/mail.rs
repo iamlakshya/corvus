@@ -19,6 +19,7 @@ use crate::db::{
     finish_keyset_page, push_in_clause, push_keyset_pagination, row_get,
 };
 use crate::mail_aux;
+use crate::search::delete_message_index;
 
 #[async_trait]
 impl MailStore for SqliteStorage {
@@ -345,16 +346,7 @@ impl MailStore for SqliteStorage {
     async fn delete_message(&self, id: MessageId) -> StorageResult<bool> {
         let mut tx = begin_immediate(&self.pool).await?;
         let msg_id = id.to_string();
-        sqlx::query("DELETE FROM messages_fts WHERE message_id = ?1")
-            .bind(&msg_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sqlx)?;
-        sqlx::query("DELETE FROM message_embeddings WHERE message_id = ?1")
-            .bind(&msg_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sqlx)?;
+        delete_message_index(&mut tx, &msg_id).await?;
         let res = sqlx::query("DELETE FROM messages WHERE id = ?1")
             .bind(&msg_id)
             .execute(&mut *tx)
