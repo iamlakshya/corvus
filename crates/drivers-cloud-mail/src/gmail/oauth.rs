@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use core_model::PermissionSet;
-use reqwest::Method;
+use reqwest::{Method, StatusCode};
 use runtime_net::http_util::{read_bounded_bytes, read_truncated_bytes};
 use runtime_net::{
     AuthorizationUrlParams, EndpointRuntime, NetError, OAuthEndpointPolicy, OAuthTokenGrant,
@@ -319,11 +319,18 @@ async fn post_google_form(
     let status = resp.status();
     if !status.is_success() {
         let body = read_truncated_bytes(resp, MAX_OAUTH_ERROR_BYTES).await;
-        return Err(NetError::OAuthError(format!(
+        let detail = format!(
             "{operation} returned HTTP {}: {}",
             status.as_u16(),
             truncate_body_snippet(&body).unwrap_or_default()
-        )));
+        );
+        // Trouble at Google says nothing about the login, so it must not look like an expired one.
+        let is_temporary = status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS;
+        return Err(if is_temporary {
+            NetError::ConnectionFailed(detail)
+        } else {
+            NetError::OAuthError(detail)
+        });
     }
 
     Ok(resp)

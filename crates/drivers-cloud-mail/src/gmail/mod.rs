@@ -270,6 +270,11 @@ impl<B: TokenRefreshBackend> GmailRestDriver<B> {
         sync::fetch_profile(&self.client, ctx).await
     }
 
+    /// Lets the account try again at once, after it was given a new login.
+    pub fn forget_login_refusals(&self, ctx: &DriverCtx) {
+        self.client.forget_login_refusals(ctx);
+    }
+
     /// Returns cumulative Gmail API quota units consumed by this driver instance.
     #[must_use]
     pub fn quota_units_consumed(&self) -> u64 {

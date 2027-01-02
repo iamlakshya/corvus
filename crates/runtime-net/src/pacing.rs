@@ -483,6 +483,13 @@ impl CircuitBreaker {
         }
     }
 
+    /// Forget earlier authentication refusals, because the credentials were replaced.
+    pub fn clear_auth_lockout(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.auth_refusal_count = 0;
+        guard.auth_locked_until = None;
+    }
+
     /// Record an authentication refusal (e.g. `401 invalid_grant` / IMAP `NO [AUTHENTICATIONFAILED]`),
     /// escalating lockout exponentially from `5m` up to `5h`. Returns the lockout duration.
     pub fn record_auth_refusal(&self) -> Duration {

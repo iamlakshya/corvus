@@ -318,6 +318,7 @@ pub async fn verify_gmail_credentials_and_profile(
     )
     .await?;
     let ctx = DriverCtx::new(account_id, Arc::clone(engine.runtime()));
+    driver.forget_login_refusals(&ctx);
     driver.fetch_profile(&ctx).await
 }
 

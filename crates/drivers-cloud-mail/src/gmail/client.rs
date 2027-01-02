@@ -125,6 +125,10 @@ impl<B: TokenRefreshBackend> GmailClient<B> {
         })
     }
 
+    pub(crate) fn forget_login_refusals(&self, ctx: &DriverCtx) {
+        self.http.forget_login_refusals(ctx);
+    }
+
     /// Borrow the active [`GmailConfig`].
     #[must_use]
     pub const fn config(&self) -> &GmailConfig {

@@ -20,7 +20,7 @@ use reqwest::{Method, StatusCode};
 use runtime_net::http_util::{
     HttpUtilError, build_bearer_auth_header_value, read_bounded_bytes, read_truncated_bytes,
 };
-use runtime_net::{TokenBroker, TokenRefreshBackend, compute_rate_limit_backoff};
+use runtime_net::{CircuitBreaker, TokenBroker, TokenRefreshBackend, compute_rate_limit_backoff};
 use tracing::{debug, warn};
 use url::Url;
 
@@ -89,6 +89,18 @@ pub(crate) struct CloudAuthClient<B: TokenRefreshBackend> {
 }
 
 impl<B: TokenRefreshBackend> CloudAuthClient<B> {
+    /// Each account has its own breaker, so one expired login cannot stop the other accounts of
+    /// the same provider.
+    fn breaker(&self, ctx: &DriverCtx) -> Arc<CircuitBreaker> {
+        ctx.runtime
+            .circuit_breaker(&format!("{}:{}", self.endpoint_key, self.account_key))
+    }
+
+    /// Lets the account try again at once, after it was given a new login.
+    pub fn forget_login_refusals(&self, ctx: &DriverCtx) {
+        self.breaker(ctx).clear_auth_lockout();
+    }
+
     /// Executes an idempotent HTTP request with circuit-breaker gating, single-flight
     /// `401` OAuth refresh (bounded to 1 attempt), `Retry-After` throttling backoff,
     /// and bounded exponential retries on transient `5xx` / transport errors.
@@ -106,7 +118,7 @@ impl<B: TokenRefreshBackend> CloudAuthClient<B> {
     {
         ctx.check_cancelled()?;
 
-        let breaker = ctx.runtime.circuit_breaker(&self.endpoint_key);
+        let breaker = self.breaker(ctx);
         breaker.check_allowed().map_err(DriverError::from)?;
 
         let mut refreshed_after_401 = false;
@@ -272,7 +284,7 @@ impl<B: TokenRefreshBackend> CloudAuthClient<B> {
     {
         ctx.check_cancelled()?;
 
-        let breaker = ctx.runtime.circuit_breaker(&self.endpoint_key);
+        let breaker = self.breaker(ctx);
         breaker.check_allowed().map_err(DriverError::from)?;
 
         let mut refreshed_after_401 = false;
@@ -423,7 +435,7 @@ impl<B: TokenRefreshBackend> CloudAuthClient<B> {
 
     async fn refresh_after_401(
         &self,
-        breaker: &runtime_net::CircuitBreaker,
+        breaker: &CircuitBreaker,
         rejected_token: &str,
     ) -> DriverResult<()> {
         let _ = self
